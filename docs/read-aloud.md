@@ -268,10 +268,12 @@ what it plays on stdout, one line each. The desktop app's voice mode runs one
   failed). With `auto`, each engine it played with counts on its own: an `spd` stop that
   failed is tried again at the quit even when twr's voices said the sentences since (one of
   theirs said to its end, or stopped, says nothing of speech-dispatcher), and `true` needs
-  every engine that may still speak confirmed. `"silenced":false` when that stop failed, its
-  program was missing, or it did not finish within 3 seconds: speech-dispatcher may still be
-  speaking, though the speaker exits 0. A program that listens next waits for `true` (or runs `twr speech silence`). An older
-  `twr` has no such line.
+  every engine that may still speak confirmed, and every sentence's process group it
+  stopped or saw end empty, whatever the engine ([below](#engines-and-settings)).
+  `"silenced":false` when that stop failed, its program was missing, a sentence's group was
+  not empty in time, or it did not finish within 3 seconds: the voice may still be speaking,
+  though the speaker exits 0. A program that listens next waits for `true` (or runs
+  `twr speech silence`). An older `twr` has no such line.
 
 #### Request-only
 
@@ -353,17 +355,26 @@ command = []             # engine = "command": a program and its arguments, no s
 | `spd` | Linux (the default when `spd-say` is installed) | speech-dispatcher's `spd-say`, the text on its stdin. The voice depends on its output module, often espeak-ng. Install speech-dispatcher from your distribution |
 | `command` | anywhere | your program, run without a shell, each sentence (up to 300 characters) on its stdin; stopping ends its process group. For Piper, espeak-ng, or a hosted voice through your own script |
 
-`say`, `spd-say` and your `command` each run in a process group of their own, beside a small
-`sh` watchdog in that group: if the speaker ends while one speaks, however it ends (even
-killed with SIGKILL, which skips its own cleanup), the watchdog kills the program at once and
-waits (at most 2 seconds) until it is gone, then, for `spd`, runs `spd-say -C`
-(speech-dispatcher, not `spd-say`, plays the text), then kills the whole group. The program
-is gone before the cancel, so it can't hand speech-dispatcher its text after it. No voice
-outlives its speaker. A speaker's own stop works in the same order: it kills the sentence's
-group, waits (at most 0.75 seconds) until every process of it is gone, then runs
-`spd-say -C`, and says it may still be speaking when one is not gone by then. Each sentence's group is also killed whole once its program ends, said
-to its end or not: a `command` that starts a player in the background and exits doesn't
-leave it playing. They get neither the speaker's stdout nor its stderr, so a program that
+`say`, `spd-say` and your `command` each run in a process group of their own, led by a small
+`sh` watchdog: if the speaker ends while one speaks, however it ends (even killed with
+SIGKILL, which skips its own cleanup), the watchdog kills the program at once and waits (at
+most 2 seconds) until it is gone, then, for `spd`, runs `spd-say -C` (speech-dispatcher, not
+`spd-say`, plays the text), then kills the whole group. The program is gone before the
+cancel, so it can't hand speech-dispatcher its text after it. No voice outlives its speaker.
+(The watchdog waits in steps of 0.05 seconds where `sleep` takes fractions, as GNU's, BSD's,
+macOS's and busybox's do, else of whole seconds.) Each sentence's group is also killed whole
+once its program ends, said to its end or not: a `command` that starts a player in the
+background and exits doesn't leave it playing.
+
+A speaker's own stop works in the same order: it kills the sentence's group, waits (at most
+0.75 seconds) until that group is empty (the program, its watchdog and whatever they started
+in it), then runs `spd-say -C`. Every stop and quit waits so, whatever the engine, also after
+a sentence said to its end (its group was killed then and may not be empty yet): its
+`silenced` is true only once every sentence's group it stopped or saw end is empty, and it
+says it may still be speaking when one is not by then. What leaves the group is not waited
+for: a daemon one of them starts (speech-dispatcher, which `spd-say` may start), whose speech
+`spd-say -C` cancels. A `command` whose player leaves its group (`setsid`) is not tracked:
+keep yours in it. They get neither the speaker's stdout nor its stderr, so a program that
 reads those sees them end with the speaker. `avspeech` and twr's own voices play inside the
 speaker and stop with it.
 
@@ -377,9 +388,16 @@ machine, with the `engine` and `instance` the speaker's first `--control stdio` 
 once the speaker is gone:
 
 1. every program of that speaker's sentences still there (its `spd-say`, its watchdog,
-   whatever they started in their group) is killed (SIGKILL) and waited for until each has
-   exited: the speaker tracks them in `<data dir>/speech-live/<instance>/`, one file per
-   sentence, which those processes hold locked (`flock`) until they exit;
+   whatever they started in their group) is killed (SIGKILL) and waited for until the
+   sentence's group is empty: the speaker tracks them in
+   `<data dir>/speech-live/<instance>/`, one file per sentence holding its group's id, which
+   only the sentence's watchdog holds locked (`flock`), as long as it lives (the program and
+   what it starts, speech-dispatcher included, never get the lock). The group is killed only
+   while its watchdog holds the file: the watchdog leads the group, so its id is still that
+   group's. A file nobody holds is only checked (its group empty: over), never signalled, as
+   its id may be another group's by then; one whose group is not empty is not confirmed, and
+   one over an hour old is removed. A sentence whose file can't be made is not played (its
+   error says why), so a speaker that played something has its files;
 2. then it stops what that engine may still be playing outside a speaker: for `spd`,
    `spd-say -C` (from `PATH`), waited for; `say`, `command`, `avspeech` and `neural` have
    nothing left once their programs are gone (or they played inside the speaker);
@@ -387,8 +405,8 @@ once the speaker is gone:
    cancel. That directory is removed.
 
 It takes at most 3 seconds (a second for the programs, the rest for the cancel), and exits
-non-zero with why when it can't confirm it: a program of the speaker still there after its
-second (the cancel runs all the same), `spd-say` missing, failing, or not finishing, or an
+non-zero with why when it can't confirm it: a sentence of the speaker not confirmed gone after
+its second (the cancel runs all the same), `spd-say` missing, failing, or not finishing, or an
 `--speaker` that is not an instance id. Without `--speaker` (a speaker of an older `twr`
 names no instance) step 1 is skipped: the speaker's watchdogs do it, but the exit does not
 wait for them. Without `--engine`, it takes

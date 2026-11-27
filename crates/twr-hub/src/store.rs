@@ -1854,7 +1854,10 @@ pub(crate) fn write_line(
 
 /// Semantic transcript rows. Hidden streaming text never consumes a page slot. Thinking is
 /// in (one row per block, logged only with `[threads] thinking`): clients show it on request,
-/// and `read_transcript` (twr-mcp) skips it.
+/// and `read_transcript` (twr-mcp) skips it. So are a turn's `turn.withdrawn` and
+/// `turn.interrupted` (small control rows): a client that rebuilds a turn from its transcript
+/// (a gap in its live stream) learns from them that the turn's message was taken back or cut
+/// short, as the live stream told the others.
 pub fn read_transcript_events(
     conn: &Connection,
     thread: &str,
@@ -1864,7 +1867,8 @@ pub fn read_transcript_events(
 ) -> anyhow::Result<Vec<Event>> {
     let mut st = conn.prepare_cached(&format!(
         "SELECT {EVENT_COLS} FROM events WHERE thread = ?1 AND seq > ?2 AND seq < ?3
-         AND (kind IN ('turn.started', 'turn.ended', 'agent.thinking', 'agent.tool_call',
+         AND (kind IN ('turn.started', 'turn.ended', 'turn.withdrawn', 'turn.interrupted',
+              'agent.thinking', 'agent.tool_call',
               'agent.tool_result',
               'attention.raised', 'attention.resolved', 'attention.annotated', 'report.ready',
               'thread.stopped', 'thread.crashed', 'thread.mode_changed', 'thread.model_changed',
@@ -3261,6 +3265,43 @@ mod tests {
         assert_eq!(
             search_candidates(store.conn(), Some("thread"), &final_message.id, 1).unwrap()[0].id,
             standalone.id
+        );
+    }
+
+    /// A transcript page holds a turn's `turn.withdrawn` and `turn.interrupted`: a client that
+    /// rebuilds the turn from it (a gap in its live stream) sees its message taken back, or
+    /// the turn cut short for the next one, where they came.
+    #[test]
+    fn transcript_reads_a_withdrawn_or_interrupted_turn() {
+        use twr_core::event::{TurnInterrupted, TurnWithdrawn};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("twr.db")).unwrap();
+        let reply = ev("t", 1, text("partial answer"));
+        let withdrawn = ev(
+            "t",
+            2,
+            EventBody::TurnWithdrawn(TurnWithdrawn {
+                msg_ref: 7,
+                turn: 1,
+                ..Default::default()
+            }),
+        );
+        let interrupted = ev(
+            "t",
+            3,
+            EventBody::TurnInterrupted(TurnInterrupted {
+                msg_ref: 8,
+                turn: 1,
+                ..Default::default()
+            }),
+        );
+        for event in [&reply, &withdrawn, &interrupted] {
+            store.append(event, false, AppendExtras::default()).unwrap();
+        }
+        let read = read_transcript_events(store.conn(), "t", 0, i64::MAX as u64, 10).unwrap();
+        assert_eq!(
+            read.iter().map(|e| e.kind()).collect::<Vec<_>>(),
+            ["agent.text", "turn.withdrawn", "turn.interrupted"]
         );
     }
 

@@ -1264,15 +1264,20 @@ impl Player {
     /// Ends what is being said, as quitting does: the chunk's future dropped, then whatever
     /// the engine still has silenced ([`Engine::after_stop`]: `spd-say -C`), also what an
     /// earlier stop could not confirm, or a chunk that failed may have left, on every engine
-    /// that may still speak (`auto`: the system's too after a chunk of twr's voices). `Ok`
-    /// once the engine is known to be silent (with nothing said since it last was, nothing is
-    /// run); an error when that could not be confirmed.
+    /// that may still speak (`auto`: the system's too after a chunk of twr's voices); and in
+    /// every case, what the programs of the chunks said or stopped left is waited for until
+    /// it is gone ([`Engine::settled`]: a chunk said to its end had its group killed, which
+    /// may not be empty yet). `Ok` once the engine is known to be silent (with nothing said
+    /// since it last was, no stop is run); an error when that could not be confirmed.
     pub async fn silence(&mut self) -> anyhow::Result<()> {
         self.active = None;
-        if self.quiet && !self.engine.unconfirmed() {
-            return Ok(());
-        }
-        let r = self.engine.after_stop().await;
+        let stopped = if self.quiet && !self.engine.unconfirmed() {
+            Ok(())
+        } else {
+            self.engine.after_stop().await
+        };
+        let settled = self.engine.settled().await;
+        let r = stopped.and(settled);
         self.quiet = r.is_ok();
         r
     }
