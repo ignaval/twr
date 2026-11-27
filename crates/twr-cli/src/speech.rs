@@ -806,6 +806,9 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
     if args.announce && !args.request_only && !config.speech.read.contains(&ReadKind::Attention) {
         config.speech.read.push(ReadKind::Attention);
     }
+    // Its utterances' programs tracked from the first: `twr speech silence --speaker` (its
+    // first line's `instance`) makes sure none is left once it is gone.
+    let instance = twr_speech::engine::track(&root.data_dir);
     let engine = twr_speech::from_config(&config.speech, engine_override, &root.data_dir)?;
     let (mut sigint, mut sigterm, mut sighup) = (
         signal(SignalKind::interrupt()).context("handling SIGINT")?,
@@ -853,7 +856,11 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
     if args.control_stdio {
         let device = opts.state.load()?.device;
         let mut out = std::io::stdout().lock();
-        writeln!(out, "{}", speaker_line(&device, &opts.name, engine.name()))?;
+        writeln!(
+            out,
+            "{}",
+            speaker_line(&device, &opts.name, engine.name(), instance)
+        )?;
         out.flush()?;
     }
     let keys = args.control_stdio.then(stdio_keys);
@@ -890,30 +897,46 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
 }
 
 /// `twr speech silence`: what the engine a speaker played with (`engine`, as its first
-/// `--control stdio` line names it: [`twr_speech::engine::silence_engine`]), else the root's
-/// `[speech]` engine ([`twr_speech::engine::silence`]), may still play outside a speaker is
-/// stopped; an error when that can't be confirmed.
-pub async fn silence(engine: Option<&str>, paths: &Paths) -> anyhow::Result<()> {
+/// `--control stdio` line names it: [`twr_speech::engine::silence_engine_of`]), else the
+/// root's `[speech]` engine ([`twr_speech::engine::silence_of`]), may still play outside a
+/// speaker is stopped; with `speaker` (`instance` of that line), only once every program of
+/// that speaker's utterances is gone (killed if need be); an error when that can't be
+/// confirmed.
+pub async fn silence(
+    engine: Option<&str>,
+    speaker: Option<&str>,
+    paths: &Paths,
+) -> anyhow::Result<()> {
+    let root = paths.root();
+    let live = match speaker {
+        Some(id) if twr_speech::engine::valid_instance(id) => {
+            Some(twr_speech::engine::live_dir(&root.data_dir, id))
+        }
+        Some(id) => anyhow::bail!("--speaker {id:?}: not a speaker's instance id"),
+        None => None,
+    };
     match engine {
-        Some(name) => twr_speech::engine::silence_engine(name).await?,
+        Some(name) => twr_speech::engine::silence_engine_of(name, live.as_deref()).await?,
         None => {
-            let config = Config::load_from(&paths.root())?;
-            twr_speech::engine::silence(&config.speech).await?
+            let config = Config::load_from(&root)?;
+            twr_speech::engine::silence_of(&config.speech, live.as_deref()).await?
         }
     };
     Ok(())
 }
 
 /// `--control stdio`'s first line:
-/// `{"type":"speaker","device":"<device id>","name":"<name>","engine":"<engine>","features":["detached"]}`,
+/// `{"type":"speaker","device":"<device id>","name":"<name>","engine":"<engine>","instance":"<id>","features":["detached"]}`,
 /// `engine` the one it plays with ([`twr_speech::Engine::name`]: `say`, `avspeech`, `spd`,
-/// `command` or `neural`).
-fn speaker_line(device: &str, name: &str, engine: &str) -> String {
+/// `command` or `neural`), `instance` this process's ([`twr_speech::engine::track`]: `twr
+/// speech silence --speaker` takes it).
+fn speaker_line(device: &str, name: &str, engine: &str, instance: &str) -> String {
     json!({
         "type": "speaker",
         "device": device,
         "name": name,
         "engine": engine,
+        "instance": instance,
         "features": ["detached"],
     })
     .to_string()

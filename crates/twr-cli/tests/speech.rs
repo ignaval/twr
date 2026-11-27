@@ -742,6 +742,118 @@ fn a_quit_says_whether_speech_dispatcher_was_silenced() {
     }
 }
 
+/// `twr speak --control stdio` killed (SIGKILL) mid-utterance with `spd`, its `spd-say` one
+/// that hands its text on late (when the machine is cancelled, as it waits): `twr speech
+/// silence --engine spd --speaker <instance>` exits 0 only once no program of that speaker is
+/// left, and its `spd-say -C` came after: nothing the dead speaker's `spd-say` would hand on
+/// comes after the cancel. Its tracking directory goes; a malformed id is refused.
+#[test]
+fn silencing_a_killed_speaker_leaves_nothing_to_speak_after_the_cancel() {
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("log");
+    let go = bin.path().join("go");
+    script(
+        bin.path(),
+        "spd-say",
+        &format!(
+            "if [ \"$1\" = -C ]; then\n  echo cancel >> {log}\n  touch {go}\n  sleep 0.3\n  exit 0\nfi\ntrap '' TERM\nread -r line\necho \"start $$\" >> {log}\nwhile [ ! -f {go} ]; do sleep 0.02; done\necho said >> {log}\n",
+            log = log.display(),
+            go = go.display(),
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let home = home_with("[speech]\nengine = \"spd\"\n");
+    let home = home.path();
+    let data = Paths::with_home(home).root().data_dir;
+    twr_speech::StateStore::in_data_dir(&data)
+        .update(|s| {
+            s.live
+                .insert(twr_speech::state::live_key("local", "default"), true);
+        })
+        .unwrap();
+    let _hub = start_hub(home);
+    let mut speak = Proc(
+        command(
+            home,
+            &[
+                "speak",
+                "--name",
+                "killed spd speaker",
+                "--control",
+                "stdio",
+            ],
+        )
+        .env("PATH", &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    let _stdin = speak.0.stdin.take().unwrap();
+    let out = lines(speak.0.stdout.take().unwrap());
+    let first: Value = serde_json::from_str(&next_line(&out, "the speaker line")).unwrap();
+    let instance = first["instance"].as_str().unwrap().to_string();
+    assert!(twr_speech::engine::valid_instance(&instance), "{first}");
+    line_with(&out, "\"type\":\"attached\"");
+    ok(home, &["say", "Read this aloud, please."]);
+    let utterance: i32 = poll("spd-say speaking", || {
+        std::fs::read_to_string(&log)
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("start ")?.parse().ok())
+    });
+    let live = twr_speech::engine::live_dir(&data, &instance);
+    assert!(live.exists(), "its utterance is tracked");
+    // SAFETY: the speaker is this test's child, not reaped yet.
+    unsafe {
+        libc::kill(speak.0.id() as i32, libc::SIGKILL);
+    }
+    let _ = speak.0.wait();
+    let refused = command(
+        home,
+        &["speech", "silence", "--engine", "spd", "--speaker", "../x"],
+    )
+    .env("PATH", &path)
+    .output()
+    .unwrap();
+    assert!(!refused.status.success());
+    let silenced = command(
+        home,
+        &[
+            "speech",
+            "silence",
+            "--engine",
+            "spd",
+            "--speaker",
+            &instance,
+        ],
+    )
+    .env("PATH", &path)
+    .output()
+    .unwrap();
+    assert!(
+        silenced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&silenced.stderr)
+    );
+    // SAFETY: signal 0 only checks.
+    assert!(
+        unsafe { libc::kill(utterance, 0) } != 0,
+        "the utterance's spd-say is gone"
+    );
+    // Time for one still alive to hand its text on.
+    std::thread::sleep(Duration::from_millis(300));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.ends_with("cancel\n"), "{calls}");
+    assert!(!calls.contains("said"), "speech after the cancel: {calls}");
+    assert!(!live.exists(), "its tracking directory is gone");
+}
+
 /// `twr speak --control stdio` says it reports disconnects (`features` of its first line),
 /// and once its hub is gone, says that workspace is detached on stdout, the line a driver
 /// drops that workspace's registration and state on.

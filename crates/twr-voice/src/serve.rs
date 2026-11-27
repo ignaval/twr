@@ -34,8 +34,9 @@
 //!
 //! The end of stdin ends it once the requests under way are answered; SIGTERM ends it at once,
 //! also while those are still being answered after stdin ended, and so does stdout failing
-//! (whoever read the answers is gone: a broken pipe). Either way the server's process group is
-//! stopped.
+//! (whoever read the answers is gone: a broken pipe) or, with nothing written, its reader
+//! closing its end (`twr voice serve` watches stdout with [`hung_up`]). Either way the
+//! server's process group is stopped.
 //!
 //! ## The server
 //!
@@ -223,6 +224,43 @@ where
 
 /// How long [`run_until`]'s `shutdown` waits for the recognitions under way to be dropped.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
+
+/// How often [`hung_up`] looks at its descriptor.
+pub const HANGUP_POLL: Duration = Duration::from_millis(200);
+
+/// Resolves once whoever reads `fd` (the write end of a pipe or socket: stdout) is gone, found
+/// without writing to it: a client that closed its end and sends nothing would otherwise be
+/// noticed only at the next answer, with the server kept up meanwhile. A host passes it (or
+/// it, with SIGTERM) as [`run_until`]'s `shutdown`, the same way out at once.
+///
+/// It polls `fd` every [`HANGUP_POLL`], without waiting, for `POLLHUP` or `POLLERR`, which
+/// poll(2) gives whatever was asked: Linux gives `POLLERR` for a pipe whose reader closed and
+/// `POLLHUP` for a socket whose peer did; macOS reports either only to a descriptor polled for
+/// input, hence `POLLIN` asked (data a socket's peer writes to it, never read, is not a
+/// hangup). Never resolves for a descriptor that can't hang up (a file, `/dev/null`) or isn't
+/// open (`POLLNVAL`: writing to it fails instead).
+pub async fn hung_up(fd: std::os::fd::RawFd) {
+    let mut tick = tokio::time::interval(HANGUP_POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid `pollfd`, no wait.
+        if unsafe { libc::poll(&mut p, 1, 0) } < 0 {
+            continue;
+        }
+        if p.revents & libc::POLLNVAL != 0 {
+            return std::future::pending().await;
+        }
+        if p.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            return;
+        }
+    }
+}
 
 /// [`run`], until `input` ends or `shutdown` resolves (SIGTERM), or writing to `output`
 /// fails (its reader gone): then at once, unanswered.
@@ -2333,6 +2371,122 @@ mod tests {
         assert!(!wav.exists(), "the recording's copy is removed");
         assert!(!wav.parent().unwrap().exists(), "its private directory too");
         assert!(gone(cli).await, "the recognizer is killed");
+        assert!(gone(server).await, "whisper-server's group is killed");
+        drop(tx);
+    }
+
+    /// A pipe: (read end, write end), close-on-exec (the processes other tests start
+    /// concurrently would otherwise hold its reader open).
+    fn pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+        let (r, w) = std::io::pipe().unwrap();
+        (r.into(), w.into())
+    }
+
+    /// Whether `hung_up(fd)` resolves within `within`.
+    async fn hangs_up(fd: std::os::fd::RawFd, within: Duration) -> bool {
+        tokio::time::timeout(within, hung_up(fd)).await.is_ok()
+    }
+
+    /// The reader of a pipe or socket closing its end is seen with nothing written to it; an
+    /// open reader, data a socket's peer sends, a file and `/dev/null` are not hangups.
+    #[tokio::test]
+    async fn hung_up_sees_the_reader_go_without_a_write() {
+        use std::os::fd::AsRawFd;
+        let wait = HANGUP_POLL * 3;
+        let (read, write) = pipe();
+        assert!(
+            !hangs_up(write.as_raw_fd(), wait).await,
+            "the reader is there"
+        );
+        drop(read);
+        assert!(
+            hangs_up(write.as_raw_fd(), wait).await,
+            "the pipe's reader is gone"
+        );
+
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!hangs_up(ours.as_raw_fd(), wait).await, "the peer is there");
+        std::io::Write::write_all(&mut &theirs, b"x").unwrap();
+        assert!(
+            !hangs_up(ours.as_raw_fd(), wait).await,
+            "data is not a hangup"
+        );
+        drop(theirs);
+        assert!(
+            hangs_up(ours.as_raw_fd(), wait).await,
+            "the socket's peer is gone"
+        );
+        let _ = std::io::Read::read(&mut ours, &mut [0; 1]);
+
+        let null = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        assert!(!hangs_up(null.as_raw_fd(), wait).await, "/dev/null");
+        let file = tempfile::tempfile().unwrap();
+        assert!(!hangs_up(file.as_raw_fd(), wait).await, "a file");
+    }
+
+    /// Stdout's reader closes its end with stdin open and nothing to answer (the server warm and
+    /// idle): [`hung_up`] as `shutdown` ends it at once, the warm server's group killed.
+    #[tokio::test]
+    async fn stdout_closed_while_idle_ends_it_and_its_server() {
+        use std::os::fd::AsRawFd;
+        let rig = Rig::new(true);
+        let (read, write) = pipe();
+        let fd = write.as_raw_fd();
+        let output = tokio::fs::File::from_std(std::fs::File::from(write));
+        let mut answers = std::io::BufReader::new(std::fs::File::from(read));
+        let (mut tx, input) = tokio::io::duplex(1 << 16);
+        let setup = rig.setup();
+        let run = run_until(
+            input,
+            output,
+            move || Ok(setup.clone()),
+            Options::default(),
+            hung_up(fd),
+        );
+        tokio::pin!(run);
+        let next = |answers: &mut std::io::BufReader<std::fs::File>| {
+            let mut line = String::new();
+            std::io::BufRead::read_line(answers, &mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let drive = async {
+            tx.write_all(b"{\"id\":\"w\",\"op\":\"warm\"}\n")
+                .await
+                .unwrap();
+            let args = rig.wait_server_args().await;
+            fake_server(&args, |_| (0, String::new())).await
+        };
+        let _got = tokio::select! {
+            r = &mut run => panic!("it ended: {r:?}"),
+            got = drive => got,
+        };
+        // The ready line and the warm answer, read as the client would.
+        let (ready, warmed) = tokio::select! {
+            r = &mut run => panic!("it ended: {r:?}"),
+            lines = tokio::task::spawn_blocking(move || {
+                let a = next(&mut answers);
+                let b = next(&mut answers);
+                (a, b, answers)
+            }) => {
+                let (a, b, answers) = lines.unwrap();
+                drop(answers);
+                (a, b)
+            }
+        };
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(warmed["warm"], true, "{warmed}");
+        let server = rig.server_pid();
+        assert!(alive(server));
+        // The reader is gone (dropped above); stdin stays open and nothing more is asked.
+        let begun = Instant::now();
+        tokio::time::timeout(SHUTDOWN_WAIT + Duration::from_secs(1), &mut run)
+            .await
+            .expect("it returns once stdout's reader is gone")
+            .unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(2), "at once");
         assert!(gone(server).await, "whisper-server's group is killed");
         drop(tx);
     }

@@ -667,14 +667,19 @@ describe("desktop voice: the recognizer kept warm and the speaker", async () => 
    * A stand-in `twr` (Node): `voice serve --stdio` answers per `MODE` (`ok`, `error`, `crash`
    * on the first request, `old`: an older twr without it), `voice transcribe` answers "from
    * cli", `speak` says it is attached. Every run and request is logged. `speak.engine`: the
-   * engine its first line names (`spd`; empty: none); `speak.stopped`: its last line as it
-   * quits (`true`, `false`, or `none`: no such line).
+   * engine its first line names (`spd`; empty: none); `speak.instance`: the instance it names
+   * (none by default, as an older twr); `speak.stopped`: its last line as it quits (`true`,
+   * `false`, or `none`: no such line).
    */
   const fake = (
     mode: string,
     options = {},
     silence = "ok",
-    speak: { engine?: string; stopped?: "true" | "false" | "none" } = {},
+    speak: {
+      engine?: string;
+      instance?: string;
+      stopped?: "true" | "false" | "none";
+    } = {},
   ) => {
     const dir = mkdtempSync(join(tmpdir(), "twr-voice-serve-"));
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
@@ -690,7 +695,8 @@ const mode = ${JSON.stringify(mode)};
 const silence = ${JSON.stringify(silence)};
 const engine = ${JSON.stringify(speak.engine ?? "spd")};
 const stoppedLine = ${JSON.stringify(speak.stopped ?? "true")};
-const speakerLine = (extra) => JSON.stringify({ type: "speaker", device: "dev-1", name: "x", ...(engine ? { engine } : {}), ...extra });
+const instance = ${JSON.stringify(speak.instance ?? "")};
+const speakerLine = (extra) => JSON.stringify({ type: "speaker", device: "dev-1", name: "x", ...(engine ? { engine } : {}), ...(instance ? { instance } : {}), ...extra });
 // As \`twr speak\` quits: its last line, then its exit.
 const quit = () => stoppedLine === "none" ? process.exit(0)
   : process.stdout.write(JSON.stringify({ type: "stopped", silenced: stoppedLine === "true" }) + "\\n", () => process.exit(0));
@@ -1226,6 +1232,30 @@ if (cmd === "speech" && sub === "silence") {
     );
     await f.voice.speakerControl("stop");
     await until(() => f.events.at(-1)?.speaker.running === false);
+  });
+  it("names a killed speaker's instance to its silence", async () => {
+    const grace = { speakerQuitGrace: 100, speakerTermGrace: 150 };
+    const id = "0123456789abcdef0123456789abcdef";
+    const f = fake("stubborn-speak", grace, "ok", { instance: id });
+    await f.voice.speakerControl("start");
+    await until(() => f.events.some((e) => e.speaker.attached));
+    await f.voice.speakerControl("stop");
+    await until(() => f.events.at(-1)?.speaker.running === false);
+    expect(f.runs()).toContain(`speech silence --engine spd --speaker ${id}`);
+    // Kept on its end, for a host's own silence.
+    expect((f.events.at(-1)!.speaker as { instance?: string }).instance).toBe(
+      id,
+    );
+    expect((f.events.at(-1)!.speaker as { silenced?: boolean }).silenced).toBe(
+      true,
+    );
+    // Not an instance twr gives: not passed on.
+    const odd = fake("stubborn-speak", grace, "ok", { instance: "../x" });
+    await odd.voice.speakerControl("start");
+    await until(() => odd.events.some((e) => e.speaker.attached));
+    await odd.voice.speakerControl("stop");
+    await until(() => odd.events.at(-1)?.speaker.running === false);
+    expect(odd.runs()).toContain("speech silence --engine spd");
   });
   it("says a silence that failed or did not finish", async () => {
     const grace = {

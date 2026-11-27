@@ -85,7 +85,13 @@ impl OwnSpeaker {
             place,
             notices,
             move |cfg| twr_speech::engine_available(cfg, &data),
-            move |cfg| twr_speech::from_config(cfg, None, &data2),
+            move |cfg| {
+                // A stop waits for the programs it killed before it cancels the engine.
+                if !data2.as_os_str().is_empty() {
+                    twr_speech::engine::track(&data2);
+                }
+                twr_speech::from_config(cfg, None, &data2)
+            },
         )
     }
 

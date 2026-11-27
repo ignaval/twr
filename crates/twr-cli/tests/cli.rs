@@ -115,9 +115,9 @@ fn voice_serve_ends_on_sigterm_with_stdin_open() {
     );
     let _stdin = child.0.stdin.take().unwrap();
     let mut first = String::new();
-    BufReader::new(child.0.stdout.take().unwrap())
-        .read_line(&mut first)
-        .unwrap();
+    // Kept open: its reader gone would end it too (`voice_serve_ends_when_its_stdout_closes`).
+    let mut out = BufReader::new(child.0.stdout.take().unwrap());
+    out.read_line(&mut first).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&first).unwrap()["type"],
         "ready",
@@ -135,6 +135,49 @@ fn voice_serve_ends_on_sigterm_with_stdin_open() {
         assert!(
             Instant::now() < deadline,
             "still running after SIGTERM, stdin open"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
+}
+
+/// `twr voice serve`'s stdout closed by its reader, stdin still open and nothing asked (the
+/// desktop app's end of the pipe gone): it ends at once, with nothing written to notice it by.
+#[test]
+fn voice_serve_ends_when_its_stdout_closes() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = HubProc(
+        twr_cmd()
+            .args(["voice", "serve", "--stdio", "--no-server"])
+            .env("TWR_HOME", home.path())
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let _stdin = child.0.stdin.take().unwrap();
+    let mut out = BufReader::new(child.0.stdout.take().unwrap());
+    let mut first = String::new();
+    out.read_line(&mut first).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&first).unwrap()["type"],
+        "ready",
+        "{first}"
+    );
+    // Still serving with its reader there.
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(child.0.try_wait().unwrap().is_none(), "it ended on its own");
+    drop(out);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(s) = child.0.try_wait().unwrap() {
+            break s;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still running with its stdout closed, stdin open"
         );
         std::thread::sleep(Duration::from_millis(20));
     };

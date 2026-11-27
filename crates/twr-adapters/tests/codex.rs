@@ -709,6 +709,75 @@ fn deltas_carry_their_items_phase() {
     }
 }
 
+/// The final texts of the `resume` recording, as (item, phase), after `edit` rewrote each
+/// `agentMessage` completion.
+fn final_phases(edit: impl Fn(&mut Value)) -> Vec<(String, Option<String>)> {
+    let lines = fixture("resume")
+        .into_iter()
+        .map(|(dir, line)| {
+            let mut j = parse(&line);
+            if dir == "<<"
+                && j["method"] == "item/completed"
+                && j["params"]["item"]["type"] == "agentMessage"
+            {
+                edit(&mut j["params"]["item"]);
+                return (dir, j.to_string());
+            }
+            (dir, line)
+        })
+        .collect();
+    let r = replay_lines(
+        lines,
+        new_translator(&fixture_cfg("resume"), Default::default()),
+        1,
+    );
+    r.events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::AgentText(t) if t.is_final => {
+                let codex = t.ext.as_ref().and_then(|x| x.get("codex"));
+                let item = codex.and_then(|c| c.get("item")).and_then(Value::as_str);
+                let phase = codex.and_then(|c| c.get("phase")).and_then(Value::as_str);
+                Some((item?.to_string(), phase.map(str::to_string)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A completion without a phase keeps the one its `item/started` gave (and its deltas carried):
+/// a commentary item's stored text is never classified as the answer for lack of a phase.
+#[test]
+fn a_final_without_a_phase_keeps_its_starts() {
+    let recorded = final_phases(|_| {});
+    let missing = final_phases(|item| {
+        item.as_object_mut().unwrap().remove("phase");
+    });
+    let null = final_phases(|item| item["phase"] = Value::Null);
+    assert_eq!(recorded.len(), 3, "{recorded:?}");
+    assert!(recorded
+        .iter()
+        .any(|(_, p)| p.as_deref() == Some("commentary")));
+    assert_eq!(missing, recorded);
+    assert_eq!(null, recorded);
+}
+
+/// A completion never upgrades an item its start marked commentary to the final answer (its
+/// deltas were commentary); a completion's own phase is kept otherwise.
+#[test]
+fn a_final_never_upgrades_commentary() {
+    let recorded = final_phases(|_| {});
+    let upgraded = final_phases(|item| item["phase"] = json!("final_answer"));
+    assert_eq!(upgraded, recorded, "commentary stays commentary");
+    let downgraded = final_phases(|item| item["phase"] = json!("commentary"));
+    assert!(
+        downgraded
+            .iter()
+            .all(|(_, p)| p.as_deref() == Some("commentary")),
+        "{downgraded:?}"
+    );
+}
+
 /// A `turn/started` (and even the turn's completion) before the `turn/start` answer: the turn's
 /// events and its end wait for the answer to name it twr's, then all go to twr's turn.
 #[test]

@@ -225,10 +225,11 @@ not held up: the TUI's own speaker on your laptop and `twr speak --ssh myserver`
 what it plays on stdout, one line each. The desktop app's voice mode runs one
 ([voice.md](voice.md#where-it-plays)). Its stdout lines:
 
-- `{"type":"speaker","device":"…","name":"…","engine":"…","features":["detached"]}` first,
+- `{"type":"speaker","device":"…","name":"…","engine":"…","instance":"…","features":["detached"]}` first,
   as it starts. `engine` is the engine it actually plays with: `say`, `avspeech`, `spd`,
   `command` or `neural` (`auto` is the system's engine it found, `neural` without one); a
-  driver passes it to [`twr speech silence --engine`](#silence) once the speaker is gone.
+  driver passes it to [`twr speech silence --engine`](#silence) once the speaker is gone,
+  with `instance` (this speaker process's id, 32 lowercase hex digits) as `--speaker`.
   For `auto` that covers every engine that may still speak: twr's voices play inside the
   speaker and end with it, so only the system's engine can outlive it. `features`: what it says beyond these lines; `detached`, the line below. An older `twr`
   has neither;
@@ -354,9 +355,13 @@ command = []             # engine = "command": a program and its arguments, no s
 
 `say`, `spd-say` and your `command` each run in a process group of their own, beside a small
 `sh` watchdog in that group: if the speaker ends while one speaks, however it ends (even
-killed with SIGKILL, which skips its own cleanup), the watchdog kills the whole group at once,
-after `spd-say -C` for `spd` (speech-dispatcher, not `spd-say`, plays the text). No voice
-outlives its speaker. Each sentence's group is also killed whole once its program ends, said
+killed with SIGKILL, which skips its own cleanup), the watchdog kills the program at once and
+waits (at most 2 seconds) until it is gone, then, for `spd`, runs `spd-say -C`
+(speech-dispatcher, not `spd-say`, plays the text), then kills the whole group. The program
+is gone before the cancel, so it can't hand speech-dispatcher its text after it. No voice
+outlives its speaker. A speaker's own stop works in the same order: it kills the sentence's
+group, waits (at most 0.75 seconds) until every process of it is gone, then runs
+`spd-say -C`, and says it may still be speaking when one is not gone by then. Each sentence's group is also killed whole once its program ends, said
 to its end or not: a `command` that starts a player in the background and exits doesn't
 leave it playing. They get neither the speaker's stdout nor its stderr, so a program that
 reads those sees them end with the speaker. `avspeech` and twr's own voices play inside the
@@ -364,16 +369,29 @@ speaker and stop with it.
 
 #### Silence
 
-With `spd`, the watchdog's `spd-say -C` can take a moment (up to 2 seconds) after a speaker
+With `spd`, the watchdog's `spd-say -C` can take a moment (up to 4 seconds) after a speaker
 is killed, and speech-dispatcher keeps speaking until it is done; it does nothing when
 `spd-say` is gone by then. A program that needs to know the machine is quiet before it
-listens runs `twr speech silence --engine <engine>` on the speaker's machine, with the
-`engine` the speaker's first `--control stdio` line named: it stops what that engine may
-still be playing outside a speaker, and exits 0 once that is done. For `spd`, that is
-`spd-say -C` (from `PATH`), waited for; `say`, `command`, `avspeech` and `neural` have
-nothing left once the speaker is gone (their groups are killed at once, or they played inside
-it): exit 0, nothing run. It takes at most 3 seconds, and exits non-zero with why when it
-can't confirm it: `spd-say` missing, failing, or not finishing. Without `--engine`, it takes
+listens runs `twr speech silence --engine <engine> --speaker <instance>` on the speaker's
+machine, with the `engine` and `instance` the speaker's first `--control stdio` line named,
+once the speaker is gone:
+
+1. every program of that speaker's sentences still there (its `spd-say`, its watchdog,
+   whatever they started in their group) is killed (SIGKILL) and waited for until each has
+   exited: the speaker tracks them in `<data dir>/speech-live/<instance>/`, one file per
+   sentence, which those processes hold locked (`flock`) until they exit;
+2. then it stops what that engine may still be playing outside a speaker: for `spd`,
+   `spd-say -C` (from `PATH`), waited for; `say`, `command`, `avspeech` and `neural` have
+   nothing left once their programs are gone (or they played inside the speaker);
+3. it exits 0 only once both are done: nothing of that speaker can hand speech on after the
+   cancel. That directory is removed.
+
+It takes at most 3 seconds (a second for the programs, the rest for the cancel), and exits
+non-zero with why when it can't confirm it: a program of the speaker still there after its
+second (the cancel runs all the same), `spd-say` missing, failing, or not finishing, or an
+`--speaker` that is not an instance id. Without `--speaker` (a speaker of an older `twr`
+names no instance) step 1 is skipped: the speaker's watchdogs do it, but the exit does not
+wait for them. Without `--engine`, it takes
 the engine `[speech]` names (`spd`, or `auto` on Linux with `spd-say` installed, is `spd`'s;
 `spd` without `spd-say` is not confirmed). It needs no hub. `spd-say -C` cancels every
 program's speech on the machine (another speaker's, a screen reader's), so a driver runs it
@@ -386,11 +404,12 @@ ended (`running: false`), and listens only once that is true:
   of the machine) played nothing: its end is said at once, without `silenced`, and nothing is
   run;
 - a clean quit (told to, in time, exit 0): `silenced` is its `stopped` line's. Without that
-  line, `twr speech silence --engine <engine>` runs, and without an engine named either,
-  `silenced` is false;
+  line, `twr speech silence --engine <engine> --speaker <instance>` runs (`--speaker` only
+  when its first line named an instance), and without an engine named either, `silenced` is
+  false;
 - any other end (SIGTERM or SIGKILL after it did not quit in time, a crash, an exit it was not
-  told to make): `twr speech silence --engine <engine>` runs (false when it fails, takes more
-  than 5 seconds, or no engine was named).
+  told to make): `twr speech silence --engine <engine> --speaker <instance>` runs (false when
+  it fails, takes more than 5 seconds, or no engine was named).
 
 ### macOS's voices
 

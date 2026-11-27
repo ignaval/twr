@@ -2600,6 +2600,20 @@ impl Translator {
         self.push(out, EventBody::AgentToolResult(result), turn, None);
     }
 
+    /// The phase of an `agentMessage`'s final text: its completion's, or (when the completion
+    /// gives none) the one its `item/started` gave, which its deltas carried. Commentary is never
+    /// upgraded: an item either marked `commentary` stays commentary, so a reader never takes
+    /// text it streamed as commentary for the final answer.
+    fn final_phase(&self, item: &Value, id: &str) -> Option<Value> {
+        let done = item.get("phase").filter(|x| !x.is_null());
+        let started = (!id.is_empty())
+            .then(|| self.phases.get(id))
+            .flatten()
+            .filter(|x| !x.is_null());
+        let commentary = |x: &&Value| x.as_str() == Some("commentary");
+        started.filter(commentary).or(done).or(started).cloned()
+    }
+
     fn on_item_completed(
         &mut self,
         item: &Value,
@@ -2639,9 +2653,9 @@ impl Translator {
                 let text = str_at(item, "text");
                 if !text.is_empty() {
                     let mut codex = Map::new();
-                    if let Some(ph) = item.get("phase").filter(|x| !x.is_null()) {
-                        codex.insert("phase".into(), ph.clone());
-                        let id = str_at(item, "id");
+                    let id = str_at(item, "id");
+                    if let Some(ph) = self.final_phase(item, id) {
+                        codex.insert("phase".into(), ph);
                         if !id.is_empty() {
                             codex.insert("item".into(), Value::String(id.to_string()));
                         }

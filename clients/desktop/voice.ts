@@ -243,8 +243,10 @@ export interface SpeakerEvent {
    * (`{"type":"stopped","silenced":…}`) says it: false when its own stop (`spd-say -C`)
    * failed or did not finish. Without that line, and when it did not quit cleanly (asked to
    * stop with SIGTERM, killed with SIGKILL, or ended by itself), `twr speech silence --engine
-   * <engine>` (the engine its first line named) stops what that engine may still play outside
-   * it (speech-dispatcher's queue): true once that said the machine is silent, false when it
+   * <engine> --speaker <instance>` (the engine and instance its first line named; without an
+   * instance, from an older `twr`, `--engine` alone) first kills and waits out every program
+   * of that speaker's utterances still there, then stops what that engine may still play
+   * outside it (speech-dispatcher's queue): true once that said the machine is silent, false when it
    * failed, did not finish within {@link SPEAKER_SILENCE_TIMEOUT}, or the engine is unknown
    * (nothing is run then). Absent while it runs, when it could not be started, and when no
    * hub attached it (it played nothing: nothing is run, which would cut other programs'
@@ -257,6 +259,12 @@ export interface SpeakerEvent {
    * older `twr`.
    */
   engine?: string;
+  /**
+   * The running speaker's instance (`instance` of its first line, 32 lowercase hex digits),
+   * kept on its `running: false`: a host that runs its own silence passes it as `twr speech
+   * silence --speaker`. Absent before that line and from an older `twr`.
+   */
+  instance?: string;
   error?: string;
 }
 
@@ -725,15 +733,22 @@ export class DesktopVoice {
   }
 
   /**
-   * `twr speech silence --engine <engine>`: whether it said what `engine` (the one a speaker
-   * played with) may still play outside it is stopped, within
-   * {@link SPEAKER_SILENCE_TIMEOUT}.
+   * `twr speech silence --engine <engine> [--speaker <instance>]`: whether it said what
+   * `engine` (the one a speaker played with) may still play outside it is stopped, within
+   * {@link SPEAKER_SILENCE_TIMEOUT}; with `instance` (the speaker's), only once none of that
+   * speaker's programs is left (none can hand speech on after the cancel).
    */
-  private async silence(engine: string) {
+  private async silence(engine: string, instance?: string) {
     try {
       const run = await runWithInput(
         this.twr(),
-        ["speech", "silence", "--engine", engine],
+        [
+          "speech",
+          "silence",
+          "--engine",
+          engine,
+          ...(instance !== undefined ? ["--speaker", instance] : []),
+        ],
         undefined,
         this.env(),
         this.options.speakerSilenceTimeout ?? SPEAKER_SILENCE_TIMEOUT,
@@ -779,6 +794,11 @@ export class DesktopVoice {
     let spawnError: string | undefined;
     /** The engine it plays with (`engine` of its first line). */
     let engine: string | undefined;
+    /**
+     * Its instance (`instance` of its first line): `twr speech silence --speaker` waits out
+     * its programs before it cancels the engine. Absent from an older `twr`.
+     */
+    let instance: string | undefined;
     /** A hub attached it at least once: it may have played something. */
     let everAttached = false;
     /** Its last line's word on its engine, as it quit (`stopped`). */
@@ -789,6 +809,7 @@ export class DesktopVoice {
       ...this.detachedPatch(),
       silenced: undefined,
       engine: undefined,
+      instance: undefined,
       error: undefined,
     });
     // Decoded as a stream, before lines are cut: a character split between two reads stays
@@ -808,10 +829,20 @@ export class DesktopVoice {
             saysDetached =
               Array.isArray(v.features) && v.features.includes("detached");
             if (typeof v.engine === "string" && v.engine) engine = v.engine;
-            if (typeof v.device === "string" || engine !== undefined)
+            if (
+              typeof v.instance === "string" &&
+              /^[0-9a-f]{32}$/.test(v.instance)
+            )
+              instance = v.instance;
+            if (
+              typeof v.device === "string" ||
+              engine !== undefined ||
+              instance !== undefined
+            )
               this.publish({
                 ...(typeof v.device === "string" ? { device: v.device } : {}),
                 ...(engine !== undefined ? { engine } : {}),
+                ...(instance !== undefined ? { instance } : {}),
               });
           }
           // A workspace's hub registered it (once connected, and again after each
@@ -959,7 +990,7 @@ export class DesktopVoice {
         ended(false);
         return;
       }
-      const silencing = this.silence(engine).then((silenced) => {
+      const silencing = this.silence(engine, instance).then((silenced) => {
         if (this.silencing === silencing) this.silencing = undefined;
         ended(silenced);
       });

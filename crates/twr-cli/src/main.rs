@@ -1218,14 +1218,19 @@ enum SpeechCmd {
         all_workspaces: bool,
     },
     /// Stop what the engine a speaker played with may still be playing outside it, for a
-    /// program whose `twr speak` was killed: with speech-dispatcher (`spd`), `spd-say -C`,
-    /// waited for. Within 3 seconds; exits 0 once silent, non-zero with why when it could
-    /// not be confirmed (docs/read-aloud.md#silence).
+    /// program whose `twr speak` was killed: with `--speaker`, first every program of that
+    /// speaker's utterances still there is killed and waited for until gone; then, with
+    /// speech-dispatcher (`spd`), `spd-say -C`, waited for. Within 3 seconds; exits 0 once
+    /// silent, non-zero with why when it could not be confirmed (docs/read-aloud.md#silence).
     Silence {
         /// The engine the speaker played with (`engine` of its `--control stdio` first
         /// line); without it, `[speech] engine`'s.
         #[arg(long, value_name = "ENGINE", value_parser = ["say", "avspeech", "spd", "command", "neural"])]
         engine: Option<String>,
+        /// The speaker (`instance` of its `--control stdio` first line): none of its
+        /// programs is left when the engine is cancelled.
+        #[arg(long, value_name = "INSTANCE")]
+        speaker: Option<String>,
     },
 }
 
@@ -2246,9 +2251,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         // The root's `[speech]`, as a speaker's: no hub.
         Some(Cmd::Speech {
-            cmd: SpeechCmd::Silence { engine },
+            cmd: SpeechCmd::Silence { engine, speaker },
         }) => {
-            speech::silence(engine.as_deref(), &paths).await?;
+            speech::silence(engine.as_deref(), speaker.as_deref(), &paths).await?;
             return Ok(ExitCode::SUCCESS);
         }
         // Workspaces are the root's: these work from any workspace, existing or not.
@@ -8855,14 +8860,16 @@ async fn voice(cmd: VoiceCmd, paths: &Paths) -> anyhow::Result<()> {
             let mut term =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                     .context("handling SIGTERM")?;
-            // SIGTERM or SIGINT: at once. `serve` returns only once each recognition under
-            // way was dropped (a CLI's process group killed, its copy of the recording
-            // removed) and the server's group killed: this process then exits without
-            // waiting for its read of stdin, leaving nothing behind.
+            // SIGTERM or SIGINT, or stdout's reader gone with nothing written (a client
+            // that closed it, stdin still open): at once. `serve` returns only once each
+            // recognition under way was dropped (a CLI's process group killed, its copy of
+            // the recording removed) and the server's group killed: this process then exits
+            // without waiting for its read of stdin, leaving nothing behind.
             let shutdown = async move {
                 tokio::select! {
                     _ = term.recv() => {}
                     _ = tokio::signal::ctrl_c() => {}
+                    () = twr_voice::serve::hung_up(libc::STDOUT_FILENO) => {}
                 }
             };
             twr_voice::serve::run_until(

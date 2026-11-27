@@ -147,12 +147,14 @@ export interface DesktopEvent {
     requestOnly?: boolean;
     /**
      * Set as it ends, once a hub had attached it: whether its engine is known to be silent
-     * (its `stopped` line after a clean quit, else `twr speech silence --engine`), decided
+     * (its `stopped` line after a clean quit, else `twr speech silence --engine --speaker`), decided
      * before `running: false` (desktop/voice.ts).
      */
     silenced?: boolean;
     /** The engine the speaker plays with, from its first line (desktop/voice.ts). */
     engine?: string;
+    /** The speaker's instance, from its first line (`twr speech silence --speaker`). */
+    instance?: string;
     error?: string;
   };
 }

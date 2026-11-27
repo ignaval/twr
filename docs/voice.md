@@ -319,7 +319,8 @@ their request's `id` and may come out of order. Four requests are answered at on
 and only a few answers wait for stdout to be read: past that the next request waits in stdin,
 so a program that writes requests without reading the answers is held up rather than `twr`
 holding them all. The end of stdin stops it once what was asked is answered; SIGTERM stops it
-at once, with stdin still open. An app that gives up on a request (it did not answer in time)
+at once, with stdin still open, and so does its stdout closing (the reader of the answers gone,
+noticed within a fifth of a second even with nothing to write). An app that gives up on a request (it did not answer in time)
 closes its stdin and sends SIGTERM, and uses a new `twr voice serve` (or `transcribe`) for
 the next recording, not that one. `--no-server` (or `TWR_VOICE_NO_SERVER=1`) never starts a
 server: each recording goes to the CLI.
