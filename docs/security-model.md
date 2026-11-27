@@ -269,7 +269,7 @@ The same small models write thread summaries, on by default too: `[tui] summarie
 A speaker reads the orchestrator's messages aloud on the machine you listen on ([read-aloud.md](read-aloud.md)): the TUI's own, `twr speak`, or `twr speech feed --text`.
 
 - **Who can make it speak.** User clients only. The `speech.*` methods are refused to the orchestrator and to every agent (`unauthorized`), like any method outside their lists, so nothing a model writes can start, stop, pause or aim speech, or change a speaker's voice. A speaker attaches as a user client on the hub's socket; over SSH, `twr speech feed` runs on the hub's machine as you, from your ssh login, and connects to the socket as any CLI does.
-- **What it can say.** Only what the log holds, and the hub's own announcements. No method takes a text to say: `speech.request` names messages by thread and position, and the hub reads them from the log, as `speech.attach` reads the orchestrator's new ones. Only final texts of conversation turns are sent, never maintenance turns (handoffs, compactions), and a turn whose metadata the hub can't read whole is silent. With `[speech] read` naming `attention`, the hub also says when an attention item is raised, in a fixed sentence of its own with the thread's name in it ("api needs your permission", "twr has a question for you"): never the item's summary, its command, or anything an agent wrote beyond the thread's name, which is a validated identifier, cleaned and cut to 64 characters again. An agent can make a speaker that asked for them say that its thread needs you, as its card already shows, and nothing else.
+- **What it can say.** Only what the log holds, and the hub's own announcements. No method takes a text to say: `speech.request` names messages by thread and position, or a turn to follow (`follow`), and the hub reads them from the log, as `speech.attach` reads the orchestrator's new ones. Only final texts of conversation turns are sent (a followed turn's answer piece by piece as it is written, never its commentary), never maintenance turns (handoffs, compactions), and a turn whose metadata the hub can't read whole is silent. With `[speech] read` naming `attention`, the hub also says when an attention item is raised, in a fixed sentence of its own with the thread's name in it ("api needs your permission", "twr has a question for you"): never the item's summary, its command, or anything an agent wrote beyond the thread's name, which is a validated identifier, cleaned and cut to 64 characters again. An agent can make a speaker that asked for them say that its thread needs you, as its card already shows, and nothing else.
 - **Text is data.** The speaker never runs a shell. `say` and `spd-say` get each sentence on their stdin and fixed arguments, and a `command` engine is an argument list run without a shell, the text on its stdin, as `[notify] command` is. Control, bidirectional and zero-width characters are removed before an engine sees the text, and what an engine would read as a command of its own is defused: a line `spd-say -e` would take as a speech-dispatcher command (`!-!CANCEL ALL`, which silences every program's speech) gets a space in front, and macOS's embedded speech commands (`[[volm 0]]`) lose their double bracket. The proxy `twr speak --ssh` runs is fixed words and shell-quoted workspace names, with agent and X11 forwarding off, and it passes on `speech.attach` and `speech.state` only.
 - **What crosses the network.** Over SSH, the messages' text and the speakers' status, inside your SSH connection; nothing goes anywhere else, unless your `command` engine sends it (a hosted voice gets every word).
 - **The feed is trusted as far as the server is.** A server you don't trust could make your laptop speak any text: the speaker checks every item's shape, bounds its sizes (64 KB per message, 300 characters per utterance, 160 per announcement) and only plays it. The speaker never listens on a socket or port.
@@ -289,16 +289,34 @@ word and a microphone left on:
 - **The microphone is the app's, and only while voice is on.** The desktop window is granted the
   microphone only after you turned voice on, only for audio, and only for the app's own page:
   every other permission stays refused, as before. Agents have no way to turn it on.
-- **No audio leaves the device by default.** whisper.cpp runs on your machine, reading a 0600
-  file in a private temporary directory, removed once read; its arguments are fixed and the
+- **No audio leaves the device by default.** whisper.cpp runs on your machine. Its CLI reads a
+  0600 file in a private temporary directory, removed once read; its arguments are fixed and the
   vocabulary hint is thread names reduced to `[A-Za-z0-9._-]`. A `command` engine is an
   argument list run without a shell, with the recording on its stdin, and receives every word
   you say. `config.show` never shows `[voice] command`, nor `[speech] command` (a hosted recognizer's
   key may be in its arguments): of `[voice]` and `[speech]` it shows only the listening and
   reading preferences the orchestrator may change (`preferences`), and `set_config` never
   writes a command.
+- **The recognizer kept warm listens on loopback, behind a secret.** The desktop apps recognize
+  through `twr voice serve --stdio`, which, for the whisper engine with `language = "auto"`,
+  keeps the model loaded in whisper.cpp's `whisper-server` ([voice.md](voice.md#a-recognizer-kept-warm)).
+  `twr voice serve` sends it each recording over 127.0.0.1, in memory, with no file written;
+  the server listens on a free port of 127.0.0.1 only, answers only under a random 128-bit
+  request path (`--request-path`), and serves no files (an empty `--public` directory). So a web
+  page can't reach it (whisper-server's replies allow any origin), nor can a local program that
+  doesn't know the secret. It runs under a small `sh` watchdog with fixed arguments that stops it
+  when `twr voice serve` ends, however it ends, and after five minutes without a recording. The
+  limit: the secret is on whisper-server's command line, which other local users can read in the
+  process list (`ps`), as can your own programs. A process that has it can have the server
+  transcribe audio of its own, or load another model file it can name (`/load`), which would
+  change what your next recordings are heard as, until the server stops (five idle minutes, or
+  the app quits). It can't read your audio or its text, which go over a connection of their own.
+  On a machine shared with people you don't trust, turn it off: start the app with
+  `TWR_VOICE_NO_SERVER=1` in its environment (the same as `twr voice serve --no-server`), and
+  each recording goes to the CLI through a 0600 file as above; or set `[voice] engine = "command"`.
 - **The speaker it drives says only the log.** The app's speaker is an ordinary `twr speak`:
-  `--control stdio` reads five fixed control words and writes playback state with no text.
+  `--control stdio` reads five fixed control words and writes playback state with no text, and
+  its device id once a hub has registered it (`attached`).
 
 ## Terminal setup from the TUI
 

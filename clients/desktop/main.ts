@@ -756,6 +756,9 @@ function register() {
         );
       }
     }
+    // Armed as a recording or a hands-free session starts: load the recognizer now, so the
+    // first recording is recognized warm too (desktop/voice.ts; it never fails).
+    if (microphoneArmed) voice?.warm();
   });
   handleWithEnvironment("voice-transcribe", (recording, hint) =>
     voice!.transcribe(recording, hint),

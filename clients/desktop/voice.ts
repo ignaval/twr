@@ -405,6 +405,8 @@ export class DesktopVoice {
       { env: this.env(), stdio: "pipe" },
     );
     this.speaker = child;
+    // A control written as the speaker exits fails with EPIPE: its close says what happened.
+    child.stdin.on("error", () => {});
     this.publish({
       running: true,
       active: false,
