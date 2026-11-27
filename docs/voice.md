@@ -114,8 +114,10 @@ wake-word detection.
 - `endSilenceMs`: the silence that ends an utterance, instead of `[voice] pause_ms`, kept
   within 500-10000 ms. A click-to-talk one-shot capture can end sooner (1300 ms) while
   hands-free keeps the configured pause. Push ignores it (it ends at `stop`).
-- `speculate` (default `true`): see below. Pass `false` for a recognizer where a discarded
-  recognition costs, such as a paid hosted one.
+- `speculate`: see below. By default only with a local recognizer (the last `status()`
+  says `local: true`): with `[voice] engine = "command"`, which may send the audio to a
+  hosted service, the audio of an utterance you then cancel or talk on through would
+  already have been sent. `true` asks for it anyway, `false` never.
 
 The end of each utterance is cut to 300 ms of silence after the last speech (the pre-roll
 before it is kept), so the recognizer works on the speech, not on the pause that ended it.
@@ -126,8 +128,8 @@ queue (so recognitions never overlap, and come out in order). If the utterance t
 with no speech since, that result is its `final`, without recognizing it again: the audio is
 the same, since the pause is cut to 300 ms either way. If the user goes on talking, the
 speculative result is dropped (never delivered) and the whole utterance is recognized when
-it ends. There is at most one per pause, none for pauses shorter than 800 ms, and none in
-push to talk. With a recognizer as fast as the pause, the transcript is ready when the
+it ends. There is at most one per pause, none for pauses shorter than 800 ms, none in
+push to talk, and by default none unless the recognizer is local. With a recognizer as fast as the pause, the transcript is ready when the
 utterance ends.
 
 `createWebCapture(transcribe, status)`'s `transcribe(wav, hint, { speculative })` says which
@@ -286,20 +288,28 @@ never starts a server: each recording goes to the CLI.
 
 The server starts on first use, is stopped after five minutes without a recording, and
 stops with `twr voice serve` however it ends: it runs under a small watchdog (`sh`, with
-fixed arguments) that stops it when the pipe to `twr` closes, even if `twr` was killed.
+fixed arguments) that stops it when the pipe to `twr` closes, even if `twr` was killed. A
+server that ignores SIGTERM is killed two seconds later (the watchdog outlives it, so its
+process group is still there to kill).
 While it runs, the model stays in memory (148 MB for `base`, 488 MB for `small`).
 
 It listens only on 127.0.0.1, on a free port, and answers only under a random 128-bit path
 (`--request-path`): a web page in a browser can't reach it (whisper-server's replies allow
 any origin, so without the secret any page could have it transcribe), and neither can a
 local program that doesn't know the secret. Requests reach it in memory, and no recording is
-written to disk. It serves no files (an empty `--public` directory). What remains: the
-secret is on whisper-server's command line, which other local users can read in the process
-list (`ps`), as can your own programs. One that reads it can have the server transcribe
-audio of its own, or load another model file it can name (`/load`), which would change what
-your next recordings are heard as until the server stops (five idle minutes, or the app
-quits). It can't read what you said, which goes over a connection of its own. On a machine
-shared with people you don't trust, don't use the warm server: set `[voice] engine =
+written to disk. It serves one file: a random proof under a random name, in a directory only
+you can read (its `--public` directory). The port is found free and released for the server
+to bind, so another program could take it first; nothing is sent under the secret, and no
+recording, until what answers there has served that proof, which only a process running as
+you can read (asked again before each recording). Another user's program on the port gets
+that request only, and recognition goes to the CLI. What remains: the secret is on
+whisper-server's command line, which other local users can read in the process list (`ps`),
+as can your own programs. One that reads it can have the server transcribe audio of its
+own, or load another model file it can name (`/load`), which would change what your next
+recordings are heard as until the server stops (five idle minutes, or the app quits). Another
+user's program can't get what you said, which goes over connections of its own, only to the
+proven server; a program running as you is not kept out (it could read the proof). On a
+machine shared with people you don't trust, don't use the warm server: set `[voice] engine =
 "command"`, or start the app with `TWR_VOICE_NO_SERVER=1` in its environment (the same as
 `twr voice serve --no-server`).
 
@@ -314,10 +324,12 @@ thread's name, never what the request says. Answer it on screen, or ask the orch
 lists it, and it stops when the app quits. If the TUI's own speaker already speaks for this
 machine, the app's waits, and voice mode pauses and resumes the one that speaks through the hub:
 speakers of one machine share a device id, which `twr speak --control stdio` prints first
-(`{"type": "speaker", "device", "name"}`). Once the hub has registered it, and again after
-each reconnect, it prints `{"type": "attached", "device"}`. The desktop host publishes that
-as `attached: true` on its speaker's state (false before it, while it stands by or is
-disconnected, and once it ends), so an app can wait for it before it speaks through the hub.
+(`{"type": "speaker", "device", "name"}`). Once a workspace's hub has registered it, and
+again after each reconnect, it prints `{"type": "attached", "device", "workspace"}`. The
+desktop host publishes that as `attachedWorkspaces` on its speaker's state (the workspace
+added with each such line, removed when it disconnects, all cleared while it stands by and
+once it ends) and `attached: true` while any workspace has it, so an app can wait for its
+own hub's workspace (`speech.status`'s `workspace`) before it speaks through that hub.
 
 The local desktop conversation toolbar also attaches this speaker for its read-aloud
 button, restoring the saved live setting without enabling the microphone. Hands-free uses

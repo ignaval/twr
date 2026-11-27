@@ -849,13 +849,13 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
         out.flush()?;
     }
     let keys = args.control_stdio.then(stdio_keys);
-    // Once a hub registered this speaker (again after each reconnect), a driver may aim a
-    // request at it.
+    // Once a workspace's hub registered this speaker (again after each reconnect), a driver
+    // may aim a request at it through that hub.
     let hooks = twr_speech::Hooks {
         attached: args.control_stdio.then(|| {
-            Arc::new(|_ws: &str, device: &str| {
+            Arc::new(|ws: &str, device: &str| {
                 let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "{}", attached_line(device));
+                let _ = writeln!(out, "{}", attached_line(device, ws));
                 let _ = out.flush();
             }) as twr_speech::AttachedHook
         }),
@@ -864,11 +864,18 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
     twr_speech::run_with(opts, link, engine, keys, shutdown, hooks).await
 }
 
-/// `--control stdio`'s line once a hub has registered the speaker:
-/// `{"type":"attached","device":"<device id>"}`, exactly so (its keys in this order).
-fn attached_line(device: &str) -> String {
-    let device = serde_json::to_string(device).unwrap_or_else(|_| "\"\"".into());
-    format!("{{\"type\":\"attached\",\"device\":{device}}}")
+/// `--control stdio`'s line once a workspace's hub has registered the speaker (once per
+/// workspace, again after each reconnect):
+/// `{"type":"attached","device":"<device id>","workspace":"<workspace id>"}`, exactly so (its
+/// keys in this order). The workspace id is the one that hub's `speech.status` gives as
+/// `workspace` (`default` for the root's).
+fn attached_line(device: &str, workspace: &str) -> String {
+    let json = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "{{\"type\":\"attached\",\"device\":{},\"workspace\":{}}}",
+        json(device),
+        json(workspace)
+    )
 }
 
 /// `--control stdio`'s controls: one per line on stdin. The end of stdin (the program that
@@ -1382,11 +1389,18 @@ mod tests {
     #[test]
     fn the_attached_line_is_exact() {
         assert_eq!(
-            attached_line("0a1b2c3d4e5f6a7b"),
-            r#"{"type":"attached","device":"0a1b2c3d4e5f6a7b"}"#
+            attached_line("0a1b2c3d4e5f6a7b", "default"),
+            r#"{"type":"attached","device":"0a1b2c3d4e5f6a7b","workspace":"default"}"#
         );
-        let v: Value = serde_json::from_str(&attached_line("d\"x")).unwrap();
-        assert_eq!(v, json!({"type": "attached", "device": "d\"x"}));
+        assert_eq!(
+            attached_line("0a1b2c3d4e5f6a7b", "ws-3f9a"),
+            r#"{"type":"attached","device":"0a1b2c3d4e5f6a7b","workspace":"ws-3f9a"}"#
+        );
+        let v: Value = serde_json::from_str(&attached_line("d\"x", "w\\y")).unwrap();
+        assert_eq!(
+            v,
+            json!({"type": "attached", "device": "d\"x", "workspace": "w\\y"})
+        );
     }
 
     #[test]

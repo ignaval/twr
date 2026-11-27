@@ -302,21 +302,33 @@ word and a microphone left on:
   keeps the model loaded in whisper.cpp's `whisper-server` ([voice.md](voice.md#a-recognizer-kept-warm)).
   `twr voice serve` sends it each recording over 127.0.0.1, in memory, with no file written;
   the server listens on a free port of 127.0.0.1 only, answers only under a random 128-bit
-  request path (`--request-path`), and serves no files (an empty `--public` directory). So a web
-  page can't reach it (whisper-server's replies allow any origin), nor can a local program that
-  doesn't know the secret. It runs under a small `sh` watchdog with fixed arguments that stops it
-  when `twr voice serve` ends, however it ends, and after five minutes without a recording. The
-  limit: the secret is on whisper-server's command line, which other local users can read in the
-  process list (`ps`), as can your own programs. A process that has it can have the server
-  transcribe audio of its own, or load another model file it can name (`/load`), which would
-  change what your next recordings are heard as, until the server stops (five idle minutes, or
-  the app quits). It can't read your audio or its text, which go over a connection of their own.
+  request path (`--request-path`), and serves one file only: a random proof under a random
+  name, in a directory only you can read (its `--public` directory). So a web page can't reach
+  it (whisper-server's replies allow any origin), nor can a local program that doesn't know the
+  secret. It runs under a small `sh` watchdog with fixed arguments that stops it when `twr voice
+  serve` ends, however it ends, and after five minutes without a recording; a server that
+  ignores SIGTERM is killed two seconds later.
+- **Recordings go only to the server twr started.** The port is found free, then released for
+  whisper-server to bind, so another program could take it first and answer as a server would.
+  `twr voice serve` therefore sends nothing under the secret path, and no recording, until
+  whatever answers on the port has served the proof, which only a process running as you can
+  read; it asks again before each recording. Another user's program that took the port gets
+  that one request, with no secret and no audio, and recognition goes to the CLI. While
+  whisper-server holds the port, another user's program can't listen on it too.
+- **The limit.** The secret is on whisper-server's command line, which other local users can
+  read in the process list (`ps`), as can your own programs. A process that has it can have the
+  server transcribe audio of its own, or load another model file it can name (`/load`), which
+  would change what your next recordings are heard as (any text, with a model made for it),
+  until the server stops (five idle minutes, or the app quits). Another user's process can't
+  read your audio or its text: it can't get the recordings, which go over connections of their
+  own, only to the proven server. A program running as you is not kept out: it can read the
+  proof, and could share the port or read the app's memory anyway, as it can read your files.
   On a machine shared with people you don't trust, turn it off: start the app with
   `TWR_VOICE_NO_SERVER=1` in its environment (the same as `twr voice serve --no-server`), and
   each recording goes to the CLI through a 0600 file as above; or set `[voice] engine = "command"`.
 - **The speaker it drives says only the log.** The app's speaker is an ordinary `twr speak`:
   `--control stdio` reads five fixed control words and writes playback state with no text, and
-  its device id once a hub has registered it (`attached`).
+  its device id and the workspace's id once a hub has registered it (`attached`).
 
 ## Terminal setup from the TUI
 

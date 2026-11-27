@@ -336,7 +336,11 @@ pub(crate) mod tests {
     pub(crate) fn polled(speakers: Vec<SpeakerStatus>) -> Value {
         answer(
             json!({}),
-            &Ok(serde_json::to_value(SpeechStatus { speakers }).unwrap()),
+            &Ok(serde_json::to_value(SpeechStatus {
+                speakers,
+                ..Default::default()
+            })
+            .unwrap()),
         )
     }
 

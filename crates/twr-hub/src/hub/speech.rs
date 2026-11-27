@@ -132,13 +132,17 @@ struct Speaker {
 struct Outbox {
     turn: tokio::sync::Mutex<()>,
     tx: mpsc::WeakSender<SpeechItem>,
-    /// Bumped by every request and every `stop` sent to the speaker: a follow begun under an
-    /// older value sends it nothing more ([`Follower`]).
+    /// Bumped by every request and every `stop` sent to the speaker, before it is sent: a
+    /// follow begun under an older value sends it nothing more ([`Follower`]). A follow
+    /// checks it under [`Outbox::turn`], as it sends ([`Outbox::send_following`]): a request
+    /// or stop takes that lock after it bumped this, so nothing of a follow it ended can be
+    /// sent after it.
     follows: std::sync::atomic::AtomicU64,
 }
 
 impl Outbox {
-    /// Ends the follows that send to this speaker; the value a new one goes on under.
+    /// Ends the follows that send to this speaker; the value a new one goes on under. Called
+    /// before what replaces them is sent.
     fn replace_follows(&self) -> u64 {
         self.follows
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -156,14 +160,31 @@ impl Outbox {
     /// room for every one is reserved first, so a batch is never cut short; `false` when the
     /// speaker is gone or no room came within [`SEND_WAIT`] (then none was sent).
     async fn send_all(&self, items: &[SpeechItem]) -> bool {
+        self.send_if(items, None).await
+    }
+
+    /// [`Outbox::send_all`] for a follow begun under `gen`: `false`, nothing sent, once a
+    /// request or a stop replaced it, checked under the lock, right before sending.
+    async fn send_following(&self, items: &[SpeechItem], gen: u64) -> bool {
+        self.send_if(items, Some(gen)).await
+    }
+
+    async fn send_if(&self, items: &[SpeechItem], gen: Option<u64>) -> bool {
         tokio::time::timeout(SEND_WAIT, async {
             let _turn = self.turn.lock().await;
+            if gen.is_some_and(|g| !self.follows_at(g)) {
+                return false;
+            }
             let Some(tx) = self.tx.upgrade() else {
                 return false;
             };
             let Ok(permits) = tx.reserve_many(items.len()).await else {
                 return false;
             };
+            // Replaced while room was awaited: the room goes unused.
+            if gen.is_some_and(|g| !self.follows_at(g)) {
+                return false;
+            }
             for (permit, item) in permits.zip(items) {
                 permit.send(item.clone());
             }
@@ -1107,14 +1128,18 @@ impl Follower {
         if cur.done {
             return Next::Go;
         }
-        let Some(piece) = cur.text.push(&t.text) else {
+        // At [`TEXT_MAX`] (a code block that never closed): the rest of what it kept, and
+        // the message's end, `truncated`, as a final text that long is sent.
+        let piece = cur.text.push(&t.text);
+        let last = cur.text.exhausted();
+        let Some(piece) = piece.or_else(|| last.then(String::new)) else {
             return Next::Go;
         };
         let (n, seq) = (
             self.n_of_current(),
             self.cur.as_ref().map_or(ev.seq, |c| c.seq),
         );
-        if self.send_text(n, seq, piece, false).await {
+        if self.send_text(n, seq, piece, last).await {
             Next::Go
         } else {
             Next::Quit
@@ -1199,12 +1224,17 @@ impl Follower {
         (text, cut)
     }
 
-    /// Sends `piece` of the current answer (message `n`): its end too when it was cut.
-    async fn send_text(&mut self, n: u32, seq: u64, piece: String, end: bool) -> bool {
+    /// Sends `piece` of the current answer (message `n`): its end too when it was cut, or is
+    /// the `last` of it read (then `truncated`, and nothing more of it is sent).
+    async fn send_text(&mut self, n: u32, seq: u64, piece: String, last: bool) -> bool {
         let mut cur = self.cur.take().expect("an answer streams");
         let (text, cut) = self.cap(&mut cur, piece);
+        let cut = cut || last;
+        if cut {
+            cur.done = true;
+        }
         self.cur = Some(cur);
-        self.send_part(n, seq, text, end || cut, cut, false).await
+        self.send_part(n, seq, text, cut, cut, false).await
     }
 
     /// Ends the current answer (it got no final text): `truncated` when some of what it
@@ -1276,7 +1306,7 @@ impl Follower {
         });
         let mut kept = Vec::with_capacity(self.targets.len());
         for (out, gen) in std::mem::take(&mut self.targets) {
-            if out.follows_at(gen) && out.send_all(&items).await {
+            if out.send_following(&items, gen).await {
                 kept.push((out, gen));
             }
         }
@@ -1458,6 +1488,7 @@ impl Hub {
                     }),
                 })
                 .collect(),
+            workspace: self.workspace().to_string(),
         })
     }
 
@@ -1846,5 +1877,106 @@ impl Hub {
             )));
         }
         Ok(ev)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outbox() -> (
+        Arc<Outbox>,
+        mpsc::Sender<SpeechItem>,
+        mpsc::Receiver<SpeechItem>,
+    ) {
+        let (tx, rx) = mpsc::channel(8);
+        let out = Arc::new(Outbox {
+            turn: tokio::sync::Mutex::new(()),
+            tx: tx.downgrade(),
+            follows: std::sync::atomic::AtomicU64::new(0),
+        });
+        (out, tx, rx)
+    }
+
+    fn part() -> SpeechItem {
+        SpeechItem::Part {
+            batch: 1,
+            n: 0,
+            seq: 1,
+            text: "Hola.".into(),
+            end: false,
+            truncated: false,
+            drop: false,
+        }
+    }
+
+    /// A stop that comes while a follow waits to send: the follow's part is not sent after
+    /// it (the follow checks, under the lock, that nothing replaced it).
+    #[tokio::test]
+    async fn a_stop_while_a_follow_waits_to_send_ends_it_there() {
+        let (out, _tx, mut rx) = outbox();
+        let gen = out.replace_follows();
+        // Another sender holds the speaker: the follow waits for its turn, its generation
+        // still current.
+        let held = out.turn.lock().await;
+        let follow = {
+            let out = out.clone();
+            tokio::spawn(async move { out.send_following(&[part()], gen).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!follow.is_finished());
+        // `/read stop`: the generation moves before the stop is sent, the stop waits behind.
+        let stop = {
+            let out = out.clone();
+            tokio::spawn(async move {
+                out.replace_follows();
+                out.send_all(&[SpeechItem::Ctl {
+                    op: CtlOp::Stop,
+                    value: None,
+                }])
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        drop(held);
+        assert!(!follow.await.unwrap(), "the follow sends nothing more");
+        assert!(stop.await.unwrap());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SpeechItem::Ctl {
+                op: CtlOp::Stop,
+                ..
+            })
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing of the follow after the stop"
+        );
+    }
+
+    /// A follow still current sends; one replaced while it waited for room sends nothing.
+    #[tokio::test]
+    async fn a_follow_replaced_while_it_waits_for_room_sends_nothing() {
+        let (out, _tx, mut rx) = outbox();
+        let gen = out.replace_follows();
+        assert!(out.send_following(&[part()], gen).await);
+        assert!(matches!(rx.try_recv(), Ok(SpeechItem::Part { .. })));
+        // The channel full: the follow waits for room under the lock.
+        for _ in 0..8 {
+            assert!(out.send_all(&[part()]).await);
+        }
+        let follow = {
+            let out = out.clone();
+            tokio::spawn(async move { out.send_following(&[part()], gen).await })
+        };
+        tokio::task::yield_now().await;
+        out.replace_follows();
+        let _ = rx.recv().await;
+        assert!(!follow.await.unwrap());
+        let mut left = 0;
+        while rx.try_recv().is_ok() {
+            left += 1;
+        }
+        assert_eq!(left, 7, "only what was there before");
     }
 }

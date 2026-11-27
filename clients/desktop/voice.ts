@@ -109,11 +109,20 @@ export interface SpeakerEvent {
   paused: boolean;
   queued: number;
   /**
-   * The hub has registered this speaker (`{"type":"attached"}` from `twr speak`), again after
-   * a reconnect: a workspace's speech reaches it now. False until then, while it stands by or
-   * is disconnected, and once it ends.
+   * A hub has registered this speaker (`{"type":"attached"}` from `twr speak`), again after
+   * a reconnect: that workspace's speech reaches it now. True while any workspace's hub has
+   * it (`attachedWorkspaces`); false until then, while it stands by, once every workspace it
+   * was attached to disconnected, and once it ends.
    */
   attached?: boolean;
+  /**
+   * The workspaces whose hubs have registered this speaker, by the id their `speech.status`
+   * gives as `workspace` (`default` for the root's): one is added with each `attached` line
+   * that names it, and removed when that workspace disconnects; all are cleared while it
+   * stands by and once it ends. A program speaking through one hub waits for that hub's
+   * workspace here. (An older `twr` names none: only `attached` then.)
+   */
+  attachedWorkspaces?: string[];
   error?: string;
 }
 
@@ -150,10 +159,13 @@ export class DesktopVoice {
     string,
     { playing: boolean; paused: boolean; queued: number; error?: string }
   >();
+  /** The workspaces whose hubs have the speaker attached (`attachedWorkspaces`). */
+  private attachedTo = new Set<string>();
   private state: SpeakerEvent = {
     running: false,
     active: false,
     attached: false,
+    attachedWorkspaces: [],
     name: speakerName(),
     playing: false,
     paused: false,
@@ -377,6 +389,22 @@ export class DesktopVoice {
     this.emit({ type: "voice-speaker", speaker: this.state } as DesktopEvent);
   }
 
+  /** `attached` and `attachedWorkspaces` once `workspace` attached (true) or left. */
+  private attachedPatch(workspace: string, on: boolean): Partial<SpeakerEvent> {
+    if (on) this.attachedTo.add(workspace);
+    else this.attachedTo.delete(workspace);
+    return {
+      attached: this.attachedTo.size > 0,
+      attachedWorkspaces: [...this.attachedTo],
+    };
+  }
+
+  /** Detached from every workspace (standing by, ended). */
+  private detachedPatch(): Partial<SpeakerEvent> {
+    this.attachedTo.clear();
+    return { attached: false, attachedWorkspaces: [] };
+  }
+
   /** Starts this computer's speaker, or controls it. */
   async speakerControl(op: unknown) {
     const action = speakerOpSchema.parse(op);
@@ -410,7 +438,7 @@ export class DesktopVoice {
     this.publish({
       running: true,
       active: false,
-      attached: false,
+      ...this.detachedPatch(),
       error: undefined,
     });
     let out = "";
@@ -424,10 +452,13 @@ export class DesktopVoice {
           const v = JSON.parse(line);
           if (v.type === "speaker" && typeof v.device === "string")
             this.publish({ device: v.device });
-          // The hub registered it (once connected, and again after each reconnect).
+          // A workspace's hub registered it (once connected, and again after each
+          // reconnect).
           if (v.type === "attached")
             this.publish({
-              attached: true,
+              ...(typeof v.workspace === "string"
+                ? this.attachedPatch(v.workspace, true)
+                : { attached: true }),
               ...(typeof v.device === "string" ? { device: v.device } : {}),
             });
           if (v.type === "state" && typeof v.workspace === "string") {
@@ -452,21 +483,31 @@ export class DesktopVoice {
       }
     });
     let err = "";
+    let errLine = "";
     child.stderr.on("data", (chunk) => {
       err = (err + chunk).slice(-4096);
-      if (/standing by/.test(String(chunk)))
-        this.publish({ active: false, attached: false });
-      if (/: disconnected \(/.test(String(chunk)))
-        this.publish({ attached: false });
-      if (/this speaker speaks now|connected; live reading/.test(String(chunk)))
-        this.publish({ active: true });
+      errLine = (errLine + chunk).slice(-4096);
+      let end;
+      while ((end = errLine.indexOf("\n")) >= 0) {
+        const line = errLine.slice(0, end);
+        errLine = errLine.slice(end + 1);
+        if (/standing by/.test(line))
+          this.publish({ active: false, ...this.detachedPatch() });
+        // `twr speak: <workspace>: disconnected (why)`, a timestamp before it off a terminal.
+        const gone = /twr speak: (.+?): disconnected \(/.exec(line);
+        if (gone) this.publish(this.attachedPatch(gone[1], false));
+        else if (/: disconnected \(/.test(line))
+          this.publish(this.detachedPatch());
+        if (/this speaker speaks now|connected; live reading/.test(line))
+          this.publish({ active: true });
+      }
     });
     child.on("error", (error) => {
       this.speaker = undefined;
       this.publish({
         running: false,
         active: false,
-        attached: false,
+        ...this.detachedPatch(),
         error: error.message,
       });
     });
@@ -477,7 +518,7 @@ export class DesktopVoice {
       this.publish({
         running: false,
         active: false,
-        attached: false,
+        ...this.detachedPatch(),
         playing: false,
         paused: false,
         queued: 0,

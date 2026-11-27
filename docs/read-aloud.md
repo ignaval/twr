@@ -220,8 +220,12 @@ what it plays on stdout, one line each. The desktop app's voice mode runs one
 ([voice.md](voice.md#where-it-plays)). Its stdout lines:
 
 - `{"type":"speaker","device":"…","name":"…"}` first, as it starts;
-- `{"type":"attached","device":"<device id>"}` once a hub has registered the speaker, and
-  again after each reconnect: from then on a request may name it (`speaker`);
+- `{"type":"attached","device":"<device id>","workspace":"<workspace id>"}` (keys in this
+  order) once a workspace's hub has registered the speaker, once per workspace, and again
+  after each reconnect: from then on a request through that hub may name it (`speaker`).
+  The workspace id is the one that hub's `speech.status` gives as `workspace` (`default` for
+  the root's), so a program speaking through one hub waits for the line naming its
+  workspace; its `: disconnected (…)` note on stderr says when that workspace is gone;
 - `{"type":"state","workspace":…,"playing":…,"paused":…,"queued":…,"live":…,"error":…}`
   when what it plays changes. A followed answer stays `playing` while the speaker waits for
   its next sentence.
@@ -415,7 +419,8 @@ The answer says what happens:
 | `turn` | the turn followed |
 
 A turn never read aloud is refused as a message of it is (`… is not read aloud …`). A hub that
-can follow lists `"follow"` in `speech.status`'s `features`; an older one refuses the `follow`
+can follow lists `"follow"` in `speech.status`'s `features` (and names its `workspace`, the
+id the speaker's `attached` line gives); an older one refuses the `follow`
 field (`unknown field`), and the program then asks for the stored answer by `seq` as before.
 Requests without `follow` are answered as before.
 

@@ -35,10 +35,18 @@
 //! and answers only under a random 128-bit path prefix (`--request-path`), so another local
 //! process (a web page in a browser included: its replies allow any origin) can't use it
 //! without the secret. It is stopped after [`IDLE`] without a request. It serves nothing else
-//! (an empty `--public` directory), reads the recording from memory (no file), and is run
-//! under a small `sh` watchdog that stops it when this process ends, however it ends. It is
-//! given exactly the CLI's settings: the model, the threads, beam search of 5 (the CLI's
-//! default), no timestamps, and per recording the language and the prompt.
+//! but one file (its `--public` directory, private to this user, holds only [the
+//! proof](Server::proven)), reads the recording from memory (no file), and is run under a
+//! small `sh` watchdog that stops it when this process ends, however it ends. It is given
+//! exactly the CLI's settings: the model, the threads, beam search of 5 (the CLI's default),
+//! no timestamps, and per recording the language and the prompt.
+//!
+//! The port is found free and released before the server binds it, so another program could
+//! take it first. Nothing is sent under the secret, and no recording, until whoever answers on
+//! the port has served the proof: a random file under a random name in that private
+//! directory, which only a process of this user (the server we started) can read. Another
+//! user's program on the port gets only that request, and recognition goes to the CLI. (A
+//! program of this user is not kept out: it could read the file, as it could debug us.)
 //!
 //! It is used only where `twr voice transcribe` shows whisper its whole 30-second window:
 //! with `[voice] language = "auto"` (and never asked for a smaller one). With a language
@@ -86,15 +94,26 @@ const MAX_REPLY: u64 = 1024 * 1024;
 /// The watchdog `whisper-server` runs under (`sh -c`, the program and its arguments after
 /// it, never through the shell's parsing): it holds the read end of a pipe whose write end
 /// only this process has, and stops the server when that pipe ends (this process ended,
-/// even killed), or ends itself when the server does.
+/// even killed: SIGTERM, then the whole group killed two seconds later), or ends itself when
+/// the server does.
+///
+/// It outlives the server: SIGTERM to the group ([`Server::stop`]) only stops the server, the
+/// watchdog waiting on (its pipe reader ignores it), so the watchdog is reaped only once the
+/// server was, and while the server is there its group can still be killed.
 const WATCHDOG: &str = r#"exec 3<&0 0</dev/null
 "$@" 3<&- &
 p=$!
-{ read -r _ <&3; kill "$p" 2>/dev/null; } &
+{ trap '' TERM; read -r _ <&3; kill "$p" 2>/dev/null; sleep 2; kill -KILL 0; } &
 w=$!
-wait "$p"
+t=
+trap 't=1' TERM
+while :; do
+t=
+wait "$p" 2>/dev/null
 s=$?
-kill "$w" 2>/dev/null
+[ -n "$t" ] || break
+done
+kill -KILL "$w" 2>/dev/null
 exit "$s""#;
 
 /// How `serve` runs.
@@ -280,8 +299,10 @@ struct Server {
     phase: watch::Sender<Phase>,
     /// The watchdog's pipe: ends with this process.
     _pipe: tokio::process::ChildStdin,
-    /// Its empty `--public` directory.
+    /// Its `--public` directory, private to this user: only the proof's file is in it.
     _public: tempfile::TempDir,
+    /// The proof's file name (`/` and 32 hex digits) and what it holds (32 more).
+    proof: (String, String),
     /// The end of what it wrote on stderr, for why it failed.
     stderr: Arc<Mutex<String>>,
 }
@@ -297,14 +318,48 @@ impl Server {
         }
     }
 
-    /// Stops it: SIGTERM, then SIGKILL if it is still there after two seconds.
+    /// Stops it: SIGTERM, then SIGKILL to the group if the server is still there after two
+    /// seconds; it returns once the watchdog was reaped, which ([`WATCHDOG`]) is only once
+    /// the server was.
     async fn stop(&self) {
         self.signal(libc::SIGTERM);
-        let until = Instant::now() + Duration::from_secs(2);
-        while !self.exited.load(Ordering::SeqCst) && Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        if self.until_exited(Duration::from_secs(2)).await {
+            return;
         }
         self.signal(libc::SIGKILL);
+        if !self.until_exited(Duration::from_secs(5)).await {
+            eprintln!(
+                "twr voice serve: {SERVER_PROGRAM} (process group {}) did not end",
+                self.pgid
+            );
+        }
+    }
+
+    /// Waits up to `limit` for the watchdog to be reaped: whether it was.
+    async fn until_exited(&self, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        while !self.exited.load(Ordering::SeqCst) {
+            if Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    /// Whether what answers on its port is the server we started: it serves the proof, a
+    /// file only a process of this user can read (its private `--public` directory), under a
+    /// name nobody else was told. Asked without the secret path: another program that took
+    /// the port first learns nothing from the request. `Err`: nothing answered (yet), or not
+    /// with a status; `Ok(false)`: something else answers there.
+    async fn proven(&self, deadline: Instant) -> anyhow::Result<bool> {
+        let (name, content) = &self.proof;
+        let (status, body) = http(self.port, "GET", name, None, deadline).await?;
+        if status == 503 {
+            // whisper.cpp's server while it loads its model, in some versions.
+            bail!("it is loading");
+        }
+        Ok(status == 200 && body == content.as_bytes())
     }
 
     fn why(&self) -> String {
@@ -484,10 +539,24 @@ impl Warm {
             .context("finding a free port")?
             .port();
         let prefix = format!("/{}", secret()?);
+        // Only this user (and the server it starts) can read in it.
         let public = tempfile::Builder::new()
             .prefix("twr-voice-server-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir()
-            .context("making the server's empty directory")?;
+            .context("making the server's directory")?;
+        let proof = (format!("/{}", secret()?), secret()?);
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(public.path().join(&proof.0[1..]))
+                .and_then(|mut f| f.write_all(proof.1.as_bytes()))
+                .context("writing the server's proof")?;
+        }
         let mut args: Vec<OsString> = vec![
             "-m".into(),
             key.model.clone().into(),
@@ -577,48 +646,55 @@ impl Warm {
             phase,
             _pipe: pipe,
             _public: public,
+            proof,
             stderr,
         })
     }
 
-    /// Waits for `server` to answer its health check; marks it ready, or failed.
+    /// Waits for `server` to prove it is the one we started ([`Server::proven`]), then to
+    /// answer its health check; marks it ready, or failed. Its failures are forgotten only
+    /// once it recognized a recording ([`Warm::succeeded`]).
     async fn until_ready(self: Arc<Self>, server: Arc<Server>) {
         let until = Instant::now() + self.options.startup;
         let mut exits = server.phase.subscribe();
+        let mut proven = false;
+        let mut impostor = false;
         loop {
             if server.exited.load(Ordering::SeqCst) {
                 break;
             }
-            let health = format!("{}/health", server.prefix);
-            if let Ok((200, _)) = http(
-                server.port,
-                "GET",
-                &health,
-                None,
-                Instant::now() + Duration::from_secs(2),
-            )
-            .await
-            {
-                let ready = server.phase.send_if_modified(|p| {
-                    let starting = *p == Phase::Starting;
-                    if starting {
-                        *p = Phase::Ready;
+            let step = Instant::now() + Duration::from_secs(2);
+            if !proven {
+                match server.proven(step).await {
+                    Ok(true) => proven = true,
+                    Ok(false) => {
+                        impostor = true;
+                        break;
                     }
-                    starting
-                });
-                if ready {
-                    if let Ok(mut st) = self.state.lock() {
-                        if st.failed.as_ref() == Some(&server.key) {
-                            st.failed = None;
-                            st.failures = 0;
-                        }
-                    }
-                    eprintln!(
-                        "twr voice serve: {SERVER_PROGRAM} ready ({})",
-                        server.key.model.display()
-                    );
+                    Err(_) => {}
                 }
-                return;
+            }
+            if proven {
+                let health = format!("{}/health", server.prefix);
+                if let Ok((200, _)) = http(server.port, "GET", &health, None, step).await {
+                    if server.exited.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let ready = server.phase.send_if_modified(|p| {
+                        let starting = *p == Phase::Starting;
+                        if starting {
+                            *p = Phase::Ready;
+                        }
+                        starting
+                    });
+                    if ready {
+                        eprintln!(
+                            "twr voice serve: {SERVER_PROGRAM} ready ({})",
+                            server.key.model.display()
+                        );
+                    }
+                    return;
+                }
             }
             if Instant::now() >= until {
                 break;
@@ -628,17 +704,40 @@ impl Warm {
                 _ = exits.changed() => {}
             }
         }
-        let why = match &*server.phase.borrow() {
-            Phase::Failed(w) => w.clone(),
-            _ => format!("not ready after {} seconds", self.options.startup.as_secs()),
+        let why = if impostor {
+            format!(
+                "another program answers on its port ({}); it is not used",
+                server.port
+            )
+        } else {
+            match &*server.phase.borrow() {
+                Phase::Failed(w) => w.clone(),
+                _ => format!("not ready after {} seconds", self.options.startup.as_secs()),
+            }
         };
-        let detail = server.why();
+        // What it said is of no help when another program is there instead.
+        let detail = if impostor {
+            String::new()
+        } else {
+            server.why()
+        };
         eprintln!(
             "twr voice serve: {SERVER_PROGRAM} failed to start: {why}{}{detail}; recognizing with {}",
             if detail.is_empty() { "" } else { ": " },
             server.key.cli
         );
         self.fail(&server, why);
+    }
+
+    /// `key`'s server recognized a recording: its failures before are forgotten.
+    fn succeeded(&self, key: &Key) {
+        if let Ok(mut st) = self.state.lock() {
+            if st.failed.as_ref() == Some(key) {
+                st.failed = None;
+                st.failures = 0;
+                st.retry_at = None;
+            }
+        }
     }
 
     /// `server` failed: it is stopped, and started again later (unless it failed too often).
@@ -774,11 +873,24 @@ impl Warm {
                     ("audio_ctx", "0".to_string()),
                     ("no_timestamps", "true".to_string()),
                 ];
-                let result = infer(&server, &fields, recording, deadline).await;
+                // The port is still the server's: what holds it now proves it is, before
+                // the recording goes (one that died since and another program in its
+                // place would not).
+                let result = match server.proven(deadline).await {
+                    Ok(true) => infer(&server, &fields, recording, deadline).await,
+                    Ok(false) => Err(anyhow!(
+                        "another program answers on its port ({})",
+                        server.port
+                    )),
+                    Err(e) => Err(e),
+                };
                 self.busy.fetch_sub(1, Ordering::SeqCst);
                 self.touch();
                 match result {
-                    Ok(raw) => return Ok((crate::text::clean(&raw), "whisper-server")),
+                    Ok(raw) => {
+                        self.succeeded(&key);
+                        return Ok((crate::text::clean(&raw), "whisper-server"));
+                    }
                     Err(e) if Instant::now() >= deadline => {
                         self.fail(&server, format!("{e:#}"));
                         bail!("{}: no text after {} seconds", key.cli, timeout.as_secs());
@@ -1124,22 +1236,54 @@ mod tests {
         fields: Vec<(String, Vec<u8>)>,
     }
 
-    /// Answers on the port of `args` like whisper-server: health, then `reply` per inference.
+    /// Answers on the port of `args` like whisper-server: its `--public` files, health, then
+    /// `reply` per inference.
     async fn fake_server(
         args: &[String],
         reply: impl Fn(&Got) -> (u16, String) + Send + Sync + 'static,
     ) -> mpsc::UnboundedReceiver<Got> {
         let port: u16 = arg(args, "--port").parse().unwrap();
         let prefix = arg(args, "--request-path");
-        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let public = PathBuf::from(arg(args, "--public"));
         let (tx, rx) = mpsc::unbounded_channel();
+        listen(port, move |head, path, body| {
+            let file = path
+                .strip_prefix('/')
+                .filter(|f| !f.is_empty() && !f.contains('/'))
+                .and_then(|f| std::fs::read_to_string(public.join(f)).ok());
+            if let Some(content) = file {
+                (200, content)
+            } else if path == format!("{prefix}/health") {
+                (200, "{\"status\":\"ok\"}".to_string())
+            } else if path == format!("{prefix}/inference") {
+                let got = Got {
+                    path: path.to_string(),
+                    fields: multipart(head, body),
+                };
+                let r = reply(&got);
+                let _ = tx.send(got);
+                r
+            } else {
+                (404, "File Not Found".to_string())
+            }
+        })
+        .await;
+        rx
+    }
+
+    /// Answers HTTP/1.1 requests on 127.0.0.1:`port` with `reply` (its head, path, body).
+    async fn listen(
+        port: u16,
+        reply: impl Fn(&str, &str, &[u8]) -> (u16, String) + Send + Sync + 'static,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let reply = Arc::new(reply);
         tokio::spawn(async move {
             loop {
                 let Ok((conn, _)) = listener.accept().await else {
                     break;
                 };
-                let (tx, reply, prefix) = (tx.clone(), reply.clone(), prefix.clone());
+                let reply = reply.clone();
                 tokio::spawn(async move {
                     let mut conn = TokioBufReader::new(conn);
                     let mut head = String::new();
@@ -1160,19 +1304,7 @@ mod tests {
                     let mut body = vec![0; length];
                     conn.read_exact(&mut body).await.unwrap();
                     let path = head.split_whitespace().nth(1).unwrap().to_string();
-                    let (status, text) = if path == format!("{prefix}/health") {
-                        (200, "{\"status\":\"ok\"}".to_string())
-                    } else if path == format!("{prefix}/inference") {
-                        let got = Got {
-                            path: path.clone(),
-                            fields: multipart(&head, &body),
-                        };
-                        let r = reply(&got);
-                        let _ = tx.send(got);
-                        r
-                    } else {
-                        (404, "File Not Found".to_string())
-                    };
+                    let (status, text) = reply(&head, &path, &body);
                     let out = format!(
                         "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
                         text.len()
@@ -1182,7 +1314,6 @@ mod tests {
                 });
             }
         });
-        rx
     }
 
     fn multipart(head: &str, body: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -1291,12 +1422,18 @@ mod tests {
         let prefix = arg(&args, "--request-path");
         assert_eq!(prefix.len(), 33, "{prefix}");
         assert!(prefix[1..].bytes().all(|b| b.is_ascii_hexdigit()));
+        // It serves nothing but its proof: one file, of this user only, in a directory of
+        // this user only.
         let public = PathBuf::from(arg(&args, "--public"));
-        assert_eq!(
-            std::fs::read_dir(&public).unwrap().count(),
-            0,
-            "it serves nothing"
-        );
+        let files: Vec<_> = std::fs::read_dir(&public)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&files[0]), 0o600);
+        assert_eq!(mode(&public), 0o700);
+        assert!(!files[0].to_string_lossy().contains(&prefix[1..]));
 
         let a = c
             .transcribe(1, &speech(), json!(["api docs", "-x", "api"]))
@@ -1552,6 +1689,133 @@ mod tests {
         assert_eq!(a, json!({"id": 1, "text": "api docs", "via": "command"}));
         drop(c.tx);
         c.done.await.unwrap().unwrap();
+    }
+
+    /// Another program took the server's port before it could (whisper-server then fails to
+    /// bind and exits; here it lives on, as one still loading its model would): it answers
+    /// as a server would, but is never told the secret nor sent a recording.
+    #[tokio::test]
+    async fn a_program_that_took_the_port_gets_no_secret_and_no_recording() {
+        let rig = Arc::new(Rig::new(true));
+        let r = rig.clone();
+        let mut c = Client::start(move || r.setup(), Options::default());
+        c.next().await;
+        c.send(json!({"id": "w", "op": "warm"})).await;
+        let args = rig.wait_server_args().await;
+        let port: u16 = arg(&args, "--port").parse().unwrap();
+        let prefix = arg(&args, "--request-path");
+        let asked = Arc::new(Mutex::new(Vec::<(String, usize)>::new()));
+        let log = asked.clone();
+        listen(port, move |_, path, body| {
+            log.lock().unwrap().push((path.to_string(), body.len()));
+            (
+                200,
+                "{\"status\":\"ok\",\"text\":\"Delete everything.\"}".into(),
+            )
+        })
+        .await;
+        let w = c.next().await;
+        assert_eq!(w["warm"], false, "{w}");
+        assert!(
+            w["reason"].as_str().unwrap().contains("another program"),
+            "{w}"
+        );
+        let pid = rig.server_pid();
+        assert!(gone(pid).await, "the server we started is stopped");
+        let a = c.transcribe(1, &speech(), json!([])).await;
+        assert_eq!(
+            a,
+            json!({"id": 1, "text": "Said by the cli.", "via": "whisper-cli"})
+        );
+        let asked = asked.lock().unwrap().clone();
+        assert!(!asked.is_empty());
+        for (path, body) in &asked {
+            assert!(
+                !path.contains(&prefix[1..]),
+                "the secret went to it: {path}"
+            );
+            assert_eq!(*body, 0, "something was sent to it: {path}");
+        }
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    /// The server's port taken over once it was ready (it died, another program bound it):
+    /// the next recording is not sent there.
+    #[tokio::test]
+    async fn a_recording_goes_only_where_the_server_still_proves_itself() {
+        let rig = Arc::new(Rig::new(true));
+        let r = rig.clone();
+        let mut c = Client::start(move || r.setup(), Options::default());
+        c.next().await;
+        c.send(json!({"id": "w", "op": "warm"})).await;
+        let args = rig.wait_server_args().await;
+        // A server that answers health under its secret but can't serve its proof any more
+        // (its file is gone, as for another program on the port).
+        let _got = fake_server(&args, |_| (200, "{\"text\":\"warm\"}".into())).await;
+        assert_eq!(c.next().await["warm"], true);
+        let public = PathBuf::from(arg(&args, "--public"));
+        for f in std::fs::read_dir(&public).unwrap() {
+            std::fs::remove_file(f.unwrap().path()).unwrap();
+        }
+        let a = c.transcribe(1, &speech(), json!([])).await;
+        assert_eq!(a["via"], "whisper-cli", "{a}");
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    /// A server that ignores SIGTERM is killed: its watchdog outlives it, so the group is
+    /// still there to kill, and `stop` returns once it is gone.
+    #[tokio::test]
+    async fn a_server_that_ignores_sigterm_is_killed() {
+        let rig = Rig::new(true);
+        script(
+            &rig.bin,
+            "whisper-server",
+            "echo $$ > \"$0.pid\"; printf '%s\\n' \"$@\" > \"$0.args\"; trap '' TERM; exec sleep 300",
+        );
+        let warm = Warm::new(Options::default());
+        let key = Key {
+            program: rig.bin.join("whisper-server"),
+            model: rig.model.clone(),
+            cli: "whisper-cli".into(),
+        };
+        let server = warm.spawn(&key).unwrap();
+        rig.wait_server_args().await;
+        let pid = rig.server_pid();
+        assert!(alive(pid));
+        let begun = Instant::now();
+        // Its pipe stays open meanwhile: only `stop` ends it.
+        server.stop().await;
+        assert!(begun.elapsed() >= Duration::from_secs(2), "SIGTERM first");
+        assert!(
+            server.exited.load(Ordering::SeqCst),
+            "its watchdog was reaped"
+        );
+        assert!(gone(pid).await, "the server ignoring SIGTERM was killed");
+        drop(server);
+
+        // This process gone (its pipe closed): the watchdog kills it too, SIGTERM or not.
+        std::fs::remove_file(rig.bin.join("whisper-server.args")).unwrap();
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(WATCHDOG)
+            .arg("twr-whisper-server")
+            .arg(rig.bin.join("whisper-server"))
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pipe = child.stdin.take().unwrap();
+        rig.wait_server_args().await;
+        let pid = rig.server_pid();
+        drop(pipe);
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the watchdog ends")
+            .unwrap();
+        assert!(!status.success());
+        assert!(gone(pid).await);
     }
 
     #[tokio::test]

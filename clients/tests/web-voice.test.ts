@@ -27,8 +27,9 @@ const events = () =>
     final: vi.fn(),
     error: vi.fn(),
     level: vi.fn(),
+    ended: vi.fn(),
   }) satisfies VoiceCaptureEvents;
-function rig() {
+function rig(local = true) {
   const contexts: FakeContext[] = [];
   class FakeContext {
     sampleRate = 16000;
@@ -66,7 +67,7 @@ function rig() {
   );
   const capture = createWebCapture(transcribe, async () => ({
     available: true,
-    local: true,
+    local,
     pauseMs: 500,
   }));
   const feed = (samples: Float32Array, index = contexts.length - 1) =>
@@ -128,6 +129,29 @@ describe("browser one-shot capture", () => {
     await r.capture.stop();
     await r.capture.stop();
     expect(r.transcribe).toHaveBeenCalledOnce();
+  });
+  it("says the utterance ended once the microphone closed, before its final", async () => {
+    const r = rig();
+    const e = await r.start();
+    r.transcribe.mockImplementation(async () => {
+      expect(e.ended).toHaveBeenCalledOnce();
+      return "run the tests";
+    });
+    r.feed(audio(600));
+    r.feed(audio(400, 0.001));
+    await flush();
+    expect(e.ended).not.toHaveBeenCalled();
+    r.feed(audio(120, 0.001));
+    await flush();
+    expect(e.ended).toHaveBeenCalledOnce();
+    expect(e.final).toHaveBeenCalledExactlyOnceWith("run the tests");
+  });
+  it("says nothing ended when a capture stops before speech", async () => {
+    const r = rig();
+    const e = await r.start();
+    r.feed(audio(300, 0.001));
+    await r.capture.stop();
+    expect(e.ended).not.toHaveBeenCalled();
   });
   it("takes only the first of multiple utterances within one callback", async () => {
     const r = rig();
@@ -565,6 +589,37 @@ describe("end of speech and speculative recognition", () => {
     s.feed(audio(1400, 0.001));
     await flush();
     expect(calls(s).map((c) => c.speculative)).toEqual([false]);
+  });
+  it("speculates only with a local recognizer, unless asked to", async () => {
+    // `[voice] engine = "command"`: maybe hosted, and the audio of an utterance the user
+    // cancels or talks on through would already have gone to it.
+    const r = rig(false);
+    const e = await r.start("one-shot", events(), [], { endSilenceMs: 1300 });
+    r.feed(audio(600));
+    r.feed(audio(620, 0.001));
+    await flush();
+    expect(r.transcribe).not.toHaveBeenCalled();
+    r.feed(audio(700, 0.001));
+    await flush();
+    expect(calls(r).map((c) => c.speculative)).toEqual([false]);
+    expect(e.final).toHaveBeenCalledOnce();
+    // Asked for: it speculates all the same.
+    const s = rig(false);
+    await s.start("one-shot", events(), [], {
+      endSilenceMs: 1300,
+      speculate: true,
+    });
+    s.feed(audio(600));
+    s.feed(audio(620, 0.001));
+    await flush();
+    expect(calls(s).map((c) => c.speculative)).toEqual([true]);
+    // Before any status, nothing says it is local: none.
+    const t = rig(true);
+    await t.capture.start("one-shot", events(), [], { endSilenceMs: 1300 });
+    t.feed(audio(600));
+    t.feed(audio(620, 0.001));
+    await flush();
+    expect(t.transcribe).not.toHaveBeenCalled();
   });
   it("leaves speculation out when the closing pause is too short for it", async () => {
     const r = rig();

@@ -622,15 +622,25 @@ if (cmd === "voice" && sub === "serve") {
   process.stdin.on("end", () => console.log(JSON.stringify({ text: "from cli" })));
 } else if (cmd === "speak") {
   console.log(JSON.stringify({ type: "speaker", device: "dev-1", name: "x" }));
-  setTimeout(() => console.log(JSON.stringify({ type: "attached", device: "dev-1" })), 50);
-  setTimeout(() => process.stderr.write("standing by: another speaker of this machine speaks for these hubs\\n"), 150);
-  setTimeout(() => console.log(JSON.stringify({ type: "attached", device: "dev-1" })), 250);
+  const attached = (ws) => console.log(JSON.stringify(mode === "old-speak" ? { type: "attached", device: "dev-1" } : { type: "attached", device: "dev-1", workspace: ws }));
+  setTimeout(() => attached("default"), 50);
+  setTimeout(() => attached("ws-2"), 100);
+  setTimeout(() => process.stderr.write("2026-11-27 10:00:00 twr speak: ws-2: disconnected (the hub stopped)\\n"), 150);
+  setTimeout(() => process.stderr.write("twr speak: standing by: another speaker of this machine speaks for these hubs\\n"), 200);
+  setTimeout(() => attached("default"), 300);
   process.stdin.on("data", (d) => { if (String(d).includes("quit")) process.exit(0); });
 }
 `,
     );
     chmodSync(twr, 0o755);
-    const events: { speaker: { attached?: boolean; device?: string } }[] = [];
+    const events: {
+      speaker: {
+        attached?: boolean;
+        attachedWorkspaces?: string[];
+        device?: string;
+        running?: boolean;
+      };
+    }[] = [];
     const voice = new DesktopVoice(
       () => twr,
       () => process.env,
@@ -694,6 +704,7 @@ if (cmd === "voice" && sub === "serve") {
     const f = fake("ok");
     const s = await f.voice.speakerControl("start");
     expect(s.attached).toBe(false);
+    expect(s.attachedWorkspaces).toEqual([]);
     const attached = () => f.events.map((e) => e.speaker.attached);
     await until(() => attached().includes(true));
     expect(f.events.at(-1)!.speaker.device).toBe("dev-1");
@@ -701,7 +712,43 @@ if (cmd === "voice" && sub === "serve") {
     await until(() => attached().at(-1) === true);
     await f.voice.speakerControl("stop");
     await until(() => f.events.at(-1)!.speaker.attached === false);
-    expect(f.events.at(-1)!.speaker).toMatchObject({ running: false });
+    expect(f.events.at(-1)!.speaker).toMatchObject({
+      running: false,
+      attachedWorkspaces: [],
+    });
+  });
+  it("names the workspaces whose hubs registered the speaker", async () => {
+    const f = fake("ok");
+    await f.voice.speakerControl("start");
+    const seen = () =>
+      f.events.map((e) => [
+        e.speaker.attached,
+        (e.speaker.attachedWorkspaces ?? []).join(","),
+      ]);
+    await until(() => seen().filter(([a]) => a).length >= 4);
+    // Each change once: attached to default, to ws-2 as well, ws-2 disconnected, standing
+    // by (none), attached to default again.
+    const changes = seen().filter(
+      (v, i, all) => i === 0 || v.join() !== all[i - 1].join(),
+    );
+    expect(changes).toEqual([
+      [false, ""],
+      [true, "default"],
+      [true, "default,ws-2"],
+      [true, "default"],
+      [false, ""],
+      [true, "default"],
+    ]);
+    await f.voice.speakerControl("stop");
+    await until(() => f.events.at(-1)!.speaker.running === false);
+    expect(f.events.at(-1)!.speaker.attachedWorkspaces).toEqual([]);
+  });
+  it("with an older twr, whose attached line names no workspace, says only attached", async () => {
+    const f = fake("old-speak");
+    await f.voice.speakerControl("start");
+    await until(() => f.events.some((e) => e.speaker.attached));
+    expect(f.events.at(-1)!.speaker.attachedWorkspaces).toEqual([]);
+    await f.voice.speakerControl("stop");
   });
 });
 

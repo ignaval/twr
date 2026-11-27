@@ -43,11 +43,17 @@ struct TestHub {
 
 /// A hub serving its socket, with orchestrator thread [`ORCH`] (stopped: nothing runs).
 async fn start() -> TestHub {
+    start_in(None).await
+}
+
+/// A hub of the named workspace `workspace` (`None`: the root's, `default`).
+async fn start_in(workspace: Option<&str>) -> TestHub {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::with_home(dir.path());
     let listener = server::bind(&paths.socket).await.unwrap();
     let mut o = HubOptions::new(paths.db_file(), Config::default());
     o.socket = Some(paths.socket.clone());
+    o.workspace = workspace.map(str::to_string);
     o.stop_timeout = Duration::from_secs(5);
     // Nothing the hub does on its own meanwhile: no wake, no stall.
     o.wake_after = Some(Duration::ZERO);
@@ -1169,6 +1175,8 @@ async fn controls_state_and_status() {
     let asked: SpeechStatus =
         serde_json::from_value(th.call("speech.status", json!({})).await.unwrap()).unwrap();
     assert_eq!(asked, s);
+    // The workspace it serves, as a speaker's `attached` line names it.
+    assert_eq!(s.workspace, "default");
     let shown: Vec<_> = s
         .speakers
         .iter()
@@ -2393,6 +2401,52 @@ async fn turns_not_read_aloud_are_never_followed() {
     th.stop().await;
 }
 
+/// An answer whose code block never closes has no place to cut: at most `TEXT_MAX` bytes of
+/// it are kept, and once that is reached the rest of them is sent as its last part,
+/// `truncated`, as a final text that long is; nothing more of it after.
+#[tokio::test]
+async fn a_followed_answer_ends_truncated_at_text_max() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    codex(h, "c1", 1, "Here it is. ", "final_answer", "m1", false);
+    codex(h, "c1", 1, "\n\n```rust\n", "final_answer", "m1", false);
+    assert!(matches!(
+        next_follow(&mut link).await,
+        SpeechItem::Follow { .. }
+    ));
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "Here it is. ", false, false, false)
+    );
+    let line = format!("let x = 1; // {}. Two.\n", "a".repeat(1000));
+    let mut full = "Here it is. \n\n```rust\n".to_string();
+    while full.len() <= twr_core::speech::TEXT_MAX + 4096 {
+        codex(h, "c1", 1, &line, "final_answer", "m1", false);
+        full.push_str(&line);
+    }
+    let p = next_follow(&mut link).await;
+    let (n, text, ended, truncated, _) = part(&p);
+    assert_eq!((n, ended, truncated), (0, true, true));
+    assert!(text.starts_with("```rust\n"), "{}", &text[..40]);
+    assert_eq!(
+        "Here it is. ".len() + "\n\n".len() + text.len(),
+        twr_core::speech::TEXT_MAX
+    );
+    full.push_str("```\n\nDone.");
+    codex(h, "c1", 1, "```\n\nDone. ", "final_answer", "m1", false);
+    let fin = codex(h, "c1", 1, &full, "final_answer", "m1", true);
+    end(h, "c1", 1);
+    nothing_more_followed(&th, &mut link, fin.seq).await;
+    drop(link);
+    th.stop().await;
+}
+
 /// `stop` mid-stream ends the follow on that speaker: nothing more of the turn is sent; a
 /// final that changed from what was read sends nothing more of it, said to be cut short.
 #[tokio::test]
@@ -2445,5 +2499,25 @@ async fn stop_ends_a_follow_and_a_changed_final_is_cut_short() {
     );
     end(h, "c1", 2);
     drop(link);
+    th.stop().await;
+}
+
+/// `speech.status` names the workspace its hub serves, by the id a speaker's `attached` line
+/// gives (`twr speak --control stdio`), so a program knows which line to wait for.
+#[tokio::test]
+async fn speech_status_names_the_hubs_workspace() {
+    let th = start_in(Some("ws-3f9a")).await;
+    let v = th.call("speech.status", Value::Null).await.unwrap();
+    assert_eq!(v["workspace"], "ws-3f9a", "{v}");
+    assert_eq!(v["speakers"], json!([]));
+    let s: SpeechStatus = serde_json::from_value(v).unwrap();
+    assert_eq!(s.workspace, "ws-3f9a");
+    th.stop().await;
+    let th = start().await;
+    let v = th.call("speech.status", Value::Null).await.unwrap();
+    assert_eq!(v["workspace"], "default", "{v}");
+    // An older hub's answer, without it.
+    let old: SpeechStatus = serde_json::from_value(json!({"speakers": []})).unwrap();
+    assert_eq!(old.workspace, "");
     th.stop().await;
 }

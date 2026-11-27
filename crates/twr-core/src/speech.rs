@@ -852,13 +852,42 @@ const ABBREVIATIONS: &[&str] = &[
 /// - **The whole text** ([`Streamed::finish`]): what was not handed out yet, when the
 ///   final text goes on from what was (whitespace aside); `None` when it doesn't (the text
 ///   changed): nothing more of it is read.
+/// - **At most [`TEXT_MAX`] bytes** are kept, as a speaker gets at most of a final text: the
+///   delta that reaches it is cut there, and what was not handed out yet of those bytes is
+///   handed out with it, whatever it is in (an open code block, a table), as one last piece;
+///   it is then [exhausted](Streamed::exhausted) and nothing more is taken.
+/// - **Each line is read once**: what was read of the lines written whole is kept, and only
+///   the line being written is read again with a new delta (a long one, past
+///   [`LONG_LINE`] bytes, only once it grew by a quarter, or ended).
 #[derive(Debug, Clone, Default)]
 pub struct Streamed {
     text: String,
     /// Bytes of `text` handed out.
     said: usize,
-    /// Where the block holding `said` starts (a line's start, outside any code block).
-    block: usize,
+    /// What was read of the lines written whole.
+    scan: Scan,
+    /// `text`'s length when the line being written was last read.
+    scanned: usize,
+    /// It reached [`TEXT_MAX`].
+    full: bool,
+}
+
+/// A line being written this long is read again only once it grew by a quarter.
+const LONG_LINE: usize = 4096;
+
+/// Where [`safe_cut`] reads on: a line's start, with what the lines before it say.
+#[derive(Debug, Clone, Copy, Default)]
+struct Scan {
+    pos: usize,
+    /// The block being read (`None`: between blocks).
+    kind: Option<Block>,
+    block_start: usize,
+    /// An open code fence: its character and length, and the block it is in (a list item's).
+    fence: Option<(char, usize, Option<Block>)>,
+    /// A paragraph's inline state, from its start.
+    inline: Inline,
+    /// The latest place to cut found, and the start of the block it is in.
+    best: (usize, usize),
 }
 
 /// What a block is, as its first line says.
@@ -888,17 +917,59 @@ impl Streamed {
         &self.text[..self.said]
     }
 
+    /// Whether it reached [`TEXT_MAX`]: everything kept was handed out, and nothing more is
+    /// taken.
+    pub fn exhausted(&self) -> bool {
+        self.full
+    }
+
     /// Adds `delta`; the piece that can be read now (from where the last one ended to the
-    /// latest place to cut), if there is one with something to say.
+    /// latest place to cut), if there is one with something to say. The delta that reaches
+    /// [`TEXT_MAX`] is cut there, and the piece is then all that was not handed out yet
+    /// ([`Streamed::exhausted`]).
     pub fn push(&mut self, delta: &str) -> Option<String> {
+        if self.full {
+            return None;
+        }
+        let room = TEXT_MAX - self.text.len();
+        let delta = if delta.len() > room {
+            self.full = true;
+            let mut end = room;
+            while !delta.is_char_boundary(end) {
+                end -= 1;
+            }
+            &delta[..end]
+        } else {
+            delta
+        };
         self.text.push_str(delta);
-        let (cut, block) = safe_cut(&self.text, self.said, self.block);
+        let cut = if self.full {
+            self.text.len()
+        } else {
+            // The line being written, long and grown by little: not read again yet.
+            let line = self.text.len() - self.scan.pos;
+            let grown = self.text.len() - self.scanned;
+            if line > LONG_LINE && grown < line / 4 && !delta.contains('\n') {
+                return None;
+            }
+            self.scanned = self.text.len();
+            safe_cut(&self.text, &mut self.scan)
+        };
         if cut <= self.said {
             return None;
         }
-        let piece = self.text[self.said..cut].to_string();
+        let mut piece = &self.text[self.said..cut];
+        if self.full {
+            // As a piece found to cut never starts with the blank lines before it.
+            let lead = &piece[..piece.len() - piece.trim_start().len()];
+            if let Some(i) = lead.rfind('\n') {
+                piece = &piece[i + 1..];
+            } else {
+                piece = piece.trim_start();
+            }
+        }
+        let piece = piece.to_string();
         self.said = cut;
-        self.block = block;
         piece.chars().any(char::is_alphanumeric).then_some(piece)
     }
 
@@ -924,28 +995,49 @@ impl Streamed {
         });
         self.text = full.to_string();
         self.said = full.len();
-        self.block = full.len();
+        self.scan = Scan {
+            pos: full.len(),
+            block_start: full.len(),
+            best: (full.len(), full.len()),
+            ..Scan::default()
+        };
+        self.scanned = full.len();
         rest
     }
 }
 
-/// The latest place to cut `text` at or after `from` ([`Streamed`]), scanning from `block`
-/// (a block's start at or before `from`), and the start of the block that place is in.
-fn safe_cut(text: &str, from: usize, block: usize) -> (usize, usize) {
-    let mut best = (from, block);
-    let mut pos = block;
-    let mut kind: Option<Block> = None;
-    let mut block_start = block;
-    // An open code fence: its character and length, and the block it is in (a list item's).
-    let mut fence: Option<(char, usize, Option<Block>)> = None;
-    // A paragraph's inline state, from its start.
-    let mut inline = Inline::default();
+/// The latest place to cut `text` ([`Streamed`]), read on from `scan`: the lines written
+/// whole are read once (what they say is kept in `scan`), the line being written each time.
+fn safe_cut(text: &str, scan: &mut Scan) -> usize {
+    let Scan {
+        mut pos,
+        mut kind,
+        mut block_start,
+        mut fence,
+        mut inline,
+        mut best,
+    } = *scan;
     let cut = |best: &mut (usize, usize), at: usize, block: usize| {
         if at > best.0 {
             *best = (at, block);
         }
     };
-    while pos < text.len() {
+    loop {
+        // At a line's start, every line before it whole: what they say is kept (not after
+        // the line being written).
+        if pos == scan.pos || text.as_bytes().get(pos.wrapping_sub(1)) == Some(&b'\n') {
+            *scan = Scan {
+                pos,
+                kind,
+                block_start,
+                fence,
+                inline,
+                best,
+            };
+        }
+        if pos >= text.len() {
+            break;
+        }
         let (line, complete, next) = match text[pos..].find('\n') {
             Some(i) => (&text[pos..pos + i], true, pos + i + 1),
             None => (&text[pos..], false, text.len()),
@@ -1042,7 +1134,7 @@ fn safe_cut(text: &str, from: usize, block: usize) -> (usize, usize) {
         }
         pos = next;
     }
-    best
+    best.0
 }
 
 /// What a line starts.
@@ -1908,6 +2000,10 @@ pub struct SpeakerStatus {
 pub struct SpeechStatus {
     /// The attached speakers, in the order they attached.
     pub speakers: Vec<SpeakerStatus>,
+    /// The id of the workspace this hub serves (`default` for the root's), as a speaker
+    /// names it (`twr speak --control stdio`'s `attached` line). Empty from an older hub.
+    #[serde(default)]
+    pub workspace: String,
 }
 
 /// A line of `twr speech feed --proto` on its stdout (what `twr speak --ssh` reads).
@@ -2289,6 +2385,92 @@ mod tests {
     /// One character at a time, as a runtime may stream it.
     fn by_char(text: &str) -> Vec<String> {
         text.chars().map(String::from).collect()
+    }
+
+    /// A code block that never closes (or one huge table) is no place to cut: at most
+    /// [`TEXT_MAX`] bytes of it are kept, as of a final text, and handed out as one last
+    /// piece once it is reached; nothing more is taken.
+    #[test]
+    fn a_streamed_text_keeps_at_most_text_max() {
+        for open in ["```rust\n", "| a | b |\n|---|---|\n"] {
+            let mut s = Streamed::new();
+            let mut pieces = Vec::new();
+            pieces.extend(s.push("Here it is. \n\n"));
+            pieces.extend(s.push(open));
+            let line = if open.starts_with('|') {
+                "| x. y | z. w |\n"
+            } else {
+                "let x = 1; // one. Two.\n"
+            };
+            let mut n = 0;
+            while !s.exhausted() {
+                if let Some(p) = s.push(line) {
+                    pieces.push(p);
+                }
+                n += 1;
+                assert!(n < TEXT_MAX, "never exhausted");
+            }
+            assert_eq!(s.text().len(), TEXT_MAX);
+            assert_eq!(pieces.len(), 2, "{open}");
+            assert_eq!(pieces[0], "Here it is. \n\n");
+            assert!(pieces[1].starts_with(open), "{open}");
+            assert_eq!(pieces.concat().len(), TEXT_MAX);
+            assert_eq!(s.said().len(), TEXT_MAX);
+            assert_eq!(s.push(line), None);
+            assert_eq!(s.push("\n```\n\nMore. "), None);
+            assert_eq!(s.text().len(), TEXT_MAX, "nothing more is taken");
+        }
+        // The delta that reaches it is cut on a character boundary.
+        let mut s = Streamed::new();
+        s.push("```\n");
+        s.push(&"a".repeat(TEXT_MAX - 5));
+        assert!(!s.exhausted());
+        let piece = s.push("ñññ").unwrap();
+        assert!(s.exhausted());
+        assert_eq!(s.text().len(), TEXT_MAX - 1);
+        assert!(piece.ends_with('a'));
+    }
+
+    /// Each line is read once, and a long line being written only as it grows by a quarter:
+    /// a text of [`TEXT_MAX`] bytes streamed a few bytes at a time is read in time linear in
+    /// it, not once per delta.
+    #[test]
+    fn a_long_streamed_text_is_read_in_bounded_time() {
+        let texts = [
+            // An open code block.
+            format!("```\n{}", "x = 1 # a. b\n".repeat(TEXT_MAX / 14)),
+            // One long line with no sentence end in it.
+            format!("Start {}", "word, ".repeat(TEXT_MAX / 6)),
+            // A long list item.
+            format!("- {}", "item text and more, ".repeat(TEXT_MAX / 20)),
+        ];
+        let begun = std::time::Instant::now();
+        for text in &texts {
+            let mut s = Streamed::new();
+            let bytes = text.as_bytes();
+            let mut at = 0;
+            while at < bytes.len() && !s.exhausted() {
+                let mut end = (at + 3).min(bytes.len());
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                s.push(&text[at..end]);
+                at = end;
+            }
+        }
+        // Re-reading from the block's start with each delta took 30 s here (debug build).
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            begun.elapsed()
+        );
+        // A long line's sentence end is still found, once it grew, or at its end.
+        let mut s = Streamed::new();
+        let long = "word ".repeat(LONG_LINE / 5 + 10);
+        assert_eq!(s.push(&long), None);
+        assert_eq!(s.push("end. Then"), None, "grown by little: not read yet");
+        let piece = s.push(" more\n").unwrap();
+        assert!(piece.ends_with("end. "), "{piece}");
     }
 
     #[test]

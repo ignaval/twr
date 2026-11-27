@@ -31,6 +31,12 @@ export interface VoiceCaptureEvents {
   final(text: string): void;
   /** The input level, 0 to 1, a few times per second. */
   level?(level: number): void;
+  /**
+   * A one-shot utterance ended (its pause ran out, or `stop`) and the microphone closed:
+   * what was heard is being recognized now (an early recognition may already serve it).
+   * Once, before its `final`; not when nothing was heard.
+   */
+  ended?(): void;
   error(message: string): void;
 }
 
@@ -59,8 +65,10 @@ export interface VoiceStartOptions {
   endSilenceMs?: number;
   /**
    * Browser capture recognizes an utterance during its closing pause, before it ends
-   * (`SPECULATE_MS`), and delivers that result if no speech followed. Default true; false
-   * for a recognizer where a discarded recognition costs (a paid hosted one).
+   * (`SPECULATE_MS`), and delivers that result if no speech followed. Default: only when
+   * the last `status()` said the recognizer is local (`local: true`); with another one (a
+   * `command` engine, maybe hosted) an utterance the user cancels or talks on through would
+   * already have been sent to it. True asks for it anyway; false never.
    */
   speculate?: boolean;
 }
@@ -546,7 +554,9 @@ export const PUSH_MAX_SECONDS = 120;
  * speech, the utterance so far is queued for recognition (`{ speculative: true }`). If the
  * utterance ends with no speech since, that result is its `final` (the audio is the same: the
  * silence after speech is cut to `trailMs` either way); if the user talked again, it is
- * dropped and the whole utterance recognized when it ends. At most one per pause.
+ * dropped and the whole utterance recognized when it ends. At most one per pause. Only with
+ * a local recognizer (the last `status()`'s `local`), unless a capture asks for it
+ * (`VoiceStartOptions.speculate`).
  */
 export function createWebCapture(
   transcribe: (
@@ -585,6 +595,8 @@ export function createWebCapture(
   }
   let current: Run | undefined;
   let pauseMs = PAUSE_MS;
+  /** The last `status()` said the audio stays on this device: speculation by default. */
+  let local = false;
   let deaf = false;
   let guard = false;
   // Detach resources synchronously before awaiting close: an old close must never touch
@@ -663,6 +675,7 @@ export function createWebCapture(
     if (run.finished) return run.finished;
     // Release before inference and before final, including the automatically ended path.
     run.finished = release(run).then(async () => {
+      if (samples && current === run && run.mode === "one-shot") run.events.ended?.();
       if (samples) recognize(run, samples);
       else discard(run);
       await run.chain;
@@ -673,6 +686,7 @@ export function createWebCapture(
     async status() {
       const s = await status();
       if (s.pauseMs) pauseMs = clampPause(s.pauseMs);
+      local = s.local === true;
       return s;
     },
     async start(mode, events, hint, options = {}) {
@@ -683,7 +697,7 @@ export function createWebCapture(
         : pauseMs;
       const speculating =
         mode !== "push" &&
-        options.speculate !== false &&
+        (options.speculate ?? local) &&
         endSilenceMs >= SPECULATE_MS + SPECULATE_LEAD_MS;
       const vad = new VoiceActivity({
         ...VAD_DEFAULTS,
