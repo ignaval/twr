@@ -1547,6 +1547,13 @@ pub struct SpeechAttachParams {
     /// sent.
     #[serde(default = "default_catchup")]
     pub catchup_secs: u64,
+    /// A request-only speaker (`twr speak --request-only`): it plays only what a request
+    /// naming it (`speaker` or `attachment`) sends, so a request or follow naming no speaker
+    /// never reaches it. Absent when false; a hub older than it refuses the attach (an
+    /// unknown field), and the speaker stays unattached there rather than be sent requests
+    /// meant for every speaker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_only: bool,
 }
 
 /// The default catch-up span, in seconds.
@@ -2768,8 +2775,19 @@ mod tests {
             turn_from: TurnsRead::All,
             watermarks: BTreeMap::new(),
             catchup_secs: 120,
+            request_only: false,
         };
         assert_eq!(p.error(), None);
+        // Request-only is sent only when it is one: an older hub (which refuses an unknown
+        // field) attaches every other speaker as before.
+        let wire = serde_json::to_value(&p).unwrap();
+        assert!(wire.get("request_only").is_none(), "{wire}");
+        p.request_only = true;
+        let wire = serde_json::to_value(&p).unwrap();
+        assert_eq!(wire["request_only"], true);
+        let back: SpeechAttachParams = serde_json::from_value(wire).unwrap();
+        assert!(back.request_only);
+        p.request_only = false;
         p.device = "a b".into();
         assert!(p.error().is_some());
         p.device = "ab".into();

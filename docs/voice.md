@@ -283,7 +283,12 @@ own time (half of `timeout_secs` until it ran). A server that does not answer in
 stopped and the CLI recognizes the recording. What the CLI then takes tells slow from hung:
 a server that had twice the CLI's time is hung, and that counts as a failure; one that had
 less was only slow (a larger model, or no GPU), and is started again and given more from then
-on. With `small` on two CPU threads (`-ng -t 2`, 5.7 s a command), the first recording after
+on. The time is shared so only when it can cover both: the server's share what recognizing
+is expected to take here (its three seconds until anything was learned), the CLI's more than
+the CLI took. Otherwise (a short `timeout_secs`, a slow model) the CLI has the whole time, as
+`transcribe` would, rather than both running out of it; and a CLI that ran out of its share
+after the server did is noted as taking at least that (the server too), so the next
+recording is not split the same way. With `small` on two CPU threads (`-ng -t 2`, 5.7 s a command), the first recording after
 the start went to the CLI after 3.8 s, and every one after it to the server; two at once
 (speculative, then final) both did, the second in 11.4 s. So the server is never slower than
 `transcribe` but for that once. On an Apple M6 with `base` and `"auto"`, a command of two to five seconds took

@@ -628,12 +628,17 @@ if (cmd === "voice" && sub === "serve") {
 } else if (cmd === "speak") {
   console.log(JSON.stringify({ type: "speaker", device: "dev-1", name: "x" }));
   let n = 0;
-  const attached = (ws) => console.log(JSON.stringify(mode === "old-speak" ? { type: "attached", device: "dev-1" } : { type: "attached", device: "dev-1", workspace: ws, attachment: "att-" + ++n }));
+  const attached = (ws) => console.log(JSON.stringify(mode === "old-speak" ? { type: "attached", device: "dev-1" } : { type: "attached", device: "dev-1", workspace: ws, attachment: "att-" + ++n, ...(process.argv.includes("--request-only") ? { request_only: true } : {}) }));
   setTimeout(() => attached("default"), 50);
   setTimeout(() => attached("ws-2"), 100);
   setTimeout(() => process.stderr.write("2026-11-27 10:00:00 twr speak: ws-2: disconnected (the hub stopped)\\n"), 150);
   setTimeout(() => process.stderr.write("twr speak: standing by: another speaker of this machine speaks for these hubs\\n"), 200);
   setTimeout(() => attached("default"), 300);
+  if (mode === "reading") {
+    const state = (reading) => console.log(JSON.stringify({ type: "state", workspace: "default", playing: !!reading, paused: false, queued: 0, live: false, following: false, error: null, ...(reading ? { reading } : {}), request_only: true }));
+    setTimeout(() => state({ thread: "c-1", seq: 7 }), 350);
+    setTimeout(() => state(undefined), 400);
+  }
   if (mode === "follow") {
     const state = (playing, following) => console.log(JSON.stringify({ type: "state", workspace: "default", playing, paused: false, queued: 0, live: false, following, error: null }));
     setTimeout(() => state(true, true), 350);
@@ -776,6 +781,49 @@ if (cmd === "voice" && sub === "serve") {
     const runs = f.runs();
     expect(runs.filter((r) => r === "voice serve --stdio")).toHaveLength(1);
     expect(runs).toContain("voice transcribe --json --expect api");
+  });
+  it("starts the speaker request-only when asked, without announcements", async () => {
+    const plain = fake("ok");
+    await plain.voice.speakerControl("start");
+    await until(() => plain.runs().some((r) => r.startsWith("speak ")));
+    expect(plain.runs().find((r) => r.startsWith("speak "))).toMatch(
+      /^speak --control stdio --announce --name /,
+    );
+    await plain.voice.speakerControl("stop");
+    const only = fake("reading", { requestOnly: true });
+    await only.voice.speakerControl("start");
+    await until(() => only.runs().some((r) => r.startsWith("speak ")));
+    const run = only.runs().find((r) => r.startsWith("speak "))!;
+    expect(run).toMatch(/^speak --control stdio --request-only --name /);
+    expect(run).not.toContain("--announce");
+    // Each registration says it: published once attached, cleared while it stands by.
+    const requestOnly = () =>
+      only.events.map((e) => [
+        e.speaker.attached,
+        (e.speaker as { requestOnly?: boolean }).requestOnly,
+      ]);
+    await until(() => requestOnly().some(([a, r]) => a && r === true));
+    await until(() =>
+      requestOnly().some(
+        ([a, r], i, all) =>
+          !a && r === false && all.slice(0, i).some(([, r]) => r === true),
+      ),
+    );
+    await until(() => requestOnly().at(-1)?.[1] === true);
+    expect(
+      plain.events.some(
+        (e) => (e.speaker as { requestOnly?: boolean }).requestOnly,
+      ),
+    ).toBe(false);
+    // The message being said, by its ids, then none.
+    const reading = () =>
+      only.events.map((e) => (e.speaker as { reading?: unknown }).reading);
+    await until(() => reading().some((r) => r !== undefined));
+    await until(() => reading().at(-1) === undefined);
+    expect(reading().filter((r) => r !== undefined)).toEqual([
+      { workspace: "default", thread: "c-1", seq: 7 },
+    ]);
+    await only.voice.speakerControl("stop");
   });
   it("publishes a follow under way between its messages, while nothing plays", async () => {
     const f = fake("follow");

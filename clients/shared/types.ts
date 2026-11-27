@@ -136,6 +136,10 @@ export interface DesktopEvent {
     queued: number;
     /** A followed answer is being read, also between its messages (desktop/voice.ts). */
     following?: boolean;
+    /** The message being said, by its ids (desktop/voice.ts). */
+    reading?: { workspace: string; thread: string; seq: number };
+    /** Each registration says it is request-only (desktop/voice.ts). */
+    requestOnly?: boolean;
     error?: string;
   };
 }

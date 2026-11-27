@@ -236,6 +236,7 @@ fn speaker(device: &str) -> SpeechAttachParams {
         turn_from: TurnsRead::All,
         watermarks: BTreeMap::new(),
         catchup_secs: 120,
+        request_only: false,
     }
 }
 
@@ -3316,5 +3317,63 @@ async fn a_late_text_of_an_older_turn_never_hides_a_turns_stored_answer() {
     replaced(&mut link, 1).await;
     assert_eq!(msg(&next_follow(&mut link).await).2, "Two.");
     drop(link);
+    th.stop().await;
+}
+
+/// A request-only speaker (`twr speak --request-only`) is sent only what names it: a request
+/// or follow aimed at no speaker reaches the others, never it (nor counts it), while one
+/// naming its attachment, device or name does. It is attached with live reading off and asks
+/// for no announcements, whatever its params say of them.
+#[tokio::test]
+async fn a_request_only_speaker_hears_only_requests_that_name_it() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    exchange(h, "c1", 1, "One.");
+    let only = SpeechAttachParams {
+        request_only: true,
+        read: vec![ReadKind::Replies, ReadKind::Commentary, ReadKind::Attention],
+        ..speaker("dilo")
+    };
+    let (ack, mut r) = attach(&th, &only).await.unwrap();
+    let att = ack.attachment.clone().unwrap();
+    let (_, mut n) = attach(&th, &speaker("tui")).await.unwrap();
+    let s = status(&th).await;
+    let dilo = s.speakers.iter().find(|s| s.device == "dilo").unwrap();
+    assert!(!dilo.state.live, "live reading off");
+    for p in [
+        json!({"thread": "c1", "last": 1}),
+        json!({"thread": "c1", "follow": true}),
+    ] {
+        let got = th.call("speech.request", p.clone()).await.unwrap();
+        assert_eq!(got["speakers"], 1, "{p}: {got}");
+        replaced(&mut n, 1).await;
+        next(&mut n).await;
+    }
+    // Named any way: it hears it.
+    for p in [
+        json!({"thread": "c1", "last": 1, "attachment": att}),
+        json!({"thread": "c1", "last": 1, "speaker": "dilo"}),
+        json!({"thread": "c1", "last": 1, "speaker": "dilo speaker"}),
+    ] {
+        let got = th.call("speech.request", p.clone()).await.unwrap();
+        assert_eq!(got["speakers"], 1, "{p}: {got}");
+        replaced(&mut r, 1).await;
+        assert_eq!(msg(&next(&mut r).await).2, "One.", "{p}");
+    }
+    // Nothing of the requests aimed at every speaker came before them, and no announcement
+    // (one that asks for them hears it).
+    let (_, mut ears) = attach(&th, &listener("ears")).await.unwrap();
+    worker(h, "w1");
+    raise(h, "w1", "w1:p1", AttentionReason::Permission);
+    assert_eq!(
+        next(&mut ears).await,
+        announce("w1", "w1 needs your permission")
+    );
+    assert!(
+        timeout(Duration::from_millis(300), r.next()).await.is_err(),
+        "nothing more"
+    );
+    drop((r, n, ears));
     th.stop().await;
 }

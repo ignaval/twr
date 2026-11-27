@@ -131,6 +131,7 @@ impl OwnSpeaker {
                 // A voice chosen meanwhile (the desktop app's settings, an edit of
                 // `[speech]`) is heard from the next sentence on.
                 voices_source: Some(twr_speech::config_voices(root.config_file.clone())),
+                request_only: false,
                 name: speaker_name(&crate::speech::host()),
                 config,
                 voice: None,

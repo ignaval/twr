@@ -159,6 +159,21 @@ export interface SpeakerEvent {
    * hub names none: that workspace has no entry.)
    */
   attachments?: Record<string, string>;
+  /**
+   * Every registration it has says it is request-only (`"request_only": true` on the
+   * `attached` line of each workspace in `attachedWorkspaces`; `twr speak --request-only`,
+   * {@link DesktopVoiceOptions.requestOnly}): it says only what a request naming it sends.
+   * Set with each `attached` line; false while it has none (before its first, while it
+   * stands by, once every workspace disconnected, once it ends), and from an older `twr`.
+   */
+  requestOnly?: boolean;
+  /**
+   * The message being said, or paused in (`reading` of `twr speak`'s state lines): its
+   * workspace, thread and seq (a followed answer's by the seq its latest part came with).
+   * Absent when none is (idle, between two messages, an announcement), and from an older
+   * `twr`. Ids only, never text.
+   */
+  reading?: { workspace: string; thread: string; seq: number };
   error?: string;
 }
 
@@ -200,6 +215,14 @@ export interface DesktopVoiceOptions {
   speakerQuitGrace?: number;
   /** For it to end after SIGTERM ({@link SPEAKER_TERM_GRACE} by default). */
   speakerTermGrace?: number;
+  /**
+   * Start the speaker request-only (`twr speak --request-only`, without `--announce`): it
+   * says only what a request or follow naming it sends, never the live feed, a catch-up or
+   * an announcement, whatever live reading was saved, from its first attach on. For a
+   * program that asks for each reply itself. Off by default (TWR's own app: live reading
+   * and announcements as the user set them).
+   */
+  requestOnly?: boolean;
 }
 
 export class DesktopVoice {
@@ -220,6 +243,7 @@ export class DesktopVoice {
       paused: boolean;
       queued: number;
       following: boolean;
+      reading?: { thread: string; seq: number };
       error?: string;
     }
   >();
@@ -227,12 +251,15 @@ export class DesktopVoice {
   private attachedTo = new Set<string>();
   /** Their hubs' ids of its registration (`attachments`). */
   private attachmentOf = new Map<string, string>();
+  /** The workspaces whose registration said `request_only` (`requestOnly`). */
+  private requestOnlyOf = new Set<string>();
   private state: SpeakerEvent = {
     running: false,
     active: false,
     attached: false,
     attachedWorkspaces: [],
     attachments: {},
+    requestOnly: false,
     name: speakerName(),
     playing: false,
     paused: false,
@@ -502,9 +529,13 @@ export class DesktopVoice {
     workspace: string,
     on: boolean,
     attachment?: string,
+    requestOnly = false,
   ): Partial<SpeakerEvent> {
     if (on) this.attachedTo.add(workspace);
     else this.attachedTo.delete(workspace);
+    // As the registration said it, each time: never kept past it.
+    if (on && requestOnly) this.requestOnlyOf.add(workspace);
+    else this.requestOnlyOf.delete(workspace);
     // A registration's id is never kept past it: a new attach without one (an older hub)
     // drops the one before.
     if (on && attachment) this.attachmentOf.set(workspace, attachment);
@@ -513,6 +544,9 @@ export class DesktopVoice {
       attached: this.attachedTo.size > 0,
       attachedWorkspaces: [...this.attachedTo],
       attachments: Object.fromEntries(this.attachmentOf),
+      requestOnly:
+        this.attachedTo.size > 0 &&
+        [...this.attachedTo].every((w) => this.requestOnlyOf.has(w)),
     };
   }
 
@@ -520,7 +554,13 @@ export class DesktopVoice {
   private detachedPatch(): Partial<SpeakerEvent> {
     this.attachedTo.clear();
     this.attachmentOf.clear();
-    return { attached: false, attachedWorkspaces: [], attachments: {} };
+    this.requestOnlyOf.clear();
+    return {
+      attached: false,
+      attachedWorkspaces: [],
+      attachments: {},
+      requestOnly: false,
+    };
   }
 
   /** Starts this computer's speaker, or controls it. */
@@ -565,8 +605,16 @@ export class DesktopVoice {
     if (this.speaker) return this.state;
     const child = spawn(
       this.twr(),
-      // `--announce`: in voice mode you also hear when something needs you.
-      ["speak", "--control", "stdio", "--announce", "--name", this.state.name],
+      [
+        "speak",
+        "--control",
+        "stdio",
+        // Request-only: nothing but what is asked of it. Else `--announce`: in voice mode
+        // you also hear when something needs you.
+        this.options.requestOnly ? "--request-only" : "--announce",
+        "--name",
+        this.state.name,
+      ],
       { env: this.env(), stdio: "pipe" },
     );
     this.speaker = child;
@@ -600,8 +648,9 @@ export class DesktopVoice {
                     typeof v.attachment === "string" && v.attachment
                       ? v.attachment
                       : undefined,
+                    v.request_only === true,
                   )
-                : { attached: true }),
+                : { attached: true, requestOnly: false }),
               ...(typeof v.device === "string" ? { device: v.device } : {}),
             });
           if (v.type === "state" && typeof v.workspace === "string") {
@@ -610,15 +659,26 @@ export class DesktopVoice {
               paused: Boolean(v.paused),
               queued: Number(v.queued) || 0,
               following: v.following === true,
+              reading:
+                v.reading &&
+                typeof v.reading.thread === "string" &&
+                Number.isSafeInteger(v.reading.seq)
+                  ? { thread: v.reading.thread, seq: v.reading.seq }
+                  : undefined,
               error: typeof v.error === "string" ? v.error : undefined,
             });
             const all = [...this.workspaces.values()];
+            const reading = [...this.workspaces].find(([, w]) => w.reading);
             this.publish({
               active: true,
               playing: all.some((w) => w.playing),
               paused: all.some((w) => w.paused),
               queued: all.reduce((n, w) => n + w.queued, 0),
               following: all.some((w) => w.following),
+              reading: reading && {
+                workspace: reading[0],
+                ...reading[1].reading!,
+              },
               error: all.find((w) => w.error)?.error,
             });
           }
@@ -668,6 +728,7 @@ export class DesktopVoice {
         paused: false,
         queued: 0,
         following: false,
+        reading: undefined,
         error: code ? last?.replace(/^.*twr speak:\s*/, "") : undefined,
       });
     });

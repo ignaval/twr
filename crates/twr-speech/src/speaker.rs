@@ -70,6 +70,13 @@ pub struct SpeakerOpts {
     /// Where its voices come from while it runs ([`VoicesSource`]); `None`: `config`'s, as
     /// they were when it started.
     pub voices_source: Option<VoicesSource>,
+    /// Request-only (`twr speak --request-only`): live reading off from the start and at
+    /// every attach, whatever the state file saved, and a `live` control neither turns it on
+    /// nor is saved; no announcements (`attention` is not asked for). So nothing of the feed
+    /// is said, live or caught up, and nothing of its own: only what a request or follow
+    /// naming this speaker sends ([`SpeechAttachParams::request_only`]: the hub sends it
+    /// nothing meant for every speaker).
+    pub request_only: bool,
 }
 
 /// The voices a speaker reads with, as a settings screen chose them: the voice of any
@@ -133,6 +140,7 @@ impl std::fmt::Debug for SpeakerOpts {
             .field("rate", &self.rate)
             .field("state", &self.state)
             .field("voices", &self.voices)
+            .field("request_only", &self.request_only)
             .finish_non_exhaustive()
     }
 }
@@ -310,7 +318,20 @@ pub async fn run_with(
     let params: ParamsFn = {
         let (shared, host) = (shared.clone(), host.clone());
         let (name, engine_name) = (opts.name.clone(), engine.name().to_string());
-        let (read, turn_from, catchup) = (cfg.read.clone(), cfg.turn_from, cfg.catchup_secs);
+        let request_only = opts.request_only;
+        // Request-only: no announcements asked for (and none said: live reading is off).
+        let read: Vec<_> = cfg
+            .read
+            .iter()
+            .copied()
+            .filter(|k| !(request_only && *k == twr_core::speech::ReadKind::Attention))
+            .collect();
+        let read = if read.is_empty() {
+            twr_core::speech::default_read()
+        } else {
+            read
+        };
+        let (turn_from, catchup) = (cfg.turn_from, cfg.catchup_secs);
         let store = store.clone();
         Arc::new(move |ws: &str| {
             let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -327,11 +348,12 @@ pub async fn run_with(
                 name: name.clone(),
                 engine: engine_name.clone(),
                 voice: s.voice.clone(),
-                live: s.state.live(&host, ws),
+                live: !request_only && s.state.live(&host, ws),
                 read: read.clone(),
                 turn_from,
                 watermarks: s.state.watermarks.clone(),
                 catchup_secs: catchup,
+                request_only,
             }
         })
     };
@@ -464,7 +486,7 @@ pub async fn run_with(
                         let (live, voice, rate, device) = {
                             let s = shared.lock().unwrap_or_else(|p| p.into_inner());
                             (
-                                s.state.live(&host, &ws),
+                                !opts.request_only && s.state.live(&host, &ws),
                                 s.voice.clone(),
                                 s.state.rate,
                                 s.state.device.clone(),
@@ -491,7 +513,11 @@ pub async fn run_with(
                         report(&format!(
                             "{}: connected; live reading {}",
                             place(&host, &ws),
-                            if live { "on" } else { "off" }
+                            match (live, opts.request_only) {
+                                (_, true) => "off (request-only)",
+                                (true, false) => "on",
+                                (false, false) => "off",
+                            }
                         ));
                         connected.insert(ws);
                     }
@@ -502,7 +528,15 @@ pub async fn run_with(
                     }
                     LinkEvent::Note(n) => report(&n),
                     LinkEvent::Item { ws, item } => {
-                        item_to_player(&mut player, &ws, &host, item, &speak, &mut changes);
+                        item_to_player(
+                            &mut player,
+                            &ws,
+                            &host,
+                            item,
+                            &speak,
+                            opts.request_only,
+                            &mut changes,
+                        );
                     }
                 }
             }
@@ -638,12 +672,14 @@ async fn next_key(keys: &mut Option<KeyInput>) -> Option<Key> {
 }
 
 /// Hands an item of `ws`'s feed to the player; what to save goes to `changes`.
+/// `request_only` ([`SpeakerOpts::request_only`]): a `live` control is ignored.
 fn item_to_player(
     player: &mut Player,
     ws: &str,
     host: &str,
     item: SpeechItem,
     speak: &SpeakOpts,
+    request_only: bool,
     changes: &mut Vec<Change>,
 ) {
     let m = &mut player.machine;
@@ -720,6 +756,9 @@ fn item_to_player(
                     _ => tracing::debug!("a replace without batch and count: {v}"),
                 }
             }
+            // Request-only: live reading stays off, and the device's saved switch (another
+            // speaker's) is left as it is.
+            CtlOp::Live if request_only => tracing::debug!("request-only: ignoring {value:?}"),
             CtlOp::Live => {
                 if let Some(on) = value.as_ref().and_then(Value::as_bool) {
                     m.set_live(ws, on);
@@ -917,6 +956,7 @@ mod tests {
             tty_keys_once_attached: false,
             observe: None,
             voices_source: None,
+            request_only: false,
             name: "test speaker".into(),
             config: SpeechConfig::default(),
             voice: None,
@@ -1160,6 +1200,83 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(r.fake.spoken(), vec!["Five.", "Six.", "Seven."]);
         assert_eq!(r.state().watermark("T"), Some(7));
+        r.shut().await;
+    }
+
+    /// `--request-only` with live reading saved on, and announcements asked for in
+    /// `[speech] read`: it attaches with live off and without them, at its first attach and
+    /// after a reconnect, and says nothing of the feed (live, caught up, missed, announced)
+    /// nor turns live on for a `live` control (which it doesn't save either: the device's
+    /// switch is another speaker's). A request's batch is still read.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_only_speaker_says_only_what_it_was_asked() {
+        let (_d, store) = store();
+        live_on(&store, "default");
+        let mut r = start_with(&store, FakeEngine::timed(Duration::from_secs(1)), |o| {
+            o.request_only = true;
+            o.config.read.push(twr_core::speech::ReadKind::Attention);
+        });
+        let unsolicited = |r: &Rig, ws: &str, from: u64| {
+            r.item(ws, msg(from, "Caught up.", Origin::Catchup));
+            r.item(ws, msg(from + 1, "Live.", Origin::Live));
+            r.item(
+                ws,
+                SpeechItem::Missed {
+                    thread: "T".into(),
+                    count: 2,
+                    upto: from - 1,
+                },
+            );
+            r.item(
+                ws,
+                SpeechItem::Announce {
+                    key: "api".into(),
+                    text: "api needs your permission".into(),
+                },
+            );
+        };
+        for (head, from) in [(3, 4), (5, 20)] {
+            let p = r.connect("default", Some("T"), head).await;
+            assert!(p.request_only);
+            assert!(!p.live, "live reading saved on, sent off");
+            assert!(!p.read.contains(&twr_core::speech::ReadKind::Attention));
+            unsolicited(&r, "default", from);
+            r.item("default", ctl(CtlOp::Live, Some(json!(true))));
+            unsolicited(&r, "default", from + 2);
+            until("handled", || r.state().watermark("T") == Some(from + 3)).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(r.fake.spoken().is_empty(), "{:?}", r.fake.spoken());
+            assert!(
+                r.state().live("local", "default"),
+                "the saved switch is left as it was"
+            );
+            let mut live = None;
+            while let Ok((_, s)) = r.hub.states.try_recv() {
+                live = Some(s.live);
+            }
+            assert_eq!(live, Some(false), "it tells its hub live reading is off");
+            r.send(ManualEvent::Disconnect {
+                ws: "default".into(),
+            });
+        }
+        // What a request sends it is read.
+        r.connect("default", Some("T"), 30).await;
+        r.item(
+            "default",
+            ctl(CtlOp::Replace, Some(json!({"batch": 1, "count": 1}))),
+        );
+        r.item("default", req(30, "Asked for.", 1));
+        until("said", || r.fake.finished().len() == 1).await;
+        assert_eq!(r.fake.spoken(), vec!["Asked for."]);
+        assert!(
+            r.notes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n.contains("live reading off (request-only)")),
+            "{:?}",
+            r.notes.lock().unwrap()
+        );
         r.shut().await;
     }
 

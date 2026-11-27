@@ -245,7 +245,28 @@ what it plays on stdout, one line each. The desktop app's voice mode runs one
   another request, the hub gone) and what came of it was said, also before its first words and
   between two of its messages (a Codex answer written in several, a tool call between them),
   when `playing` is false. A program waits for `following` to go false, not `playing`, to know
-  the answer was read. An older `twr` has no `following`.
+  the answer was read. An older `twr` has no `following`. Two keys follow when they apply:
+  `"reading":{"thread":"<thread id>","seq":<n>}`, the message of that workspace being said
+  (or paused in; a followed answer's message by the seq its latest piece came with), absent
+  when none is (idle, between two messages, an announcement being said), ids only; and
+  `"request_only":true` with `--request-only` (below). An older `twr` has neither.
+
+#### Request-only
+
+`twr speak --request-only` (with `--control stdio` or without) is a speaker for a program
+that asks for every reply itself (a voice app that listens between replies): it says only
+what a request or follow naming it sends, by its `attachment`, device or name. From the
+start, and again at every attach and reconnect, live reading is off for every workspace,
+whatever this machine saved (`/read on`, another speaker's switch): nothing of the live feed,
+no catch-up after a reconnect, no "messages came while I was disconnected", and no
+announcements (`--announce` is refused with it, and `"attention"` in `[speech] read` is not
+asked for). A `live` control is ignored, and not saved: the machine's switch stays the other
+speakers'. Its hub sends it no request or follow that names no speaker (`/read 3` in the
+TUI reads on the other speakers only). Its `attached` line ends with `"request_only":true`
+(`{"type":"attached","device":…,"workspace":…,"attachment":…,"request_only":true}`), and so
+does each `state` line. A hub older than request-only speakers refuses its attach (`unknown
+field`), and it stays unattached there (its note says why) rather than be sent what is meant
+for every speaker: update twr there and restart the hub.
 
 To keep a speaker running whenever you're logged in, `twr speak --ssh myserver --print-service`
 prints a LaunchAgent (macOS) or a systemd user unit (Linux) to install yourself. twr installs

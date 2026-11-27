@@ -550,6 +550,7 @@ async fn text_workspace(
             turn_from: TurnsRead::All,
             watermarks: watermarks.clone(),
             catchup_secs: twr_core::speech::default_catchup(),
+            request_only: false,
         };
         let attached = async {
             let c = hello(&socket, "speech-feed").await?;
@@ -685,6 +686,9 @@ pub struct Speak {
     pub control_stdio: bool,
     /// `--announce`: attention items too, whatever `[speech] read` says.
     pub announce: bool,
+    /// `--request-only`: only what a request or follow naming this speaker sends is said
+    /// (`twr_speech::SpeakerOpts::request_only`).
+    pub request_only: bool,
 }
 
 /// What a speaker reads: this machine's hubs of `paths`'s root, or a remote one's over ssh.
@@ -799,7 +803,7 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
     }
     let root = paths.root();
     let mut config = Config::load_from(&root)?;
-    if args.announce && !config.speech.read.contains(&ReadKind::Attention) {
+    if args.announce && !args.request_only && !config.speech.read.contains(&ReadKind::Attention) {
         config.speech.read.push(ReadKind::Attention);
     }
     let engine = twr_speech::from_config(&config.speech, engine_override, &root.data_dir)?;
@@ -834,9 +838,12 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
         state: StateStore::in_data_dir(&root.data_dir),
         report: Some(report),
         tty_keys_once_attached: tty,
-        observe: args.control_stdio.then(stdio_observer),
+        observe: args
+            .control_stdio
+            .then(|| stdio_observer(args.request_only)),
         // A voice chosen in the desktop app's settings is heard at once.
         voices_source: Some(twr_speech::config_voices(root.config_file.clone())),
+        request_only: args.request_only,
     };
     // The device id this speaker speaks as, shared by every speaker of this machine (the
     // TUI's own too): a driver aims `speech.control` at it when this one stands by.
@@ -853,11 +860,13 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
     let keys = args.control_stdio.then(stdio_keys);
     // Once a workspace's hub registered this speaker (again after each reconnect), a driver
     // may aim a request at it through that hub.
+    let request_only = args.request_only;
     let hooks = twr_speech::Hooks {
         attached: args.control_stdio.then(|| {
-            Arc::new(|ws: &str, device: &str, attachment: Option<&str>| {
+            Arc::new(move |ws: &str, device: &str, attachment: Option<&str>| {
                 let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "{}", attached_line(device, ws, attachment));
+                let line = attached_line(device, ws, attachment, request_only);
+                let _ = writeln!(out, "{line}");
                 let _ = out.flush();
             }) as twr_speech::AttachedHook
         }),
@@ -874,13 +883,25 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
 /// hub's id of this registration, new each time: a request or control naming it
 /// (`attachment`) reaches this speaker only, never another of the same device that takes its
 /// place, and fails once it is gone. An older hub gives none: the line has no `attachment`.
-fn attached_line(device: &str, workspace: &str, attachment: Option<&str>) -> String {
+/// With `--request-only`, `"request_only":true` ends the line (absent otherwise): live
+/// reading is off on this registration, and stays off.
+fn attached_line(
+    device: &str,
+    workspace: &str,
+    attachment: Option<&str>,
+    request_only: bool,
+) -> String {
     let json = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
     let attachment = attachment
         .map(|a| format!(",\"attachment\":{}", json(a)))
         .unwrap_or_default();
+    let request_only = if request_only {
+        ",\"request_only\":true"
+    } else {
+        ""
+    };
     format!(
-        "{{\"type\":\"attached\",\"device\":{},\"workspace\":{}{attachment}}}",
+        "{{\"type\":\"attached\",\"device\":{},\"workspace\":{}{attachment}{request_only}}}",
         json(device),
         json(workspace)
     )
@@ -923,17 +944,18 @@ fn stdio_key(line: &str) -> Option<twr_speech::Key> {
 }
 
 /// `--control stdio`'s output: what the speaker plays for each workspace, one JSON line when
-/// it changes (`{"workspace", "playing", "paused", "queued", "live", "following", "error"}`).
+/// it changes (`{"workspace", "playing", "paused", "queued", "live", "following", "error"}`,
+/// then `"reading"` and `"request_only"` when they apply: [`stdio_state_line`]).
 /// `playing` counts a sentence of the speaker's own (an announcement) as well as a message: a
 /// program that pauses the voice when the user talks pauses that too. `following`: a follow of
 /// that workspace's hub is under way, from the speaker getting it until it is over and said
 /// (`twr_speech::Machine::following`), also between two of its messages while `playing` is
 /// false: a program waits for it to go false, not `playing`, to know the answer was read.
-fn stdio_observer() -> twr_speech::StateObserver {
+fn stdio_observer(request_only: bool) -> twr_speech::StateObserver {
     let last = std::sync::Mutex::new(std::collections::HashMap::<String, String>::new());
     Arc::new(
         move |ws: &str, state: &twr_core::speech::SpeechStateParams, speaking: bool| {
-            let line = stdio_state_line(ws, state, speaking);
+            let line = stdio_state_line(ws, state, speaking, request_only);
             let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
             if last.get(ws) == Some(&line) {
                 return;
@@ -948,12 +970,19 @@ fn stdio_observer() -> twr_speech::StateObserver {
 
 /// One line of [`stdio_observer`]: `speaking`, the speaker says something now (of any
 /// workspace; a message of this one shows as `playing` either way).
+///
+/// `reading`: `{"thread": "<thread id>", "seq": <n>}`, the message of this workspace being
+/// said (or paused in): a follow's message by the seq its latest part came with (as
+/// `speech.state`'s `playing` gives it). Absent when no message of this
+/// workspace is current (idle, between two, an announcement being said). Ids only, never
+/// text. `request_only`: `true` with `--request-only`, absent otherwise.
 fn stdio_state_line(
     ws: &str,
     state: &twr_core::speech::SpeechStateParams,
     speaking: bool,
+    request_only: bool,
 ) -> String {
-    json!({
+    let mut line = json!({
         "type": "state",
         "workspace": ws,
         "playing": state.playing.is_some() || (speaking && !state.paused),
@@ -962,8 +991,14 @@ fn stdio_state_line(
         "live": state.live,
         "following": state.following,
         "error": state.error,
-    })
-    .to_string()
+    });
+    if let Some(p) = &state.playing {
+        line["reading"] = json!({"thread": p.thread, "seq": p.seq});
+    }
+    if request_only {
+        line["request_only"] = json!(true);
+    }
+    line.to_string()
 }
 
 /// One of the speaker's notes on stderr: `\r\n`-ended in raw mode; with the time in front
@@ -1009,6 +1044,9 @@ fn service_args(args: &Speak) -> Vec<String> {
     }
     if args.announce {
         a.push("--announce".into());
+    }
+    if args.request_only {
+        a.push("--request-only".into());
     }
     a
 }
@@ -1402,22 +1440,28 @@ mod tests {
     fn the_attached_line_is_exact() {
         let a = "3f9a0c1d2e4b5a6978c0d1e2f3a4b5c6";
         assert_eq!(
-            attached_line("0a1b2c3d4e5f6a7b", "default", Some(a)),
+            attached_line("0a1b2c3d4e5f6a7b", "default", Some(a), false),
             r#"{"type":"attached","device":"0a1b2c3d4e5f6a7b","workspace":"default","attachment":"3f9a0c1d2e4b5a6978c0d1e2f3a4b5c6"}"#
         );
         assert_eq!(
-            attached_line("0a1b2c3d4e5f6a7b", "ws-3f9a", Some(a)),
+            attached_line("0a1b2c3d4e5f6a7b", "ws-3f9a", Some(a), false),
             r#"{"type":"attached","device":"0a1b2c3d4e5f6a7b","workspace":"ws-3f9a","attachment":"3f9a0c1d2e4b5a6978c0d1e2f3a4b5c6"}"#
         );
         // From an older hub, which names no attachment.
         assert_eq!(
-            attached_line("0a1b2c3d4e5f6a7b", "default", None),
+            attached_line("0a1b2c3d4e5f6a7b", "default", None, false),
             r#"{"type":"attached","device":"0a1b2c3d4e5f6a7b","workspace":"default"}"#
         );
-        let v: Value = serde_json::from_str(&attached_line("d\"x", "w\\y", Some("a\"b"))).unwrap();
+        let v: Value =
+            serde_json::from_str(&attached_line("d\"x", "w\\y", Some("a\"b"), false)).unwrap();
         assert_eq!(
             v,
             json!({"type": "attached", "device": "d\"x", "workspace": "w\\y", "attachment": "a\"b"})
+        );
+        // `--request-only`: said last, on every attach.
+        assert_eq!(
+            attached_line("0a1b2c3d4e5f6a7b", "default", Some(a), true),
+            r#"{"type":"attached","device":"0a1b2c3d4e5f6a7b","workspace":"default","attachment":"3f9a0c1d2e4b5a6978c0d1e2f3a4b5c6","request_only":true}"#
         );
     }
 
@@ -1448,7 +1492,7 @@ mod tests {
             live: true,
             ..Default::default()
         };
-        let speaking = stdio_state_line("work", &state, true);
+        let speaking = stdio_state_line("work", &state, true, false);
         assert_eq!(
             serde_json::from_str::<Value>(&speaking).unwrap()["playing"],
             false,
@@ -1458,13 +1502,13 @@ mod tests {
             paused: false,
             ..state.clone()
         };
-        let announcing = stdio_state_line("work", &unpaused, true);
+        let announcing = stdio_state_line("work", &unpaused, true, false);
         assert_eq!(
             serde_json::from_str::<Value>(&announcing).unwrap()["playing"],
             true,
             "an announcement being said counts as playing"
         );
-        let line = stdio_state_line("work", &state, false);
+        let line = stdio_state_line("work", &state, false, false);
         assert!(!line.contains('\n'));
         let v: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(
@@ -1477,11 +1521,56 @@ mod tests {
             following: true,
             ..Default::default()
         };
-        let v: Value = serde_json::from_str(&stdio_state_line("work", &between, false)).unwrap();
+        let v: Value =
+            serde_json::from_str(&stdio_state_line("work", &between, false, false)).unwrap();
         assert_eq!(
             (v["playing"].clone(), v["following"].clone()),
             (json!(false), json!(true))
         );
+        assert!(v.get("reading").is_none(), "nothing being read: {v}");
+    }
+
+    /// The message being said is named by its thread and seq (for a driver that shows it),
+    /// also while paused in it; never its text. A request-only speaker says so on each line.
+    #[test]
+    fn stdio_state_lines_name_the_message_being_read() {
+        use twr_core::speech::{Playing, SpeechStateParams};
+        let reading = SpeechStateParams {
+            playing: Some(Playing {
+                thread: "c-3f9a".into(),
+                seq: 42,
+                chunk: 2,
+                of: 3,
+            }),
+            following: true,
+            ..Default::default()
+        };
+        let v: Value =
+            serde_json::from_str(&stdio_state_line("work", &reading, true, true)).unwrap();
+        assert_eq!(
+            v,
+            json!({"type": "state", "workspace": "work", "playing": true, "paused": false,
+                   "queued": 0, "live": false, "following": true, "error": null,
+                   "reading": {"thread": "c-3f9a", "seq": 42}, "request_only": true})
+        );
+        let paused = SpeechStateParams {
+            paused: true,
+            ..reading.clone()
+        };
+        let v: Value =
+            serde_json::from_str(&stdio_state_line("work", &paused, false, false)).unwrap();
+        assert_eq!(v["reading"], json!({"thread": "c-3f9a", "seq": 42}));
+        assert!(v.get("request_only").is_none(), "{v}");
+        // An announcement being said: something plays, no message is read.
+        let v: Value = serde_json::from_str(&stdio_state_line(
+            "work",
+            &SpeechStateParams::default(),
+            true,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(v["playing"], true);
+        assert!(v.get("reading").is_none(), "{v}");
     }
 
     /// mosh passes its command on as words; ssh joins it for the remote shell, so each word
@@ -1547,6 +1636,14 @@ mod tests {
             ..Speak::default()
         };
         assert_eq!(service_args(&all), words(&["speak", "--all-workspaces"]));
+        let request_only = Speak {
+            request_only: true,
+            ..Speak::default()
+        };
+        assert_eq!(
+            service_args(&request_only),
+            words(&["speak", "--request-only"])
+        );
         let both = Speak {
             workspace: Some("work".into()),
             all_workspaces: true,

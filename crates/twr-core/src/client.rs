@@ -684,6 +684,7 @@ mod tests {
             turn_from: TurnsRead::All,
             watermarks: Default::default(),
             catchup_secs: 120,
+            request_only: false,
         };
         let (ack, mut link) = SpeechLink::attach(client, &params).await.unwrap();
         assert_eq!(ack.orchestrator.as_deref(), Some("o1"));

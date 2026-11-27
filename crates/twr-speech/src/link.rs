@@ -1126,6 +1126,7 @@ mod tests {
             turn_from: TurnsRead::All,
             watermarks: Default::default(),
             catchup_secs: 120,
+            request_only: false,
         })
     }
 

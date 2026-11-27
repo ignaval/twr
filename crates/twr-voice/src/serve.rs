@@ -74,6 +74,13 @@
 //! started again and given more next time. A slow model on a slow machine thus costs its first
 //! recording a few seconds, once.
 //!
+//! The time is shared only when it can cover both: the server's budget what recognizing is
+//! expected to take (its few seconds until anything was learned), and the CLI's share more
+//! than the CLI took here ([`split_fits`]). Otherwise (a short `timeout_secs`, a slow model)
+//! the CLI has the whole time, as `transcribe`, rather than both running out of it. A CLI that
+//! runs out of time after the server did is noted as taking at least what it had, and the
+//! server too: the next recording is not split the same way.
+//!
 //! It is used only where `twr voice transcribe` shows whisper its whole 30-second window:
 //! with `[voice] language = "auto"` (and never asked for a smaller one). With a language
 //! named, the CLI and its window fitted to each recording (`-ac`, [`engine::audio_context`])
@@ -132,6 +139,8 @@ pub const SLOW_FACTOR: u32 = 3;
 /// took for the same recording (and half a second) is hung, not slow: the CLI loads the model
 /// for each recording, the server has it loaded.
 pub const HUNG_FACTOR: u32 = 2;
+/// A recognizer that failed within this of the time it was given ran out of it.
+const TIMED_OUT_SLACK: Duration = Duration::from_millis(100);
 /// The longest request line: a two-minute recording in base64, and room for the rest.
 const MAX_LINE: usize = crate::wav::MAX_BYTES.div_ceil(3) * 4 + 64 * 1024;
 /// The most bytes of a server's reply kept.
@@ -207,6 +216,30 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
     F: Fn() -> anyhow::Result<Setup> + Send + Sync + 'static,
 {
+    run_until(input, output, load, options, std::future::pending()).await
+}
+
+/// How long [`run_until`]'s `shutdown` waits for the recognitions under way to be dropped.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
+
+/// [`run`], until `input` ends or `shutdown` resolves (SIGTERM): then at once, unanswered.
+/// It returns only once each recognition under way was dropped (at most [`SHUTDOWN_WAIT`]):
+/// a CLI's process group killed and its private copy of the recording removed, and the
+/// server's group killed. A process that exits right after it (a runtime shut down in the
+/// background) leaves nothing behind.
+pub async fn run_until<R, W, F, S>(
+    input: R,
+    output: W,
+    load: F,
+    options: Options,
+    shutdown: S,
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> anyhow::Result<Setup> + Send + Sync + 'static,
+    S: std::future::Future<Output = ()>,
+{
     let warm = Arc::new(Warm::new(options));
     // Stops the server however this ends: answered, failed, or dropped (SIGTERM).
     let _stop = StopOnDrop(warm.clone());
@@ -230,58 +263,74 @@ where
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
     let mut input = BufReader::new(input);
     let mut line = Vec::new();
-    loop {
-        // A slot before the next line is read: with every one taken (or the answers not read)
-        // stdin waits, and so does whoever writes to it.
-        let slot = Arc::clone(&slots)
-            .acquire_owned()
-            .await
-            .expect("the semaphore is never closed");
-        line.clear();
-        let n = (&mut input)
-            .take(MAX_LINE as u64 + 1)
-            .read_until(b'\n', &mut line)
-            .await
-            .context("reading a request")?;
-        if n == 0 {
-            break;
-        }
-        if line.len() > MAX_LINE && !line.ends_with(b"\n") {
-            // The rest of the line is skipped, a bounded piece at a time.
-            loop {
-                let mut rest = Vec::new();
-                let n = (&mut input)
-                    .take(64 * 1024)
-                    .read_until(b'\n', &mut rest)
-                    .await
-                    .context("reading a request")?;
-                if n == 0 || rest.ends_with(b"\n") {
-                    break;
-                }
+    let served = async {
+        loop {
+            // A slot before the next line is read: with every one taken (or the answers not read)
+            // stdin waits, and so does whoever writes to it.
+            let slot = Arc::clone(&slots)
+                .acquire_owned()
+                .await
+                .expect("the semaphore is never closed");
+            line.clear();
+            let n = (&mut input)
+                .take(MAX_LINE as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .await
+                .context("reading a request")?;
+            if n == 0 {
+                break;
             }
-            let _ = tx
-                .send(json!({"id": null, "error": "the request is too long"}))
-                .await;
-            continue;
-        }
-        while tasks.try_join_next().is_some() {}
-        let request = match serde_json::from_slice::<Value>(trim(&line)) {
-            Ok(v) if v.is_object() => v,
-            Ok(_) if trim(&line).is_empty() => continue,
-            _ => {
+            if line.len() > MAX_LINE && !line.ends_with(b"\n") {
+                // The rest of the line is skipped, a bounded piece at a time.
+                loop {
+                    let mut rest = Vec::new();
+                    let n = (&mut input)
+                        .take(64 * 1024)
+                        .read_until(b'\n', &mut rest)
+                        .await
+                        .context("reading a request")?;
+                    if n == 0 || rest.ends_with(b"\n") {
+                        break;
+                    }
+                }
                 let _ = tx
-                    .send(json!({"id": null, "error": "the request is not a JSON object"}))
+                    .send(json!({"id": null, "error": "the request is too long"}))
                     .await;
                 continue;
             }
-        };
-        let (warm, load, tx) = (warm.clone(), load.clone(), tx.clone());
-        tasks.spawn(async move {
-            let answer = answer(&warm, &*load, request).await;
-            // The slot is held until the answer is queued for stdout.
-            let _ = tx.send(answer).await;
-            drop(slot);
-        });
+            while tasks.try_join_next().is_some() {}
+            let request = match serde_json::from_slice::<Value>(trim(&line)) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) if trim(&line).is_empty() => continue,
+                _ => {
+                    let _ = tx
+                        .send(json!({"id": null, "error": "the request is not a JSON object"}))
+                        .await;
+                    continue;
+                }
+            };
+            let (warm, load, tx) = (warm.clone(), load.clone(), tx.clone());
+            tasks.spawn(async move {
+                let answer = answer(&warm, &*load, request).await;
+                // The slot is held until the answer is queued for stdout.
+                let _ = tx.send(answer).await;
+                drop(slot);
+            });
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        r = served => r?,
+        () = shutdown => {
+            // Each recognition dropped where it is (its CLI's group killed, its copy of the
+            // recording removed), and waited for: aborted tasks are dropped on the runtime's
+            // threads, which a process exiting now would not wait for.
+            idle.abort();
+            let _ = tokio::time::timeout(SHUTDOWN_WAIT, tasks.shutdown()).await;
+            // The server's group, killed (not asked: this is the way out at once).
+            drop(_stop);
+            return Ok(());
+        }
     }
     // The end of input: what was asked is answered, then the server is stopped.
     while tasks.join_next().await.is_some() {}
@@ -488,6 +537,13 @@ impl Pace {
             (a, b) => a.or(b),
         }?;
         Some(per * windows(seconds))
+    }
+
+    /// A recognition of a recording of `seconds` took longer than `had` (it was given no
+    /// more): `slot` is at least that from now on.
+    fn at_least(slot: &mut Option<Duration>, had: Duration, seconds: f32) {
+        let per = had / windows(seconds);
+        *slot = Some(slot.map_or(per, |s| s.max(per)));
     }
 
     /// `took` for a recording of `seconds` noted in `slot`.
@@ -1012,7 +1068,10 @@ impl Warm {
             self.touch();
             let server = if whole(language) {
                 paced = Some(key.clone());
-                self.ready(&key)
+                // Only when the time can be shared: else the CLI has it all, as `transcribe`.
+                split_fits(rec.seconds, timeout, self.pace(&key))
+                    .then(|| self.ready(&key))
+                    .flatten()
             } else {
                 None
             };
@@ -1112,15 +1171,39 @@ impl Warm {
             bail!("{program}: no text after {} seconds", timeout.as_secs());
         }
         let began = Instant::now();
-        let text = engine::transcribe(&kind, recording, left, &words).await?;
+        let result = engine::transcribe(&kind, recording, left, &words).await;
         let took = began.elapsed();
         if let Some(key) = paced {
-            self.with_pace(&key, |p| Pace::note(&mut p.cli, took, rec.seconds));
-            if let Some(missed) = missed {
-                self.judge(&key, missed, took, rec.seconds);
+            match &result {
+                Ok(_) => {
+                    self.with_pace(&key, |p| Pace::note(&mut p.cli, took, rec.seconds));
+                    if let Some(missed) = missed {
+                        self.judge(&key, missed, took, rec.seconds);
+                    }
+                }
+                // Out of time: it takes longer than it had, and so may the server that missed
+                // before it (nothing says it hung). Both are noted as at least that: the next
+                // recording's time is shared by it, or the CLI's whole ([`split_fits`]).
+                Err(_) if took + TIMED_OUT_SLACK >= left => {
+                    self.with_pace(&key, |p| {
+                        Pace::at_least(&mut p.cli, left, rec.seconds);
+                        if let Some(missed) = missed {
+                            Pace::at_least(&mut p.server, missed, rec.seconds);
+                        }
+                    });
+                    if missed.is_some() {
+                        eprintln!(
+                            "twr voice serve: {} gave no text in {:.1} s either: the next \
+                             recording's time is given as it needs",
+                            key.cli,
+                            left.as_secs_f32()
+                        );
+                    }
+                }
+                Err(_) => {}
             }
         }
-        Ok((text, via))
+        Ok((result?, via))
     }
 
     /// `key`'s server did not answer a recording in `missed`; the CLI then recognized it in
@@ -1156,17 +1239,37 @@ impl Warm {
 /// or [`SLOW_FACTOR`] times what it is expected to take, whichever is longer; never more than
 /// leaves the CLI its [`cli_reserve`].
 fn server_budget(seconds: f32, timeout: Duration, pace: Pace) -> Duration {
-    let per = SERVER_WAIT_PER_SECOND.mul_f32(if seconds.is_finite() {
-        seconds.clamp(0.0, 600.0)
-    } else {
-        0.0
-    });
     let learned = pace
         .expected(seconds)
         .map_or(Duration::ZERO, |e| e * SLOW_FACTOR);
-    (SERVER_WAIT + per)
+    server_wait(seconds)
         .max(learned)
         .min(timeout.saturating_sub(cli_reserve(seconds, timeout, pace)))
+}
+
+/// [`SERVER_WAIT`], and [`SERVER_WAIT_PER_SECOND`] more per second of a recording of
+/// `seconds`: what the server is given before anything was learned here.
+fn server_wait(seconds: f32) -> Duration {
+    SERVER_WAIT
+        + SERVER_WAIT_PER_SECOND.mul_f32(if seconds.is_finite() {
+            seconds.clamp(0.0, 600.0)
+        } else {
+            0.0
+        })
+}
+
+/// Whether `timeout` can be shared between the server and, should it not answer, the CLI for
+/// a recording of `seconds`: the server's budget covers what recognizing it is expected to
+/// take here (its usual [`server_wait`] until anything was learned), and what is kept for
+/// the CLI is more than the CLI took here (when it ran). Otherwise both could run out of
+/// time (`timeout_secs = 5`, a model taking 3 s either way): the CLI then has the whole time,
+/// as `twr voice transcribe`.
+fn split_fits(seconds: f32, timeout: Duration, pace: Pace) -> bool {
+    let need = pace
+        .expected(seconds)
+        .unwrap_or_else(|| server_wait(seconds));
+    let cli = pace.cli.map_or(Duration::ZERO, |c| c * windows(seconds));
+    server_budget(seconds, timeout, pace) >= need && cli_reserve(seconds, timeout, pace) > cli
 }
 
 /// What is kept for the CLI, should the server not answer: twice what the CLI took here for a
@@ -1946,6 +2049,195 @@ mod tests {
             Duration::from_secs(2)
         );
         assert_eq!(server_budget(f32::NAN, t, none), SERVER_WAIT);
+    }
+
+    /// A shutdown (SIGTERM) with the CLI recognizing a recording: once `run_until` returns,
+    /// the CLI's group was killed and its private copy of the recording removed, without
+    /// waiting for anything else (a process exits right after it).
+    #[tokio::test]
+    async fn a_shutdown_kills_the_recognizer_and_removes_the_recording_before_it_returns() {
+        let rig = Arc::new(Rig::new(false));
+        script(
+            &rig.bin,
+            "whisper-cli",
+            "printf '%s\\n' \"$@\" > \"$0.args.tmp\"; echo $$ > \"$0.pid\"; mv \"$0.args.tmp\" \"$0.args\"; exec sleep 300",
+        );
+        let r = rig.clone();
+        let (mut tx, input) = tokio::io::duplex(1 << 22);
+        let (output, rx) = tokio::io::duplex(1 << 22);
+        let mut rx = TokioBufReader::new(rx).lines();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        // Run here, not spawned: once it returns, nothing else runs before the checks below
+        // (as a process exits right after it), so what it left undone stays undone.
+        let run = run_until(
+            input,
+            output,
+            move || Ok(r.setup()),
+            Options::default(),
+            async move {
+                let _ = stopped.await;
+            },
+        );
+        tokio::pin!(run);
+        let args = rig.bin.join("whisper-cli.args");
+        let drive = async {
+            rx.next_line().await.unwrap().unwrap();
+            let req = json!({"id": 1, "op": "transcribe", "wav": b64(&speech()), "hint": []});
+            tx.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+            for _ in 0..500 {
+                if args.exists() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the CLI never ran");
+        };
+        tokio::select! {
+            r = &mut run => panic!("it ended: {r:?}"),
+            () = drive => {}
+        }
+        let args: Vec<String> = std::fs::read_to_string(&args)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let wav = PathBuf::from(arg(&args, "-f"));
+        assert!(wav.exists());
+        let pid: i32 = std::fs::read_to_string(rig.bin.join("whisper-cli.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        stop.send(()).unwrap();
+        tokio::time::timeout(SHUTDOWN_WAIT + Duration::from_secs(1), &mut run)
+            .await
+            .expect("it returns at once")
+            .unwrap();
+        // At once, before anything else runs: the copy is gone, and the group was killed.
+        assert!(!wav.exists(), "the recording's copy is removed");
+        assert!(!wav.parent().unwrap().exists(), "its private directory too");
+        assert!(gone(pid).await, "the recognizer is killed");
+        assert!(rx.next_line().await.unwrap().is_none(), "nothing answered");
+    }
+
+    /// The time is shared only when both shares can do: else the CLI has it whole.
+    #[test]
+    fn the_time_is_shared_only_when_both_can_answer_in_their_share() {
+        let s = Duration::from_secs;
+        let none = Pace::default();
+        // Nothing learned: the server's few seconds, the CLI half the time.
+        assert!(split_fits(1.0, s(60), none));
+        assert!(split_fits(1.0, s(10), none));
+        // 5 s: the server would have 2.5 of its 3.25, the CLI 2.5.
+        assert!(!split_fits(1.0, s(5), none));
+        // A fast machine: both fit in a short time.
+        let fast = Pace {
+            server: Some(Duration::from_millis(80)),
+            cli: Some(Duration::from_millis(200)),
+        };
+        assert!(split_fits(1.0, s(5), fast));
+        // A CLI that took 3 s: 2.5 left for it would not do.
+        let slow = Pace {
+            server: None,
+            cli: Some(s(3)),
+        };
+        assert!(!split_fits(1.0, s(5), slow));
+        assert!(split_fits(1.0, s(60), slow));
+        // Both ran out of a 7 s split (3.25 and 3.75 s): noted at least that, never again.
+        let mut out = Pace::default();
+        Pace::at_least(&mut out.server, Duration::from_millis(3250), 1.0);
+        Pace::at_least(&mut out.cli, Duration::from_millis(3750), 1.0);
+        assert!(!split_fits(1.0, s(7), out));
+        Pace::at_least(&mut out.cli, s(1), 1.0);
+        assert_eq!(
+            out.cli,
+            Some(Duration::from_millis(3750)),
+            "a floor, never lowered"
+        );
+        // `large` on a slow machine: 25 and 28 s of a 60 s time still fit.
+        let large = Pace {
+            server: Some(s(25)),
+            cli: Some(s(28)),
+        };
+        assert!(split_fits(1.0, s(60), large));
+    }
+
+    /// With `timeout_secs = 5` and a model that takes 3 s either way, sharing the time would
+    /// leave each 2.5 s and fail both: the CLI has the whole time, and the server none of the
+    /// recording.
+    #[tokio::test]
+    async fn too_short_a_time_to_share_goes_to_the_cli_whole() {
+        let rig = Arc::new(Rig::new(true));
+        script(
+            &rig.bin,
+            "whisper-cli",
+            "echo run >> \"$0.runs\"; sleep 3; printf ' Said by the cli.\\n'",
+        );
+        let r = rig.clone();
+        let mut c = Client::start(
+            move || {
+                let mut s = r.setup();
+                s.voice.timeout_secs = 5;
+                s
+            },
+            Options::default(),
+        );
+        c.next().await;
+        c.send(json!({"id": "w", "op": "warm"})).await;
+        let args = rig.wait_server_args().await;
+        let mut got = fake_server(&args, |_| delayed(3000, "{\"text\":\"Late.\"}")).await;
+        assert_eq!(c.next().await["warm"], true);
+        let a = c.transcribe(1, &speech(), json!([])).await;
+        assert_eq!(
+            a,
+            json!({"id": 1, "text": "Said by the cli.", "via": "whisper-cli"})
+        );
+        assert_eq!(rig.cli_runs(), 1);
+        assert!(got.try_recv().is_err(), "the server got no recording");
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    /// The time was shared (nothing learned yet), and both the server and the CLI ran out of
+    /// their shares: that recording fails, and what they had is noted, so the next one is
+    /// the CLI's whole and recognized.
+    #[tokio::test]
+    async fn both_out_of_time_once_the_next_recording_is_given_what_it_needs() {
+        let rig = Arc::new(Rig::new(true));
+        script(
+            &rig.bin,
+            "whisper-cli",
+            "echo run >> \"$0.runs\"; sleep 4; printf ' Said by the cli.\\n'",
+        );
+        let r = rig.clone();
+        let mut c = Client::start(
+            move || {
+                let mut s = r.setup();
+                s.voice.timeout_secs = 7;
+                s
+            },
+            Options::default(),
+        );
+        c.next().await;
+        c.send(json!({"id": "w", "op": "warm"})).await;
+        let args = rig.wait_server_args().await;
+        let _got = fake_server(&args, |_| delayed(4000, "{\"text\":\"Late.\"}")).await;
+        assert_eq!(c.next().await["warm"], true);
+        let a = c.transcribe(1, &speech(), json!([])).await;
+        assert!(
+            a["error"].as_str().unwrap().contains("no text after"),
+            "{a}"
+        );
+        let begun = Instant::now();
+        let a = c.transcribe(2, &speech(), json!([])).await;
+        assert_eq!(
+            a,
+            json!({"id": 2, "text": "Said by the cli.", "via": "whisper-cli"})
+        );
+        assert!(begun.elapsed() < Duration::from_secs(6), "the CLI at once");
+        assert_eq!(rig.cli_runs(), 2);
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
     }
 
     /// A model seen to be slow here is given [`SLOW_FACTOR`] times what it took (the server's

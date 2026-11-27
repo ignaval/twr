@@ -289,6 +289,7 @@ fn the_proxy_passes_on_speech_attach_only() {
         turn_from: twr_core::speech::TurnsRead::All,
         watermarks: Default::default(),
         catchup_secs: twr_core::speech::default_catchup(),
+        request_only: false,
     };
     send(json!({"ws": "default", "id": 3, "method": "speech.attach", "params": params}));
     let ack: Value = serde_json::from_str(&line_with(&out, "\"id\":3")).unwrap();
@@ -433,6 +434,101 @@ fn twr_speak_reads_a_live_reply_to_its_engine() {
             .ok()
             .filter(|t| t.contains("Read this aloud, please."))
     });
+    // SAFETY: the speaker is this test's child, not reaped yet.
+    unsafe {
+        libc::kill(speak.0.id() as i32, libc::SIGTERM);
+    }
+    let status = poll("the speaker to stop", || speak.0.try_wait().unwrap());
+    assert!(status.success(), "{status}");
+}
+
+/// `speech.request` of `home`'s default hub, as a client of the user's (the test token).
+fn speech_request(home: &Path, params: Value) -> Value {
+    let socket = Paths::with_home(home).socket;
+    let token = std::fs::read_to_string(test_token()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let mut c = twr_core::client::Client::connect(&socket).await.unwrap();
+        c.hello(json!({"client": "test", "user_token": token.trim()}))
+            .await
+            .unwrap();
+        c.call("speech.request", params).await.unwrap()
+    })
+}
+
+/// `twr speak --control stdio --request-only`, live reading saved on: it attaches with it
+/// off (its `attached` and `state` lines say `request_only`), says nothing of the live reply,
+/// is not sent a request aimed at every speaker, and says what a request naming its
+/// attachment sends.
+#[test]
+fn a_request_only_speaker_says_only_what_names_it() {
+    let bin = tempfile::tempdir().unwrap();
+    let said = bin.path().join("said.txt");
+    let recorder = script(bin.path(), "recorder", "cat >> \"$1\"\n");
+    let home = home_with(&format!(
+        "[speech]\nengine = \"command\"\ncommand = [{:?}, {:?}]\n",
+        recorder.to_str().unwrap(),
+        said.to_str().unwrap()
+    ));
+    let home = home.path();
+    twr_speech::StateStore::in_data_dir(&Paths::with_home(home).root().data_dir)
+        .update(|s| {
+            s.live
+                .insert(twr_speech::state::live_key("local", "default"), true);
+        })
+        .unwrap();
+    let _hub = start_hub(home);
+    let mut speak = Proc(
+        command(
+            home,
+            &[
+                "speak",
+                "--name",
+                "asked only",
+                "--control",
+                "stdio",
+                "--request-only",
+            ],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    );
+    let out = lines(speak.0.stdout.take().unwrap());
+    let notes = lines(speak.0.stderr.take().unwrap());
+    let attached: Value = serde_json::from_str(&line_with(&out, "\"type\":\"attached\"")).unwrap();
+    assert_eq!(attached["request_only"], true, "{attached}");
+    assert_eq!(attached["workspace"], "default");
+    let attachment = attached["attachment"].as_str().unwrap().to_string();
+    line_with(
+        &notes,
+        "default: connected; live reading off (request-only)",
+    );
+    ok(home, &["say", "Read this aloud, please."]);
+    // The reply is there (a request aimed at every speaker finds it), and reaches no speaker.
+    let r = poll("the reply", || {
+        let r = speech_request(home, json!({"last": 1}));
+        (r["count"] == 1).then_some(r)
+    });
+    assert_eq!(r["speakers"], 0, "{r}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!said.exists(), "nothing said on its own");
+    let r = speech_request(home, json!({"last": 1, "attachment": attachment}));
+    assert_eq!(r["speakers"], 1, "{r}");
+    let text = poll("the requested text", || {
+        std::fs::read_to_string(&said)
+            .ok()
+            .filter(|t| !t.is_empty())
+    });
+    assert!(!text.is_empty());
+    let state: Value = serde_json::from_str(&line_with(&out, "\"type\":\"state\"")).unwrap();
+    assert_eq!(state["request_only"], true, "{state}");
+    assert_eq!(state["live"], false, "{state}");
     // SAFETY: the speaker is this test's child, not reaped yet.
     unsafe {
         libc::kill(speak.0.id() as i32, libc::SIGTERM);

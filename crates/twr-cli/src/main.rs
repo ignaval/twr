@@ -494,8 +494,14 @@ enum Cmd {
         control: Option<String>,
         /// Also say when something needs you ("api needs your permission"), as `"attention"`
         /// in `[speech] read` does.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "request_only")]
         announce: bool,
+        /// Say only what a request or follow naming this speaker sends (by its name, device or
+        /// attachment): live reading off from the start and on every attach, whatever was
+        /// saved (`/read on`, a `live` control: ignored), and nothing caught up or announced
+        /// (docs/read-aloud.md#request-only).
+        #[arg(long)]
+        request_only: bool,
     },
     /// Speech to text for talking to the orchestrator (docs/voice.md): what the desktop app
     /// runs on the machine with the microphone, with `[voice]` of this machine's config.
@@ -1580,8 +1586,12 @@ fn main() -> ExitCode {
     // so does `twr speech feed`, whose proxy reads stdin the same way: once its output is gone
     // (or its speaker went quiet) it ends with stdin still open. Every line it wrote was
     // flushed as it was written. And so does `twr voice serve` on SIGTERM, with its stdin
-    // still open: the app giving up on it waits for nothing (its whisper-server's group was
-    // killed as `serve` was dropped, and the watchdog's pipe ends with this process).
+    // still open: the app giving up on it waits for nothing (`serve` returned only once its
+    // recognitions were dropped, their CLIs' groups killed and copies of the recording
+    // removed, and its whisper-server's group killed; the watchdog's pipe ends with this
+    // process). And so does `twr speak --control stdio` on SIGTERM with its control input
+    // still open: `speak` returned once its voice was silenced and its state saved, and its
+    // read of stdin would hold its exit up for good.
     let relaying = matches!(
         cli.cmd,
         Some(
@@ -1595,6 +1605,10 @@ fn main() -> ExitCode {
                 }
                 | Cmd::Voice {
                     cmd: VoiceCmd::Serve { .. }
+                }
+                | Cmd::Speak {
+                    control: Some(_),
+                    ..
                 }
         )
     );
@@ -2238,6 +2252,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             print_service,
             control,
             announce,
+            request_only,
         }) => {
             refuse_agent_action("start a speaker")?;
             if cli.socket.is_some() {
@@ -2256,6 +2271,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     print_service,
                     control_stdio: control.is_some(),
                     announce,
+                    request_only,
                 },
                 &paths,
             )
@@ -8822,12 +8838,24 @@ async fn voice(cmd: VoiceCmd, paths: &Paths) -> anyhow::Result<()> {
             let mut term =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                     .context("handling SIGTERM")?;
-            // SIGTERM or SIGINT: at once, the server's process group stopped on the way out.
-            tokio::select! {
-                r = twr_voice::serve::run(tokio::io::stdin(), tokio::io::stdout(), load, options) => r?,
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
+            // SIGTERM or SIGINT: at once. `serve` returns only once each recognition under
+            // way was dropped (a CLI's process group killed, its copy of the recording
+            // removed) and the server's group killed: this process then exits without
+            // waiting for its read of stdin, leaving nothing behind.
+            let shutdown = async move {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            };
+            twr_voice::serve::run_until(
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                load,
+                options,
+                shutdown,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -10798,6 +10826,24 @@ mod tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn speak_request_only_cli_contract() {
+        let parsed = Cli::try_parse_from(["twr", "speak", "--control", "stdio", "--request-only"]);
+        assert!(
+            matches!(
+                parsed.map(|c| c.cmd),
+                Ok(Some(Cmd::Speak {
+                    request_only: true,
+                    announce: false,
+                    ..
+                }))
+            ),
+            "request-only, combinable with --control stdio"
+        );
+        // It announces nothing: the two are refused together.
+        assert!(Cli::try_parse_from(["twr", "speak", "--request-only", "--announce"]).is_err());
+    }
 
     #[test]
     fn voice_serve_cli_contract() {

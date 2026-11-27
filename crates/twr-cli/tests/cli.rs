@@ -141,6 +141,139 @@ fn voice_serve_ends_on_sigterm_with_stdin_open() {
     assert!(status.success(), "{status:?}");
 }
 
+/// SIGTERM to `twr voice serve` while whisper.cpp's CLI recognizes a recording: by the time
+/// it has exited, the CLI's private copy of the recording is removed and its process group
+/// was killed (its runtime is shut down in the background, which waits for nothing).
+#[test]
+fn voice_serve_sigterm_mid_recognition_leaves_nothing_behind() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let cli = home.path().join("whisper-cli");
+    std::fs::write(
+        &cli,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args.tmp\"\necho $$ > \"$0.pid\"\nmv \"$0.args.tmp\" \"$0.args\"\nexec sleep 300\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let model = home.path().join("m.bin");
+    std::fs::write(&model, b"m").unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "[orchestrator]\nautostart = false\n\n[voice]\nwhisper = \"{}\"\nmodel = \"{}\"\nlanguage = \"auto\"\n",
+            cli.display(),
+            model.display()
+        ),
+    )
+    .unwrap();
+    let mut child = HubProc(
+        twr_cmd()
+            .args(["voice", "serve", "--stdio", "--no-server"])
+            .env("TWR_HOME", home.path())
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = child.0.stdin.take().unwrap();
+    let mut out = BufReader::new(child.0.stdout.take().unwrap());
+    let mut first = String::new();
+    out.read_line(&mut first).unwrap();
+    // One second of a loud square wave, 16 kHz mono 16-bit, in base64.
+    let samples: Vec<i16> = (0..16000)
+        .map(|i| if i % 32 < 16 { 8000 } else { -8000 })
+        .collect();
+    let data = (samples.len() * 2) as u32;
+    let mut wav = Vec::new();
+    for (chunk, n) in [
+        (&b"RIFF"[..], None),
+        (b"", Some(36 + data)),
+        (b"WAVEfmt ", None),
+        (b"", Some(16)),
+    ] {
+        wav.extend_from_slice(chunk);
+        if let Some(n) = n {
+            wav.extend_from_slice(&n.to_le_bytes());
+        }
+    }
+    for v in [1u16, 1] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    wav.extend_from_slice(&16000u32.to_le_bytes());
+    wav.extend_from_slice(&32000u32.to_le_bytes());
+    for v in [2u16, 16] {
+        wav.extend_from_slice(&v.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data.to_le_bytes());
+    for s in &samples {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for c in wav.chunks(3) {
+        let n = c.iter().fold(0u32, |a, b| (a << 8) | *b as u32) << (8 * (3 - c.len()));
+        for i in 0..=c.len() {
+            b64.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+        b64.extend(std::iter::repeat_n('=', 3 - c.len()));
+    }
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"id": 1, "op": "transcribe", "wav": b64})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let args = home.path().join("whisper-cli.args");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !args.exists() {
+        assert!(Instant::now() < deadline, "the CLI never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let args: Vec<String> = std::fs::read_to_string(&args)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let at = args.iter().position(|a| a == "-f").unwrap();
+    let recording = std::path::PathBuf::from(&args[at + 1]);
+    assert!(recording.exists());
+    let pid: i32 = std::fs::read_to_string(home.path().join("whisper-cli.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signals our own child, not reaped yet.
+    unsafe {
+        libc::kill(child.0.id() as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(s) = child.0.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "still running after SIGTERM");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
+    assert!(
+        !recording.parent().unwrap().exists(),
+        "the recording's private copy outlived it"
+    );
+    // Killed (an orphan now, reaped by init): gone shortly.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    // SAFETY: signal 0 only checks that the process exists.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < deadline, "the recognizer outlived it");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(stdin);
+}
+
 /// `twr voice transcribe --local-only` runs only a recognizer of this machine: with
 /// `[voice] engine = "command"` it fails ("not local") and the program is never run.
 #[test]

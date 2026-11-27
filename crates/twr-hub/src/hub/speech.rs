@@ -132,6 +132,8 @@ struct Speaker {
     engine: String,
     voice: Option<String>,
     live: bool,
+    /// [`SpeechAttachParams::request_only`]: only a request naming it reaches it.
+    request_only: bool,
     attached_at: DateTime<Utc>,
     /// What it last reported (`speech.state`).
     state: Option<SpeechStateParams>,
@@ -1254,6 +1256,9 @@ impl Follower {
         // start, and a stop of before the turn would end it.
         let mut last = self.after;
         let mut retry = RETRY_FIRST;
+        // After a subscription error, when to subscribe again: the failed one is never read
+        // again, whatever wakes this meanwhile.
+        let mut resubscribe: Option<tokio::time::Instant> = None;
         loop {
             // Made before the check, so a stop that comes after it still wakes this.
             let notify = Arc::clone(&self.moved);
@@ -1268,35 +1273,41 @@ impl Follower {
             } else {
                 self.start_by.min(self.deadline)
             };
+            if let Some(at) = resubscribe {
+                // Its wait as any other: a request or a stop ends it now (checked above once
+                // woken), its deadline as it would have ended.
+                tokio::select! {
+                    () = tokio::time::sleep_until(at) => {}
+                    () = &mut moved => continue,
+                    () = tokio::time::sleep_until(until) => {
+                        tracing::debug!(thread = %self.thread, turn = self.turn, "a follow timed out");
+                        return !self.started || self.end_current().await;
+                    }
+                }
+                match self.hub.subscribe_thread(&self.thread, 0) {
+                    Ok(mut s) => {
+                        s.start_after(last);
+                        sub = s;
+                        resubscribe = None;
+                        continue;
+                    }
+                    // What it has is said, and its end.
+                    Err(_) => break,
+                }
+            }
             let next = tokio::select! {
                 n = tokio::time::timeout_at(until, sub.next()) => n,
                 () = &mut moved => continue,
             };
             let ev = match next {
                 Ok(Ok(Some(ev))) => ev,
-                // The hub stops.
+                // The hub stops: its speakers' connections end with it.
                 Ok(Ok(None)) => return false,
                 Ok(Err(e)) => {
                     tracing::debug!(thread = %self.thread, error = %format!("{e:#}"), "a follow lost its thread; subscribing again");
-                    // Its wait as any other: a request or a stop ends it now, its deadline
-                    // as it would have ended.
-                    tokio::select! {
-                        () = tokio::time::sleep(retry) => {}
-                        () = &mut moved => continue,
-                        () = tokio::time::sleep_until(until) => {
-                            tracing::debug!(thread = %self.thread, turn = self.turn, "a follow timed out");
-                            return !self.started || self.end_current().await;
-                        }
-                    }
+                    resubscribe = Some(tokio::time::Instant::now() + retry);
                     retry = (retry * 2).min(RETRY_MAX);
-                    match self.hub.subscribe_thread(&self.thread, 0) {
-                        Ok(mut s) => {
-                            s.start_after(last);
-                            sub = s;
-                            continue;
-                        }
-                        Err(_) => break,
-                    }
+                    continue;
                 }
                 Err(_) => {
                     tracing::debug!(thread = %self.thread, turn = self.turn, "a follow timed out");
@@ -1712,7 +1723,8 @@ impl Hub {
         let wants = Wants {
             replies: p.read.contains(&ReadKind::Replies),
             commentary: p.read.contains(&ReadKind::Commentary),
-            attention: p.read.contains(&ReadKind::Attention),
+            // A request-only speaker announces nothing (it reads nothing of its own).
+            attention: p.read.contains(&ReadKind::Attention) && !p.request_only,
             mine_only: p.turn_from == TurnsRead::Mine,
             watermarks: p.watermarks,
         };
@@ -1745,7 +1757,8 @@ impl Hub {
                     name: p.name,
                     engine: p.engine,
                     voice: p.voice,
-                    live: p.live,
+                    live: p.live && !p.request_only,
+                    request_only: p.request_only,
                     attached_at: Utc::now(),
                     state: None,
                     out,
@@ -1828,9 +1841,10 @@ impl Hub {
         })
     }
 
-    /// The speakers `speaker` names (by name or device; every one attached without it) and
-    /// `attachment` (only that registration, [`SpeechAttachAck::attachment`]), and a new batch
-    /// id. `not_found` when they name none ([`speaker_gone`] for an attachment).
+    /// The speakers `speaker` names (by name or device; every one attached without it, but a
+    /// request-only one: [`SpeechAttachParams::request_only`]) and `attachment` (only that
+    /// registration, [`SpeechAttachAck::attachment`]), and a new batch id. `not_found` when
+    /// they name none ([`speaker_gone`] for an attachment).
     fn speech_targets(
         &self,
         speaker: Option<&str>,
@@ -1842,6 +1856,8 @@ impl Hub {
             .values()
             .filter(|s| speaker.is_none_or(|n| s.name == n || s.device == n))
             .filter(|s| attachment.is_none_or(|a| s.attachment == a))
+            // A request-only speaker hears only what names it.
+            .filter(|s| !s.request_only || speaker.is_some() || attachment.is_some())
             .map(|s| Arc::clone(&s.out))
             .collect();
         if targets.is_empty() {
@@ -2524,6 +2540,99 @@ mod tests {
         );
         assert_eq!(rx.recv().await, Some(SpeechItem::FollowEnd { batch: 1 }));
         task.await.unwrap();
+        hub.shutdown().await;
+    }
+
+    /// A follow whose subscription failed, woken while it waits to subscribe again (another
+    /// speaker's request or stop moved the follows on), never reads the failed subscription:
+    /// it subscribes again when its wait is over, reads the turn, and ends with `follow_end`.
+    #[tokio::test]
+    async fn a_follow_woken_while_it_waits_to_subscribe_again_still_ends() {
+        use twr_core::config::Config;
+        use twr_core::event::{Source, ThreadCreated, TurnEnded, TurnStarted};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let mut o = crate::HubOptions::new(&db, Config::default());
+        o.wake_after = Some(Duration::ZERO);
+        o.stall_after = Some(Duration::ZERO);
+        let hub = Hub::open(o).await.unwrap();
+        let on = |turn: Option<u64>, body: EventBody| {
+            hub.append("c1", turn, Source::Hub, body, None).unwrap()
+        };
+        on(
+            None,
+            EventBody::ThreadCreated(ThreadCreated {
+                name: "c1".into(),
+                box_name: "local".into(),
+                runtime: "claude".into(),
+                ..Default::default()
+            }),
+        );
+        let start = on(
+            Some(1),
+            EventBody::TurnStarted(TurnStarted {
+                prompt: "one".into(),
+                ..Default::default()
+            }),
+        );
+        let (out, _tx, mut rx) = outbox();
+        let gen = out.supersede(1).unwrap();
+        let mut sub = hub.subscribe_thread("c1", 0).unwrap();
+        let after = start.seq - 1;
+        sub.start_after(after);
+        let moved: Arc<tokio::sync::Notify> = Arc::default();
+        let now = tokio::time::Instant::now();
+        let follower = Follower {
+            hub: hub.clone(),
+            thread: "c1".into(),
+            turn: 1,
+            deadline: now + Duration::from_secs(FOLLOW_MAX_SECS),
+            start_by: now + Duration::from_secs(FOLLOW_START_SECS),
+            targets: vec![(out, gen)],
+            moved: Arc::clone(&moved),
+            batch: 1,
+            next_n: 0,
+            cur: None,
+            held: None,
+            phased: false,
+            completed: false,
+            started: true,
+            after,
+        };
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.busy_timeout(Duration::from_secs(5)).unwrap();
+        c.execute_batch("ALTER TABLE events RENAME TO events_hidden")
+            .unwrap();
+        let task = tokio::spawn(follower.run(sub, Running::new(Arc::default())));
+        // Woken twice while it waits, the thread still out of reach the first time.
+        tokio::time::sleep(RETRY_FIRST / 4).await;
+        moved.notify_waiters();
+        tokio::time::sleep(RETRY_FIRST / 4).await;
+        c.execute_batch("ALTER TABLE events_hidden RENAME TO events")
+            .unwrap();
+        moved.notify_waiters();
+        on(
+            Some(1),
+            EventBody::AgentText(AgentText {
+                text: "Done.".into(),
+                is_final: true,
+                ..Default::default()
+            }),
+        );
+        on(Some(1), EventBody::TurnEnded(TurnEnded::default()));
+        let item = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&item, SpeechItem::Part { text, end: true, .. } if text == "Done."),
+            "{item:?}"
+        );
+        assert_eq!(rx.recv().await, Some(SpeechItem::FollowEnd { batch: 1 }));
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap();
         hub.shutdown().await;
     }
 
