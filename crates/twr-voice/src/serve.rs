@@ -33,8 +33,9 @@
 //!   `{"id":2,"warm":false,"reason":"..."}`.
 //!
 //! The end of stdin ends it once the requests under way are answered; SIGTERM ends it at once,
-//! also while those are still being answered after stdin ended. Either way the server's
-//! process group is stopped.
+//! also while those are still being answered after stdin ended, and so does stdout failing
+//! (whoever read the answers is gone: a broken pipe). Either way the server's process group is
+//! stopped.
 //!
 //! ## The server
 //!
@@ -223,7 +224,8 @@ where
 /// How long [`run_until`]'s `shutdown` waits for the recognitions under way to be dropped.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 
-/// [`run`], until `input` ends or `shutdown` resolves (SIGTERM): then at once, unanswered.
+/// [`run`], until `input` ends or `shutdown` resolves (SIGTERM), or writing to `output`
+/// fails (its reader gone): then at once, unanswered.
 /// It returns only once each recognition under way was dropped (at most [`SHUTDOWN_WAIT`]):
 /// a CLI's process group killed and its private copy of the recording removed, and the
 /// server's group killed. A process that exits right after it (a runtime shut down in the
@@ -246,16 +248,32 @@ where
     let _stop = StopOnDrop(warm.clone());
     let load = Arc::new(load);
     let (tx, mut rx) = mpsc::channel::<Value>(MAX_ANSWERS);
+    // Told when output fails (its reader gone: a broken pipe), never when it ends answered.
+    let (lost, output_lost) = tokio::sync::oneshot::channel::<()>();
     let writer = tokio::spawn(async move {
         let mut output = output;
         while let Some(v) = rx.recv().await {
             let mut line = v.to_string();
             line.push('\n');
             if output.write_all(line.as_bytes()).await.is_err() || output.flush().await.is_err() {
+                let _ = lost.send(());
                 break;
             }
         }
     });
+    // Nobody reads the answers any more: nothing asked can be answered, so this ends at once,
+    // as for SIGTERM, rather than waiting on stdin (which may never end) with the server up.
+    let shutdown = async move {
+        let output_lost = async {
+            if output_lost.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = shutdown => {}
+            () = output_lost => {}
+        }
+    };
     let _ = tx
         .send(json!({"type": "ready", "protocol": PROTOCOL, "features": ["local_only"]}))
         .await;
@@ -2233,6 +2251,90 @@ mod tests {
         assert!(!wav.parent().unwrap().exists(), "its private directory too");
         assert!(gone(pid).await, "the recognizer is killed");
         assert!(rx.next_line().await.unwrap().is_none(), "nothing answered");
+    }
+
+    /// Whoever read stdout is gone (a broken pipe), stdin still open: nothing asked can be
+    /// answered, so it ends at once, as for SIGTERM. The CLI recognizing a recording is
+    /// killed and its copy removed, and the warm server's group is killed.
+    #[tokio::test]
+    async fn losing_stdout_ends_it_at_once() {
+        let rig = Arc::new(Rig::new(true));
+        script(
+            &rig.bin,
+            "whisper-cli",
+            "printf '%s\\n' \"$@\" > \"$0.args.tmp\"; echo $$ > \"$0.pid\"; mv \"$0.args.tmp\" \"$0.args\"; exec sleep 300",
+        );
+        // `auto` to warm the server, then a language named: the recording goes to the CLI.
+        let named = Arc::new(AtomicBool::new(false));
+        let (r, n) = (rig.clone(), named.clone());
+        let setup = move || {
+            let mut s = r.setup();
+            if n.load(Ordering::SeqCst) {
+                s.voice.language = "en".into();
+            }
+            s
+        };
+        let (mut tx, input) = tokio::io::duplex(1 << 22);
+        let (output, rx) = tokio::io::duplex(1 << 22);
+        let mut rx = TokioBufReader::new(rx).lines();
+        // Run here, not spawned: once it returns, nothing else runs before the checks below.
+        let run = run(input, output, move || Ok(setup()), Options::default());
+        tokio::pin!(run);
+        let cli_args = rig.bin.join("whisper-cli.args");
+        let drive = async {
+            rx.next_line().await.unwrap().unwrap();
+            tx.write_all(b"{\"id\":\"w\",\"op\":\"warm\"}\n")
+                .await
+                .unwrap();
+            let args = rig.wait_server_args().await;
+            let got = fake_server(&args, |_| (0, String::new())).await;
+            let warmed = rx.next_line().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&warmed).unwrap()["warm"],
+                true
+            );
+            named.store(true, Ordering::SeqCst);
+            let req = json!({"id": 1, "op": "transcribe", "wav": b64(&speech()), "hint": []});
+            tx.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+            for _ in 0..500 {
+                if cli_args.exists() {
+                    return got;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the CLI never ran");
+        };
+        let _got = tokio::select! {
+            r = &mut run => panic!("it ended: {r:?}"),
+            got = drive => got,
+        };
+        let server = rig.server_pid();
+        let args: Vec<String> = std::fs::read_to_string(&cli_args)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let wav = PathBuf::from(arg(&args, "-f"));
+        assert!(wav.exists());
+        let cli: i32 = std::fs::read_to_string(rig.bin.join("whisper-cli.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // The reader goes; the next answer can't be written. stdin stays open.
+        drop(rx);
+        tx.write_all(b"{\"id\":2,\"op\":\"nope\"}\n").await.unwrap();
+        let begun = Instant::now();
+        tokio::time::timeout(SHUTDOWN_WAIT + Duration::from_secs(1), &mut run)
+            .await
+            .expect("it returns once stdout is lost")
+            .unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(2), "at once");
+        assert!(!wav.exists(), "the recording's copy is removed");
+        assert!(!wav.parent().unwrap().exists(), "its private directory too");
+        assert!(gone(cli).await, "the recognizer is killed");
+        assert!(gone(server).await, "whisper-server's group is killed");
+        drop(tx);
     }
 
     /// The time is shared only when both shares can do: else the CLI has it whole.
