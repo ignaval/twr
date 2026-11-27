@@ -130,6 +130,16 @@ export interface SpeakerEvent {
    * workspace here. (An older `twr` names none: only `attached` then.)
    */
   attachedWorkspaces?: string[];
+  /**
+   * The id each workspace's hub gave this speaker's registration (`attachment` of its
+   * `attached` line), by workspace: set with each `attached` line (a new one after each
+   * reconnect), removed when that workspace disconnects, cleared while it stands by and once
+   * it ends. A request or control naming it (`attachment`, for a hub whose `speech.status`
+   * `features` list `attachment`) reaches this speaker only, never another of this computer
+   * that took its place, and fails ("speaker is gone") once it is gone. (An older `twr` or
+   * hub names none: that workspace has no entry.)
+   */
+  attachments?: Record<string, string>;
   error?: string;
 }
 
@@ -188,11 +198,14 @@ export class DesktopVoice {
   >();
   /** The workspaces whose hubs have the speaker attached (`attachedWorkspaces`). */
   private attachedTo = new Set<string>();
+  /** Their hubs' ids of its registration (`attachments`). */
+  private attachmentOf = new Map<string, string>();
   private state: SpeakerEvent = {
     running: false,
     active: false,
     attached: false,
     attachedWorkspaces: [],
+    attachments: {},
     name: speakerName(),
     playing: false,
     paused: false,
@@ -280,6 +293,9 @@ export class DesktopVoice {
         this.options.transcribeTimeout ?? TRANSCRIBE_TIMEOUT,
       );
       // Undefined: it ended (crashed) or hung meanwhile; recognized once more, by the CLI.
+      // An error is final: `twr voice serve` gives a whisper-server that fails or hangs only
+      // a few seconds of its own and recognizes with the CLI in the time left, so its error
+      // is the CLI's (or the recording's).
       if (answer) {
         if (typeof answer.error === "string") throw new Error(answer.error);
         return { text: typeof answer.text === "string" ? answer.text : "" };
@@ -431,20 +447,33 @@ export class DesktopVoice {
     this.emit({ type: "voice-speaker", speaker: this.state } as DesktopEvent);
   }
 
-  /** `attached` and `attachedWorkspaces` once `workspace` attached (true) or left. */
-  private attachedPatch(workspace: string, on: boolean): Partial<SpeakerEvent> {
+  /**
+   * `attached`, `attachedWorkspaces` and `attachments` once `workspace` attached (true, its
+   * hub naming the registration `attachment`, if it does) or left.
+   */
+  private attachedPatch(
+    workspace: string,
+    on: boolean,
+    attachment?: string,
+  ): Partial<SpeakerEvent> {
     if (on) this.attachedTo.add(workspace);
     else this.attachedTo.delete(workspace);
+    // A registration's id is never kept past it: a new attach without one (an older hub)
+    // drops the one before.
+    if (on && attachment) this.attachmentOf.set(workspace, attachment);
+    else this.attachmentOf.delete(workspace);
     return {
       attached: this.attachedTo.size > 0,
       attachedWorkspaces: [...this.attachedTo],
+      attachments: Object.fromEntries(this.attachmentOf),
     };
   }
 
   /** Detached from every workspace (standing by, ended). */
   private detachedPatch(): Partial<SpeakerEvent> {
     this.attachedTo.clear();
-    return { attached: false, attachedWorkspaces: [] };
+    this.attachmentOf.clear();
+    return { attached: false, attachedWorkspaces: [], attachments: {} };
   }
 
   /** Starts this computer's speaker, or controls it. */
@@ -499,7 +528,13 @@ export class DesktopVoice {
           if (v.type === "attached")
             this.publish({
               ...(typeof v.workspace === "string"
-                ? this.attachedPatch(v.workspace, true)
+                ? this.attachedPatch(
+                    v.workspace,
+                    true,
+                    typeof v.attachment === "string" && v.attachment
+                      ? v.attachment
+                      : undefined,
+                  )
                 : { attached: true }),
               ...(typeof v.device === "string" ? { device: v.device } : {}),
             });

@@ -855,9 +855,9 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
     // may aim a request at it through that hub.
     let hooks = twr_speech::Hooks {
         attached: args.control_stdio.then(|| {
-            Arc::new(|ws: &str, device: &str| {
+            Arc::new(|ws: &str, device: &str, attachment: Option<&str>| {
                 let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "{}", attached_line(device, ws));
+                let _ = writeln!(out, "{}", attached_line(device, ws, attachment));
                 let _ = out.flush();
             }) as twr_speech::AttachedHook
         }),
@@ -868,13 +868,19 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
 
 /// `--control stdio`'s line once a workspace's hub has registered the speaker (once per
 /// workspace, again after each reconnect):
-/// `{"type":"attached","device":"<device id>","workspace":"<workspace id>"}`, exactly so (its
-/// keys in this order). The workspace id is the one that hub's `speech.status` gives as
-/// `workspace` (`default` for the root's).
-fn attached_line(device: &str, workspace: &str) -> String {
+/// `{"type":"attached","device":"<device id>","workspace":"<workspace id>","attachment":"<attachment id>"}`,
+/// exactly so (its keys in this order). The workspace id is the one that hub's
+/// `speech.status` gives as `workspace` (`default` for the root's). The attachment id is that
+/// hub's id of this registration, new each time: a request or control naming it
+/// (`attachment`) reaches this speaker only, never another of the same device that takes its
+/// place, and fails once it is gone. An older hub gives none: the line has no `attachment`.
+fn attached_line(device: &str, workspace: &str, attachment: Option<&str>) -> String {
     let json = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    let attachment = attachment
+        .map(|a| format!(",\"attachment\":{}", json(a)))
+        .unwrap_or_default();
     format!(
-        "{{\"type\":\"attached\",\"device\":{},\"workspace\":{}}}",
+        "{{\"type\":\"attached\",\"device\":{},\"workspace\":{}{attachment}}}",
         json(device),
         json(workspace)
     )
@@ -1394,18 +1400,24 @@ mod tests {
     /// shape, keys in this order.
     #[test]
     fn the_attached_line_is_exact() {
+        let a = "3f9a0c1d2e4b5a6978c0d1e2f3a4b5c6";
         assert_eq!(
-            attached_line("0a1b2c3d4e5f6a7b", "default"),
+            attached_line("0a1b2c3d4e5f6a7b", "default", Some(a)),
+            r#"{"type":"attached","device":"0a1b2c3d4e5f6a7b","workspace":"default","attachment":"3f9a0c1d2e4b5a6978c0d1e2f3a4b5c6"}"#
+        );
+        assert_eq!(
+            attached_line("0a1b2c3d4e5f6a7b", "ws-3f9a", Some(a)),
+            r#"{"type":"attached","device":"0a1b2c3d4e5f6a7b","workspace":"ws-3f9a","attachment":"3f9a0c1d2e4b5a6978c0d1e2f3a4b5c6"}"#
+        );
+        // From an older hub, which names no attachment.
+        assert_eq!(
+            attached_line("0a1b2c3d4e5f6a7b", "default", None),
             r#"{"type":"attached","device":"0a1b2c3d4e5f6a7b","workspace":"default"}"#
         );
-        assert_eq!(
-            attached_line("0a1b2c3d4e5f6a7b", "ws-3f9a"),
-            r#"{"type":"attached","device":"0a1b2c3d4e5f6a7b","workspace":"ws-3f9a"}"#
-        );
-        let v: Value = serde_json::from_str(&attached_line("d\"x", "w\\y")).unwrap();
+        let v: Value = serde_json::from_str(&attached_line("d\"x", "w\\y", Some("a\"b"))).unwrap();
         assert_eq!(
             v,
-            json!({"type": "attached", "device": "d\"x", "workspace": "w\\y"})
+            json!({"type": "attached", "device": "d\"x", "workspace": "w\\y", "attachment": "a\"b"})
         );
     }
 

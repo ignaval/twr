@@ -126,6 +126,8 @@ pub(super) struct Speakers {
 /// An attached speaker.
 struct Speaker {
     device: String,
+    /// This registration's id ([`SpeechAttachAck::attachment`]): random, new per attach.
+    attachment: String,
     name: String,
     engine: String,
     voice: Option<String>,
@@ -160,6 +162,10 @@ struct Follows {
     /// The batch of the last request or stop that moved `gen`.
     batch: u64,
     gen: u64,
+    /// The follow (its batch) the speaker was last sent the start of, while nothing it was
+    /// sent since ended it there (its end, a request, a stop): what is replaced next must end
+    /// it on the speaker, even when what replaces it finds no room ([`Outbox::send_replacing`]).
+    unended: Option<u64>,
 }
 
 /// How a send to a speaker went.
@@ -217,12 +223,28 @@ impl Outbox {
     fn stop_follow(&self, batch: u64) {
         {
             let mut f = self.follows();
+            if f.unended == Some(batch) {
+                f.unended = None;
+            }
             if f.batch != batch {
                 return;
             }
             f.gen += 1;
         }
         self.moved.notify_waiters();
+    }
+
+    /// The speaker was sent the end of follow `batch`: it has nothing left to end.
+    fn follow_over(&self, batch: u64) {
+        let mut f = self.follows();
+        if f.unended == Some(batch) {
+            f.unended = None;
+        }
+    }
+
+    /// Whether the speaker is gone (detached): nothing sent here reaches anyone.
+    fn gone(&self) -> bool {
+        self.tx.upgrade().is_none_or(|tx| tx.is_closed())
     }
 
     /// Whether a follow begun under `gen` may still send here.
@@ -246,6 +268,43 @@ impl Outbox {
     }
 
     async fn send_if(&self, items: &[SpeechItem], gen: Option<u64>) -> Delivery {
+        self.send_noting(items, gen, None).await
+    }
+
+    /// What replaces the follows here, sent for request or stop `batch` (`follow`: the start
+    /// of follow `batch`) under `gen`, the value [`Outbox::supersede`] gave it. Sent, the
+    /// speaker ends there the follow it was sent before (and follows this one). Not sent for
+    /// want of room ([`Delivery::Full`]), the follow it was sent before (already ended here)
+    /// still gets its end, once the speaker has room ([`Outbox::end_follow_later`]): without
+    /// it the speaker would report that follow under way for as long as it waits.
+    async fn send_replacing(
+        self: &Arc<Self>,
+        items: &[SpeechItem],
+        gen: u64,
+        batch: u64,
+        follow: bool,
+    ) -> Delivery {
+        let sent = self
+            .send_noting(items, Some(gen), Some((batch, follow)))
+            .await;
+        if sent == Delivery::Full {
+            let unended = self.follows().unended;
+            if let Some(u) = unended {
+                Arc::clone(self).end_follow_later(u, gen);
+            }
+        }
+        sent
+    }
+
+    /// [`Outbox::send_if`]; once sent, still under the lock, with `replacing` (what
+    /// [`Outbox::send_replacing`] sends: its batch, and whether it starts a follow), the follow
+    /// the speaker has left to end is this one, or none.
+    async fn send_noting(
+        &self,
+        items: &[SpeechItem],
+        gen: Option<u64>,
+        replacing: Option<(u64, bool)>,
+    ) -> Delivery {
         tokio::time::timeout(SEND_WAIT, async {
             let _turn = self.turn.lock().await;
             if gen.is_some_and(|g| !self.follows_at(g)) {
@@ -263,6 +322,12 @@ impl Outbox {
             }
             for (permit, item) in permits.zip(items) {
                 permit.send(item.clone());
+            }
+            if let Some((batch, follow)) = replacing {
+                let mut f = self.follows();
+                if f.unended.is_none_or(|u| u < batch) {
+                    f.unended = follow.then_some(batch);
+                }
             }
             Delivery::Sent
         })
@@ -284,7 +349,8 @@ impl Outbox {
                     .await
                 {
                     Delivery::Full => {}
-                    _ => return,
+                    Delivery::Sent => return self.follow_over(batch),
+                    Delivery::Replaced | Delivery::Gone => return,
                 }
                 if tokio::time::Instant::now() >= until {
                     tracing::debug!(batch, "a follow's end found no room");
@@ -1121,6 +1187,10 @@ struct Follower {
     hub: Hub,
     thread: String,
     turn: u64,
+    /// When it ends at the latest ([`FOLLOW_MAX_SECS`] from the request).
+    deadline: tokio::time::Instant,
+    /// When it ends if its turn has not started by then ([`FOLLOW_START_SECS`]).
+    start_by: tokio::time::Instant,
     /// The speakers, each with the value of [`Outbox::follows`] it began under.
     targets: Vec<(Arc<Outbox>, u64)>,
     /// [`Speakers::moved`].
@@ -1172,8 +1242,6 @@ impl Follower {
 
     /// Reads the turn until it is over; `false` when no speaker is left or the hub stops.
     async fn read(&mut self, mut sub: ThreadSubscription) -> bool {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(FOLLOW_MAX_SECS);
-        let start_by = tokio::time::Instant::now() + Duration::from_secs(FOLLOW_START_SECS);
         // Not 0: subscribed again before any event came, it would read the thread from its
         // start, and a stop of before the turn would end it.
         let mut last = self.after;
@@ -1182,18 +1250,19 @@ impl Follower {
             // Made before the check, so a stop that comes after it still wakes this.
             let notify = Arc::clone(&self.moved);
             let moved = notify.notified();
+            tokio::pin!(moved);
             self.targets.retain(|(out, gen)| out.follows_at(*gen));
             if self.targets.is_empty() {
                 return false;
             }
             let until = if self.started {
-                deadline
+                self.deadline
             } else {
-                start_by.min(deadline)
+                self.start_by.min(self.deadline)
             };
             let next = tokio::select! {
                 n = tokio::time::timeout_at(until, sub.next()) => n,
-                () = moved => continue,
+                () = &mut moved => continue,
             };
             let ev = match next {
                 Ok(Ok(Some(ev))) => ev,
@@ -1201,7 +1270,16 @@ impl Follower {
                 Ok(Ok(None)) => return false,
                 Ok(Err(e)) => {
                     tracing::debug!(thread = %self.thread, error = %format!("{e:#}"), "a follow lost its thread; subscribing again");
-                    tokio::time::sleep(retry).await;
+                    // Its wait as any other: a request or a stop ends it now, its deadline
+                    // as it would have ended.
+                    tokio::select! {
+                        () = tokio::time::sleep(retry) => {}
+                        () = &mut moved => continue,
+                        () = tokio::time::sleep_until(until) => {
+                            tracing::debug!(thread = %self.thread, turn = self.turn, "a follow timed out");
+                            return !self.started || self.end_current().await;
+                        }
+                    }
                     retry = (retry * 2).min(RETRY_MAX);
                     match self.hub.subscribe_thread(&self.thread, 0) {
                         Ok(mut s) => {
@@ -1498,7 +1576,12 @@ impl Follower {
         let mut kept = Vec::with_capacity(self.targets.len());
         for (out, gen) in std::mem::take(&mut self.targets) {
             match out.send_following(items, gen).await {
-                Delivery::Sent => kept.push((out, gen)),
+                Delivery::Sent => {
+                    if let [SpeechItem::FollowEnd { batch }] = items {
+                        out.follow_over(*batch);
+                    }
+                    kept.push((out, gen))
+                }
                 Delivery::Full => {
                     tracing::debug!(thread = %self.thread, batch = self.batch, "a speaker had no room for a follow; it gets its end");
                     out.end_follow_later(self.batch, gen);
@@ -1522,6 +1605,28 @@ fn codex_item(t: &AgentText) -> Option<String> {
 }
 
 /// Refuses the orchestrator.
+/// A request or control named an attachment ([`SpeechAttachAck::attachment`]) that is gone:
+/// that speaker detached, or another (of the same device, perhaps) attached in its place.
+fn speaker_gone() -> RpcError {
+    rpc(
+        codes::NOT_FOUND,
+        "the speaker is gone (that attachment detached or was replaced): nothing was read",
+    )
+}
+
+/// [`speaker_gone`] when `attachment` named the speaker of `targets`, it got nothing (`sent`
+/// to none) and it is gone: it went away while it was sent to (nothing reached any speaker).
+fn still_there(
+    attachment: Option<&str>,
+    targets: &[Arc<Outbox>],
+    sent: u32,
+) -> Result<(), RpcError> {
+    if attachment.is_some() && sent == 0 && targets.iter().all(|o| o.gone()) {
+        return Err(speaker_gone());
+    }
+    Ok(())
+}
+
 fn users_only(caller: &Caller) -> Result<(), RpcError> {
     if caller.is_orchestrator() {
         return Err(rpc(codes::UNAUTHORIZED, "reading aloud is the user's"));
@@ -1562,6 +1667,10 @@ impl Hub {
         {
             return Err(conflict());
         }
+        // This registration's id: 128 random bits, never another's.
+        let attachment = twr_core::runner::new_nonce()
+            .map(|n| n[..32].to_string())
+            .map_err(|e| rpc(codes::INTERNAL, format!("{e:#}")))?;
         let catchup = chrono::Duration::seconds(p.catchup_secs.min(i64::MAX as u64) as i64);
         // The control stream first, then the orchestrator: a switch after the read comes as a
         // control item.
@@ -1583,6 +1692,7 @@ impl Hub {
         let ack = SpeechAttachAck {
             orchestrator: follow.as_ref().map(|f| f.thread.clone()),
             head: follow.as_ref().map_or(0, |f| f.sub.head()),
+            attachment: Some(attachment.clone()),
         };
         let wants = Wants {
             replies: p.read.contains(&ReadKind::Replies),
@@ -1616,6 +1726,7 @@ impl Hub {
                 key,
                 Speaker {
                     device: p.device,
+                    attachment,
                     name: p.name,
                     engine: p.engine,
                     voice: p.voice,
@@ -1702,21 +1813,32 @@ impl Hub {
         })
     }
 
-    /// The speakers `speaker` names (by name or device; every one attached without it), and
-    /// a new batch id. `not_found` when it names none.
-    fn speech_targets(&self, speaker: Option<&str>) -> Result<(Vec<Arc<Outbox>>, u64), RpcError> {
+    /// The speakers `speaker` names (by name or device; every one attached without it) and
+    /// `attachment` (only that registration, [`SpeechAttachAck::attachment`]), and a new batch
+    /// id. `not_found` when they name none ([`speaker_gone`] for an attachment).
+    fn speech_targets(
+        &self,
+        speaker: Option<&str>,
+        attachment: Option<&str>,
+    ) -> Result<(Vec<Arc<Outbox>>, u64), RpcError> {
         let mut speakers = self.speakers();
         let targets: Vec<Arc<Outbox>> = speakers
             .by_key
             .values()
             .filter(|s| speaker.is_none_or(|n| s.name == n || s.device == n))
+            .filter(|s| attachment.is_none_or(|a| s.attachment == a))
             .map(|s| Arc::clone(&s.out))
             .collect();
-        if let (Some(n), true) = (speaker, targets.is_empty()) {
-            return Err(rpc(
-                codes::NOT_FOUND,
-                format!("no speaker named {n} is attached"),
-            ));
+        if targets.is_empty() {
+            if attachment.is_some() {
+                return Err(speaker_gone());
+            }
+            if let Some(n) = speaker {
+                return Err(rpc(
+                    codes::NOT_FOUND,
+                    format!("no speaker named {n} is attached"),
+                ));
+            }
         }
         speakers.next_batch += 1;
         Ok((targets, speakers.next_batch))
@@ -1761,8 +1883,10 @@ impl Hub {
             (None, Some(seq)) => vec![self.message_at(&thread, seq)?],
             _ => return Err(rpc(codes::BAD_REQUEST, "give exactly one of last and seq")),
         };
-        let (targets, batch) = self.speech_targets(p.speaker.as_deref())?;
+        let (targets, batch) =
+            self.speech_targets(p.speaker.as_deref(), p.attachment.as_deref())?;
         let (count, speakers) = self.send_batch(&finals, &targets, batch).await;
+        still_there(p.attachment.as_deref(), &targets, speakers)?;
         Ok(SpeechRequestResult {
             count,
             speakers,
@@ -1801,7 +1925,7 @@ impl Hub {
             let Some(gen) = out.supersede(batch) else {
                 continue;
             };
-            if out.send_following(&items, gen).await == Delivery::Sent {
+            if out.send_replacing(&items, gen, batch, false).await == Delivery::Sent {
                 speakers += 1;
             }
         }
@@ -1841,10 +1965,12 @@ impl Hub {
             )));
         }
         let running = !started || view.current_turn == Some(turn);
-        let (targets, batch) = self.speech_targets(p.speaker.as_deref())?;
+        let (targets, batch) =
+            self.speech_targets(p.speaker.as_deref(), p.attachment.as_deref())?;
         if !running {
             let answers = self.turn_answers(&thread, turn).map_err(internal)?;
             let (count, speakers) = self.send_batch(&answers, &targets, batch).await;
+            still_there(p.attachment.as_deref(), &targets, speakers)?;
             return Ok(SpeechRequestResult {
                 count,
                 speakers,
@@ -1872,23 +1998,27 @@ impl Hub {
             batch,
         }];
         let mut following = Vec::with_capacity(targets.len());
-        for out in targets {
+        for out in &targets {
             // A newer request reached this speaker while this one waited on another: this
             // follow is not its (and never ends that one).
             let Some(gen) = out.supersede(batch) else {
                 continue;
             };
-            if out.send_following(&begin, gen).await == Delivery::Sent {
-                following.push((out, gen));
+            if out.send_replacing(&begin, gen, batch, true).await == Delivery::Sent {
+                following.push((Arc::clone(out), gen));
             }
         }
         let speakers = following.len() as u32;
+        still_there(p.attachment.as_deref(), &targets, speakers)?;
         let streaming = view.runtime == "codex";
         if !following.is_empty() {
+            let now = tokio::time::Instant::now();
             let follower = Follower {
                 hub: self.clone(),
                 thread: thread.clone(),
                 turn,
+                deadline: now + Duration::from_secs(FOLLOW_MAX_SECS),
+                start_by: now + Duration::from_secs(FOLLOW_START_SECS),
                 targets: following,
                 moved: Arc::clone(&self.speakers().moved),
                 batch,
@@ -1929,29 +2059,18 @@ impl Hub {
     /// the turn completed ([`Hub::turn_completed`]: one interrupted or cut off may have
     /// stopped at a text written before a tool) and no tool came after it (as followed).
     fn turn_answers(&self, thread: &str, turn: u64) -> anyhow::Result<Vec<Event>> {
-        let mut texts = Vec::new();
-        let mut before = None;
-        'pages: for _ in 0..PAGES {
-            let page = self.finals_page(thread, before, PAGE)?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            before = Some(last.seq);
-            let full = page.len() == PAGE;
-            for ev in page {
-                match ev.turn {
-                    Some(t) if t == turn => {}
-                    Some(t) if t < turn => break 'pages,
-                    _ => continue,
-                }
-                if matches!(&ev.body, EventBody::AgentText(t) if !t.text.is_empty()) {
-                    texts.push(ev);
-                }
-            }
-            if !full {
-                break;
-            }
+        // The turn's own texts, wherever they are in the log: a late text of an older turn
+        // after them (a runtime's notice in a turn it reopened) hides none of them.
+        let limit = PAGE * PAGES;
+        let mut texts = store::turn_finals(&self.inner.reader(), thread, turn, limit)?;
+        if let Some(a) = self.inner.archive_reader().as_ref() {
+            let have: std::collections::HashSet<u64> = texts.iter().map(|e| e.seq).collect();
+            let archived = store::turn_finals(a, thread, turn, limit)?;
+            texts.extend(archived.into_iter().filter(|e| !have.contains(&e.seq)));
+            texts.sort_by_key(|e| std::cmp::Reverse(e.seq));
+            texts.truncate(limit);
         }
+        texts.retain(|ev| matches!(&ev.body, EventBody::AgentText(t) if !t.text.is_empty()));
         texts.reverse();
         let phased = texts.iter().any(|ev| match &ev.body {
             EventBody::AgentText(t) => phase_kind(t).is_some(),
@@ -2024,18 +2143,21 @@ impl Hub {
         if let Some(e) = p.error() {
             return Err(rpc(codes::BAD_REQUEST, e));
         }
-        let (targets, batch) = self.speech_targets(p.speaker.as_deref())?;
+        let (targets, batch) =
+            self.speech_targets(p.speaker.as_deref(), p.attachment.as_deref())?;
         let item = [SpeechItem::Ctl {
             op: p.op,
             value: p.value.clone(),
         }];
         let mut speakers = 0;
-        for out in targets {
+        for out in &targets {
             let sent = if p.op == CtlOp::Stop {
                 // Stopped: nothing more of a turn being followed is read. A request taken
                 // after it that reached the speaker first stands.
                 match out.supersede(batch) {
-                    Some(gen) => out.send_following(&item, gen).await == Delivery::Sent,
+                    Some(gen) => {
+                        out.send_replacing(&item, gen, batch, false).await == Delivery::Sent
+                    }
                     None => false,
                 }
             } else {
@@ -2045,6 +2167,7 @@ impl Hub {
                 speakers += 1;
             }
         }
+        still_there(p.attachment.as_deref(), &targets, speakers)?;
         Ok(SpeechControlResult { speakers })
     }
 
@@ -2336,10 +2459,13 @@ mod tests {
         let mut sub = hub.subscribe_thread("c1", 0).unwrap();
         let after = start.seq - 1;
         sub.start_after(after);
+        let now = tokio::time::Instant::now();
         let follower = Follower {
             hub: hub.clone(),
             thread: "c1".into(),
             turn: 2,
+            deadline: now + Duration::from_secs(FOLLOW_MAX_SECS),
+            start_by: now + Duration::from_secs(FOLLOW_START_SECS),
             targets: vec![(out, gen)],
             moved: Arc::default(),
             batch: 1,
@@ -2411,5 +2537,219 @@ mod tests {
         }
         tokio::time::sleep(FOLLOW_END_RETRY * 2).await;
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A follow the speaker was sent the start of, replaced by a request and then a stop
+    /// neither of which found room: the speaker still gets its end once it has room, once
+    /// (else it would report it under way for ever). One a later request reached ends there:
+    /// nothing more to end.
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_with_no_room_still_ends_the_follow_it_replaced() {
+        let (out, _tx, mut rx) = outbox();
+        let begin = |batch| {
+            [SpeechItem::Follow {
+                thread: "c1".into(),
+                turn: 1,
+                batch,
+            }]
+        };
+        let stop = [SpeechItem::Ctl {
+            op: CtlOp::Stop,
+            value: None,
+        }];
+        let gen = out.supersede(1).unwrap();
+        assert_eq!(
+            out.send_replacing(&begin(1), gen, 1, true).await,
+            Delivery::Sent
+        );
+        for _ in 0..7 {
+            assert!(out.send_all(&[part()]).await);
+        }
+        // A request (a replace and a message): no room.
+        let gen = out.supersede(2).unwrap();
+        let request = [
+            SpeechItem::Ctl {
+                op: CtlOp::Replace,
+                value: Some(json!({"batch": 2, "count": 1})),
+            },
+            part(),
+        ];
+        assert_eq!(
+            out.send_replacing(&request, gen, 2, false).await,
+            Delivery::Full
+        );
+        assert!(!out.follows_at(gen - 1), "the follow is over on the hub");
+        // Then a stop: no room either.
+        let gen = out.supersede(3).unwrap();
+        assert_eq!(
+            out.send_replacing(&stop, gen, 3, false).await,
+            Delivery::Full
+        );
+        for _ in 0..8 {
+            rx.recv().await.unwrap();
+        }
+        tokio::time::sleep(FOLLOW_END_RETRY * 2).await;
+        assert_eq!(rx.try_recv(), Ok(SpeechItem::FollowEnd { batch: 1 }));
+        tokio::time::sleep(FOLLOW_END_RETRY * 4).await;
+        assert!(rx.try_recv().is_err(), "its end once");
+
+        // A follow a request then reached: ended there. A stop with no room after it ends
+        // nothing more.
+        let gen = out.supersede(4).unwrap();
+        assert_eq!(
+            out.send_replacing(&begin(4), gen, 4, true).await,
+            Delivery::Sent
+        );
+        let gen = out.supersede(5).unwrap();
+        assert_eq!(
+            out.send_replacing(&request, gen, 5, false).await,
+            Delivery::Sent
+        );
+        for _ in 0..5 {
+            assert!(out.send_all(&[part()]).await);
+        }
+        let gen = out.supersede(6).unwrap();
+        assert_eq!(
+            out.send_replacing(&stop, gen, 6, false).await,
+            Delivery::Full
+        );
+        for _ in 0..8 {
+            rx.recv().await.unwrap();
+        }
+        tokio::time::sleep(FOLLOW_END_RETRY * 4).await;
+        assert!(rx.try_recv().is_err(), "nothing left to end");
+    }
+
+    /// A follower whose subscription fails until [`FailingFollow::heal`].
+    struct FailingFollow {
+        _dir: tempfile::TempDir,
+        hub: Hub,
+        db: rusqlite::Connection,
+        follower: Follower,
+        sub: ThreadSubscription,
+        out: Arc<Outbox>,
+        _tx: mpsc::Sender<SpeechItem>,
+        rx: mpsc::Receiver<SpeechItem>,
+    }
+
+    impl FailingFollow {
+        /// The events back where they were, and the hub shut down.
+        async fn heal(db: rusqlite::Connection, hub: Hub) {
+            db.execute_batch("ALTER TABLE events_hidden RENAME TO events")
+                .unwrap();
+            hub.shutdown().await;
+        }
+    }
+
+    /// A hub whose thread `c1` has turn 1 started (nothing else of it), and a follower of it
+    /// from its start, its events out of reach (`events` renamed): its subscription fails.
+    /// Its deadline `deadline` from now.
+    async fn failing_follower(deadline: Duration) -> FailingFollow {
+        use twr_core::config::Config;
+        use twr_core::event::{Source, ThreadCreated, TurnStarted};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let mut o = crate::HubOptions::new(&db, Config::default());
+        o.wake_after = Some(Duration::ZERO);
+        o.stall_after = Some(Duration::ZERO);
+        let hub = Hub::open(o).await.unwrap();
+        hub.append(
+            "c1",
+            None,
+            Source::Hub,
+            EventBody::ThreadCreated(ThreadCreated {
+                name: "c1".into(),
+                box_name: "local".into(),
+                runtime: "claude".into(),
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+        let start = hub
+            .append(
+                "c1",
+                Some(1),
+                Source::Hub,
+                EventBody::TurnStarted(TurnStarted {
+                    prompt: "one".into(),
+                    ..Default::default()
+                }),
+                None,
+            )
+            .unwrap();
+        let (out, tx, rx) = outbox();
+        let gen = out.supersede(1).unwrap();
+        let mut sub = hub.subscribe_thread("c1", 0).unwrap();
+        let after = start.seq - 1;
+        sub.start_after(after);
+        let now = tokio::time::Instant::now();
+        let follower = Follower {
+            hub: hub.clone(),
+            thread: "c1".into(),
+            turn: 1,
+            deadline: now + deadline,
+            start_by: now + deadline,
+            targets: vec![(Arc::clone(&out), gen)],
+            moved: Arc::clone(&out.moved),
+            batch: 1,
+            next_n: 0,
+            cur: None,
+            held: None,
+            phased: false,
+            completed: false,
+            started: true,
+            after,
+        };
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.busy_timeout(Duration::from_secs(5)).unwrap();
+        c.execute_batch("ALTER TABLE events RENAME TO events_hidden")
+            .unwrap();
+        FailingFollow {
+            _dir: dir,
+            hub,
+            db: c,
+            follower,
+            sub,
+            out,
+            _tx: tx,
+            rx,
+        }
+    }
+
+    /// A follow whose subscription keeps failing still ends at its deadline (its end sent),
+    /// not after a wait to subscribe again; and at once when a request or a stop replaces it.
+    #[tokio::test]
+    async fn a_follow_whose_subscription_fails_keeps_its_deadline_and_its_stops() {
+        let mut f = failing_follower(Duration::from_millis(200)).await;
+        let begun = tokio::time::Instant::now();
+        let task = tokio::spawn(f.follower.run(f.sub, Running::new(Arc::default())));
+        let end = tokio::time::timeout(Duration::from_secs(10), f.rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(end, Some(SpeechItem::FollowEnd { batch: 1 }));
+        assert!(
+            begun.elapsed() < RETRY_FIRST * 3 / 4,
+            "ended at its deadline, not after the retry's wait: {:?}",
+            begun.elapsed()
+        );
+        task.await.unwrap();
+        FailingFollow::heal(f.db, f.hub).await;
+
+        let mut f = failing_follower(Duration::from_secs(FOLLOW_MAX_SECS)).await;
+        let out = f.out;
+        let task = tokio::spawn(f.follower.run(f.sub, Running::new(Arc::default())));
+        // Its read failed: it waits to subscribe again.
+        tokio::time::sleep(RETRY_FIRST / 4).await;
+        assert!(!task.is_finished());
+        let begun = tokio::time::Instant::now();
+        out.supersede(2).unwrap();
+        tokio::time::timeout(RETRY_FIRST / 2, task)
+            .await
+            .expect("a stop ends it at once")
+            .unwrap();
+        assert!(begun.elapsed() < RETRY_FIRST / 2);
+        assert!(f.rx.try_recv().is_err(), "nothing sent after the stop");
+        FailingFollow::heal(f.db, f.hub).await;
     }
 }

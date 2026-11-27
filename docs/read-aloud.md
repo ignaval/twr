@@ -226,12 +226,18 @@ what it plays on stdout, one line each. The desktop app's voice mode runs one
 ([voice.md](voice.md#where-it-plays)). Its stdout lines:
 
 - `{"type":"speaker","device":"…","name":"…"}` first, as it starts;
-- `{"type":"attached","device":"<device id>","workspace":"<workspace id>"}` (keys in this
-  order) once a workspace's hub has registered the speaker, once per workspace, and again
-  after each reconnect: from then on a request through that hub may name it (`speaker`).
-  The workspace id is the one that hub's `speech.status` gives as `workspace` (`default` for
-  the root's), so a program speaking through one hub waits for the line naming its
-  workspace; its `: disconnected (…)` note on stderr says when that workspace is gone;
+- `{"type":"attached","device":"<device id>","workspace":"<workspace id>","attachment":"<attachment id>"}`
+  (keys in this order) once a workspace's hub has registered the speaker, once per
+  workspace, and again after each reconnect: from then on a request through that hub may
+  name it. The workspace id is the one that hub's `speech.status` gives as `workspace`
+  (`default` for the root's), so a program speaking through one hub waits for the line
+  naming its workspace; its `: disconnected (…)` note on stderr says when that workspace is
+  gone. The attachment id is that hub's id of this registration, new each time (random,
+  never another speaker's): a request or control naming it (`attachment`, below) reaches
+  this speaker and no other. Aim at it rather than at the device id (`speaker`), which every
+  speaker of the machine shares: a request that is held up while this speaker quits and the
+  TUI's own takes over the device would otherwise play on that one. An older hub gives none
+  (the line has no `attachment`), and an older `twr` no line with it;
 - `{"type":"state","workspace":…,"playing":…,"paused":…,"queued":…,"live":…,"following":…,"error":…}`
   when what it plays changes. A followed answer stays `playing` while the speaker waits for
   its next sentence. `following` is true while a follow of that workspace's hub is under way:
@@ -418,7 +424,13 @@ writes what its agents read.
 
 - `follow: true`: read the answer of a turn as it is written;
 - `turn`: which turn (one that has not started yet is waited for, two minutes at most); else
-  the turn of the event `seq`, else the thread's turn running now, else its last one.
+  the turn of the event `seq`, else the thread's turn running now, else its last one;
+- `attachment`: only the speaker of this registration (the `attachment` of its `attached`
+  line), never another speaker of the same device. Once it is gone (it detached, quit, or
+  was replaced, a reconnect included) the request fails with `not_found` ("the speaker is
+  gone …") and nothing is read anywhere, also when it went while the request was being sent.
+  `speech.control` takes it too, the same way. A hub that takes it lists `"attachment"` in
+  `speech.status`'s `features`; an older one refuses the field (`unknown field`).
 
 The answer says what happens:
 
@@ -444,7 +456,8 @@ turn back), then `{"item":"follow_end","batch"}` once the follow is over (the tu
 taken back or is not read, its thread stopped, or two minutes passed without it starting, an
 hour of following at most); none comes after a stop or another request ended it. A speaker
 that had no room for a part in time (it reads its stream slowly) gets nothing more of the
-follow but this end, as soon as it has room. Its speaker reports `following` in `speech.state`
+follow but this end, as soon as it has room; so does one that had no room for the request
+or stop that replaced the follow. Its speaker reports `following` in `speech.state`
 until then, and `stopped_follow` (the follow's batch) once the user stopped it on the speaker
 itself: the hub sends it nothing more of it (`speech.status` never shows it). A speaker older
 than follows skips them.

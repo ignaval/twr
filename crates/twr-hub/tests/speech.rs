@@ -1343,7 +1343,14 @@ async fn a_switch_right_after_attach_is_followed() {
     let mut att = hub
         .speech_attach(speaker("mac"), &Caller::user("speak"))
         .unwrap();
-    assert_eq!(att.ack(), &SpeechAttachAck::default());
+    assert_eq!(
+        att.ack(),
+        &SpeechAttachAck {
+            attachment: att.ack().attachment.clone(),
+            ..Default::default()
+        }
+    );
+    assert!(att.ack().attachment.is_some());
     orchestrator(&hub, "first");
     exchange(&hub, "first", 1, "hello");
     let item = timeout(WAIT, att.next()).await.unwrap().unwrap();
@@ -1720,6 +1727,7 @@ async fn only_the_user_reads_aloud() {
         op: CtlOp::Stop,
         value: None,
         speaker: None,
+        attachment: None,
     };
     let e = hub.speech_control(&p, &orch).await.unwrap_err();
     assert_eq!(e.code, codes::UNAUTHORIZED);
@@ -2313,7 +2321,7 @@ async fn a_turn_that_ended_reads_its_answer_and_old_requests_are_unchanged() {
     let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
     // A client tells a hub that follows from an older one by `speech.status`.
     let st = th.call("speech.status", Value::Null).await.unwrap();
-    assert_eq!(st["features"], json!(["follow"]));
+    assert_eq!(st["features"], json!(["follow", "attachment"]));
     turn(h, "c1", 1, TurnFrom::User, None);
     codex(h, "c1", 1, "Checking.", "commentary", "m0", true);
     let answer = codex(h, "c1", 1, "All good.", "final_answer", "m1", true);
@@ -2921,6 +2929,7 @@ async fn control_to(hub: &Hub, op: CtlOp, device: &str) -> u32 {
             op,
             value: None,
             speaker: Some(device.into()),
+            attachment: None,
         },
         &Caller::user("tui"),
     )
@@ -3048,5 +3057,206 @@ async fn a_speaker_with_no_room_still_gets_the_follows_end() {
         ));
     }
     assert_eq!(taken(&mut att).await, SpeechItem::FollowEnd { batch });
+    th.stop().await;
+}
+
+/// Whether `e` says the speaker an attachment named is gone (`not_found`).
+fn gone(e: &anyhow::Error) -> bool {
+    code(e) == codes::NOT_FOUND && format!("{e:#}").contains("speaker is gone")
+}
+
+/// Each registration of a speaker has its own attachment id (in its ack); a request or a
+/// control naming it reaches that speaker only. Once it detached, one naming it fails ("speaker
+/// is gone") even with another speaker of the same device attached in its place, which hears
+/// nothing of it.
+#[tokio::test]
+async fn a_request_aimed_at_an_attachment_never_reaches_another_speaker_of_its_device() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    exchange(h, "c1", 1, "One.");
+    let (ack, mut a) = attach(&th, &speaker("dev1")).await.unwrap();
+    let att_a = ack.attachment.clone().expect("an attachment id");
+    assert_eq!(att_a.len(), 32, "{att_a}");
+    assert!(att_a.chars().all(|c| c.is_ascii_hexdigit()), "{att_a}");
+    let r = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "last": 1, "attachment": att_a}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["speakers"], 1, "{r}");
+    replaced(&mut a, 1).await;
+    assert_eq!(msg(&next(&mut a).await).2, "One.");
+    let r = th
+        .call(
+            "speech.control",
+            json!({"op": "pause", "attachment": att_a, "speaker": "dev1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r, json!({"speakers": 1}));
+    assert!(matches!(
+        next(&mut a).await,
+        SpeechItem::Ctl {
+            op: CtlOp::Pause,
+            ..
+        }
+    ));
+    // Named and of another speaker: none.
+    let e = th
+        .call(
+            "speech.control",
+            json!({"op": "pause", "attachment": att_a, "speaker": "dev2"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(gone(&e), "{e:#}");
+    drop(a);
+    th.detached("dev1").await;
+    let (ack, mut b) = attach(&th, &speaker("dev1")).await.unwrap();
+    let att_b = ack.attachment.expect("an attachment id");
+    assert_ne!(att_a, att_b, "a new registration, a new id");
+    for (method, params) in [
+        (
+            "speech.request",
+            json!({"thread": "c1", "last": 1, "attachment": att_a}),
+        ),
+        (
+            "speech.request",
+            json!({"thread": "c1", "follow": true, "attachment": att_a}),
+        ),
+        ("speech.control", json!({"op": "stop", "attachment": att_a})),
+        (
+            "speech.control",
+            json!({"op": "resume", "attachment": att_a}),
+        ),
+    ] {
+        let e = th.call(method, params.clone()).await.unwrap_err();
+        assert!(gone(&e), "{method} {params}: {e:#}");
+    }
+    // B heard none of it: the first it gets is what is aimed at it.
+    let r = th
+        .call("speech.control", json!({"op": "skip", "attachment": att_b}))
+        .await
+        .unwrap();
+    assert_eq!(r, json!({"speakers": 1}));
+    assert_eq!(
+        next(&mut b).await,
+        SpeechItem::Ctl {
+            op: CtlOp::Skip,
+            value: None
+        }
+    );
+    drop(b);
+    th.stop().await;
+}
+
+/// A request aimed at attachment A that waits for room on A while A detaches, and B of the
+/// same device attaches, fails ("speaker is gone"): B plays nothing of it.
+#[tokio::test]
+async fn a_request_held_up_while_its_speaker_is_replaced_plays_nowhere() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    exchange(h, "c1", 1, "One.");
+    let user = Caller::user("tui");
+    let a = h.speech_attach(speaker("dev1"), &user).unwrap();
+    let att_a = a.ack().attachment.clone().unwrap();
+    let control = |op: CtlOp, attachment: &str| SpeechControlParams {
+        op,
+        value: None,
+        speaker: None,
+        attachment: Some(attachment.into()),
+    };
+    // A reads nothing: its queue fills, and the request waits for room.
+    for _ in 0..twr_hub::hub::SPEECH_QUEUE {
+        let r = h
+            .speech_control(&control(CtlOp::Pause, &att_a), &user)
+            .await;
+        assert_eq!(r.unwrap().speakers, 1);
+    }
+    let request = {
+        let hub = h.clone();
+        let p = SpeechReadParams {
+            thread: Some("c1".into()),
+            last: Some(1),
+            attachment: Some(att_a.clone()),
+            ..Default::default()
+        };
+        tokio::spawn(async move { hub.speech_read(&p, &Caller::user("tui")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!request.is_finished(), "it waits for room on A");
+    drop(a);
+    let mut b = h.speech_attach(speaker("dev1"), &user).unwrap();
+    let att_b = b.ack().attachment.clone().unwrap();
+    let e = timeout(WAIT, request).await.unwrap().unwrap().unwrap_err();
+    assert_eq!(e.code, codes::NOT_FOUND);
+    assert!(e.message.contains("speaker is gone"), "{}", e.message);
+    let r = h.speech_control(&control(CtlOp::Skip, &att_b), &user).await;
+    assert_eq!(r.unwrap().speakers, 1);
+    assert_eq!(
+        taken(&mut b).await,
+        SpeechItem::Ctl {
+            op: CtlOp::Skip,
+            value: None
+        },
+        "B heard nothing of the request"
+    );
+    th.stop().await;
+}
+
+/// A turn that ended is read as stored by its own turn: a late final text of an older turn
+/// after its answer in the log (a runtime's notice in a turn it reopened) hides nothing of it,
+/// in `twr.db` or in the archive.
+#[tokio::test]
+async fn a_late_text_of_an_older_turn_never_hides_a_turns_stored_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    exchange(h, "c1", 1, "One.");
+    let two = exchange(h, "c1", 2, "Two.");
+    say(h, "c1", 1, "A late notice of turn one.", None);
+    let follow = || async {
+        th.call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 2, "follow": true}),
+        )
+        .await
+        .unwrap()
+    };
+    let r = follow().await;
+    assert_eq!(r["count"], 1, "{r}");
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "Two.");
+    // Turn 2's answer archived, the late text still in `twr.db`.
+    let path = twr_hub::archive::path_of(&th.db);
+    let archive = twr_hub::archive::open(&path).unwrap();
+    archive
+        .execute("ATTACH DATABASE ?1 AS hot", [th.db.to_str().unwrap()])
+        .unwrap();
+    archive
+        .execute(
+            "INSERT INTO events SELECT * FROM hot.events WHERE id = ?1",
+            [&two.id],
+        )
+        .unwrap();
+    archive.execute("DETACH DATABASE hot", []).unwrap();
+    drop(archive);
+    let hot = rusqlite::Connection::open(&th.db).unwrap();
+    hot.busy_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        hot.execute("DELETE FROM events WHERE id = ?1", [&two.id])
+            .unwrap(),
+        1
+    );
+    let r = follow().await;
+    assert_eq!(r["count"], 1, "{r}");
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "Two.");
+    drop(link);
     th.stop().await;
 }

@@ -1607,6 +1607,12 @@ pub struct SpeechAttachAck {
     pub orchestrator: Option<String>,
     /// Its head when the feed began.
     pub head: u64,
+    /// This registration of the speaker: new each time a hub attaches it (again after each
+    /// reconnect), never shared by another speaker, even one of the same device. A request
+    /// or control naming it (`attachment`) reaches only this registration, or fails once it
+    /// is gone. Absent from an older hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<String>,
 }
 
 /// What a message is.
@@ -1916,6 +1922,12 @@ pub struct SpeechReadParams {
     /// Only the speaker named so (its name or device).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
+    /// Only the speaker of this attachment ([`SpeechAttachAck::attachment`]), never another of
+    /// the same device: once it is gone (detached, replaced), the request fails (`not_found`,
+    /// "speaker is gone") and nothing is read anywhere. A hub without `attachment` in its
+    /// `features` refuses it (an unknown field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<String>,
 }
 
 impl From<SpeechRequestParams> for SpeechReadParams {
@@ -1931,8 +1943,10 @@ impl From<SpeechRequestParams> for SpeechReadParams {
 }
 
 /// What a hub's `speech.*` does beyond the first version, as `speech.status` lists it
-/// (`features`): `follow`, [`SpeechReadParams::follow`] and the items it sends.
-pub const FEATURES: &[&str] = &["follow"];
+/// (`features`): `follow`, [`SpeechReadParams::follow`] and the items it sends;
+/// `attachment`, [`SpeechAttachAck::attachment`] and requests and controls aimed at one
+/// ([`SpeechReadParams::attachment`], [`SpeechControlParams::attachment`]).
+pub const FEATURES: &[&str] = &["follow", "attachment"];
 
 /// How long a follow waits for its turn to start, in seconds.
 pub const FOLLOW_START_SECS: u64 = 120;
@@ -1976,6 +1990,10 @@ pub struct SpeechControlParams {
     /// Only the speaker named so (its name or device).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
+    /// Only the speaker of this attachment, as [`SpeechReadParams::attachment`]: once it is
+    /// gone, the control fails (`not_found`, "speaker is gone") and reaches no speaker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<String>,
 }
 
 impl SpeechControlParams {
@@ -2791,6 +2809,7 @@ mod tests {
             op,
             value,
             speaker: None,
+            attachment: None,
         };
         assert_eq!(c(CtlOp::Stop, None).error(), None);
         assert!(c(CtlOp::Stop, Some(json!(1))).error().is_some());

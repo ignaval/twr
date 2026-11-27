@@ -625,7 +625,8 @@ if (cmd === "voice" && sub === "serve") {
   process.stdin.on("end", () => console.log(JSON.stringify({ text: "from cli" })));
 } else if (cmd === "speak") {
   console.log(JSON.stringify({ type: "speaker", device: "dev-1", name: "x" }));
-  const attached = (ws) => console.log(JSON.stringify(mode === "old-speak" ? { type: "attached", device: "dev-1" } : { type: "attached", device: "dev-1", workspace: ws }));
+  let n = 0;
+  const attached = (ws) => console.log(JSON.stringify(mode === "old-speak" ? { type: "attached", device: "dev-1" } : { type: "attached", device: "dev-1", workspace: ws, attachment: "att-" + ++n }));
   setTimeout(() => attached("default"), 50);
   setTimeout(() => attached("ws-2"), 100);
   setTimeout(() => process.stderr.write("2026-11-27 10:00:00 twr speak: ws-2: disconnected (the hub stopped)\\n"), 150);
@@ -648,6 +649,7 @@ if (cmd === "voice" && sub === "serve") {
         following?: boolean;
         attached?: boolean;
         attachedWorkspaces?: string[];
+        attachments?: Record<string, string>;
         device?: string;
         running?: boolean;
       };
@@ -788,6 +790,28 @@ if (cmd === "voice" && sub === "serve") {
     await f.voice.speakerControl("stop");
     await until(() => f.events.at(-1)!.speaker.running === false);
     expect(f.events.at(-1)!.speaker.attachedWorkspaces).toEqual([]);
+  });
+  it("names each workspace's registration of the speaker, until it is gone", async () => {
+    const f = fake("ok");
+    const s = await f.voice.speakerControl("start");
+    expect(s.attachments).toEqual({});
+    const seen = () =>
+      f.events.map((e) => JSON.stringify(e.speaker.attachments ?? {}));
+    await until(() => seen().includes(JSON.stringify({ default: "att-3" })));
+    const changes = seen().filter((v, i, all) => i === 0 || v !== all[i - 1]);
+    // Attached to default, to ws-2 as well, ws-2 disconnected, standing by (none), attached
+    // to default again: a new registration, a new id.
+    expect(changes.map((c) => JSON.parse(c))).toEqual([
+      {},
+      { default: "att-1" },
+      { default: "att-1", "ws-2": "att-2" },
+      { default: "att-1" },
+      {},
+      { default: "att-3" },
+    ]);
+    await f.voice.speakerControl("stop");
+    await until(() => f.events.at(-1)!.speaker.running === false);
+    expect(f.events.at(-1)!.speaker.attachments).toEqual({});
   });
   it("with an older twr, whose attached line names no workspace, says only attached", async () => {
     const f = fake("old-speak");

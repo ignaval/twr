@@ -202,8 +202,10 @@ impl Shared {
 }
 
 /// Told each time a workspace's hub has attached this speaker (registered it, so a request
-/// may name it), again after each reconnect: the workspace and the speaker's device id.
-pub type AttachedHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// may name it), again after each reconnect: the workspace, the speaker's device id, and the
+/// id that hub gave this registration (`SpeechAttachAck::attachment`: a request naming it
+/// reaches this speaker only; `None` from an older hub).
+pub type AttachedHook = Arc<dyn Fn(&str, &str, Option<&str>) + Send + Sync>;
 
 /// What [`run_with`] tells beyond [`SpeakerOpts`].
 #[derive(Clone, Default)]
@@ -456,7 +458,7 @@ pub async fn run_with(
                             )
                         };
                         if let Some(attached) = &hooks.attached {
-                            attached(&ws, &device);
+                            attached(&ws, &device, ack.attachment.as_deref());
                         }
                         player.machine.set_live(&ws, live);
                         // The voice and rate as the state file has them now (another speaker
@@ -880,6 +882,9 @@ mod tests {
     use std::time::Duration;
     use twr_core::speech::{MsgKind, Origin, SpeechAttachAck};
 
+    /// What the attached hook was told: (workspace, device, attachment).
+    type Told = (String, String, Option<String>);
+
     /// A speaker on a manual link with a fake engine, its state in a tempdir.
     struct Rig {
         hub: ManualHub,
@@ -889,8 +894,8 @@ mod tests {
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         task: tokio::task::JoinHandle<anyhow::Result<()>>,
         notes: Arc<Mutex<Vec<String>>>,
-        /// What the attached hook was told: (workspace, device).
-        attached: Arc<Mutex<Vec<(String, String)>>>,
+        /// What the attached hook was told.
+        attached: Arc<Mutex<Vec<Told>>>,
     }
 
     fn opts(store: &StateStore, notes: &Arc<Mutex<Vec<String>>>) -> SpeakerOpts {
@@ -929,11 +934,15 @@ mod tests {
         let attached = Arc::new(Mutex::new(Vec::new()));
         let told = attached.clone();
         let hooks = Hooks {
-            attached: Some(Arc::new(move |ws: &str, device: &str| {
-                told.lock()
-                    .unwrap()
-                    .push((ws.to_string(), device.to_string()))
-            })),
+            attached: Some(Arc::new(
+                move |ws: &str, device: &str, attachment: Option<&str>| {
+                    told.lock().unwrap().push((
+                        ws.to_string(),
+                        device.to_string(),
+                        attachment.map(str::to_string),
+                    ))
+                },
+            )),
         };
         let task = tokio::spawn(run_with(
             opts,
@@ -969,11 +978,23 @@ mod tests {
             orchestrator: Option<&str>,
             head: u64,
         ) -> SpeechAttachParams {
+            self.connect_as(ws, orchestrator, head, None).await
+        }
+
+        /// [`Rig::connect`], the hub naming this registration `attachment`.
+        async fn connect_as(
+            &mut self,
+            ws: &str,
+            orchestrator: Option<&str>,
+            head: u64,
+            attachment: Option<&str>,
+        ) -> SpeechAttachParams {
             self.send(ManualEvent::Connect {
                 ws: ws.into(),
                 ack: SpeechAttachAck {
                     orchestrator: orchestrator.map(str::to_string),
                     head,
+                    attachment: attachment.map(str::to_string),
                 },
             });
             let (w, p) = self.hub.attaches.recv().await.unwrap();
@@ -1652,24 +1673,29 @@ mod tests {
         r.task.abort();
     }
 
-    /// The attached hook hears of each attach, a reconnect's too, with the device's id: a
-    /// program driving the speaker knows when a request may name it.
+    /// The attached hook hears of each attach, a reconnect's too, with the device's id and
+    /// the hub's id of that registration (none from an older hub): a program driving the
+    /// speaker knows when a request may name it, and aims it at this registration alone.
     #[tokio::test(start_paused = true)]
     async fn the_attached_hook_hears_each_attach() {
         let (_d, store) = store();
         let mut r = start(&store, FakeEngine::timed(Duration::from_secs(1)));
-        r.connect("w1", None, 0).await;
+        r.connect_as("w1", None, 0, Some("a1")).await;
         let device = r.state().device;
         until("told", || r.attached.lock().unwrap().len() == 1).await;
         r.send(ManualEvent::Disconnect { ws: "w1".into() });
-        r.connect("w1", None, 0).await;
+        r.connect_as("w1", None, 0, Some("a2")).await;
         until("told again", || r.attached.lock().unwrap().len() == 2).await;
+        r.send(ManualEvent::Disconnect { ws: "w1".into() });
+        r.connect("w1", None, 0).await;
+        until("told by an older hub", || {
+            r.attached.lock().unwrap().len() == 3
+        })
+        .await;
+        let told = |a: Option<&str>| ("w1".to_string(), device.clone(), a.map(str::to_string));
         assert_eq!(
             *r.attached.lock().unwrap(),
-            vec![
-                ("w1".to_string(), device.clone()),
-                ("w1".to_string(), device)
-            ]
+            vec![told(Some("a1")), told(Some("a2")), told(None)]
         );
         r.shut().await;
     }

@@ -1407,6 +1407,7 @@ mod tests {
                         ack: SpeechAttachAck {
                             orchestrator: Some("T".into()),
                             head: 1,
+                            attachment: None,
                         },
                     })
                     .unwrap();
@@ -1637,6 +1638,7 @@ mod tests {
                 ack: SpeechAttachAck {
                     orchestrator: Some("T".into()),
                     head: 1,
+                    attachment: None,
                 },
             })
             .unwrap();

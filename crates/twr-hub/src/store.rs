@@ -2581,6 +2581,15 @@ const FINALS_BEFORE: &str = concat!(
      AND json_extract(data, '$.final') = 1 ORDER BY seq DESC LIMIT ?3"
 );
 
+/// [`turn_finals`]: through `events_kind_turn` (the turn's texts alone; `+seq` keeps SQLite
+/// from walking the thread's primary key instead), the newest first.
+const TURN_FINALS: &str = concat!(
+    "SELECT ",
+    event_cols!(),
+    " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
+     AND json_extract(data, '$.final') = 1 ORDER BY +seq DESC LIMIT ?3"
+);
+
 /// [`next_final_text`].
 const NEXT_FINAL_TEXT: &str = concat!(
     "SELECT ",
@@ -2719,6 +2728,20 @@ pub fn speakable_finals(
     };
     let mut st = conn.prepare_cached(FINALS_BEFORE)?;
     let rows = st.query_map(params![thread, before, limit as i64], row_to_raw)?;
+    rows.map(|r| r?.into_event()).collect()
+}
+
+/// The final `agent.text`s of turn `turn` of `thread`, newest first, at most `limit`, as
+/// stored (possibly capped): wherever they are in the log (a late text of the turn after a
+/// later turn's included), what a follow of a turn that ended reads (`hub::speech`).
+pub fn turn_finals(
+    conn: &Connection,
+    thread: &str,
+    turn: u64,
+    limit: usize,
+) -> anyhow::Result<Vec<Event>> {
+    let mut st = conn.prepare_cached(TURN_FINALS)?;
+    let rows = st.query_map(params![thread, to_i64(turn)?, limit as i64], row_to_raw)?;
     rows.map(|r| r?.into_event()).collect()
 }
 

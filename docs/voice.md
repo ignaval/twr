@@ -332,11 +332,14 @@ lists it, and it stops when the app quits. If the TUI's own speaker already spea
 machine, the app's waits, and voice mode pauses and resumes the one that speaks through the hub:
 speakers of one machine share a device id, which `twr speak --control stdio` prints first
 (`{"type": "speaker", "device", "name"}`). Once a workspace's hub has registered it, and
-again after each reconnect, it prints `{"type": "attached", "device", "workspace"}`. The
-desktop host publishes that as `attachedWorkspaces` on its speaker's state (the workspace
-added with each such line, removed when it disconnects, all cleared while it stands by and
-once it ends) and `attached: true` while any workspace has it, so an app can wait for its
-own hub's workspace (`speech.status`'s `workspace`) before it speaks through that hub.
+again after each reconnect, it prints `{"type": "attached", "device", "workspace",
+"attachment"}`. The desktop host publishes that as `attachedWorkspaces` on its speaker's
+state (the workspace added with each such line, removed when it disconnects, all cleared
+while it stands by and once it ends), `attached: true` while any workspace has it, and
+`attachments` (workspace to that hub's id of this registration, kept and cleared the same
+way), so an app can wait for its own hub's workspace (`speech.status`'s `workspace`) before
+it speaks through that hub, and aim its requests at its own speaker's `attachment` rather
+than at the device id the TUI's speaker shares ([read-aloud.md](read-aloud.md)).
 
 The local desktop conversation toolbar also attaches this speaker for its read-aloud
 button, restoring the saved live setting without enabling the microphone. Hands-free uses

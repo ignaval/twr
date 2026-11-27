@@ -56,6 +56,11 @@
 //! server that closes that connection after the proof gets nothing under the secret: the
 //! recording goes to the CLI.
 //!
+//! A recording the server takes is given [`SERVER_WAIT`] (and more for a longer one), never
+//! more than half the recognition's time: a server that does not answer by then is stopped,
+//! and the CLI recognizes the recording in the time left, so a hung server costs a few
+//! seconds, never the recording.
+//!
 //! It is used only where `twr voice transcribe` shows whisper its whole 30-second window:
 //! with `[voice] language = "auto"` (and never asked for a smaller one). With a language
 //! named, the CLI and its window fitted to each recording (`-ac`, [`engine::audio_context`])
@@ -92,6 +97,15 @@ pub const SERVER_PROGRAM: &str = "whisper-server";
 pub const IDLE: Duration = Duration::from_secs(5 * 60);
 /// How long the server may take to load its model.
 pub const STARTUP: Duration = Duration::from_secs(60);
+/// The longest the server is given for one recording: this, and [`SERVER_WAIT_PER_SECOND`]
+/// per second of it, never more than half of `[voice] timeout_secs`. A warm server answered a
+/// command in 70-200 ms where it was measured; one that took the recording and does not
+/// answer within many times that is hung: it is stopped, and the CLI recognizes the
+/// recording within the time left ([`Warm::transcribe`]).
+pub const SERVER_WAIT: Duration = Duration::from_secs(3);
+/// [`SERVER_WAIT`] more per second of the recording (each 30-second window is computed in
+/// turn).
+pub const SERVER_WAIT_PER_SECOND: Duration = Duration::from_millis(250);
 /// Failed starts of one server (one model, one CLI) before only the CLI is used.
 const MAX_FAILURES: u32 = 3;
 /// The longest request line: a two-minute recording in base64, and room for the rest.
@@ -904,14 +918,14 @@ impl Warm {
                     ("audio_ctx", "0".to_string()),
                     ("no_timestamps", "true".to_string()),
                 ];
+                // Its own time, the rest kept for the CLI should it not answer.
+                let by = deadline.min(Instant::now() + server_budget(rec.seconds, timeout));
                 // The port is still the server's: what holds it now proves it is, and the
                 // recording goes on that same connection (one that died since and another
                 // program in its place would not prove it; nor can another program answer
                 // on a connection the server accepted).
-                let result = match server.proven(deadline).await {
-                    Ok(Some(mut conn)) => {
-                        infer(&server, &mut conn, &fields, recording, deadline).await
-                    }
+                let result = match server.proven(by).await {
+                    Ok(Some(mut conn)) => infer(&server, &mut conn, &fields, recording, by).await,
                     Ok(None) => Err(anyhow!(
                         "another program answers on its port ({})",
                         server.port
@@ -925,10 +939,8 @@ impl Warm {
                         self.succeeded(&key);
                         return Ok((crate::text::clean(&raw), "whisper-server"));
                     }
-                    Err(e) if Instant::now() >= deadline => {
-                        self.fail(&server, format!("{e:#}"));
-                        bail!("{}: no text after {} seconds", key.cli, timeout.as_secs());
-                    }
+                    // Failed, or hung (no answer in its time): stopped, and the CLI has the
+                    // recording.
                     Err(e) => {
                         eprintln!(
                             "twr voice serve: {SERVER_PROGRAM} failed ({e:#}); recognizing with {}",
@@ -955,6 +967,17 @@ impl Warm {
         let text = engine::transcribe(&kind, recording, left, &words).await?;
         Ok((text, via))
     }
+}
+
+/// How long the server is given for a recording of `seconds` when recognizing may take
+/// `timeout` ([`SERVER_WAIT`]): half of it at most, the rest for the CLI.
+fn server_budget(seconds: f32, timeout: Duration) -> Duration {
+    let per = SERVER_WAIT_PER_SECOND.mul_f32(if seconds.is_finite() {
+        seconds.clamp(0.0, 600.0)
+    } else {
+        0.0
+    });
+    (SERVER_WAIT + per).min(timeout / 2)
 }
 
 fn label(program: &Path) -> String {
@@ -1442,6 +1465,10 @@ mod tests {
                         }
                         let path = head.split_whitespace().nth(1).unwrap().to_string();
                         let (status, text) = reply(id, &head, &path, &body);
+                        // Status 0: it never answers (hung), the connection held open.
+                        if status == 0 {
+                            std::future::pending::<()>().await;
+                        }
                         let more = keep && !head.to_ascii_lowercase().contains("connection: close");
                         let connection = if more {
                             "Keep-Alive: timeout=5, max=100"
@@ -1628,6 +1655,53 @@ mod tests {
         c.done.await.unwrap().unwrap();
         assert!(gone(pid).await, "whisper-server is stopped");
         assert!(!public.exists(), "its directory is removed");
+    }
+
+    /// A proven server that takes the recording and never answers is given its own few
+    /// seconds, not the recognition's whole time: then it is stopped, and the CLI recognizes
+    /// the recording in the time left. The next one starts a new server.
+    #[tokio::test]
+    async fn a_server_that_never_answers_leaves_the_cli_its_time() {
+        let rig = Arc::new(Rig::new(true));
+        let r = rig.clone();
+        let mut c = Client::start(move || r.setup(), Options::default());
+        c.next().await;
+        c.send(json!({"id": "w", "op": "warm"})).await;
+        let args = rig.wait_server_args().await;
+        let pid = rig.server_pid();
+        let _got = fake_server(&args, |_| (0, String::new())).await;
+        assert_eq!(c.next().await, json!({"id": "w", "warm": true}));
+        let begun = Instant::now();
+        let a = c.transcribe(1, &speech(), json!([])).await;
+        assert_eq!(
+            a,
+            json!({"id": 1, "text": "Said by the cli.", "via": "whisper-cli"})
+        );
+        let took = begun.elapsed();
+        let budget = server_budget(1.0, Duration::from_secs(10));
+        assert!(
+            took >= SERVER_WAIT && took < budget + Duration::from_secs(3),
+            "the server's few seconds, then the CLI: {took:?}"
+        );
+        assert_eq!(rig.cli_runs(), 1);
+        assert!(gone(pid).await, "the hung server is stopped");
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    /// The server's time grows with the recording, and is never more than half of the
+    /// recognition's: the rest is the CLI's.
+    #[test]
+    fn the_server_has_a_few_seconds_and_leaves_the_rest() {
+        let t = Duration::from_secs(60);
+        assert_eq!(server_budget(1.0, t), Duration::from_millis(3250));
+        assert_eq!(server_budget(120.0, t), Duration::from_secs(30));
+        assert_eq!(server_budget(20.0, t), Duration::from_secs(8));
+        assert_eq!(
+            server_budget(1.0, Duration::from_secs(4)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(server_budget(f32::NAN, t), SERVER_WAIT);
     }
 
     #[tokio::test]
