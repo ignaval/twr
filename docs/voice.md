@@ -109,6 +109,34 @@ responsible for its own timeout and process cleanup. A replacement capture has i
 microphone resources and callback state. One-shot capture is voice-activity detection, not
 wake-word detection.
 
+`start(mode, events, hint, options?)` takes, for that capture only:
+
+- `endSilenceMs`: the silence that ends an utterance, instead of `[voice] pause_ms`, kept
+  within 500-10000 ms. A click-to-talk one-shot capture can end sooner (1300 ms) while
+  hands-free keeps the configured pause. Push ignores it (it ends at `stop`).
+- `speculate` (default `true`): see below. Pass `false` for a recognizer where a discarded
+  recognition costs, such as a paid hosted one.
+
+The end of each utterance is cut to 300 ms of silence after the last speech (the pre-roll
+before it is kept), so the recognizer works on the speech, not on the pause that ended it.
+
+**Speculative recognition.** In hands-free and one-shot captures, once 600 ms of silence
+follow speech, the utterance so far is recognized right away, through the capture's own
+queue (so recognitions never overlap, and come out in order). If the utterance then ends
+with no speech since, that result is its `final`, without recognizing it again: the audio is
+the same, since the pause is cut to 300 ms either way. If the user goes on talking, the
+speculative result is dropped (never delivered) and the whole utterance is recognized when
+it ends. There is at most one per pause, none for pauses shorter than 800 ms, and none in
+push to talk. With a recognizer as fast as the pause, the transcript is ready when the
+utterance ends.
+
+`createWebCapture(transcribe, status)`'s `transcribe(wav, hint, { speculative })` says which
+kind each call is. A host keeps showing "listening" or "hearing" while `speculative` is true
+(the user may not be done) and "transcribing" otherwise. A host that can't take a
+speculative call now (its recognizer is busy) rejects it: the utterance is then recognized
+normally when it ends, and an error is reported only from that call. A resolved value is
+taken as the transcript, an empty one included.
+
 ### Desktop recognizer setup
 
 On the desktop, twr recognizes speech with [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
@@ -156,11 +184,13 @@ with `"auto"`.
 
 Naming the language is also faster, on slow machines most of all. With `"auto"`, whisper runs
 its encoder twice: once to guess the language, once to recognize. And with a language named,
-twr shows whisper only the recording and three seconds after it (`-ac`) instead of its whole
+twr shows whisper only the recording and five seconds after it (`-ac`) instead of its whole
 30-second window. Together, a five-second command took about 1.7 s on four CPU threads with
 `"auto"`, 0.95 s with `"en"` alone, and 0.35 s with both; on 14 spoken commands in English
 and Spanish the words were the same. With `"auto"` the window stays whole, since a shorter
-one made whisper mishear how commands begin.
+one made whisper mishear how commands begin. (It was three seconds after the recording while
+recordings ended with the whole pause; with the pause cut to 0.3 s, three seconds made
+whisper repeat and make up words in Spanish, and five seconds cost no time.)
 
 `twr voice status --json` includes `setup_model` when a missing canonical model can be
 provisioned with `setup --model <name>`. Its existing `setup` flag still means setup without
@@ -206,6 +236,73 @@ it listens ("audio leaves this device").
 `twr voice transcribe < speech.wav` prints the text of one recording, for testing a setup or
 for scripts (`--json` for `{"text": ...}`, `--expect "api docs"` for words to expect).
 
+### A recognizer kept warm
+
+`twr voice transcribe` runs whisper.cpp's CLI for each recording, which loads the model
+each time: most of what a short command costs on a fast machine. `twr voice serve --stdio`
+answers the same requests from one long-lived process, and the desktop apps use it when
+their `twr` has it (an older one: `transcribe`, as before). For the whisper engine with
+`language = "auto"` it runs whisper.cpp's own `whisper-server`, which keeps the model loaded.
+The server comes from the same packages as `whisper-cli` and is looked for beside it
+(Homebrew's `whisper-cpp` and Arch's `whisper-cpp` ship both). Its answers are those of
+`transcribe`, with the same config: the recording's checks, silence answered without a
+recognizer, the expected words as whisper's prompt, the language, whisper's whole window,
+the text cleaned the same way, and `timeout_secs`. The server gets the CLI's own decoding
+settings (beam search of 5, no timestamps). On 40 commands in English and Spanish its text
+was the CLI's, word for word. `[voice]` is read again for each request: a new model or CLI
+stops the server, and a new one starts for it.
+
+With a language named (`"en"`, `"es"`), each recording still goes to the CLI, which fits
+whisper's window to it. whisper-server takes a window per request, but in whisper.cpp 1.9.5
+what it recognizes then depends on the windows of the requests before (the same recording
+came out differently after a longer one), and the whole window instead would be slower than
+the fitted CLI on CPU threads.
+
+It falls back to the CLI, for that recording, whenever the server is not ready yet (the
+first recording right after a start), missing, or failing (a server that failed is stopped
+and started again a little later, at most three times in a row). So it is never slower than
+`transcribe`. On an Apple M6 with `base` and `"auto"`, a command of two to five seconds took
+a median 78 ms instead of 207 ms with Metal, and 1.09 s instead of 1.30 s on CPU threads
+(`-ng`, as on a Linux machine without a GPU). The `command` engine runs your program for each
+recording, unchanged.
+
+The protocol is one JSON object per line. The first line out is `{"type":"ready","protocol":1}`.
+
+```text
+> {"id":1,"op":"transcribe","wav":"<the WAV, base64>","hint":["api","docs"]}
+< {"id":1,"text":"Check the api thread.","via":"whisper-server"}
+> {"id":2,"op":"warm"}
+< {"id":2,"warm":true}
+< {"id":3,"error":"the recording is not a WAV file"}
+```
+
+`hint` is the words of `--expect` (an array, or one string). `via` says what recognized it
+(`whisper-server`, `whisper-cli`, `command`, or `silence`). `error` is what `transcribe`
+would print. `warm` starts the server now (an app calls it when it starts listening) and
+answers once it is ready, or `{"warm":false,"reason":...}` when there is none. Answers carry
+their request's `id` and may come out of order. The end of stdin stops it once what was
+asked is answered; SIGTERM stops it at once. `--no-server` (or `TWR_VOICE_NO_SERVER=1`)
+never starts a server: each recording goes to the CLI.
+
+The server starts on first use, is stopped after five minutes without a recording, and
+stops with `twr voice serve` however it ends: it runs under a small watchdog (`sh`, with
+fixed arguments) that stops it when the pipe to `twr` closes, even if `twr` was killed.
+While it runs, the model stays in memory (148 MB for `base`, 488 MB for `small`).
+
+It listens only on 127.0.0.1, on a free port, and answers only under a random 128-bit path
+(`--request-path`): a web page in a browser can't reach it (whisper-server's replies allow
+any origin, so without the secret any page could have it transcribe), and neither can a
+local program that doesn't know the secret. Requests reach it in memory, and no recording is
+written to disk. It serves no files (an empty `--public` directory). What remains: the
+secret is on whisper-server's command line, which other local users can read in the process
+list (`ps`), as can your own programs. One that reads it can have the server transcribe
+audio of its own, or load another model file it can name (`/load`), which would change what
+your next recordings are heard as until the server stops (five idle minutes, or the app
+quits). It can't read what you said, which goes over a connection of its own. On a machine
+shared with people you don't trust, don't use the warm server: set `[voice] engine =
+"command"`, or start the app with `TWR_VOICE_NO_SERVER=1` in its environment (the same as
+`twr voice serve --no-server`).
+
 ## Where it plays
 
 The desktop app starts a speaker of its own when you start hands-free conversation: `twr speak --control stdio
@@ -217,7 +314,10 @@ thread's name, never what the request says. Answer it on screen, or ask the orch
 lists it, and it stops when the app quits. If the TUI's own speaker already speaks for this
 machine, the app's waits, and voice mode pauses and resumes the one that speaks through the hub:
 speakers of one machine share a device id, which `twr speak --control stdio` prints first
-(`{"type": "speaker", "device", "name"}`).
+(`{"type": "speaker", "device", "name"}`). Once the hub has registered it, and again after
+each reconnect, it prints `{"type": "attached", "device"}`. The desktop host publishes that
+as `attached: true` on its speaker's state (false before it, while it stands by or is
+disconnected, and once it ends), so an app can wait for it before it speaks through the hub.
 
 The local desktop conversation toolbar also attaches this speaker for its read-aloud
 button, restoring the saved live setting without enabling the microphone. Hands-free uses
@@ -237,8 +337,9 @@ stdin quits it.
   is granted the microphone only after you turned voice on, only for audio, and only for the
   app's own page. Push to talk records only while the button is down or until you click again;
   hands-free records until you stop it.
-- **No recordings kept.** Each recording goes to the recognizer and is gone: whisper.cpp reads
-  a private file (mode 0600, in a private temporary directory) that is removed when it is done.
+- **No recordings kept.** Each recording goes to the recognizer and is gone: whisper.cpp's CLI
+  reads a private file (mode 0600, in a private temporary directory) that is removed when it
+  is done, and the server kept warm takes it over a local connection, in memory.
   Nothing is written to the event log but the text you sent, as for a typed message.
 - **The echo filter only listens to this device.** It compares what it hears with what the app
   read aloud lately; it never sends audio or text anywhere to do so.

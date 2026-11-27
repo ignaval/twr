@@ -984,6 +984,18 @@ enum VoiceCmd {
         #[arg(long = "expect", value_name = "WORDS")]
         hint: Vec<String>,
     },
+    /// `transcribe` for a program that recognizes many recordings (the desktop apps): JSON
+    /// lines on stdin and stdout, the model kept loaded by whisper.cpp's `whisper-server`
+    /// (docs/voice.md#a-recognizer-kept-warm). Ends at the end of stdin.
+    Serve {
+        /// Requests on stdin, answers on stdout (the only way it serves).
+        #[arg(long, required = true)]
+        stdio: bool,
+        /// Never start whisper-server: whisper.cpp's CLI for each recording, as `transcribe`
+        /// (also `TWR_VOICE_NO_SERVER=1`).
+        #[arg(long)]
+        no_server: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -8770,6 +8782,37 @@ async fn voice(cmd: VoiceCmd, paths: &Paths) -> anyhow::Result<()> {
                 writeln!(out, "{text}")?;
             }
         }
+        VoiceCmd::Serve {
+            stdio: _,
+            no_server,
+        } => {
+            // `[voice]` is read again for each request: a new model or language applies to
+            // the next recording.
+            let load = move || {
+                let config = Config::load_from(&root)?;
+                Ok(twr_voice::serve::Setup {
+                    voice: config.voice,
+                    data_dir: root.data_dir.clone(),
+                    path: std::env::var_os("PATH"),
+                })
+            };
+            // `TWR_VOICE_NO_SERVER=1`: the same, for an app's `twr` (docs/voice.md).
+            let no_server =
+                no_server || std::env::var_os("TWR_VOICE_NO_SERVER").is_some_and(|v| v == "1");
+            let options = twr_voice::serve::Options {
+                server: !no_server,
+                ..Default::default()
+            };
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .context("handling SIGTERM")?;
+            // SIGTERM or SIGINT: at once, the server's process group stopped on the way out.
+            tokio::select! {
+                r = twr_voice::serve::run(tokio::io::stdin(), tokio::io::stdout(), load, options) => r?,
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        }
     }
     Ok(())
 }
@@ -10739,6 +10782,14 @@ mod tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn voice_serve_cli_contract() {
+        assert!(Cli::try_parse_from(["twr", "voice", "serve", "--stdio"]).is_ok());
+        assert!(Cli::try_parse_from(["twr", "voice", "serve", "--stdio", "--no-server"]).is_ok());
+        // stdio is the only way it serves, and is said.
+        assert!(Cli::try_parse_from(["twr", "voice", "serve"]).is_err());
+    }
 
     #[test]
     fn voice_setup_selection_and_cli_contract() {

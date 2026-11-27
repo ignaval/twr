@@ -48,17 +48,48 @@ export interface VoiceCaptureStatus {
   listenWhileSpeaking?: boolean;
 }
 
+/** What one capture does differently from the configuration (`VoiceCapture.start`). */
+export interface VoiceStartOptions {
+  /**
+   * The silence that ends an utterance in this capture, in ms, instead of the configured
+   * pause (`[voice] pause_ms`), kept within `PAUSE_MS_MIN`..`PAUSE_MS_MAX`. Hands-free and
+   * one-shot only (push ends when `stop` is called). Recognizers that end utterances
+   * themselves (the native ones) ignore it.
+   */
+  endSilenceMs?: number;
+  /**
+   * Browser capture recognizes an utterance during its closing pause, before it ends
+   * (`SPECULATE_MS`), and delivers that result if no speech followed. Default true; false
+   * for a recognizer where a discarded recognition costs (a paid hosted one).
+   */
+  speculate?: boolean;
+}
+
+/** The third argument of `createWebCapture`'s `transcribe`. */
+export interface TranscribeOptions {
+  /**
+   * The utterance has not ended yet: this is recognition during its closing pause, whose
+   * result is dropped if the user goes on talking. A host keeps showing "listening" or
+   * "hearing" for it, not "transcribing". To decline one (the recognizer is busy), reject:
+   * the utterance is then recognized again, non-speculatively, when it ends. A resolved
+   * value is taken as its transcript, an empty one included.
+   */
+  speculative: boolean;
+}
+
 export interface VoiceCapture {
   status(): Promise<VoiceCaptureStatus>;
   /**
    * Push records until `stop`; hands-free emits per utterance. Browser one-shot releases
    * audio after the first VAD-ended utterance, then delivers at most one final. Native
-   * implementations reject one-shot. Call `status` first to load the configured pause.
+   * implementations reject one-shot. Call `status` first to load the configured pause;
+   * `options.endSilenceMs` overrides it for this capture.
    */
   start(
     mode: VoiceMode,
     events: VoiceCaptureEvents,
     hint: string[],
+    options?: VoiceStartOptions,
   ): Promise<void>;
   /** Ends the current utterance (push-to-talk released); its `final` follows. */
   stop(): Promise<void>;
@@ -267,6 +298,31 @@ export interface VadOptions {
   maxMs: number;
   /** Audio kept from before speech began, in ms. */
   preRollMs: number;
+  /**
+   * Silence kept after the last speech frame, in ms: the rest of the pause that ended an
+   * utterance is cut, so the recognizer gets less audio (and a smaller window) to work on.
+   */
+  trailMs: number;
+  /**
+   * Silence after speech at which a `pause` (the utterance so far) is reported, once per
+   * pause, in ms; 0: never. Less than `endSilenceMs` to be of use.
+   */
+  speculateMs?: number;
+}
+
+/** What `VoiceActivity.push` reports. */
+export interface VoiceActivityEvent {
+  /** Speech began. */
+  start?: true;
+  /**
+   * The pause after speech reached `speculateMs`: the utterance so far, as `utterance` would
+   * be if it ended now. Once per pause.
+   */
+  pause?: Float32Array;
+  /** Speech again after a `pause` was reported: that snapshot is not the utterance. */
+  resume?: true;
+  /** The utterance ended (its trailing silence cut to `trailMs`). */
+  utterance?: Float32Array;
 }
 
 /**
@@ -290,7 +346,19 @@ export const VAD_DEFAULTS: VadOptions = {
   endSilenceMs: PAUSE_MS,
   maxMs: 30_000,
   preRollMs: 300,
+  trailMs: 300,
 };
+
+/**
+ * The pause after speech at which browser capture starts recognizing the utterance so far
+ * (speculation): most pauses this long end the utterance, and its recognition is then done,
+ * or under way, by the time the end-of-speech silence has passed.
+ */
+export const SPECULATE_MS = 600;
+/** Speculation is left out when the pause that ends an utterance is not this much longer. */
+export const SPECULATE_LEAD_MS = 200;
+/** Recordings shorter than this (in samples, 0.25 s) are never sent to a recognizer. */
+export const MIN_RECOGNIZED = 16000 * 0.25;
 
 /**
  * An energy detector with an adaptive noise floor: speech is a frame louder than the floor by
@@ -305,12 +373,19 @@ export class VoiceActivity {
   private pre: Float32Array[] = [];
   private utterance: Float32Array[] = [];
   private length = 0;
+  /** Samples of the utterance up to the end of its last speech frame. */
+  private spoken = 0;
+  /** A `pause` was reported in this pause. */
+  private paused = false;
   private pending = new Float32Array(0);
   guard = false;
   constructor(private options: VadOptions = VAD_DEFAULTS) {}
-  /** Feeds samples; returns `start` when speech began, the utterance when it ended. */
-  push(samples: Float32Array): { start?: true; utterance?: Float32Array }[] {
-    const out: { start?: true; utterance?: Float32Array }[] = [];
+  /**
+   * Feeds samples; returns `start` when speech began, the utterance when it ended, and with
+   * `speculateMs`, `pause` and `resume` in between.
+   */
+  push(samples: Float32Array): VoiceActivityEvent[] {
+    const out: VoiceActivityEvent[] = [];
     const joined = new Float32Array(this.pending.length + samples.length);
     joined.set(this.pending);
     joined.set(samples, this.pending.length);
@@ -341,8 +416,10 @@ export class VoiceActivity {
         if (this.run >= this.options.startFrames) {
           this.active = true;
           this.silent = 0;
+          this.paused = false;
           this.utterance = [...this.pre];
           this.length = this.pre.length * frame;
+          this.spoken = this.length;
           this.pre = [];
           out.push({ start: true });
         }
@@ -350,12 +427,28 @@ export class VoiceActivity {
       }
       this.utterance.push(f);
       this.length += frame;
-      this.silent = speech ? 0 : this.silent + frameMs;
+      if (speech) {
+        this.silent = 0;
+        this.spoken = this.length;
+        if (this.paused) {
+          this.paused = false;
+          out.push({ resume: true });
+        }
+      } else this.silent += frameMs;
       if (
         this.silent >= this.options.endSilenceMs ||
         (this.length / 16000) * 1000 >= this.options.maxMs
       )
         out.push({ utterance: this.finish() });
+      else if (
+        !speech &&
+        !this.paused &&
+        this.options.speculateMs &&
+        this.silent >= this.options.speculateMs
+      ) {
+        this.paused = true;
+        out.push({ pause: this.joined() });
+      }
     }
     this.pending = joined.slice(at);
     return out;
@@ -370,17 +463,30 @@ export class VoiceActivity {
     this.pre = [];
     this.pending = new Float32Array(0);
   }
-  private finish() {
-    const all = new Float32Array(this.length);
+  /** The utterance so far, its silence after the last speech frame cut to `trailMs`. */
+  private joined() {
+    const keep = Math.min(
+      this.length,
+      this.spoken + Math.round((this.options.trailMs / 1000) * 16000),
+    );
+    const all = new Float32Array(keep);
     let at = 0;
     for (const f of this.utterance) {
-      all.set(f, at);
-      at += f.length;
+      if (at >= keep) break;
+      const part = f.length <= keep - at ? f : f.subarray(0, keep - at);
+      all.set(part, at);
+      at += part.length;
     }
+    return all;
+  }
+  private finish() {
+    const all = this.joined();
     this.active = false;
     this.run = 0;
+    this.paused = false;
     this.utterance = [];
     this.length = 0;
+    this.spoken = 0;
     return all;
   }
 }
@@ -434,11 +540,31 @@ export const PUSH_MAX_SECONDS = 120;
 /**
  * The browser's microphone and an external recognizer (`transcribe`): the desktop renderer.
  * Echo cancellation, noise suppression and gain control are the browser's.
+ *
+ * Each utterance is recognized once, in order, through one queue per capture. In hands-free
+ * and one-shot captures it may be recognized earlier: once `SPECULATE_MS` of silence follows
+ * speech, the utterance so far is queued for recognition (`{ speculative: true }`). If the
+ * utterance ends with no speech since, that result is its `final` (the audio is the same: the
+ * silence after speech is cut to `trailMs` either way); if the user talked again, it is
+ * dropped and the whole utterance recognized when it ends. At most one per pause.
  */
 export function createWebCapture(
-  transcribe: (wav: Uint8Array, hint: string[]) => Promise<string>,
+  transcribe: (
+    wav: Uint8Array,
+    hint: string[],
+    options: TranscribeOptions,
+  ) => Promise<string>,
   status: () => Promise<VoiceCaptureStatus>,
 ): VoiceCapture {
+  /** A recognition of an utterance so far, for when it ends without more speech. */
+  interface Speculation {
+    /** The samples it recognizes. */
+    length: number;
+    /** The user talked again (or the utterance was dropped): never delivered. */
+    stale: boolean;
+    /** Its transcript; undefined: not run (stale by its turn) or it failed. */
+    text: Promise<string | undefined>;
+  }
   interface Run {
     mode: VoiceMode;
     events: VoiceCaptureEvents;
@@ -455,6 +581,7 @@ export function createWebCapture(
     released?: Promise<void>;
     chain: Promise<void>;
     finished?: Promise<void>;
+    speculation?: Speculation;
   }
   let current: Run | undefined;
   let pauseMs = PAUSE_MS;
@@ -475,21 +602,59 @@ export function createWebCapture(
     run.released = run.context?.close().catch(() => {}) || Promise.resolve();
     return run.released;
   };
+  const message = (error: unknown) =>
+    error instanceof Error ? error.message : String(error);
+  /** Drops the speculation under way: the user talked again, or the utterance is gone. */
+  const discard = (run: Run) => {
+    if (run.speculation) run.speculation.stale = true;
+    run.speculation = undefined;
+  };
+  /** Queues recognition of the utterance so far (`VoiceActivity`'s `pause`). */
+  const speculate = (run: Run, samples: Float32Array) => {
+    discard(run);
+    if (samples.length < MIN_RECOGNIZED) return;
+    const speculation: Speculation = {
+      length: samples.length,
+      stale: false,
+      text: Promise.resolve(undefined),
+    };
+    speculation.text = run.chain.then(async () => {
+      if (current !== run || speculation.stale) return undefined;
+      try {
+        return await transcribe(encodeWav(samples), run.hints, {
+          speculative: true,
+        });
+      } catch {
+        // Recognized again when the utterance ends, where a failure is reported.
+        return undefined;
+      }
+    });
+    run.chain = speculation.text.then(() => {});
+    run.speculation = speculation;
+  };
   const recognize = (run: Run, samples: Float32Array) => {
+    const speculation = run.speculation;
+    run.speculation = undefined;
+    const reuse =
+      speculation && !speculation.stale && speculation.length === samples.length
+        ? speculation
+        : undefined;
+    if (speculation && !reuse) speculation.stale = true;
     // Each run has its own queue so a cancelled inference cannot block its replacement.
     run.chain = run.chain.then(async () => {
       if (current !== run) return;
       try {
-        const text =
-          samples.length < 16000 * 0.25
+        let text = reuse ? await reuse.text : undefined;
+        if (current !== run) return;
+        text ??=
+          samples.length < MIN_RECOGNIZED
             ? ""
-            : await transcribe(encodeWav(samples), run.hints);
+            : await transcribe(encodeWav(samples), run.hints, {
+                speculative: false,
+              });
         if (current === run) run.events.final(text);
       } catch (error) {
-        if (current === run)
-          run.events.error(
-            error instanceof Error ? error.message : String(error),
-          );
+        if (current === run) run.events.error(message(error));
       }
     });
     return run.chain;
@@ -499,6 +664,7 @@ export function createWebCapture(
     // Release before inference and before final, including the automatically ended path.
     run.finished = release(run).then(async () => {
       if (samples) recognize(run, samples);
+      else discard(run);
       await run.chain;
     });
     return run.finished;
@@ -509,9 +675,21 @@ export function createWebCapture(
       if (s.pauseMs) pauseMs = clampPause(s.pauseMs);
       return s;
     },
-    async start(mode, events, hint) {
+    async start(mode, events, hint, options = {}) {
       const previous = current;
-      const vad = new VoiceActivity({ ...VAD_DEFAULTS, endSilenceMs: pauseMs });
+      // Not a number (undefined included): the configured pause.
+      const endSilenceMs = Number.isFinite(options.endSilenceMs)
+        ? clampPause(options.endSilenceMs!)
+        : pauseMs;
+      const speculating =
+        mode !== "push" &&
+        options.speculate !== false &&
+        endSilenceMs >= SPECULATE_MS + SPECULATE_LEAD_MS;
+      const vad = new VoiceActivity({
+        ...VAD_DEFAULTS,
+        endSilenceMs,
+        speculateMs: speculating ? SPECULATE_MS : 0,
+      });
       vad.guard = guard;
       const run: Run = {
         mode,
@@ -569,8 +747,13 @@ export function createWebCapture(
           if (vadDeaf) return;
           for (const happened of vad.push(samples)) {
             if (current !== run || !run.listening) break;
-            if (happened.start) events.speechStart();
+            if (happened.start) {
+              discard(run);
+              events.speechStart();
+            }
             if (current !== run || !run.listening) break;
+            if (happened.resume) discard(run);
+            if (happened.pause) speculate(run, happened.pause);
             if (happened.utterance) {
               if (mode === "one-shot") {
                 void finish(run, happened.utterance);
@@ -610,14 +793,20 @@ export function createWebCapture(
     async cancel() {
       const run = current;
       current = undefined;
-      if (run) await release(run);
+      if (run) {
+        discard(run);
+        await release(run);
+      }
     },
     setEchoGuard(playing) {
       guard = playing;
       if (current) current.vad.guard = playing;
     },
     setDeaf(on) {
-      if (on && !deaf) current?.vad.reset();
+      if (on && !deaf && current) {
+        current.vad.reset();
+        discard(current);
+      }
       deaf = on;
     },
   };

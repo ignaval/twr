@@ -1,7 +1,8 @@
 // The desktop's half of voice mode (docs/voice.md): recognizing a recording with the bundled
-// `twr voice transcribe`, and running this computer's own speaker (`twr speak --control stdio`)
-// so voice mode can pause it the moment the user talks. The renderer records; no audio
-// leaves this computer unless `[voice] engine = "command"` sends it somewhere.
+// `twr` (`twr voice serve --stdio`, which keeps the model loaded, else `twr voice transcribe`
+// per recording), and running this computer's own speaker (`twr speak --control stdio`) so
+// voice mode can pause it the moment the user talks. The renderer records; no audio leaves
+// this computer unless `[voice] engine = "command"` sends it somewhere.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { hostname } from "node:os";
 import { z } from "zod";
@@ -16,6 +17,8 @@ export const MAX_RECORDING = 16000 * 2 * 120 + 4096;
  */
 const TRANSCRIBE_TIMEOUT = 630_000;
 const STOP_GRACE = 5_000;
+/** How long `twr voice serve` may take to say it is ready before the CLI is used instead. */
+const SERVE_READY_TIMEOUT = 10_000;
 /** `twr voice setup` downloads 148 MB: generous for a slow connection. */
 const SETUP_TIMEOUT = 30 * 60_000;
 
@@ -105,11 +108,41 @@ export interface SpeakerEvent {
   playing: boolean;
   paused: boolean;
   queued: number;
+  /**
+   * The hub has registered this speaker (`{"type":"attached"}` from `twr speak`), again after
+   * a reconnect: a workspace's speech reaches it now. False until then, while it stands by or
+   * is disconnected, and once it ends.
+   */
+  attached?: boolean;
   error?: string;
+}
+
+/** An answer of `twr voice serve` (crates/twr-voice/src/serve.rs, docs/voice.md). */
+interface ServeAnswer {
+  id?: unknown;
+  text?: unknown;
+  error?: unknown;
+  warm?: unknown;
+  reason?: unknown;
+}
+
+/** `twr voice serve --stdio`, running. */
+interface Serve {
+  child: ChildProcessWithoutNullStreams;
+  /** Its first line came (`{"type":"ready"}`): it takes requests. False: it ended first. */
+  ready: Promise<boolean>;
+  pending: Map<number, (answer: ServeAnswer | undefined) => void>;
+  stderr: string;
 }
 
 export class DesktopVoice {
   private speaker?: ChildProcessWithoutNullStreams;
+  private serve?: Serve;
+  /** `twr voice serve` crashed once and was restarted; off: it can't be used, the CLI is. */
+  private serveCrashes = 0;
+  private serveOff = false;
+  private disposed = false;
+  private requestId = 0;
   /** The download under way: a second click waits for it rather than starting another. */
   private setupRun?: Promise<unknown>;
   /** What it plays per workspace: the state shown is all of them together. */
@@ -120,6 +153,7 @@ export class DesktopVoice {
   private state: SpeakerEvent = {
     running: false,
     active: false,
+    attached: false,
     name: speakerName(),
     playing: false,
     paused: false,
@@ -173,9 +207,49 @@ export class DesktopVoice {
     return this.status();
   }
 
+  /**
+   * Starts the recognizer kept warm (`twr voice serve`, which loads the model now), so the
+   * first recording is not slowed by loading it. Hosts call it when capture starts; it never
+   * fails (without it, each recording runs `twr voice transcribe`).
+   */
+  warm(): void {
+    const serve = this.startServe();
+    if (!serve) return;
+    void serve.ready.then((ready) => {
+      if (ready) void this.request(serve, { op: "warm" }, 90_000);
+    });
+  }
+
+  /**
+   * The text of `recording` (a 16 kHz mono 16-bit WAV), expecting the words of `hint`: through
+   * `twr voice serve` when it runs, else `twr voice transcribe`, with the same result and
+   * errors either way.
+   */
   async transcribe(recording: unknown, hint: unknown) {
     const wav = recordingSchema.parse(recording);
     const words = hintSchema.parse(hint);
+    const serve = this.startServe();
+    if (serve && (await this.waitReady(serve))) {
+      const answer = await this.request(
+        serve,
+        {
+          op: "transcribe",
+          wav: Buffer.from(wav).toString("base64"),
+          hint: words,
+        },
+        TRANSCRIBE_TIMEOUT,
+      );
+      // Undefined: it ended (crashed) or hung meanwhile; recognized once more, by the CLI.
+      if (answer) {
+        if (typeof answer.error === "string") throw new Error(answer.error);
+        return { text: typeof answer.text === "string" ? answer.text : "" };
+      }
+    }
+    return this.transcribeOnce(wav, words);
+  }
+
+  /** `twr voice transcribe`, for one recording. */
+  private async transcribeOnce(wav: Uint8Array, words: string[]) {
     const args = ["voice", "transcribe", "--json"];
     if (words.length) args.push("--expect", words.join(" "));
     const run = await runWithInput(
@@ -188,6 +262,114 @@ export class DesktopVoice {
     if (run.code !== 0) throw new Error(cliError(run));
     const text = JSON.parse(run.stdout).text;
     return { text: typeof text === "string" ? text : "" };
+  }
+
+  /** `twr voice serve`, started unless it can't be used. */
+  private startServe(): Serve | undefined {
+    if (this.serve) return this.serve;
+    if (this.serveOff || this.disposed) return undefined;
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(this.twr(), ["voice", "serve", "--stdio"], {
+        env: this.env(),
+        stdio: "pipe",
+      });
+    } catch {
+      this.serveOff = true;
+      return undefined;
+    }
+    let ready!: (value: boolean) => void;
+    const serve: Serve = {
+      child,
+      ready: new Promise((resolve) => (ready = resolve)),
+      pending: new Map(),
+      stderr: "",
+    };
+    let wasReady = false;
+    let over = false;
+    this.serve = serve;
+    let out = "";
+    child.stdout.on("data", (chunk) => {
+      out += chunk;
+      let end;
+      while ((end = out.indexOf("\n")) >= 0) {
+        const line = out.slice(0, end);
+        out = out.slice(end + 1);
+        let v: ServeAnswer & { type?: unknown };
+        try {
+          v = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (v.type === "ready") {
+          wasReady = true;
+          ready(true);
+        } else if (typeof v.id === "number") {
+          const answer = serve.pending.get(v.id);
+          serve.pending.delete(v.id);
+          answer?.(v);
+        }
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      serve.stderr = (serve.stderr + chunk).slice(-4096);
+    });
+    child.stdin.on("error", () => {});
+    const ended = () => {
+      if (over) return;
+      over = true;
+      if (this.serve === serve) this.serve = undefined;
+      ready(false);
+      // An older `twr` without it ends before its first line: the CLI from now on. One that
+      // crashes is started again once, then the CLI is.
+      if (!wasReady || ++this.serveCrashes > 1) this.serveOff = true;
+      for (const answer of serve.pending.values()) answer(undefined);
+      serve.pending.clear();
+    };
+    child.on("error", ended);
+    child.on("close", ended);
+    return serve;
+  }
+
+  /** Whether `serve` took requests within its time; else it is stopped and the CLI used. */
+  private async waitReady(serve: Serve) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), SERVE_READY_TIMEOUT);
+    });
+    const ready = await Promise.race([serve.ready, late]);
+    clearTimeout(timer);
+    if (!ready) {
+      this.serveOff = true;
+      serve.child.kill("SIGTERM");
+    }
+    return ready;
+  }
+
+  /** One request to `serve`; undefined if it ended or didn't answer within `timeout`. */
+  private request(
+    serve: Serve,
+    request: Record<string, unknown>,
+    timeout: number,
+  ): Promise<ServeAnswer | undefined> {
+    const id = ++this.requestId;
+    return new Promise((resolve) => {
+      if (!serve.child.stdin.writable) {
+        resolve(undefined);
+        return;
+      }
+      const timer = setTimeout(() => {
+        serve.pending.delete(id);
+        // Hung: stopped (counted as a crash), and this one recognized by the CLI.
+        serve.child.kill("SIGTERM");
+        resolve(undefined);
+      }, timeout);
+      serve.pending.set(id, (answer) => {
+        clearTimeout(timer);
+        resolve(answer);
+      });
+      serve.child.stdin.write(JSON.stringify({ id, ...request }) + "\n");
+    });
   }
 
   private publish(patch: Partial<SpeakerEvent>) {
@@ -223,7 +405,12 @@ export class DesktopVoice {
       { env: this.env(), stdio: "pipe" },
     );
     this.speaker = child;
-    this.publish({ running: true, active: false, error: undefined });
+    this.publish({
+      running: true,
+      active: false,
+      attached: false,
+      error: undefined,
+    });
     let out = "";
     child.stdout.on("data", (chunk) => {
       out += chunk;
@@ -235,6 +422,12 @@ export class DesktopVoice {
           const v = JSON.parse(line);
           if (v.type === "speaker" && typeof v.device === "string")
             this.publish({ device: v.device });
+          // The hub registered it (once connected, and again after each reconnect).
+          if (v.type === "attached")
+            this.publish({
+              attached: true,
+              ...(typeof v.device === "string" ? { device: v.device } : {}),
+            });
           if (v.type === "state" && typeof v.workspace === "string") {
             this.workspaces.set(v.workspace, {
               playing: Boolean(v.playing),
@@ -259,13 +452,21 @@ export class DesktopVoice {
     let err = "";
     child.stderr.on("data", (chunk) => {
       err = (err + chunk).slice(-4096);
-      if (/standing by/.test(String(chunk))) this.publish({ active: false });
+      if (/standing by/.test(String(chunk)))
+        this.publish({ active: false, attached: false });
+      if (/: disconnected \(/.test(String(chunk)))
+        this.publish({ attached: false });
       if (/this speaker speaks now|connected; live reading/.test(String(chunk)))
         this.publish({ active: true });
     });
     child.on("error", (error) => {
       this.speaker = undefined;
-      this.publish({ running: false, active: false, error: error.message });
+      this.publish({
+        running: false,
+        active: false,
+        attached: false,
+        error: error.message,
+      });
     });
     child.on("close", (code) => {
       if (this.speaker === child) this.speaker = undefined;
@@ -274,6 +475,7 @@ export class DesktopVoice {
       this.publish({
         running: false,
         active: false,
+        attached: false,
         playing: false,
         paused: false,
         queued: 0,
@@ -283,10 +485,16 @@ export class DesktopVoice {
     return this.state;
   }
 
-  /** Stops the speaker (the app quits). */
+  /** Stops the speaker and the recognizer kept warm (the app quits). */
   dispose() {
+    this.disposed = true;
     this.write("quit");
     const child = this.speaker;
     setTimeout(() => child?.kill("SIGTERM"), 1500).unref();
+    // The end of its input stops it (and its whisper-server) once what it was asked is
+    // answered; SIGTERM at once if it is still there.
+    const serve = this.serve?.child;
+    serve?.stdin.end();
+    setTimeout(() => serve?.kill("SIGTERM"), 1500).unref();
   }
 }

@@ -1,0 +1,1577 @@
+//! A recognizer kept warm: `twr voice serve --stdio`.
+//!
+//! `twr voice transcribe` runs whisper.cpp's CLI once per recording, and the CLI loads the
+//! model each time: on a fast machine most of the time a short command takes. `serve` answers
+//! the same requests from one long-lived process. For the whisper engine it supervises
+//! whisper.cpp's own `whisper-server` (the packages that ship `whisper-cli` ship it beside
+//! it), which keeps the model loaded, and it recognizes with the CLI, exactly as
+//! `transcribe` does, whenever that server is not ready, missing or failing. The `command`
+//! engine runs the user's program per recording, as `transcribe` does.
+//!
+//! Each request reads `[voice]` again, so a change of model or language applies to the next
+//! recording; a server for another model (or CLI) is stopped and a new one started.
+//!
+//! ## Protocol
+//!
+//! One JSON object per line on stdin and on stdout. The first line out is
+//! `{"type":"ready","protocol":1}`. Requests carry an `id` (any JSON value) echoed in their
+//! answer; answers may come out of order.
+//!
+//! - `{"id":1,"op":"transcribe","wav":"<base64 WAV>","hint":["api","docs"]}`: the recording
+//!   `twr voice transcribe` takes (16 kHz mono 16-bit PCM WAV, at most two minutes) and the
+//!   words of `--expect` (an array, or one string). Answers `{"id":1,"text":"..."}` (empty:
+//!   nothing was said) with `via` (`whisper-server`, `whisper-cli`, `command` or `silence`),
+//!   or `{"id":1,"error":"..."}` with the error `transcribe` would print.
+//! - `{"id":2,"op":"warm"}`: starts the server now (a host calls it when it starts
+//!   listening) and answers once it is ready, or can't be: `{"id":2,"warm":true}`, or
+//!   `{"id":2,"warm":false,"reason":"..."}`.
+//!
+//! The end of stdin ends it once the requests under way are answered; SIGTERM ends it at once.
+//! Either way the server's process group is stopped.
+//!
+//! ## The server
+//!
+//! It is started on first use (`warm` or a recording), listens on 127.0.0.1 on a free port,
+//! and answers only under a random 128-bit path prefix (`--request-path`), so another local
+//! process (a web page in a browser included: its replies allow any origin) can't use it
+//! without the secret. It is stopped after [`IDLE`] without a request. It serves nothing else
+//! (an empty `--public` directory), reads the recording from memory (no file), and is run
+//! under a small `sh` watchdog that stops it when this process ends, however it ends. It is
+//! given exactly the CLI's settings: the model, the threads, beam search of 5 (the CLI's
+//! default), no timestamps, and per recording the language and the prompt.
+//!
+//! It is used only where `twr voice transcribe` shows whisper its whole 30-second window:
+//! with `[voice] language = "auto"` (and never asked for a smaller one). With a language
+//! named, the CLI and its window fitted to each recording (`-ac`, [`engine::audio_context`])
+//! are kept. whisper-server takes `audio_ctx` per request, but in whisper.cpp 1.9.5 what it
+//! recognizes then depends on the windows of the requests before it: after a larger window,
+//! a recording came out otherwise than in a fresh process ("Add Milk" for "Admil", "Clored"
+//! for "Claude"), so it could not answer as the CLI does. With the window always whole its
+//! answers were the CLI's own, word for word, on 40 commands. A whole window for a language
+//! named would be faster with Metal but slower than the fitted CLI on CPU threads (0.73 s
+//! for 0.34 s on an Apple M6 with `-ng`), and answer otherwise.
+
+use std::ffi::OsString;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+use twr_core::config::VoiceConfig;
+
+use crate::engine::{self, Kind};
+
+/// The protocol's version, in the first line out.
+pub const PROTOCOL: u32 = 1;
+/// whisper.cpp's server, looked for beside its CLI.
+pub const SERVER_PROGRAM: &str = "whisper-server";
+/// How long the server is kept without a request.
+pub const IDLE: Duration = Duration::from_secs(5 * 60);
+/// How long the server may take to load its model.
+pub const STARTUP: Duration = Duration::from_secs(60);
+/// Failed starts of one server (one model, one CLI) before only the CLI is used.
+const MAX_FAILURES: u32 = 3;
+/// The longest request line: a two-minute recording in base64, and room for the rest.
+const MAX_LINE: usize = crate::wav::MAX_BYTES.div_ceil(3) * 4 + 64 * 1024;
+/// The most bytes of a server's reply kept.
+const MAX_REPLY: u64 = 1024 * 1024;
+
+/// The watchdog `whisper-server` runs under (`sh -c`, the program and its arguments after
+/// it, never through the shell's parsing): it holds the read end of a pipe whose write end
+/// only this process has, and stops the server when that pipe ends (this process ended,
+/// even killed), or ends itself when the server does.
+const WATCHDOG: &str = r#"exec 3<&0 0</dev/null
+"$@" 3<&- &
+p=$!
+{ read -r _ <&3; kill "$p" 2>/dev/null; } &
+w=$!
+wait "$p"
+s=$?
+kill "$w" 2>/dev/null
+exit "$s""#;
+
+/// How `serve` runs.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// How long the server is kept without a request ([`IDLE`]).
+    pub idle: Duration,
+    /// How long it may take to start ([`STARTUP`]).
+    pub startup: Duration,
+    /// false: never a server, the CLI per recording (`--no-server`, for comparison).
+    pub server: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            idle: IDLE,
+            startup: STARTUP,
+            server: true,
+        }
+    }
+}
+
+/// What a request is answered with: `[voice]`, twr's data directory and `$PATH`, read for
+/// each request.
+#[derive(Debug, Clone)]
+pub struct Setup {
+    pub voice: VoiceConfig,
+    pub data_dir: PathBuf,
+    pub path: Option<OsString>,
+}
+
+/// Answers the requests of `input` on `output` ([the protocol](self)) until `input` ends,
+/// with the setup `load` reads for each one.
+pub async fn run<R, W, F>(input: R, output: W, load: F, options: Options) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> anyhow::Result<Setup> + Send + Sync + 'static,
+{
+    let warm = Arc::new(Warm::new(options));
+    // Stops the server however this ends: answered, failed, or dropped (SIGTERM).
+    let _stop = StopOnDrop(warm.clone());
+    let load = Arc::new(load);
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let writer = tokio::spawn(async move {
+        let mut output = output;
+        while let Some(v) = rx.recv().await {
+            let mut line = v.to_string();
+            line.push('\n');
+            if output.write_all(line.as_bytes()).await.is_err() || output.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let _ = tx.send(json!({"type": "ready", "protocol": PROTOCOL}));
+    let idle = tokio::spawn(warm.clone().idle_loop());
+    let mut tasks = JoinSet::new();
+    let mut input = BufReader::new(input);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = (&mut input)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .await
+            .context("reading a request")?;
+        if n == 0 {
+            break;
+        }
+        if line.len() > MAX_LINE && !line.ends_with(b"\n") {
+            // The rest of the line is skipped, a bounded piece at a time.
+            loop {
+                let mut rest = Vec::new();
+                let n = (&mut input)
+                    .take(64 * 1024)
+                    .read_until(b'\n', &mut rest)
+                    .await
+                    .context("reading a request")?;
+                if n == 0 || rest.ends_with(b"\n") {
+                    break;
+                }
+            }
+            let _ = tx.send(json!({"id": null, "error": "the request is too long"}));
+            continue;
+        }
+        while tasks.try_join_next().is_some() {}
+        let request = match serde_json::from_slice::<Value>(trim(&line)) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) if trim(&line).is_empty() => continue,
+            _ => {
+                let _ = tx.send(json!({"id": null, "error": "the request is not a JSON object"}));
+                continue;
+            }
+        };
+        let (warm, load, tx) = (warm.clone(), load.clone(), tx.clone());
+        tasks.spawn(async move {
+            let answer = answer(&warm, &*load, request).await;
+            let _ = tx.send(answer);
+        });
+    }
+    // The end of input: what was asked is answered, then the server is stopped.
+    while tasks.join_next().await.is_some() {}
+    idle.abort();
+    warm.stop_server().await;
+    drop(tx);
+    let _ = writer.await;
+    Ok(())
+}
+
+fn trim(line: &[u8]) -> &[u8] {
+    line.trim_ascii()
+}
+
+async fn answer<F>(warm: &Arc<Warm>, load: &F, request: Value) -> Value
+where
+    F: Fn() -> anyhow::Result<Setup>,
+{
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    match request.get("op").and_then(Value::as_str) {
+        Some("transcribe") => {
+            let result = async {
+                let wav = request
+                    .get("wav")
+                    .and_then(Value::as_str)
+                    .context("the request has no recording (`wav`)")?;
+                let wav = base64(wav).context("the recording is not base64")?;
+                let hint: Vec<String> = match request.get("hint") {
+                    Some(Value::String(s)) => vec![s.clone()],
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .filter_map(|w| w.as_str().map(str::to_owned))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                warm.transcribe(&load()?, &wav, &hint).await
+            }
+            .await;
+            match result {
+                Ok((text, via)) => json!({"id": id, "text": text, "via": via}),
+                Err(e) => json!({"id": id, "error": format!("{e:#}")}),
+            }
+        }
+        Some("warm") => match load() {
+            Ok(setup) => match warm.warm(&setup).await {
+                Ok(()) => json!({"id": id, "warm": true}),
+                Err(why) => json!({"id": id, "warm": false, "reason": why}),
+            },
+            Err(e) => json!({"id": id, "warm": false, "reason": format!("{e:#}")}),
+        },
+        Some(op) => json!({"id": id, "error": format!("unknown op {op:?}")}),
+        None => json!({"id": id, "error": "the request has no op"}),
+    }
+}
+
+/// What a server is for: one is kept per CLI and model (the language and the words to
+/// expect go with each recording).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Key {
+    program: PathBuf,
+    model: PathBuf,
+    /// The CLI it stands in for, for the timeout's message.
+    cli: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Phase {
+    Starting,
+    Ready,
+    Failed(String),
+}
+
+/// A `whisper-server` under its watchdog, in a process group of its own.
+struct Server {
+    key: Key,
+    id: u64,
+    port: u16,
+    /// The secret path prefix, `/` and 32 hex digits.
+    prefix: String,
+    pgid: i32,
+    /// Set once its watchdog was reaped: its group id is not signalled any more.
+    exited: Arc<AtomicBool>,
+    phase: watch::Sender<Phase>,
+    /// The watchdog's pipe: ends with this process.
+    _pipe: tokio::process::ChildStdin,
+    /// Its empty `--public` directory.
+    _public: tempfile::TempDir,
+    /// The end of what it wrote on stderr, for why it failed.
+    stderr: Arc<Mutex<String>>,
+}
+
+impl Server {
+    fn signal(&self, sig: i32) {
+        if !self.exited.load(Ordering::SeqCst) {
+            // SAFETY: a negative pid signals the process group led by our child, which is
+            // not reaped yet (`exited`), so the id still names it.
+            unsafe {
+                libc::kill(-self.pgid, sig);
+            }
+        }
+    }
+
+    /// Stops it: SIGTERM, then SIGKILL if it is still there after two seconds.
+    async fn stop(&self) {
+        self.signal(libc::SIGTERM);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !self.exited.load(Ordering::SeqCst) && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.signal(libc::SIGKILL);
+    }
+
+    fn why(&self) -> String {
+        let tail = self.stderr.lock().map(|s| s.clone()).unwrap_or_default();
+        let last = tail
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("whisper_") && !l.starts_with("ggml_"))
+            .unwrap_or("")
+            .to_string();
+        last
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.signal(libc::SIGKILL);
+    }
+}
+
+#[derive(Default)]
+struct State {
+    server: Option<Arc<Server>>,
+    /// Failed starts of `failed`'s server in a row, and when to try again.
+    failures: u32,
+    failed: Option<Key>,
+    retry_at: Option<Instant>,
+}
+
+/// The server of `serve`, started, kept and stopped.
+struct Warm {
+    options: Options,
+    state: Mutex<State>,
+    /// Requests being recognized by the server: it is not idle meanwhile.
+    busy: AtomicUsize,
+    last_used: Mutex<Instant>,
+    ids: AtomicU64,
+}
+
+struct StopOnDrop(Arc<Warm>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        // Its Drop kills the group; a request under way keeps its own reference only until
+        // it is dropped too.
+        if let Ok(mut st) = self.0.state.lock() {
+            if let Some(s) = st.server.take() {
+                s.signal(libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// The server beside `cli`, from the same package: by its path, then by the file it links to.
+pub fn server_program(cli: &Path) -> Option<PathBuf> {
+    let beside = |p: &Path| {
+        let s = p.parent()?.join(SERVER_PROGRAM);
+        is_executable(&s).then_some(s)
+    };
+    beside(cli).or_else(|| beside(&std::fs::canonicalize(cli).ok()?))
+}
+
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+impl Warm {
+    fn new(options: Options) -> Self {
+        Warm {
+            options,
+            state: Mutex::new(State::default()),
+            busy: AtomicUsize::new(0),
+            last_used: Mutex::new(Instant::now()),
+            ids: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        if let Ok(mut t) = self.last_used.lock() {
+            *t = Instant::now();
+        }
+    }
+
+    fn key(&self, kind: &Kind) -> Result<Key, String> {
+        let Kind::Whisper {
+            program,
+            model,
+            language,
+        } = kind
+        else {
+            return Err("the command engine runs your program for each recording".into());
+        };
+        if !self.options.server {
+            return Err("no server (--no-server)".into());
+        }
+        if language != "auto" {
+            return Err(format!(
+                "with [voice] language = {language:?}, whisper-cli's window fitted to each \
+                 recording is used (docs/voice.md)"
+            ));
+        }
+        let server = server_program(program)
+            .ok_or_else(|| format!("no {SERVER_PROGRAM} beside {}", program.display()))?;
+        Ok(Key {
+            program: server,
+            model: model.clone(),
+            cli: label(program),
+        })
+    }
+
+    /// The server for `key` if it is ready; else it is started (unless it failed lately) and
+    /// `None`: this recording goes to the CLI.
+    fn ready(self: &Arc<Self>, key: &Key) -> Option<Arc<Server>> {
+        let mut st = self.state.lock().ok()?;
+        let now = st.server.as_ref().map(|s| {
+            let phase = s.phase.borrow().clone();
+            (&s.key == key, phase, s.exited.load(Ordering::SeqCst))
+        });
+        match now {
+            Some((true, Phase::Ready, false)) => return st.server.clone(),
+            Some((true, Phase::Starting, false)) => return None,
+            Some((same, phase, exited)) => {
+                // Another model or CLI ([voice] changed), or one that ended: stopped.
+                let old = st.server.take().unwrap();
+                if same && (exited || matches!(phase, Phase::Failed(_))) {
+                    self.count_failure(&mut st, key);
+                }
+                tokio::spawn(async move { old.stop().await });
+            }
+            None => {}
+        }
+        self.start(&mut st, key);
+        None
+    }
+
+    fn count_failure(&self, st: &mut State, key: &Key) {
+        if st.failed.as_ref() != Some(key) {
+            st.failed = Some(key.clone());
+            st.failures = 0;
+        }
+        st.failures += 1;
+        st.retry_at = Some(Instant::now() + Duration::from_secs(5) * st.failures);
+    }
+
+    fn start(self: &Arc<Self>, st: &mut State, key: &Key) {
+        if st.server.is_some() {
+            return;
+        }
+        if st.failed.as_ref() == Some(key) {
+            if st.failures >= MAX_FAILURES {
+                return;
+            }
+            if st.retry_at.is_some_and(|at| Instant::now() < at) {
+                return;
+            }
+        }
+        match self.spawn(key) {
+            Ok(server) => {
+                let server = Arc::new(server);
+                st.server = Some(server.clone());
+                self.touch();
+                let warm = self.clone();
+                tokio::spawn(async move { warm.until_ready(server).await });
+            }
+            Err(e) => {
+                eprintln!("twr voice serve: {SERVER_PROGRAM} not started: {e:#}");
+                self.count_failure(st, key);
+            }
+        }
+    }
+
+    fn spawn(&self, key: &Key) -> anyhow::Result<Server> {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr())
+            .context("finding a free port")?
+            .port();
+        let prefix = format!("/{}", secret()?);
+        let public = tempfile::Builder::new()
+            .prefix("twr-voice-server-")
+            .tempdir()
+            .context("making the server's empty directory")?;
+        let mut args: Vec<OsString> = vec![
+            "-m".into(),
+            key.model.clone().into(),
+            "-bs".into(),
+            "5".into(),
+            "-bo".into(),
+            "5".into(),
+            "-nt".into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string().into(),
+            "--request-path".into(),
+            prefix.clone().into(),
+            "--public".into(),
+            public.path().into(),
+        ];
+        if let Some(n) = engine::threads() {
+            args.extend(["-t".into(), n.to_string().into()]);
+        }
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(WATCHDOG)
+            .arg("twr-whisper-server")
+            .arg(&key.program)
+            .args(&args)
+            .current_dir(public.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0)
+            .spawn()
+            .with_context(|| format!("running {}", key.program.display()))?;
+        let pgid = child
+            .id()
+            .and_then(|p| i32::try_from(p).ok())
+            .context("the server's process id")?;
+        let pipe = child.stdin.take().context("the server's watchdog pipe")?;
+        let stderr = Arc::new(Mutex::new(String::new()));
+        if let Some(mut err) = child.stderr.take() {
+            let tail = stderr.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = err.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut t) = tail.lock() {
+                        t.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if t.len() > 8192 {
+                            let cut = t.len() - 4096;
+                            let cut = (cut..t.len()).find(|&i| t.is_char_boundary(i)).unwrap();
+                            t.drain(..cut);
+                        }
+                    }
+                }
+            });
+        }
+        let exited = Arc::new(AtomicBool::new(false));
+        let (phase, _) = watch::channel(Phase::Starting);
+        {
+            let (exited, phase) = (exited.clone(), phase.clone());
+            tokio::spawn(async move {
+                let status = child.wait().await;
+                exited.store(true, Ordering::SeqCst);
+                let why = match status {
+                    Ok(s) => format!("it exited ({s})"),
+                    Err(e) => format!("waiting for it: {e}"),
+                };
+                phase.send_if_modified(|p| {
+                    if matches!(p, Phase::Failed(_)) {
+                        return false;
+                    }
+                    *p = Phase::Failed(why.clone());
+                    true
+                });
+            });
+        }
+        Ok(Server {
+            key: key.clone(),
+            id: self.ids.fetch_add(1, Ordering::SeqCst),
+            port,
+            prefix,
+            pgid,
+            exited,
+            phase,
+            _pipe: pipe,
+            _public: public,
+            stderr,
+        })
+    }
+
+    /// Waits for `server` to answer its health check; marks it ready, or failed.
+    async fn until_ready(self: Arc<Self>, server: Arc<Server>) {
+        let until = Instant::now() + self.options.startup;
+        let mut exits = server.phase.subscribe();
+        loop {
+            if server.exited.load(Ordering::SeqCst) {
+                break;
+            }
+            let health = format!("{}/health", server.prefix);
+            if let Ok((200, _)) = http(
+                server.port,
+                "GET",
+                &health,
+                None,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            {
+                let ready = server.phase.send_if_modified(|p| {
+                    let starting = *p == Phase::Starting;
+                    if starting {
+                        *p = Phase::Ready;
+                    }
+                    starting
+                });
+                if ready {
+                    if let Ok(mut st) = self.state.lock() {
+                        if st.failed.as_ref() == Some(&server.key) {
+                            st.failed = None;
+                            st.failures = 0;
+                        }
+                    }
+                    eprintln!(
+                        "twr voice serve: {SERVER_PROGRAM} ready ({})",
+                        server.key.model.display()
+                    );
+                }
+                return;
+            }
+            if Instant::now() >= until {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                _ = exits.changed() => {}
+            }
+        }
+        let why = match &*server.phase.borrow() {
+            Phase::Failed(w) => w.clone(),
+            _ => format!("not ready after {} seconds", self.options.startup.as_secs()),
+        };
+        let detail = server.why();
+        eprintln!(
+            "twr voice serve: {SERVER_PROGRAM} failed to start: {why}{}{detail}; recognizing with {}",
+            if detail.is_empty() { "" } else { ": " },
+            server.key.cli
+        );
+        self.fail(&server, why);
+    }
+
+    /// `server` failed: it is stopped, and started again later (unless it failed too often).
+    fn fail(&self, server: &Arc<Server>, why: String) {
+        server.phase.send_if_modified(|p| {
+            if matches!(p, Phase::Failed(_)) {
+                return false;
+            }
+            *p = Phase::Failed(why.clone());
+            true
+        });
+        let mut taken = None;
+        if let Ok(mut st) = self.state.lock() {
+            if st.server.as_ref().is_some_and(|s| s.id == server.id) {
+                taken = st.server.take();
+                self.count_failure(&mut st, &server.key);
+            }
+        }
+        if let Some(s) = taken {
+            tokio::spawn(async move { s.stop().await });
+        }
+    }
+
+    async fn stop_server(&self) {
+        let server = self.state.lock().ok().and_then(|mut st| st.server.take());
+        if let Some(s) = server {
+            s.stop().await;
+        }
+    }
+
+    async fn idle_loop(self: Arc<Self>) {
+        let tick =
+            (self.options.idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(15));
+        loop {
+            tokio::time::sleep(tick).await;
+            let idle = self
+                .last_used
+                .lock()
+                .map(|t| t.elapsed() >= self.options.idle)
+                .unwrap_or(false);
+            if idle && self.busy.load(Ordering::SeqCst) == 0 {
+                // One still starting is left to start (or fail): it is not idle yet.
+                let server = self.state.lock().ok().and_then(|mut st| {
+                    let starting = st
+                        .server
+                        .as_ref()
+                        .is_some_and(|s| *s.phase.borrow() == Phase::Starting);
+                    if starting {
+                        None
+                    } else {
+                        st.server.take()
+                    }
+                });
+                if let Some(s) = server {
+                    eprintln!(
+                        "twr voice serve: {SERVER_PROGRAM} stopped after {} s without a recording",
+                        self.options.idle.as_secs()
+                    );
+                    s.stop().await;
+                }
+            }
+        }
+    }
+
+    /// `warm`: the server for `setup`, started and ready; else why there is none.
+    async fn warm(self: &Arc<Self>, setup: &Setup) -> Result<(), String> {
+        let kind = engine::resolve(&setup.voice, &setup.data_dir, setup.path.as_deref())
+            .map_err(|e| format!("{e:#}"))?;
+        let key = self.key(&kind)?;
+        self.touch();
+        if self.ready(&key).is_some() {
+            return Ok(());
+        }
+        let server = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.server.clone())
+            .filter(|s| s.key == key);
+        let Some(server) = server else {
+            return Err(format!(
+                "{SERVER_PROGRAM} failed to start; recognizing with {}",
+                key.cli
+            ));
+        };
+        let mut phase = server.phase.subscribe();
+        let wait = async {
+            phase
+                .wait_for(|p| *p != Phase::Starting)
+                .await
+                .map(|p| p.clone())
+        };
+        let limit = self.options.startup + Duration::from_secs(1);
+        match tokio::time::timeout(limit, wait).await {
+            Ok(Ok(Phase::Ready)) => Ok(()),
+            Ok(Ok(Phase::Failed(why))) => Err(format!("{SERVER_PROGRAM} failed: {why}")),
+            _ => Err(format!("{SERVER_PROGRAM} did not start")),
+        }
+    }
+
+    /// The text of `recording`, as `twr voice transcribe` says it with `setup`, and what
+    /// recognized it.
+    async fn transcribe(
+        self: &Arc<Self>,
+        setup: &Setup,
+        recording: &[u8],
+        hint: &[String],
+    ) -> anyhow::Result<(String, &'static str)> {
+        let kind = engine::resolve(&setup.voice, &setup.data_dir, setup.path.as_deref())?;
+        let timeout = Duration::from_secs(setup.voice.timeout_secs);
+        let deadline = Instant::now() + timeout;
+        let words = engine::hint_words(hint);
+        let rec = crate::wav::check(recording)?;
+        if rec.peak < engine::SILENCE_PEAK {
+            return Ok((String::new(), "silence"));
+        }
+        // Only where the CLI shows whisper its whole window (see the module's docs).
+        let whole = |language: &str| engine::audio_context(rec.seconds, language).is_none();
+        if let (Kind::Whisper { language, .. }, Ok(key)) = (&kind, self.key(&kind)) {
+            self.touch();
+            let server = if whole(language) {
+                self.ready(&key)
+            } else {
+                None
+            };
+            if let Some(server) = server {
+                self.busy.fetch_add(1, Ordering::SeqCst);
+                let fields = [
+                    ("response_format", "json".to_string()),
+                    ("language", language.clone()),
+                    ("prompt", engine::prompt(&words).unwrap_or_default()),
+                    // The whole window, as the CLI without `-ac`.
+                    ("audio_ctx", "0".to_string()),
+                    ("no_timestamps", "true".to_string()),
+                ];
+                let result = infer(&server, &fields, recording, deadline).await;
+                self.busy.fetch_sub(1, Ordering::SeqCst);
+                self.touch();
+                match result {
+                    Ok(raw) => return Ok((crate::text::clean(&raw), "whisper-server")),
+                    Err(e) if Instant::now() >= deadline => {
+                        self.fail(&server, format!("{e:#}"));
+                        bail!("{}: no text after {} seconds", key.cli, timeout.as_secs());
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "twr voice serve: {SERVER_PROGRAM} failed ({e:#}); recognizing with {}",
+                            key.cli
+                        );
+                        self.fail(&server, format!("{e:#}"));
+                    }
+                }
+            }
+        }
+        // `twr voice transcribe`'s own way, within what is left of the same time.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let via = match &kind {
+            Kind::Whisper { .. } => "whisper-cli",
+            Kind::Command(_) => "command",
+        };
+        if left.is_zero() {
+            let program = match &kind {
+                Kind::Whisper { program, .. } => label(program),
+                Kind::Command(argv) => label(Path::new(&argv[0])),
+            };
+            bail!("{program}: no text after {} seconds", timeout.as_secs());
+        }
+        let text = engine::transcribe(&kind, recording, left, &words).await?;
+        Ok((text, via))
+    }
+}
+
+fn label(program: &Path) -> String {
+    program
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.display().to_string())
+}
+
+/// 128 random bits, in hex.
+fn secret() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .context("reading /dev/urandom")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// One recognition by `server`: its reply's `text`.
+async fn infer(
+    server: &Server,
+    fields: &[(&str, String)],
+    recording: &[u8],
+    deadline: Instant,
+) -> anyhow::Result<String> {
+    let boundary = format!("twr-{}", secret()?);
+    let mut body = Vec::with_capacity(recording.len() + 1024);
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(recording);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let path = format!("{}/inference", server.prefix);
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let (status, reply) = http(
+        server.port,
+        "POST",
+        &path,
+        Some((&content_type, &body)),
+        deadline,
+    )
+    .await?;
+    let reply: Value =
+        serde_json::from_slice(&reply).map_err(|_| anyhow!("its reply ({status}) is not JSON"))?;
+    if let Some(e) = reply.get("error").and_then(Value::as_str) {
+        bail!("{e} ({status})");
+    }
+    if status != 200 {
+        bail!("it answered {status}");
+    }
+    reply
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .context("its reply has no text")
+}
+
+/// One HTTP/1.1 request to 127.0.0.1:`port` (`Connection: close`), until `deadline`: the
+/// reply's status and body.
+async fn http(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<(&str, &[u8])>,
+    deadline: Instant,
+) -> anyhow::Result<(u16, Vec<u8>)> {
+    let work = async {
+        let mut conn = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .context("connecting")?;
+        let mut head =
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+        if let Some((content_type, bytes)) = body {
+            head.push_str(&format!(
+                "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+                bytes.len()
+            ));
+        }
+        head.push_str("\r\n");
+        conn.write_all(head.as_bytes()).await.context("sending")?;
+        if let Some((_, bytes)) = body {
+            conn.write_all(bytes).await.context("sending")?;
+        }
+        let mut reply = Vec::new();
+        (&mut conn)
+            .take(MAX_REPLY)
+            .read_to_end(&mut reply)
+            .await
+            .context("reading its reply")?;
+        let end = reply
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .context("its reply has no header")?;
+        let head = String::from_utf8_lossy(&reply[..end]).into_owned();
+        let status: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .context("its reply has no status")?;
+        let mut body = reply[end + 4..].to_vec();
+        let length = head.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())?
+        });
+        if let Some(n) = length {
+            body.truncate(n);
+        }
+        anyhow::Ok((status, body))
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    tokio::time::timeout(left, work)
+        .await
+        .map_err(|_| anyhow!("no reply in time"))?
+}
+
+/// Standard base64 (padding optional, whitespace ignored).
+fn base64(s: &str) -> anyhow::Result<Vec<u8>> {
+    let value = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    let mut padding = false;
+    for c in s.bytes() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if c == b'=' {
+            padding = true;
+            continue;
+        }
+        if padding {
+            bail!("data after padding");
+        }
+        let v = value(c).context("a character outside base64")?;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    if bits >= 6 {
+        bail!("cut short");
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wav::{encode, RATE};
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn base64_decodes_what_browsers_encode() {
+        assert_eq!(base64("UklGRg==").unwrap(), b"RIFF");
+        assert_eq!(base64("UklGRiQ").unwrap(), b"RIFF$");
+        assert_eq!(base64("aGk=\n").unwrap(), b"hi");
+        assert!(base64("a$b=").is_err());
+        assert!(base64("a").is_err());
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk.iter().fold(0u32, |a, b| (a << 8) | *b as u32) << (8 * (3 - chunk.len()));
+            for i in 0..=chunk.len() {
+                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            }
+            out.extend(std::iter::repeat_n('=', 3 - chunk.len()));
+        }
+        out
+    }
+
+    fn speech() -> Vec<u8> {
+        let samples: Vec<i16> = (0..RATE as usize)
+            .map(|i| if i % 32 < 16 { 8000 } else { -8000 })
+            .collect();
+        encode(&samples)
+    }
+
+    /// A machine with a fake whisper-cli and (optionally) a fake whisper-server beside it.
+    /// The fake server records its arguments and pid and sleeps: the test answers on the
+    /// port it was given ([`FakeServer`]).
+    struct Rig {
+        dir: tempfile::TempDir,
+        bin: PathBuf,
+        model: PathBuf,
+    }
+
+    impl Rig {
+        fn new(server: bool) -> Rig {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            // The CLI says where its text came from, and counts its runs.
+            script(
+                &bin,
+                "whisper-cli",
+                "echo run >> \"$0.runs\"; printf '%s\\n' \"$@\" > \"$0.args\"; printf ' Said by the cli.\\n'",
+            );
+            if server {
+                script(
+                    &bin,
+                    "whisper-server",
+                    // Its pid first: once its arguments are there, so is its pid.
+                    "echo $$ > \"$0.pid\"; printf '%s\\n' \"$@\" > \"$0.args.tmp\"; mv \"$0.args.tmp\" \"$0.args\"; exec sleep 300",
+                );
+            }
+            let model = dir.path().join("m.bin");
+            std::fs::write(&model, b"m").unwrap();
+            Rig { dir, bin, model }
+        }
+        fn setup(&self) -> Setup {
+            let voice = VoiceConfig {
+                whisper: self.bin.join("whisper-cli").to_string_lossy().into_owned(),
+                model: self.model.to_string_lossy().into_owned(),
+                language: "auto".into(),
+                timeout_secs: 10,
+                ..VoiceConfig::default()
+            };
+            Setup {
+                voice,
+                data_dir: self.dir.path().to_path_buf(),
+                path: Some(self.bin.as_os_str().to_owned()),
+            }
+        }
+        fn cli_runs(&self) -> usize {
+            std::fs::read_to_string(self.bin.join("whisper-cli.runs"))
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        }
+        fn server_args(&self) -> Option<Vec<String>> {
+            std::fs::read_to_string(self.bin.join("whisper-server.args"))
+                .ok()
+                .map(|s| s.lines().map(str::to_owned).collect())
+        }
+        async fn wait_server_args(&self) -> Vec<String> {
+            for _ in 0..200 {
+                if let Some(a) = self.server_args() {
+                    return a;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the server was not started");
+        }
+        fn server_pid(&self) -> i32 {
+            std::fs::read_to_string(self.bin.join("whisper-server.pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        }
+    }
+
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    async fn gone(pid: i32) -> bool {
+        for _ in 0..300 {
+            if !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    fn arg(args: &[String], name: &str) -> String {
+        let at = args.iter().position(|a| a == name).unwrap();
+        args[at + 1].clone()
+    }
+
+    /// What the fake server got: the path and the form's fields.
+    #[derive(Debug, Clone)]
+    struct Got {
+        path: String,
+        fields: Vec<(String, Vec<u8>)>,
+    }
+
+    /// Answers on the port of `args` like whisper-server: health, then `reply` per inference.
+    async fn fake_server(
+        args: &[String],
+        reply: impl Fn(&Got) -> (u16, String) + Send + Sync + 'static,
+    ) -> mpsc::UnboundedReceiver<Got> {
+        let port: u16 = arg(args, "--port").parse().unwrap();
+        let prefix = arg(args, "--request-path");
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let reply = Arc::new(reply);
+        tokio::spawn(async move {
+            loop {
+                let Ok((conn, _)) = listener.accept().await else {
+                    break;
+                };
+                let (tx, reply, prefix) = (tx.clone(), reply.clone(), prefix.clone());
+                tokio::spawn(async move {
+                    let mut conn = TokioBufReader::new(conn);
+                    let mut head = String::new();
+                    let mut length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if conn.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = v.trim().parse().unwrap();
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                        head.push_str(&line);
+                    }
+                    let mut body = vec![0; length];
+                    conn.read_exact(&mut body).await.unwrap();
+                    let path = head.split_whitespace().nth(1).unwrap().to_string();
+                    let (status, text) = if path == format!("{prefix}/health") {
+                        (200, "{\"status\":\"ok\"}".to_string())
+                    } else if path == format!("{prefix}/inference") {
+                        let got = Got {
+                            path: path.clone(),
+                            fields: multipart(&head, &body),
+                        };
+                        let r = reply(&got);
+                        let _ = tx.send(got);
+                        r
+                    } else {
+                        (404, "File Not Found".to_string())
+                    };
+                    let out = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    let _ = conn.get_mut().write_all(out.as_bytes()).await;
+                    let _ = conn.get_mut().shutdown().await;
+                });
+            }
+        });
+        rx
+    }
+
+    fn multipart(head: &str, body: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let boundary = head
+            .split("boundary=")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .trim();
+        let sep = format!("--{boundary}");
+        let mut out = Vec::new();
+        let text = body;
+        let mut at = 0;
+        let find = |hay: &[u8], needle: &[u8], from: usize| {
+            hay[from..]
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .map(|p| p + from)
+        };
+        while let Some(start) = find(text, sep.as_bytes(), at) {
+            let part = start + sep.len();
+            if text[part..].starts_with(b"--") {
+                break;
+            }
+            let head_end = find(text, b"\r\n\r\n", part).unwrap();
+            let h = String::from_utf8_lossy(&text[part..head_end]).into_owned();
+            let name = h
+                .split("name=\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+                .to_string();
+            let next = find(text, sep.as_bytes(), head_end).unwrap();
+            out.push((name, text[head_end + 4..next - 2].to_vec()));
+            at = next;
+        }
+        out
+    }
+
+    fn field(got: &Got, name: &str) -> String {
+        String::from_utf8_lossy(&got.fields.iter().find(|(n, _)| n == name).unwrap().1).into_owned()
+    }
+
+    /// The protocol driven through a pipe: requests in, answers out.
+    struct Client {
+        tx: tokio::io::DuplexStream,
+        rx: tokio::io::Lines<TokioBufReader<tokio::io::DuplexStream>>,
+        done: tokio::task::JoinHandle<anyhow::Result<()>>,
+    }
+
+    impl Client {
+        fn start(setup: impl Fn() -> Setup + Send + Sync + 'static, options: Options) -> Client {
+            let (tx, input) = tokio::io::duplex(1 << 22);
+            let (output, rx) = tokio::io::duplex(1 << 22);
+            let done = tokio::spawn(run(input, output, move || Ok(setup()), options));
+            Client {
+                tx,
+                rx: TokioBufReader::new(rx).lines(),
+                done,
+            }
+        }
+        async fn send(&mut self, v: Value) {
+            self.tx
+                .write_all(format!("{v}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        async fn next(&mut self) -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(10), self.rx.next_line())
+                .await
+                .expect("an answer")
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+        async fn transcribe(&mut self, id: u32, wav: &[u8], hint: Value) -> Value {
+            self.send(json!({"id": id, "op": "transcribe", "wav": b64(wav), "hint": hint}))
+                .await;
+            self.next().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_warm_server_recognizes_with_the_clis_settings() {
+        let rig = Arc::new(Rig::new(true));
+        let r = rig.clone();
+        let mut c = Client::start(move || r.setup(), Options::default());
+        assert_eq!(c.next().await, json!({"type": "ready", "protocol": 1}));
+        c.send(json!({"id": "w", "op": "warm"})).await;
+        let args = rig.wait_server_args().await;
+        let mut got = fake_server(&args, |_| {
+            (200, "{\"text\":\" Stop the api worker.\\n\"}".into())
+        })
+        .await;
+        assert_eq!(c.next().await, json!({"id": "w", "warm": true}));
+        // The model, beam search of 5 as the CLI's default, no timestamps, and only here.
+        assert_eq!(arg(&args, "-m"), rig.model.to_str().unwrap());
+        assert_eq!(arg(&args, "-bs"), "5");
+        assert_eq!(arg(&args, "-bo"), "5");
+        assert!(args.contains(&"-nt".to_string()));
+        assert_eq!(arg(&args, "--host"), "127.0.0.1");
+        let prefix = arg(&args, "--request-path");
+        assert_eq!(prefix.len(), 33, "{prefix}");
+        assert!(prefix[1..].bytes().all(|b| b.is_ascii_hexdigit()));
+        let public = PathBuf::from(arg(&args, "--public"));
+        assert_eq!(
+            std::fs::read_dir(&public).unwrap().count(),
+            0,
+            "it serves nothing"
+        );
+
+        let a = c
+            .transcribe(1, &speech(), json!(["api docs", "-x", "api"]))
+            .await;
+        assert_eq!(
+            a,
+            json!({"id": 1, "text": "Stop the api worker.", "via": "whisper-server"})
+        );
+        let got = got.recv().await.unwrap();
+        assert_eq!(got.path, format!("{prefix}/inference"));
+        assert_eq!(field(&got, "language"), "auto");
+        assert_eq!(field(&got, "prompt"), "api, docs.", "the CLI's --prompt");
+        assert_eq!(
+            field(&got, "audio_ctx"),
+            "0",
+            "the whole window, as the CLI's"
+        );
+        assert_eq!(field(&got, "no_timestamps"), "true");
+        assert_eq!(field(&got, "response_format"), "json");
+        assert_eq!(
+            &got.fields.iter().find(|(n, _)| n == "file").unwrap().1[..],
+            &speech()[..]
+        );
+        assert_eq!(rig.cli_runs(), 0);
+
+        // Silence, and what transcribe refuses, are answered as it would.
+        let quiet = encode(&vec![3; RATE as usize]);
+        assert_eq!(
+            c.transcribe(2, &quiet, json!([])).await,
+            json!({"id": 2, "text": "", "via": "silence"})
+        );
+        let e = c.transcribe(3, b"junk", json!([])).await;
+        assert!(e["error"].as_str().unwrap().contains("not a WAV"), "{e}");
+        c.send(json!({"id": 4, "op": "nope"})).await;
+        assert!(c.next().await["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown op"));
+        c.tx.write_all(b"not json\n").await.unwrap();
+        assert_eq!(c.next().await["id"], Value::Null);
+
+        // The end of input stops the server's whole process group.
+        let pid = rig.server_pid();
+        assert!(alive(pid));
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+        assert!(gone(pid).await, "whisper-server is stopped");
+        assert!(!public.exists(), "its directory is removed");
+    }
+
+    #[tokio::test]
+    async fn a_recording_before_the_server_is_ready_goes_to_the_cli() {
+        let rig = Arc::new(Rig::new(true));
+        let r = rig.clone();
+        let mut c = Client::start(move || r.setup(), Options::default());
+        c.next().await;
+        // Nobody answers on its port yet: the CLI recognizes, as transcribe would.
+        let a = c.transcribe(1, &speech(), json!(["api"])).await;
+        assert_eq!(
+            a,
+            json!({"id": 1, "text": "Said by the cli.", "via": "whisper-cli"})
+        );
+        assert_eq!(rig.cli_runs(), 1);
+        let args = std::fs::read_to_string(rig.bin.join("whisper-cli.args")).unwrap();
+        assert!(args.lines().any(|l| l == "auto"), "{args}");
+        // It was started meanwhile, and is used once ready.
+        let sargs = rig.wait_server_args().await;
+        let _got = fake_server(&sargs, |_| (200, "{\"text\":\"warm\"}".into())).await;
+        c.send(json!({"id": 2, "op": "warm"})).await;
+        assert_eq!(c.next().await, json!({"id": 2, "warm": true}));
+        assert_eq!(
+            c.transcribe(3, &speech(), json!([])).await["via"],
+            "whisper-server"
+        );
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failing_server_falls_back_to_the_cli_and_is_restarted() {
+        let rig = Arc::new(Rig::new(true));
+        let r = rig.clone();
+        let mut c = Client::start(move || r.setup(), Options::default());
+        c.next().await;
+        c.send(json!({"id": 0, "op": "warm"})).await;
+        let args = rig.wait_server_args().await;
+        let _got = fake_server(&args, |_| {
+            (500, "{\"error\":\"failed to process audio\"}".into())
+        })
+        .await;
+        assert_eq!(c.next().await["warm"], true);
+        let pid = rig.server_pid();
+        let a = c.transcribe(1, &speech(), json!([])).await;
+        assert_eq!(
+            a,
+            json!({"id": 1, "text": "Said by the cli.", "via": "whisper-cli"})
+        );
+        assert!(gone(pid).await, "the failed server is stopped");
+        // The next one waits a moment before another start; meanwhile, the CLI.
+        let a = c.transcribe(2, &speech(), json!([])).await;
+        assert_eq!(a["via"], "whisper-cli");
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_exits_falls_back_to_the_cli() {
+        let rig = Arc::new(Rig::new(true));
+        // A server that exits at once, as one missing its model does.
+        script(
+            &rig.bin,
+            "whisper-server",
+            "echo 'error: failed to initialize whisper context' >&2; exit 3",
+        );
+        let r = rig.clone();
+        let mut c = Client::start(move || r.setup(), Options::default());
+        c.next().await;
+        c.send(json!({"id": 0, "op": "warm"})).await;
+        let w = c.next().await;
+        assert_eq!(w["warm"], false, "{w}");
+        let a = c.transcribe(1, &speech(), json!([])).await;
+        assert_eq!(a["via"], "whisper-cli");
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_model_in_the_config_restarts_the_server() {
+        let rig = Arc::new(Rig::new(true));
+        let other = rig.dir.path().join("other.bin");
+        std::fs::write(&other, b"m").unwrap();
+        let model = Arc::new(Mutex::new(rig.model.clone()));
+        let (r, m) = (rig.clone(), model.clone());
+        let mut c = Client::start(
+            move || {
+                let mut s = r.setup();
+                s.voice.model = m.lock().unwrap().to_string_lossy().into_owned();
+                s
+            },
+            Options::default(),
+        );
+        c.next().await;
+        c.send(json!({"id": 0, "op": "warm"})).await;
+        let args = rig.wait_server_args().await;
+        let mut got = fake_server(&args, |_| (200, "{\"text\":\"uno\"}".into())).await;
+        assert_eq!(c.next().await["warm"], true);
+        assert_eq!(c.transcribe(1, &speech(), json!([])).await["text"], "uno");
+        assert_eq!(field(&got.recv().await.unwrap(), "language"), "auto");
+        let first = rig.server_pid();
+        std::fs::remove_file(rig.bin.join("whisper-server.args")).unwrap();
+        *model.lock().unwrap() = other.clone();
+        // This one is recognized by the CLI with the new model while a new server starts.
+        assert_eq!(
+            c.transcribe(2, &speech(), json!([])).await["via"],
+            "whisper-cli"
+        );
+        let cli = std::fs::read_to_string(rig.bin.join("whisper-cli.args")).unwrap();
+        assert!(cli.lines().any(|l| l == other.to_str().unwrap()), "{cli}");
+        assert!(gone(first).await, "the old model's server is stopped");
+        let args = rig.wait_server_args().await;
+        assert_eq!(arg(&args, "-m"), other.to_str().unwrap());
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn with_a_language_named_the_cli_fits_its_window_to_each_recording() {
+        let rig = Arc::new(Rig::new(true));
+        let r = rig.clone();
+        let mut c = Client::start(
+            move || {
+                let mut s = r.setup();
+                s.voice.language = "es".into();
+                s
+            },
+            Options::default(),
+        );
+        c.next().await;
+        c.send(json!({"id": 0, "op": "warm"})).await;
+        let w = c.next().await;
+        assert_eq!(w["warm"], false, "{w}");
+        assert!(w["reason"].as_str().unwrap().contains("fitted"), "{w}");
+        let a = c.transcribe(1, &speech(), json!([])).await;
+        assert_eq!(
+            a,
+            json!({"id": 1, "text": "Said by the cli.", "via": "whisper-cli"})
+        );
+        let args = std::fs::read_to_string(rig.bin.join("whisper-cli.args")).unwrap();
+        let args: Vec<String> = args.lines().map(str::to_owned).collect();
+        assert_eq!(arg(&args, "-ac"), "320");
+        assert_eq!(arg(&args, "-l"), "es");
+        assert!(rig.server_args().is_none(), "no server was started");
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_idle_server_is_stopped() {
+        let rig = Arc::new(Rig::new(true));
+        let r = rig.clone();
+        let options = Options {
+            idle: Duration::from_millis(300),
+            ..Options::default()
+        };
+        let mut c = Client::start(move || r.setup(), options);
+        c.next().await;
+        c.send(json!({"id": 0, "op": "warm"})).await;
+        let args = rig.wait_server_args().await;
+        let _got = fake_server(&args, |_| (200, "{\"text\":\"x\"}".into())).await;
+        assert_eq!(c.next().await["warm"], true);
+        let pid = rig.server_pid();
+        assert!(gone(pid).await, "stopped once idle");
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_server_or_with_a_command_each_recording_runs_its_program() {
+        let rig = Arc::new(Rig::new(false));
+        let r = rig.clone();
+        let mut c = Client::start(move || r.setup(), Options::default());
+        c.next().await;
+        c.send(json!({"id": 0, "op": "warm"})).await;
+        let w = c.next().await;
+        assert_eq!(w["warm"], false);
+        assert!(
+            w["reason"].as_str().unwrap().contains("no whisper-server"),
+            "{w}"
+        );
+        assert_eq!(
+            c.transcribe(1, &speech(), json!([])).await["via"],
+            "whisper-cli"
+        );
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+
+        let prog = script(
+            rig.dir.path(),
+            "stt",
+            "cat >/dev/null; echo \"$TWR_VOICE_HINT\"",
+        );
+        let mut c = Client::start(
+            move || {
+                let mut s = rig.setup();
+                s.voice.engine = twr_core::config::VoiceEngine::Command;
+                s.voice.command = vec![prog.to_string_lossy().into_owned()];
+                s
+            },
+            Options::default(),
+        );
+        c.next().await;
+        let a = c.transcribe(1, &speech(), json!("api docs")).await;
+        assert_eq!(a, json!({"id": 1, "text": "api docs", "via": "command"}));
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_server_ends_with_this_process_even_killed() {
+        // The watchdog alone: its pipe's other end closes, and the server is stopped.
+        let rig = Rig::new(true);
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(WATCHDOG)
+            .arg("twr-whisper-server")
+            .arg(rig.bin.join("whisper-server"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pipe = child.stdin.take().unwrap();
+        rig.wait_server_args().await;
+        let pid = rig.server_pid();
+        assert!(alive(pid));
+        drop(pipe);
+        assert!(gone(pid).await);
+        let _ = child.wait().await;
+    }
+}

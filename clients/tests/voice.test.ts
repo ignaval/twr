@@ -81,10 +81,51 @@ describe("voice activity", () => {
     expect(happened.filter((h) => h.start)).toHaveLength(1);
     const utterances = happened.filter((h) => h.utterance);
     expect(utterances).toHaveLength(1);
-    // Pre-roll, speech, and the pause that ended it.
+    // Pre-roll, speech, and 300 ms of the pause that ended it (the rest is cut).
     const seconds = utterances[0].utterance!.length / 16000;
-    expect(seconds).toBeGreaterThan(2.7);
-    expect(seconds).toBeLessThan(3.3);
+    expect(seconds).toBeCloseTo(0.3 + 0.8 - 0.08 + 0.3, 2);
+  });
+  it("cuts the pause after speech to trailMs, keeping the pre-roll", () => {
+    const vad = new VoiceActivity({ ...VAD_DEFAULTS, trailMs: 100 });
+    vad.push(quiet(1000));
+    vad.push(tone(800, 0.2));
+    const [ended] = vad.push(quiet(2200)).filter((h) => h.utterance);
+    const u = ended.utterance!;
+    // The pre-roll's quiet start, the speech, then exactly 100 ms of quiet.
+    expect(u.length / 16000).toBeCloseTo(0.3 + 0.8 - 0.08 + 0.1, 2);
+    expect(Math.abs(u[0])).toBeLessThan(0.01);
+    expect(Math.abs(u[u.length - 1600 - 1])).toBeGreaterThan(0.1);
+    expect(Math.max(...u.subarray(u.length - 1600).map(Math.abs))).toBeLessThan(
+      0.01,
+    );
+  });
+  it("reports a pause once, the utterance so far, and the speech that follows it", () => {
+    const vad = new VoiceActivity({ ...VAD_DEFAULTS, speculateMs: 600 });
+    vad.push(quiet(500));
+    expect(vad.push(tone(800, 0.2)).map((h) => Object.keys(h))).toEqual([
+      ["start"],
+    ]);
+    expect(vad.push(quiet(500)).length).toBe(0);
+    const paused = vad.push(quiet(400));
+    expect(paused.map((h) => Object.keys(h))).toEqual([["pause"]]);
+    const snapshot = paused[0].pause!;
+    // Once per pause.
+    expect(vad.push(quiet(300)).length).toBe(0);
+    expect(vad.push(tone(200, 0.2)).map((h) => Object.keys(h))).toEqual([
+      ["resume"],
+    ]);
+    // A second pause is a second snapshot; with no speech after it, it is the utterance.
+    const again = vad.push(quiet(700)).filter((h) => h.pause);
+    expect(again).toHaveLength(1);
+    expect(again[0].pause!.length).toBeGreaterThan(snapshot.length);
+    const [ended] = vad.push(quiet(1400)).filter((h) => h.utterance);
+    expect(ended.utterance).toEqual(again[0].pause);
+  });
+  it("reports no pause unless asked to", () => {
+    const vad = new VoiceActivity();
+    vad.push(quiet(500));
+    vad.push(tone(800, 0.2));
+    expect(vad.push(quiet(1900)).some((h) => h.pause || h.resume)).toBe(false);
   });
   it("needs louder speech while the device's own voice plays", () => {
     const vad = new VoiceActivity();
@@ -111,7 +152,8 @@ describe("voice activity", () => {
     expect(happened.filter((h) => h.utterance)).toHaveLength(0);
     const ended = vad.push(quiet(2100)).filter((h) => h.utterance);
     expect(ended).toHaveLength(1);
-    expect(ended[0].utterance!.length / 16000).toBeGreaterThan(5.5);
+    // Both stretches of speech and the pause between them; the closing pause is cut.
+    expect(ended[0].utterance!.length / 16000).toBeGreaterThan(4.4);
   });
   it("ends an utterance after the pause it is given", () => {
     const vad = new VoiceActivity({ ...VAD_DEFAULTS, endSilenceMs: 900 });
@@ -523,6 +565,143 @@ else echo '{"available":false,"local":false,"problem":"no speech model yet","set
     );
     // `sh voice setup`: no such script, a nonzero exit with a line on stderr.
     await expect(voice.setup()).rejects.toThrow(/voice/);
+  });
+});
+
+describe("desktop voice: the recognizer kept warm and the speaker", async () => {
+  const { DesktopVoice } = await import("../desktop/voice");
+  const {
+    mkdtempSync,
+    writeFileSync,
+    chmodSync,
+    readFileSync,
+    rmSync,
+    existsSync,
+  } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  /**
+   * A stand-in `twr` (Node): `voice serve --stdio` answers per `MODE` (`ok`, `error`, `crash`
+   * on the first request, `old`: an older twr without it), `voice transcribe` answers "from
+   * cli", `speak` says it is attached. Every run and request is logged.
+   */
+  const fake = (mode: string) => {
+    const dir = mkdtempSync(join(tmpdir(), "twr-voice-serve-"));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const log = join(dir, "log");
+    const twr = join(dir, "twr");
+    writeFileSync(
+      twr,
+      `#!${process.execPath}
+const fs = require("fs");
+const log = (s) => fs.appendFileSync(${JSON.stringify(log)}, s + "\\n");
+const [cmd, sub] = process.argv.slice(2);
+const mode = ${JSON.stringify(mode)};
+log(process.argv.slice(2).join(" "));
+if (cmd === "voice" && sub === "serve") {
+  if (mode === "old") { process.stderr.write("error: unrecognized subcommand 'serve'\\n"); process.exit(2); }
+  process.stdout.write(JSON.stringify({ type: "ready", protocol: 1 }) + "\\n");
+  let buf = "";
+  process.stdin.on("data", (d) => {
+    buf += d;
+    let end;
+    while ((end = buf.indexOf("\\n")) >= 0) {
+      const req = JSON.parse(buf.slice(0, end));
+      buf = buf.slice(end + 1);
+      log("request " + req.op + " " + (req.hint || []).join(",") + " " + (req.wav ? Buffer.from(req.wav, "base64").length : 0));
+      if (mode === "crash") process.exit(1);
+      const answer = req.op === "warm" ? { id: req.id, warm: true }
+        : mode === "error" ? { id: req.id, error: "whisper-cli: no text after 60 seconds" }
+        : { id: req.id, text: "from serve", via: "whisper-server" };
+      process.stdout.write(JSON.stringify(answer) + "\\n");
+    }
+  });
+  process.stdin.on("end", () => { log("eof"); process.exit(0); });
+} else if (cmd === "voice" && sub === "transcribe") {
+  process.stdin.resume();
+  process.stdin.on("end", () => console.log(JSON.stringify({ text: "from cli" })));
+} else if (cmd === "speak") {
+  console.log(JSON.stringify({ type: "speaker", device: "dev-1", name: "x" }));
+  setTimeout(() => console.log(JSON.stringify({ type: "attached", device: "dev-1" })), 50);
+  setTimeout(() => process.stderr.write("standing by: another speaker of this machine speaks for these hubs\\n"), 150);
+  setTimeout(() => console.log(JSON.stringify({ type: "attached", device: "dev-1" })), 250);
+  process.stdin.on("data", (d) => { if (String(d).includes("quit")) process.exit(0); });
+}
+`,
+    );
+    chmodSync(twr, 0o755);
+    const events: { speaker: { attached?: boolean; device?: string } }[] = [];
+    const voice = new DesktopVoice(
+      () => twr,
+      () => process.env,
+      (e) => events.push(e as never),
+    );
+    const runs = () =>
+      existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+    return { voice, runs, events };
+  };
+  const wav = encodeWav(new Float32Array(16000));
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 200 && !ok(); i++)
+      await new Promise((r) => setTimeout(r, 10));
+    expect(ok()).toBe(true);
+  };
+  it("recognizes through `twr voice serve`, warmed when capture starts", async () => {
+    const f = fake("ok");
+    f.voice.warm();
+    await until(() => f.runs().includes("request warm  0"));
+    expect(await f.voice.transcribe(wav, ["api", "docs"])).toEqual({
+      text: "from serve",
+    });
+    expect(await f.voice.transcribe(wav, [])).toEqual({ text: "from serve" });
+    const runs = f.runs();
+    expect(runs.filter((r) => r === "voice serve --stdio")).toHaveLength(1);
+    expect(runs).toContain(`request transcribe api,docs ${wav.length}`);
+    expect(runs.some((r) => r.startsWith("voice transcribe"))).toBe(false);
+    f.voice.dispose();
+    await until(() => f.runs().includes("eof"));
+  });
+  it("says the recognizer's error as the CLI would", async () => {
+    const f = fake("error");
+    await expect(f.voice.transcribe(wav, [])).rejects.toThrow(
+      "whisper-cli: no text after 60 seconds",
+    );
+    f.voice.dispose();
+  });
+  it("restarts a crashed serve once, then uses the CLI; the recording is never lost", async () => {
+    const f = fake("crash");
+    expect(await f.voice.transcribe(wav, [])).toEqual({ text: "from cli" });
+    expect(await f.voice.transcribe(wav, [])).toEqual({ text: "from cli" });
+    expect(await f.voice.transcribe(wav, [])).toEqual({ text: "from cli" });
+    const runs = f.runs();
+    expect(runs.filter((r) => r === "voice serve --stdio")).toHaveLength(2);
+    expect(runs.filter((r) => r.startsWith("voice transcribe"))).toHaveLength(
+      3,
+    );
+  });
+  it("uses the CLI with a twr that has no serve, without trying it again", async () => {
+    const f = fake("old");
+    f.voice.warm();
+    expect(await f.voice.transcribe(wav, ["api"])).toEqual({
+      text: "from cli",
+    });
+    expect(await f.voice.transcribe(wav, [])).toEqual({ text: "from cli" });
+    const runs = f.runs();
+    expect(runs.filter((r) => r === "voice serve --stdio")).toHaveLength(1);
+    expect(runs).toContain("voice transcribe --json --expect api");
+  });
+  it("publishes attached once the hub registered the speaker, and not while it stands by", async () => {
+    const f = fake("ok");
+    const s = await f.voice.speakerControl("start");
+    expect(s.attached).toBe(false);
+    const attached = () => f.events.map((e) => e.speaker.attached);
+    await until(() => attached().includes(true));
+    expect(f.events.at(-1)!.speaker.device).toBe("dev-1");
+    await until(() => attached().lastIndexOf(false) > attached().indexOf(true));
+    await until(() => attached().at(-1) === true);
+    await f.voice.speakerControl("stop");
+    await until(() => f.events.at(-1)!.speaker.attached === false);
+    expect(f.events.at(-1)!.speaker).toMatchObject({ running: false });
   });
 });
 
