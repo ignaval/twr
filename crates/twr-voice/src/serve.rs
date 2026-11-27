@@ -531,8 +531,35 @@ struct State {
     failures: u32,
     failed: Option<Key>,
     retry_at: Option<Instant>,
-    /// What recognizing took here, per server ([`Pace`]).
-    pace: std::collections::HashMap<Key, Pace>,
+    /// What recognizing took here, per server ([`Pace`]): the few used last.
+    pace: Paces,
+}
+
+/// How many servers' [`Pace`]s are kept: the one in use and a few before it (a model switched
+/// back to soon), not one per model and CLI ever used.
+const PACE_KEYS: usize = 4;
+
+/// [`Pace`] per server, at most [`PACE_KEYS`]: the one noted least lately goes first.
+#[derive(Debug, Default)]
+struct Paces(std::collections::VecDeque<(Key, Pace)>);
+
+impl Paces {
+    fn get(&self, key: &Key) -> Option<Pace> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, p)| *p)
+    }
+
+    /// Changes `key`'s by `f` (from none yet), which makes it the one noted last.
+    fn update(&mut self, key: &Key, f: impl FnOnce(&mut Pace)) {
+        let mut pace = match self.0.iter().position(|(k, _)| k == key) {
+            Some(i) => self.0.remove(i).map(|(_, p)| p).unwrap_or_default(),
+            None => Pace::default(),
+        };
+        f(&mut pace);
+        self.0.push_back((key.clone(), pace));
+        while self.0.len() > PACE_KEYS {
+            self.0.pop_front();
+        }
+    }
 }
 
 /// What recognizing a 30-second window took lately, for one model: by its server, and by the
@@ -1041,13 +1068,13 @@ impl Warm {
         self.state
             .lock()
             .ok()
-            .and_then(|st| st.pace.get(key).copied())
+            .and_then(|st| st.pace.get(key))
             .unwrap_or_default()
     }
 
     fn with_pace(&self, key: &Key, f: impl FnOnce(&mut Pace)) {
         if let Ok(mut st) = self.state.lock() {
-            f(st.pace.entry(key.clone()).or_default());
+            st.pace.update(key, f);
         }
     }
 
@@ -2373,6 +2400,42 @@ mod tests {
         assert_eq!(windows(30.0), 1);
         assert_eq!(windows(30.5), 2);
         assert_eq!(windows(f32::NAN), 1);
+    }
+
+    /// What recognizing took is kept for the few servers used last, not for every model and
+    /// CLI ever used: the one noted least lately goes first.
+    #[test]
+    fn paces_are_kept_for_the_few_servers_used_last() {
+        let key = |i: usize| Key {
+            program: PathBuf::from("whisper-server"),
+            model: PathBuf::from(format!("model-{i}.bin")),
+            cli: "whisper-cli".into(),
+        };
+        let took = |i: usize| Some(Duration::from_millis(100 * (i as u64 + 1)));
+        let mut paces = Paces::default();
+        for i in 0..PACE_KEYS {
+            paces.update(&key(i), |p| p.server = took(i));
+        }
+        // The first noted again: the second is now the one noted least lately.
+        paces.update(&key(0), |p| p.cli = took(9));
+        for i in PACE_KEYS..PACE_KEYS + 50 {
+            paces.update(&key(i), |p| p.server = took(i));
+            assert!(paces.0.len() <= PACE_KEYS);
+            if i == PACE_KEYS {
+                assert_eq!(paces.get(&key(1)), None, "the least lately noted went");
+                assert_eq!(
+                    paces.get(&key(0)),
+                    Some(Pace {
+                        server: took(0),
+                        cli: took(9)
+                    })
+                );
+            }
+        }
+        assert_eq!(paces.0.len(), PACE_KEYS);
+        assert_eq!(paces.get(&key(0)), None);
+        let last = PACE_KEYS + 49;
+        assert_eq!(paces.get(&key(last)).and_then(|p| p.server), took(last));
     }
 
     /// A server slower than its first few seconds (a large model, or no GPU) is stopped

@@ -1245,7 +1245,9 @@ pub struct Player {
     prepared: Option<(u64, usize)>,
     /// The engine is known to be silent: nothing was said yet, or the last chunk was said to
     /// its end, or the last stop ([`Engine::after_stop`]) confirmed it. False while a chunk is
-    /// said, after one failed, and after a stop that could not confirm it.
+    /// said, after one failed, and after a stop that could not confirm it. An engine made of
+    /// others (`auto`) also says when one it said with before was not confirmed
+    /// ([`Engine::unconfirmed`]): a chunk of the other said to its end is no sign of that one.
     quiet: bool,
 }
 
@@ -1261,12 +1263,13 @@ impl std::fmt::Debug for Player {
 impl Player {
     /// Ends what is being said, as quitting does: the chunk's future dropped, then whatever
     /// the engine still has silenced ([`Engine::after_stop`]: `spd-say -C`), also what an
-    /// earlier stop could not confirm, or a chunk that failed may have left. `Ok` once the
-    /// engine is known to be silent (with nothing said since it last was, nothing is run); an
-    /// error when that could not be confirmed.
+    /// earlier stop could not confirm, or a chunk that failed may have left, on every engine
+    /// that may still speak (`auto`: the system's too after a chunk of twr's voices). `Ok`
+    /// once the engine is known to be silent (with nothing said since it last was, nothing is
+    /// run); an error when that could not be confirmed.
     pub async fn silence(&mut self) -> anyhow::Result<()> {
         self.active = None;
-        if self.quiet {
+        if self.quiet && !self.engine.unconfirmed() {
             return Ok(());
         }
         let r = self.engine.after_stop().await;

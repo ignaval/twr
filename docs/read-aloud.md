@@ -229,7 +229,8 @@ what it plays on stdout, one line each. The desktop app's voice mode runs one
   as it starts. `engine` is the engine it actually plays with: `say`, `avspeech`, `spd`,
   `command` or `neural` (`auto` is the system's engine it found, `neural` without one); a
   driver passes it to [`twr speech silence --engine`](#silence) once the speaker is gone.
-  `features`: what it says beyond these lines; `detached`, the line below. An older `twr`
+  For `auto` that covers every engine that may still speak: twr's voices play inside the
+  speaker and end with it, so only the system's engine can outlive it. `features`: what it says beyond these lines; `detached`, the line below. An older `twr`
   has neither;
 - `{"type":"attached","device":"<device id>","workspace":"<workspace id>","attachment":"<attachment id>"}`
   (keys in this order) once a workspace's hub has registered the speaker, once per
@@ -263,9 +264,12 @@ what it plays on stdout, one line each. The desktop app's voice mode runs one
 - `{"type":"stopped","silenced":true}` last, as it quits (`quit`, the end of its input,
   SIGTERM, SIGINT, SIGHUP; also while it stands by), once it ran its engine's stop for what
   it may still play (`spd-say -C` for `spd`, also after an earlier stop or a sentence that
-  failed). `"silenced":false` when that stop failed, its program was missing, or it did not
-  finish within 3 seconds: speech-dispatcher may still be speaking, though the speaker exits
-  0. A program that listens next waits for `true` (or runs `twr speech silence`). An older
+  failed). With `auto`, each engine it played with counts on its own: an `spd` stop that
+  failed is tried again at the quit even when twr's voices said the sentences since (one of
+  theirs said to its end, or stopped, says nothing of speech-dispatcher), and `true` needs
+  every engine that may still speak confirmed. `"silenced":false` when that stop failed, its
+  program was missing, or it did not finish within 3 seconds: speech-dispatcher may still be
+  speaking, though the speaker exits 0. A program that listens next waits for `true` (or runs `twr speech silence`). An older
   `twr` has no such line.
 
 #### Request-only

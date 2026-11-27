@@ -102,6 +102,15 @@ pub trait Engine: Send {
         Box::pin(async { Ok(()) })
     }
 
+    /// Whether something it said may still be playing although the player saw its last chunk
+    /// end, or its last stop confirmed: an engine made of others (`auto`: the system's and
+    /// twr's voices) whose other one's stop was not confirmed. [`Engine::after_stop`] then
+    /// stops that one too. False by default: one engine's chunk said to its end, or its stop
+    /// confirmed, leaves nothing of it.
+    fn unconfirmed(&self) -> bool {
+        false
+    }
+
     /// The chunk the player says after the one being said, with its prefs: an engine that
     /// takes time to make speech may start on it now. Nothing by default.
     fn prepare(&mut self, _next: &str, _prefs: &Prefs) {}
@@ -805,6 +814,10 @@ struct FakeShared {
     events: Vec<FakeEvent>,
     fail_next: Option<String>,
     speaking: bool,
+    /// [`Engine::after_stop`] fails with this (`spd-say -C` failed).
+    fail_stop: Option<String>,
+    /// How many times [`Engine::after_stop`] ran.
+    stops: usize,
 }
 
 /// An engine that makes no sound, for tests: it records what it was asked ([`FakeHandle`]),
@@ -817,8 +830,6 @@ pub struct FakeEngine {
     native_pause: bool,
     /// How long [`Engine::after_stop`] takes (`spd-say -C`'s wait).
     slow_stop: Option<Duration>,
-    /// [`Engine::after_stop`] fails with this (`spd-say -C` failed).
-    fail_stop: Option<String>,
     paused: tokio::sync::watch::Sender<bool>,
     finish: Arc<tokio::sync::Notify>,
 }
@@ -856,8 +867,8 @@ impl FakeEngine {
 
     /// Fails to silence itself after a chunk was stopped ([`Engine::after_stop`]), as a
     /// `spd-say -C` that fails.
-    pub fn with_failing_stop(mut self, error: &str) -> FakeEngine {
-        self.fail_stop = Some(error.to_string());
+    pub fn with_failing_stop(self, error: &str) -> FakeEngine {
+        self.lock().fail_stop = Some(error.to_string());
         self
     }
 
@@ -866,6 +877,8 @@ impl FakeEngine {
             events: Vec::new(),
             fail_next: None,
             speaking: false,
+            fail_stop: None,
+            stops: 0,
         }));
         let finish = Arc::new(tokio::sync::Notify::new());
         let (paused, _) = tokio::sync::watch::channel(false);
@@ -875,7 +888,6 @@ impl FakeEngine {
                 per_chunk,
                 native_pause: false,
                 slow_stop: None,
-                fail_stop: None,
                 paused,
                 finish: finish.clone(),
             },
@@ -935,6 +947,16 @@ impl FakeHandle {
     /// The next chunk fails with `error`.
     pub fn fail_next(&self, error: &str) {
         self.lock().fail_next = Some(error.to_string());
+    }
+
+    /// Its stops ([`Engine::after_stop`]) fail with `error` from now on (`None`: they work).
+    pub fn fail_stops(&self, error: Option<&str>) {
+        self.lock().fail_stop = error.map(str::to_string);
+    }
+
+    /// How many times its stop ([`Engine::after_stop`]) ran.
+    pub fn stops(&self) -> usize {
+        self.lock().stops
     }
 }
 
@@ -1026,7 +1048,12 @@ impl Engine for FakeEngine {
     }
 
     fn after_stop(&mut self) -> StopFuture {
-        let (wait, fail) = (self.slow_stop, self.fail_stop.clone());
+        let wait = self.slow_stop;
+        let fail = {
+            let mut s = self.lock();
+            s.stops += 1;
+            s.fail_stop.clone()
+        };
         Box::pin(async move {
             if let Some(w) = wait {
                 tokio::time::sleep(w).await;
