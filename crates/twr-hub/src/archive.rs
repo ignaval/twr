@@ -65,12 +65,12 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
     }
     if version < ARCHIVE_SCHEMA_VERSION {
         conn.execute_batch(&format!(
-            "BEGIN; {ARCHIVE_SCHEMA} PRAGMA user_version = {ARCHIVE_SCHEMA_VERSION}; COMMIT;"
+            "BEGIN; {ARCHIVE_SCHEMA} {} PRAGMA user_version = {ARCHIVE_SCHEMA_VERSION}; COMMIT;",
+            crate::store::PHASE_INDEX
         ))
         .with_context(|| format!("creating the archive {}", path.display()))?;
     }
     conn.execute_batch(INDEXES)?;
-    conn.execute_batch(crate::store::PHASE_INDEX)?;
     crate::store::restrict_db_files(path)?;
     Ok(conn)
 }
@@ -92,10 +92,7 @@ pub fn open_reader(path: &Path) -> Option<Connection> {
         conn.pragma_query_value(None, "user_version", |r| r.get(0));
     match version {
         Ok(ARCHIVE_SCHEMA_VERSION) => {
-            if let Err(error) = conn
-                .execute_batch(INDEXES)
-                .and_then(|()| conn.execute_batch(crate::store::PHASE_INDEX))
-            {
+            if let Err(error) = conn.execute_batch(INDEXES) {
                 tracing::debug!(%error, "archive indexes unavailable");
             }
             Some(conn)

@@ -44,10 +44,11 @@
 //!    on the group is only checked (`kill` with signal 0, which delivers nothing), never
 //!    signalled: once the leader is reaped nothing proves the id is still that group's. It is
 //!    waited for (at most [`GROUP_WAIT`]) until it is empty.
-//! 5. Stopped, with a cancel (`--cancel`: `spd-say -C`), that runs next (at most
-//!    [`CANCEL_WAIT`], in a group of its own handled the same way): speech-dispatcher, not
-//!    `spd-say`, plays the text, and the program is gone by then, so it can't hand anything on
-//!    after it. A failed or timed-out cancel leaves the utterance unconfirmed.
+//! 5. If the utterance stopped or did not finish cleanly, the cancel (`--cancel`: `spd-say -C`)
+//!    runs next (at most [`CANCEL_WAIT`], in a group of its own handled the same way).
+//!    Speech-dispatcher can still play text after its client fails. If the program group
+//!    is gone, it cannot submit any more text after the cancel. A failed or timed-out
+//!    cancel leaves the utterance unconfirmed.
 //! 6. The guard records `confirmed` if it saw the group empty and any cancel succeeded.
 //!    Otherwise it records `unconfirmed`. It writes the outcome to the entry and then sends
 //!    it on the socket. The guard exits with the program's status, releasing the lock.
@@ -291,7 +292,7 @@ fn run(a: Args) -> ! {
         // It did not exit (it can't be killed), or whether it did can't be known.
         Exit::Running | Exit::Lost => confirmed = false,
     }
-    if stopped && !a.cancel.is_empty() {
+    if !a.cancel.is_empty() && (stopped || status != Some(0) || !confirmed) {
         confirmed &= cancel(&a.cancel);
     }
     let outcome = if confirmed { CONFIRMED } else { UNCONFIRMED };

@@ -350,6 +350,24 @@ struct Unconfirmed {
     dispatchers: Vec<Arc<DispatcherUtterance>>,
 }
 
+impl Unconfirmed {
+    fn remember(&mut self, dispatcher: Option<DispatcherUtterance>) {
+        if let Some(dispatcher) = dispatcher {
+            if self.dispatchers.len() == MAX_UNCONFIRMED {
+                self.dispatchers.remove(0);
+                self.unresolved = self.unresolved.saturating_add(1);
+            }
+            self.dispatchers.push(Arc::new(dispatcher));
+        } else {
+            self.unresolved = self.unresolved.saturating_add(1);
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.unresolved.saturating_add(self.dispatchers.len())
+    }
+}
+
 struct DispatcherUtterance {
     program: PathBuf,
     pgid: libc::pid_t,
@@ -473,36 +491,37 @@ enum Look {
     Unconfirmed(Option<libc::pid_t>),
 }
 
-/// Looks at the entry at `path` under a shared lock, only reading it, and removes it when it
-/// is over.
-fn look(path: &Path) -> Look {
-    look_for(path, None)
-}
-
-fn look_for(path: &Path, engine: Option<&str>) -> Look {
+/// The immutable first line is written before an entry is published, even if its guard
+/// still holds the lock. A legacy entry starts directly with the `new` record.
+fn entry_engine(path: &Path) -> std::io::Result<Option<String>> {
+    use std::io::{Error, ErrorKind};
     use std::os::unix::fs::FileExt;
 
+    let file = std::fs::File::open(path)?;
+    let mut prefix = [0; 32];
+    let len = file.read_at(&mut prefix, 0)?;
+    let first = prefix[..len]
+        .split_inclusive(|&b| b == b'\n')
+        .next()
+        .and_then(|line| line.strip_suffix(b"\n"))
+        .and_then(|line| std::str::from_utf8(line).ok());
+    match first {
+        Some("new") => Ok(None),
+        Some(line) if line.starts_with("engine ") => Ok(Some(line["engine ".len()..].into())),
+        _ => Err(Error::new(
+            ErrorKind::InvalidData,
+            "missing engine or new record",
+        )),
+    }
+}
+
+/// Looks at the entry under a shared lock and removes it when it is over.
+fn look(path: &Path) -> Look {
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Look::Over,
         Err(_) => return Look::Unconfirmed(None),
     };
-    // The engine is written before publishing the entry. A guard only appends, so this
-    // prefix can be checked even while the guard holds the lock.
-    let mut named = engine.is_none();
-    if let Some(wanted) = engine {
-        let mut prefix = [0; 32];
-        let Ok(len) = file.read_at(&mut prefix, 0) else {
-            return Look::Unconfirmed(None);
-        };
-        if let Some(engine) = std::str::from_utf8(&prefix[..len])
-            .ok()
-            .and_then(|s| s.split_once('\n'))
-            .and_then(|(first, _)| first.strip_prefix("engine "))
-        {
-            named = engine == wanted;
-        }
-    }
     // SAFETY: an open descriptor of ours.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
         return match std::io::Error::last_os_error().raw_os_error() {
@@ -517,12 +536,10 @@ fn look_for(path: &Path, engine: Option<&str>) -> Look {
     }
     match guard::last_record(&said) {
         Some("new" | "confirmed") => {
-            if named {
-                let _ = std::fs::remove_file(path);
-            }
+            let _ = std::fs::remove_file(path);
             Look::Over
         }
-        Some("started" | "unconfirmed") if named => Look::Unconfirmed(guard::recorded_pgid(&said)),
+        Some("started" | "unconfirmed") => Look::Unconfirmed(guard::recorded_pgid(&said)),
         // No recognizable record (empty, or cut short).
         _ => Look::Unconfirmed(None),
     }
@@ -532,14 +549,13 @@ fn look_for(path: &Path, engine: Option<&str>) -> Look {
 /// the directory, or the age of one of them, can't be read, none is dropped (which are the
 /// oldest is not known): the next one caps it.
 fn cap_dir(dir: &Path) {
-    let _ = read_names(dir).and_then(|names| cap_names(&names));
+    let _ = read_names(dir).and_then(|names| cap_entries(entries(&names).iter()));
 }
 
-fn cap_names(names: &[PathBuf]) -> std::io::Result<()> {
-    let mut unconfirmed = entries(names)
-        .into_iter()
+fn cap_entries<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> std::io::Result<()> {
+    let mut unconfirmed = paths
         .filter(|p| matches!(look(p), Look::Unconfirmed(_)))
-        .filter_map(|p| match std::fs::metadata(&p).and_then(|m| m.modified()) {
+        .filter_map(|p| match std::fs::metadata(p).and_then(|m| m.modified()) {
             Ok(t) => Some(Ok((t, p))),
             // Removed meanwhile (over, or capped by another): not one to count.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -876,17 +892,17 @@ fn conclude(
     if let Some(dir) = entry.as_deref().and_then(Path::parent) {
         cap_dir(dir);
     }
-    let mut unconfirmed = UNCONFIRMED.lock().unwrap_or_else(|p| p.into_inner());
-    match (pgid, dispatcher) {
-        (Some(pgid), Some(program)) => {
-            unconfirmed.dispatchers.push(Arc::new(DispatcherUtterance {
-                program,
-                pgid,
-                entry,
-            }))
-        }
-        _ => unconfirmed.unresolved += 1,
-    }
+    let dispatcher = pgid
+        .zip(dispatcher)
+        .map(|(pgid, program)| DispatcherUtterance {
+            program,
+            pgid,
+            entry,
+        });
+    UNCONFIRMED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remember(dispatcher);
 }
 
 /// A program stopped, or ended, whose guard has not said its outcome yet ([`DYING`]).
@@ -967,7 +983,7 @@ async fn wait_guards(limit: Duration) -> anyhow::Result<()> {
 
 fn check_unconfirmed() -> anyhow::Result<()> {
     let state = UNCONFIRMED.lock().unwrap_or_else(|p| p.into_inner());
-    let unconfirmed = state.unresolved + state.dispatchers.len();
+    let unconfirmed = state.count();
     if unconfirmed > 0 {
         bail!(
             "{unconfirmed} utterance(s) not confirmed gone (something stayed in its process \
@@ -1007,19 +1023,39 @@ async fn scan_quiet_dir(
             dir.display()
         ),
     };
-    let mut waiting = entries(&names);
-    let mut unconfirmed = 0;
-    let engine = recover.as_ref().map(|(engine, _)| *engine);
-    if engine.is_none() {
+    let candidates = entries(&names);
+    let mut scoped = Vec::with_capacity(candidates.len());
+    if let Some((engine, _)) = &recover {
+        let mut legacy = Vec::new();
+        let mut ambiguous = false;
+        for path in candidates {
+            match entry_engine(&path) {
+                Ok(Some(name)) if name == *engine => scoped.push((path, true)),
+                Ok(Some(_)) => ambiguous = true,
+                Ok(None) => legacy.push(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    ambiguous = true;
+                    scoped.push((path, false));
+                }
+            }
+        }
+        scoped.extend(legacy.into_iter().map(|path| (path, !ambiguous)));
+    } else {
         remove_strays(&names);
+        scoped.extend(candidates.into_iter().map(|path| (path, false)));
     }
+    let mut waiting: Vec<_> = scoped.iter().collect();
+    let mut unconfirmed = 0;
     loop {
-        waiting.retain(|path| match look_for(path, engine) {
+        waiting.retain(|(path, can_recover)| match look(path) {
             Look::Held => true,
             Look::Over => false,
             Look::Unconfirmed(pgid) => {
                 match (&mut recover, pgid) {
-                    (Some((_, paths)), Some(pgid)) if guard::group_gone(pgid, Duration::ZERO) => {
+                    (Some((_, paths)), Some(pgid))
+                        if *can_recover && guard::group_gone(pgid, Duration::ZERO) =>
+                    {
                         paths.push(path.clone());
                     }
                     _ => unconfirmed += 1,
@@ -1032,14 +1068,13 @@ async fn scan_quiet_dir(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    // Bound the unconfirmed entries in this scan's scope, even if all of them
+    // still await the dispatcher cancel. Leave other engines' entries alone.
+    let _ = cap_entries(scoped.iter().map(|(path, _)| path));
     let left = waiting.len() + unconfirmed;
     if left == 0 {
         let _ = std::fs::remove_dir(dir);
         return Ok(());
-    }
-    // Capping is only cleanup. A failed cap cannot turn an unconfirmed scan into success.
-    if engine.is_none() {
-        let _ = cap_names(&names);
     }
     bail!(
         "{left} of the speaker's utterances not confirmed gone after {limit:?} ({} still \
@@ -1531,8 +1566,8 @@ impl Engine for SpdEngine {
         Box::pin(async move {
             // The stopped utterance's `spd-say` gone first (its guard kills it, waits for its
             // group and runs a cancel of its own): one still alive could hand
-            // speech-dispatcher its text after the cancel. Cancelled either way, also what a
-            // chunk that failed may have left (its guard cancels nothing).
+            // speech-dispatcher its text after the cancel. Retry even when a guard's own
+            // cancel failed.
             // Snapshot only groups already gone before this cancel. A still-running
             // utterance could submit more speech after the dispatcher acknowledged it.
             let guards = wait_guards(SETTLE_TIMEOUT).await;
@@ -1589,7 +1624,8 @@ pub async fn silence_engine(name: &str) -> anyhow::Result<bool> {
 /// its `instance`; `twr speech silence --speaker`): first waits for the speaker's guards,
 /// then runs the named engine's cancel if needed. A free entry for that engine with a
 /// recorded process group can be recovered if a signal-0 check finds the group gone and
-/// the cancel succeeds. Unconfirmed entries for other or unknown engines are kept.
+/// the cancel succeeds. Entries naming another engine do not affect this scan. A legacy
+/// entry can be recovered only if this directory has no evidence of another engine.
 pub async fn silence_engine_of(name: &str, live: Option<&Path>) -> anyhow::Result<bool> {
     silence_engine_in(name, live, std::env::var_os("PATH").as_deref(), SILENCE_MAX).await
 }
@@ -2405,6 +2441,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unsuccessful_dispatcher_exit_cancels_the_handoff() {
+        for (cancel, expected) in [
+            ("exit 0", Some(true)),
+            ("exit 8", Some(false)),
+            ("exec sleep 300", Some(false)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let spd = dir.path().join("spd-say");
+            crate::test_support::install(
+                &spd,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = -C ]; then echo cancel >> \"$0.log\"; {cancel}; fi\nread -r line\necho \"submitted: $line\" >> \"$0.log\"\nexit 7\n"
+                ),
+            );
+            let entry = Live::create(&dir.path().join("live"), "spd").unwrap();
+            let entry_path = entry.path.clone();
+            let mut run = Watched::spawn(
+                &spd,
+                &["-w".into(), "-e".into()],
+                &[spd.as_os_str(), OsStr::new("-C")],
+                Some(entry),
+                false,
+            )
+            .await
+            .unwrap();
+            let mut stdin = run.guard().stdin.take().unwrap();
+            stdin.write_all(b"hello\n").await.unwrap();
+            drop(stdin);
+            assert!(
+                run.control
+                    .wait(Some(Duration::from_secs(5)), |s| s.outcome.is_some())
+                    .await
+            );
+            assert_eq!(run.control.said.outcome, expected);
+            let mut child = run.guard.take().unwrap();
+            run.done = true;
+            assert_eq!(child.wait().await.unwrap().code(), Some(7));
+            assert_eq!(read(&spd, "log"), "submitted: hello\ncancel\n");
+            let record = std::fs::read_to_string(entry_path).unwrap();
+            assert_eq!(
+                guard::last_record(&record),
+                if expected == Some(true) {
+                    Some("confirmed")
+                } else {
+                    Some("unconfirmed")
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_failed_guard_cancel_is_unconfirmed_until_a_successful_silence() {
         let dir = tempfile::tempdir().unwrap();
         let spd = dir.path().join("spd-say");
@@ -2436,10 +2523,9 @@ mod tests {
         assert!(guard::group_gone(pgid, Duration::ZERO));
         let path = Some(dir.path().as_os_str());
         let limit = Duration::from_secs(3);
-        let wrong_engine = silence_engine_in("say", Some(&live), path, limit)
+        assert!(!silence_engine_in("say", Some(&live), path, limit)
             .await
-            .unwrap_err();
-        assert!(wrong_engine.to_string().contains("may still be speaking"));
+            .unwrap());
         assert!(
             entry_path.exists(),
             "another engine cannot remove the entry"
@@ -2465,6 +2551,44 @@ mod tests {
         assert!(!entry_path.exists());
         assert!(!started_path.exists());
         assert!(!live.exists());
+
+        // The same gone group in an old entry can be recovered if the engine is
+        // unambiguous. A foreign engine's held entry is skipped but makes it ambiguous.
+        let other = Live::create(&live, "command").unwrap();
+        let legacy = live.join("legacy.lock");
+        std::fs::write(&legacy, format!("new\nstarted\npgid {pgid}\n")).unwrap();
+        let err = silence_engine_in("spd", Some(&live), path, limit)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("0 still running, 1 that"), "{err}");
+        assert!(legacy.exists());
+        assert!(other.path.exists());
+        std::fs::remove_file(&other.path).unwrap();
+        drop(other);
+        assert!(silence_engine_in("spd", Some(&live), path, limit)
+            .await
+            .unwrap());
+        assert!(!live.exists());
+    }
+
+    #[tokio::test]
+    async fn engine_scoped_silence_caps_ambiguous_legacy_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = Live::create(dir.path(), "command").unwrap();
+        for i in 0..MAX_UNCONFIRMED + 3 {
+            std::fs::write(dir.path().join(format!("{i}.lock")), "new\nstarted\n").unwrap();
+        }
+        let error = silence_engine_in("say", Some(dir.path()), None, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains(&format!("{} of the speaker's", MAX_UNCONFIRMED + 3)));
+        assert_eq!(
+            entries(&read_names(dir.path()).unwrap()).len(),
+            MAX_UNCONFIRMED + 1
+        );
+        assert!(other.path.exists());
     }
 
     #[tokio::test]
@@ -2516,11 +2640,29 @@ mod tests {
         assert!(engine.after_stop().await.is_err());
         assert!(check_unconfirmed().is_err());
         assert!(entry_path.exists());
+        let record = std::fs::read_to_string(&entry_path).unwrap();
+        let gone = guard::recorded_pgid(&record).unwrap();
 
         std::fs::write(spd.with_extension("ok"), "").unwrap();
         engine.after_stop().await.unwrap();
         settle(Duration::from_millis(100)).await.unwrap();
         assert!(!entry_path.exists());
+
+        // Repeated failed cancels cannot accumulate an unbounded recovery list.
+        // Even when the retained entries recover, the discarded one is unresolved.
+        for _ in 0..=MAX_UNCONFIRMED {
+            conclude(None, false, Some(gone), Some(spd.clone()));
+        }
+        {
+            let state = UNCONFIRMED.lock().unwrap();
+            assert_eq!(state.dispatchers.len(), MAX_UNCONFIRMED);
+            assert_eq!(state.count(), MAX_UNCONFIRMED + 1);
+        }
+        assert!(engine.after_stop().await.is_err());
+        assert!(settle(Duration::from_millis(100)).await.is_err());
+        let state = UNCONFIRMED.lock().unwrap();
+        assert!(state.dispatchers.is_empty());
+        assert_eq!(state.unresolved, 1);
     }
 
     /// Whether `perl` is there (it starts a process in a session of its own, as a daemon

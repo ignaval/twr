@@ -936,6 +936,15 @@ if (cmd === "speech" && sub === "silence") {
     expect(runs.filter((r) => r === "voice serve --stdio")).toHaveLength(1);
     expect(runs).toContain("voice transcribe --json --expect api");
   });
+  it("starts the speaker for one workspace when given one", async () => {
+    const f = fake("ok");
+    await f.voice.speakerControl("start", "ws-2");
+    await until(() => f.runs().some((r) => r.startsWith("speak ")));
+    expect(f.runs().find((r) => r.startsWith("speak "))).toMatch(
+      /^speak --workspace=ws-2 --control stdio /,
+    );
+    await f.voice.speakerControl("stop");
+  });
   it("starts the speaker request-only when asked, without announcements", async () => {
     const plain = fake("ok");
     await plain.voice.speakerControl("start");

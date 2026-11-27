@@ -697,10 +697,14 @@ export class DesktopVoice {
     };
   }
 
-  /** Starts this computer's speaker, or controls it. */
-  async speakerControl(op: unknown) {
+  /**
+   * Starts this computer's speaker, or controls it. `workspace` (with `start`): the id of the
+   * one workspace whose hub the speaker registers with; by default it registers with every
+   * workspace, and a named request from any of them can replace what it is reading.
+   */
+  async speakerControl(op: unknown, workspace?: string) {
     const action = speakerOpSchema.parse(op);
-    if (action === "start") return this.startSpeaker();
+    if (action === "start") return this.startSpeaker(workspace);
     if (action === "stop") {
       this.stopSpeaker();
       return this.state;
@@ -765,7 +769,7 @@ export class DesktopVoice {
       this.speaker.stdin.write(line + "\n");
   }
 
-  private async startSpeaker() {
+  private async startSpeaker(workspace?: string) {
     // A speaker that ended uncleanly is silenced first, and its end published.
     while (this.silencing) await this.silencing;
     if (this.speaker || this.disposed) return this.state;
@@ -773,6 +777,7 @@ export class DesktopVoice {
       this.twr(),
       [
         "speak",
+        ...(workspace === undefined ? [] : [`--workspace=${workspace}`]),
         "--control",
         "stdio",
         // Request-only: nothing but what is asked of it. Else `--announce`: in voice mode

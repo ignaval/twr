@@ -161,6 +161,7 @@ const PHASES_KEPT: usize = 256;
 /// Blank completions can recover at most a 64 KiB prefix for each of 32 unfinished items.
 const AGENT_TEXT_BYTES: usize = 64 * 1024;
 const AGENT_TEXT_ITEMS: usize = 32;
+const AGENT_TEXT_EVICTIONS: usize = 256;
 
 #[derive(Default, Debug)]
 struct StreamedText {
@@ -472,8 +473,10 @@ pub struct Translator {
     phases: Recent<Value>,
     /// Text streamed by unfinished items, keyed by item id with its Codex turn id.
     agent_text: Recent<StreamedText>,
-    /// After eviction, only a start can establish that an unknown item's prefix is complete.
-    agent_text_evicted: bool,
+    /// Items whose streamed prefixes were evicted, with their turn for cleanup.
+    agent_text_evicted: Recent<Option<String>>,
+    /// If eviction history fills up, only newly started turns can trust untracked items.
+    agent_text_new_turns: Option<Recent<()>>,
     pending: Vec<Pending>,
     /// The last [`ATTN_IDS_KEPT`] attention ids raised (ids still pending are never reused
     /// either, see [`Translator::attn_id`]).
@@ -533,7 +536,8 @@ impl Translator {
             items: HashMap::new(),
             phases: Recent::new(PHASES_KEPT),
             agent_text: Recent::new(AGENT_TEXT_ITEMS),
-            agent_text_evicted: false,
+            agent_text_evicted: Recent::new(AGENT_TEXT_EVICTIONS),
+            agent_text_new_turns: None,
             pending: Vec::new(),
             used_attn_ids: Recent::new(ATTN_IDS_KEPT),
             usage: crate::usage::Reads::default(),
@@ -2283,6 +2287,9 @@ impl Translator {
         match method {
             "turn/started" => {
                 if let Some(id) = p.pointer("/turn/id").and_then(Value::as_str) {
+                    if let Some(turns) = &mut self.agent_text_new_turns {
+                        turns.insert_new(id.into(), ());
+                    }
                     if self.ready
                         && self.current.is_none()
                         && self.queued.is_empty()
@@ -2337,7 +2344,7 @@ impl Translator {
                     // Its item's phase, as its start said (none for an item not seen start).
                     let item = str_at(p, "itemId");
                     if !item.is_empty() {
-                        if !self.agent_text_evicted {
+                        if !self.agent_text_may_be_missing(item, turn_id.as_deref()) {
                             self.start_agent_text(item, turn_id.as_deref());
                         }
                         if let Some(text) = self.agent_text.map.get_mut(item) {
@@ -2468,17 +2475,38 @@ impl Translator {
         }
     }
 
+    fn agent_text_may_be_missing(&self, id: &str, turn: Option<&str>) -> bool {
+        self.agent_text_evicted.contains_key(id)
+            || self
+                .agent_text_new_turns
+                .as_ref()
+                .is_some_and(|turns| turn.is_none_or(|turn| !turns.contains_key(turn)))
+    }
+
     fn start_agent_text(&mut self, id: &str, turn: Option<&str>) {
-        if !self.agent_text.contains_key(id) {
-            self.agent_text_evicted |= self.agent_text.map.len() == AGENT_TEXT_ITEMS;
-            self.agent_text.insert_new(
-                id.to_string(),
-                StreamedText {
-                    turn: turn.map(String::from),
-                    ..Default::default()
-                },
-            );
+        if self.agent_text.contains_key(id) || self.agent_text_evicted.contains_key(id) {
+            return;
         }
+        if self.agent_text.map.len() == AGENT_TEXT_ITEMS {
+            let old = self.agent_text.order.front().unwrap().clone();
+            let evicted = self.agent_text.remove(&old).unwrap();
+            if !evicted.text.is_empty() || evicted.truncated {
+                if self.agent_text_evicted.map.len() == AGENT_TEXT_EVICTIONS {
+                    // Forgotten ids can no longer be recognized individually. A later
+                    // turn's start establishes a boundary beyond those evictions.
+                    self.agent_text_evicted = Recent::new(AGENT_TEXT_EVICTIONS);
+                    self.agent_text_new_turns = Some(Recent::new(TURN_IDS_KEPT));
+                }
+                self.agent_text_evicted.insert_new(old, evicted.turn);
+            }
+        }
+        self.agent_text.insert_new(
+            id.to_string(),
+            StreamedText {
+                turn: turn.map(String::from),
+                ..Default::default()
+            },
+        );
     }
 
     fn on_item_started(
@@ -2709,12 +2737,13 @@ impl Translator {
                 let id = str_at(item, "id");
                 let phase = self.final_phase(item, id);
                 let streamed = self.agent_text.remove(id);
+                let missing =
+                    !id.is_empty() && self.agent_text_may_be_missing(id, turn_id.as_deref());
+                self.agent_text_evicted.remove(id);
                 let (text, truncated) = if text.trim().is_empty() {
                     streamed
                         .as_ref()
-                        .map_or(("", !id.is_empty() && self.agent_text_evicted), |s| {
-                            (s.text.as_str(), s.truncated)
-                        })
+                        .map_or(("", missing), |s| (s.text.as_str(), s.truncated))
                 } else {
                     (text, false)
                 };
@@ -2790,6 +2819,10 @@ impl Translator {
     fn on_turn_completed(&mut self, p: &Value, line: &str, out: &mut Translated) {
         let turn = p.pointer("/turn/id").and_then(Value::as_str);
         self.agent_text.retain(|s| s.turn.as_deref() != turn);
+        self.agent_text_evicted.retain(|id| id.as_deref() != turn);
+        if let (Some(turns), Some(turn)) = (&mut self.agent_text_new_turns, turn) {
+            turns.remove(turn);
+        }
         self.on_turn_completed_at(p, line, self.tokens, out);
     }
 
@@ -4158,6 +4191,38 @@ mod tests {
         let full = complete(&mut t, "1", "authoritative completion");
         assert_eq!(full.text, "authoritative completion");
         assert!(full.ext.unwrap()["codex"].get("truncated").is_none());
+
+        // The eviction of another item must not disable a startless item's fallback.
+        delta(&mut t, "startless", "first ");
+        delta(&mut t, "startless", "second");
+        let startless = complete(&mut t, "startless", "");
+        assert_eq!(startless.text, "first second");
+        assert!(startless.ext.unwrap()["codex"].get("truncated").is_none());
+
+        // Bound even the eviction metadata. A forgotten id still cannot turn
+        // its suffix into a final, and a subsequent turn can synthesize again.
+        for i in 0..AGENT_TEXT_ITEMS + AGENT_TEXT_EVICTIONS + 1 {
+            delta(&mut t, &format!("overflow-{i}"), "prefix");
+        }
+        assert!(t.agent_text_evicted.len() <= AGENT_TEXT_EVICTIONS);
+        assert!(t.agent_text_new_turns.is_some());
+        delta(&mut t, "overflow-0", "suffix");
+        assert!(complete(&mut t, "overflow-0", "").text.is_empty());
+        notify(&mut t, "turn/started", json!({"turn": {"id": "next"}}));
+        notify(
+            &mut t,
+            "item/agentMessage/delta",
+            json!({"turnId": "next", "itemId": "new-startless", "delta": "whole"}),
+        );
+        let result = notify(
+            &mut t,
+            "item/completed",
+            json!({"turnId": "next", "item": {"type": "agentMessage", "id": "new-startless", "text": ""}}),
+        );
+        let EventBody::AgentText(final_text) = &result.events[0].body else {
+            panic!("no final text")
+        };
+        assert_eq!(final_text.text, "whole");
     }
 
     #[test]

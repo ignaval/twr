@@ -3158,6 +3158,20 @@ impl Hub {
         self.inner.workspace_name()
     }
 
+    pub(crate) fn start_phase_index_build(&self) {
+        let db = self.inner.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let archive = crate::archive::path_of(&db);
+            for path in [db, archive] {
+                if path.exists() {
+                    if let Err(error) = store::build_phase_index(&path) {
+                        tracing::debug!(db = %path.display(), %error, "phase index unavailable");
+                    }
+                }
+            }
+        });
+    }
+
     /// `hub.info` as a user sees it ([`Hub::info_for`]).
     pub fn info(&self) -> Value {
         self.info_for(BoxView::Full)

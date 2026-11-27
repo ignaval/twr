@@ -32,7 +32,7 @@ struct Call {
     /// `state` lines carried it; to no other, never.
     #[serde(default)]
     hub: Option<String>,
-    /// Time from receipt to the hub reply, in milliseconds. Implies one delivery attempt.
+    /// Time from receipt through processing the hub reply, in milliseconds. Implies one delivery attempt.
     #[serde(default, deserialize_with = "positive_deadline")]
     deadline_ms: Option<NonZeroU64>,
 }
@@ -75,7 +75,7 @@ async fn before_deadline<T>(
     tokio::select! {
         biased;
         () = tokio::time::sleep_until(deadline) => Err(expired()),
-        result = &mut work => result,
+        result = &mut work => if Instant::now() >= deadline { Err(expired()) } else { result },
     }
 }
 
@@ -496,7 +496,7 @@ async fn subscribe(
         .to_string();
     // Replacing a subscription closes its socket.
     let (mut map, mut sub, mut hydrate) = before_deadline(deadline, pending, async {
-        let (map, rpc) = pending
+        let (mut map, rpc) = pending
             .before_send(async {
                 let map = streams.lock().await;
                 let rpc = Rpc::open(socket, RPC_POOL.epoch()).await?;
@@ -513,6 +513,11 @@ async fn subscribe(
                 pending,
             )
             .await?;
+        for (_, old) in map.drain() {
+            // One that failed already said so: it takes no replace.
+            let _ = old.replace.send(());
+            let _ = old.task.await;
+        }
         Ok((map, sub, hydrate))
     })
     .await?;
@@ -566,11 +571,6 @@ async fn subscribe(
             }
         }
     });
-    for (_, old) in map.drain() {
-        // One that failed already said so: it takes no replace.
-        let _ = old.replace.send(());
-        let _ = old.task.await;
-    }
     map.insert(subscription, Stream { task, replace });
     let mut ack = json!({"ok":true});
     if let Some(head) = head {
@@ -703,7 +703,7 @@ async fn run_call(
             anyhow::ensure!(!presentation.lock().unwrap().incomplete.contains(id), "Load and review the full request before answering it.");
         }
         let requested_turn = call.params["turn"].as_u64();
-        let (mut c, mut result) = before_deadline(deadline, send, async {
+        let (c, result, reusable) = before_deadline(deadline, send, async {
             let mut c = acquire(&RPC_POOL, &socket, call.hub.as_deref(), once, send).await?;
             let mut params = call.params;
             if call.method == "memory.save" && params["rev"].as_str().is_none() {
@@ -728,41 +728,41 @@ async fn run_call(
                     params["since"] = json!(twr_core::usage::parse_since(since, std::time::SystemTime::now().into())?.to_rfc3339());
                 }
             }
-            let result = deliver(&mut c, &socket, &call.method, params, once, call.hub.as_deref(), send).await?;
-            Ok((c, result))
-        }).await?;
-        // A hydration that failed or timed out may leave a reply unread on `c`: not reused.
-        let mut reusable = true;
-        // Hydrate historical transcript/event payloads as well as live subscriptions.
-        if matches!(call.method.as_str(), "thread.events" | "thread.transcript") {
-            if let Some(events) = result["events"].as_array_mut() {
-                let original=std::mem::take(events);
-                let total=original.len();
-                let mut bytes=0;
-                for mut ev in original {
-                    if reusable && twr_core::blob::has_capped(&ev["data"]) {
-                        let hydrated = tokio::time::timeout(Duration::from_secs(5), twr_core::blob::hydrate_deep(&mut ev["data"], &mut c.c)).await;
-                        reusable = matches!(hydrated, Ok(Ok(_)));
+            let mut result = deliver(&mut c, &socket, &call.method, params, once, call.hub.as_deref(), send).await?;
+            // A hydration that failed or timed out may leave a reply unread on `c`: not reused.
+            let mut reusable = true;
+            // Hydrate historical transcript/event payloads as well as live subscriptions.
+            if matches!(call.method.as_str(), "thread.events" | "thread.transcript") {
+                if let Some(events) = result["events"].as_array_mut() {
+                    let original=std::mem::take(events);
+                    let total=original.len();
+                    let mut bytes=0;
+                    for mut ev in original {
+                        if reusable && twr_core::blob::has_capped(&ev["data"]) {
+                            let hydrated = tokio::time::timeout(Duration::from_secs(5), twr_core::blob::hydrate_deep(&mut ev["data"], &mut c.c)).await;
+                            reusable = matches!(hydrated, Ok(Ok(_)));
+                        }
+                        crate::present_event(&mut ev);
+                        let size=serde_json::to_vec(&ev)?.len();
+                        if !events.is_empty() && bytes+size>1024*1024 {break;}
+                        bytes+=size;
+                        events.push(ev);
                     }
-                    crate::present_event(&mut ev);
-                    let size=serde_json::to_vec(&ev)?.len();
-                    if !events.is_empty() && bytes+size>1024*1024 {break;}
-                    bytes+=size;
-                    events.push(ev);
-                }
-                if events.len()<total {
-                    let next=events.last().and_then(|e|e["seq"].as_u64()).context("Transcript event sequence missing")?;
-                    let turns: std::collections::HashSet<_> = events.iter()
-                        .filter_map(|e| e["turn"].as_u64()).chain(requested_turn).collect();
-                    if let Some(phased) = result["phased_turns"].as_array_mut() {
-                        phased.retain(|t| t.as_u64().is_some_and(|t| turns.contains(&t)));
+                    if events.len()<total {
+                        let next=events.last().and_then(|e|e["seq"].as_u64()).context("Transcript event sequence missing")?;
+                        let turns: std::collections::HashSet<_> = events.iter()
+                            .filter_map(|e| e["turn"].as_u64()).chain(requested_turn).collect();
+                        if let Some(phased) = result["phased_turns"].as_array_mut() {
+                            phased.retain(|t| t.as_u64().is_some_and(|t| turns.contains(&t)));
+                        }
+                        result["more"]=json!(true);
+                        result["next"]=json!(next);
+                        result["last_seq"]=json!(next);
                     }
-                    result["more"]=json!(true);
-                    result["next"]=json!(next);
-                    result["last_seq"]=json!(next);
                 }
             }
-        }
+            Ok((c, result, reusable))
+        }).await?;
         if reusable { RPC_POOL.put(c); }
         Ok(result)
     }.await;
@@ -1382,6 +1382,79 @@ mod tests {
                 .is_err(),
             "no stalled request was tried again"
         );
+    }
+
+    #[tokio::test]
+    async fn transcript_deadline_includes_hydration_and_drops_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let pending = PendingCalls::default();
+        let slots = Arc::new(Semaphore::new(1));
+        let (tx, mut replies) = mpsc::channel(1);
+        for (id, method) in ["thread.transcript", "thread.events"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = id as u64;
+            let call: Call = serde_json::from_value(json!({
+                "id": id, "method": method, "hub": "hydration", "deadline_ms": 500,
+                "params": {"thread": "test"},
+            }))
+            .unwrap();
+            let deadline = call.deadline(Instant::now());
+            let task = tokio::spawn(run_call(
+                call,
+                Some(pending.register(id, deadline).unwrap()),
+                deadline,
+                slots.clone().try_acquire_owned().unwrap(),
+                socket.clone(),
+                Arc::new(Paths::with_home(dir.path())),
+                tx.clone(),
+                Default::default(),
+                Default::default(),
+                watch::channel(false).0,
+                watch::channel(()).0,
+            ));
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read);
+            let hello: Request = read_frame(&mut read).await.unwrap().unwrap();
+            assert_eq!(hello.method, "hello");
+            write_frame(
+                &mut write,
+                &Response::ok(
+                    hello.id,
+                    json!({"identity": "user:test", "hub_session": "hydration"}),
+                ),
+            )
+            .await
+            .unwrap();
+            let request: Request = read_frame(&mut read).await.unwrap().unwrap();
+            assert_eq!(request.method, method);
+            write_frame(
+                &mut write,
+                &Response::ok(request.id, json!({"events": [{
+                    "seq": 1, "kind": "agent.text",
+                    "data": {"text": "preview", "text_ref": twr_core::blob::blob_ref(b"full text"), "_capped": ["text"]},
+                }]})),
+            )
+            .await
+            .unwrap();
+            let fetch: Request = read_frame(&mut read).await.unwrap().unwrap();
+            assert_eq!(fetch.method, "blob.get");
+            // The first response arrived, but the hub never answers this blob request.
+            let response = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+                .await
+                .expect("the call deadline is shorter than the per-blob timeout")
+                .unwrap();
+            assert_eq!(response["id"], id);
+            assert_eq!(response["error"], "delivery unknown: deadline exceeded");
+            assert_eq!(slots.available_permits(), 1);
+            assert!(read_frame::<_, Request>(&mut read).await.unwrap().is_none());
+            task.await.unwrap();
+        }
     }
 
     /// A request on a connection whose hub was stopping, and that never executed it: sent

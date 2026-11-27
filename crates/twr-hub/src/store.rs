@@ -371,7 +371,8 @@ pub fn connect_as_is(path: &Path) -> anyhow::Result<Connection> {
 // The predicate must match TURN_HAS_PHASE exactly for SQLite to use the partial index.
 macro_rules! codex_phase_row {
     () => {
-        "kind = 'agent.text' AND json_type(data, '$.ext.codex.phase') != 'null'"
+        "kind = 'agent.text' AND CASE WHEN json_valid(data)
+            THEN json_type(data, '$.ext.codex.phase') != 'null' END"
     };
 }
 
@@ -380,6 +381,32 @@ pub(crate) const PHASE_INDEX: &str = concat!(
     codex_phase_row!(),
     ";"
 );
+
+/// Builds the optional phase index on a separate connection once the hub is serving.
+/// Bound the time spent holding SQLite's writer lock. A build that exceeds this budget
+/// leaves readers on the existing kind/thread/turn index.
+pub(crate) fn build_phase_index(path: &Path) -> anyhow::Result<()> {
+    let mut conn = connect_as_is(path)?;
+    conn.busy_timeout(Duration::from_millis(100))?;
+    let old: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'events_codex_phase_turn'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(sql) = old {
+        if sql.contains(codex_phase_row!()) {
+            return Ok(());
+        }
+        // Earlier builds used a predicate that could throw on malformed JSON.
+        conn.execute_batch("DROP INDEX IF EXISTS events_codex_phase_turn;")?;
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(1);
+    conn.progress_handler(1000, Some(move || std::time::Instant::now() >= until))?;
+    conn.execute_batch(PHASE_INDEX)?;
+    Ok(())
+}
 
 /// Creates or checks the schema.
 fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
@@ -406,7 +433,6 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
         if old || !checkpoints {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_9} {SCHEMA_9_PRUNE} COMMIT;"))?;
         }
-        conn.execute_batch(PHASE_INDEX)?;
         conn.execute_batch(RUNNER_BOXES)?;
         return Ok(());
     }
@@ -439,7 +465,6 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
         tx.execute_batch(SCHEMA_9)?;
         tx.execute_batch(SCHEMA_9_PRUNE)?;
     }
-    tx.execute_batch(PHASE_INDEX)?;
     tx.execute_batch(RUNNER_BOXES)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -2637,7 +2662,7 @@ const TURN_HAS_PHASE: &str = concat!(
     ")"
 );
 
-// For an existing archive that could be read but could not be upgraded.
+// For stores and archives where the optional phase index is unavailable.
 const TURN_HAS_PHASE_UNINDEXED: &str = concat!(
     "SELECT EXISTS (SELECT 1 FROM events WHERE thread = ?1 AND turn = ?2 AND ",
     codex_phase_row!(),
@@ -2801,18 +2826,12 @@ pub fn turn_finals(
 
 /// Whether any text of this turn, including a delta or empty final, carries a Codex phase.
 pub fn turn_has_phase(conn: &Connection, thread: &str, turn: u64) -> anyhow::Result<bool> {
-    let found = conn
-        .prepare_cached(TURN_HAS_PHASE)
-        .or_else(|e| match &e {
-            rusqlite::Error::SqliteFailure(_, Some(message))
-                if message == "no such index: events_codex_phase_turn" =>
-            {
-                conn.prepare_cached(TURN_HAS_PHASE_UNINDEXED)
-            }
-            _ => Err(e),
-        })?
-        .query_row(params![thread, to_i64(turn)?], |row| row.get(0))?;
-    Ok(found)
+    let turn = to_i64(turn)?;
+    let query = |sql| {
+        conn.prepare_cached(sql)?
+            .query_row(params![thread, turn], |row| row.get(0))
+    };
+    Ok(query(TURN_HAS_PHASE).or_else(|_| query(TURN_HAS_PHASE_UNINDEXED))?)
 }
 
 /// The `turn.started` of turn `turn` of `thread`, as stored (possibly capped).
@@ -3115,6 +3134,56 @@ mod tests {
             is_final: true,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn phase_lookup_tolerates_malformed_json_with_or_without_an_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let archive = crate::archive::path_of(&db);
+        let store = Store::open(&db).unwrap();
+        let archived = crate::archive::open(&archive).unwrap();
+        for conn in [store.conn(), &archived] {
+            conn.execute_batch(
+                r#"DROP INDEX IF EXISTS events_codex_phase_turn;
+                   INSERT INTO events (thread, seq, id, v, ts, turn, source, kind, data) VALUES
+                     ('t1', 1, 'bad', 1, '', 1, '', 'agent.text', 'malformed'),
+                     ('t1', 2, 'phased', 1, '', 2, '', 'agent.text',
+                        '{"text":"","ext":{"codex":{"phase":"final_answer"}}}'),
+                     ('t1', 3, 'phase-null', 1, '', 3, '', 'agent.text',
+                        '{"ext":{"codex":{"phase":null}}}'),
+                     ('t1', 4, 'phase-missing', 1, '', 4, '', 'agent.text', '{}');"#,
+            )
+            .unwrap();
+        }
+        drop(store);
+        drop(archived);
+
+        // Even after reopening, migration and archive reads leave the optional
+        // index deferred, and phase queries can use the kind/thread/turn index.
+        let store = Store::open(&db).unwrap();
+        assert!(crate::archive::open(&archive).is_ok());
+        let archived = crate::archive::open_reader(&archive).unwrap();
+        for (path, conn) in [(&db, store.conn()), (&archive, &archived)] {
+            assert!(conn.prepare(TURN_HAS_PHASE).is_err());
+            let assert_phases = || {
+                for turn in 1..=4 {
+                    assert_eq!(turn_has_phase(conn, "t1", turn).unwrap(), turn == 2);
+                }
+            };
+            assert_phases();
+            conn.execute_batch(
+                "CREATE INDEX events_codex_phase_turn ON events (thread)
+                 WHERE kind = 'turn.started';",
+            )
+            .unwrap();
+            assert!(conn.prepare(TURN_HAS_PHASE).is_err());
+            assert_phases();
+            build_phase_index(path).unwrap();
+            // A reader can still have the old schema cached until it steps a query.
+            assert_phases();
+            assert!(conn.prepare(TURN_HAS_PHASE).is_ok());
+        }
     }
 
     /// The lines a replay writes, with their `data` as stored, read back as exactly the items
