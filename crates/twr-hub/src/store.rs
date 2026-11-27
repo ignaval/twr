@@ -368,6 +368,19 @@ pub fn connect_as_is(path: &Path) -> anyhow::Result<Connection> {
     Ok(conn)
 }
 
+// The predicate must match TURN_HAS_PHASE exactly for SQLite to use the partial index.
+macro_rules! codex_phase_row {
+    () => {
+        "kind = 'agent.text' AND json_type(data, '$.ext.codex.phase') != 'null'"
+    };
+}
+
+pub(crate) const PHASE_INDEX: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS events_codex_phase_turn ON events (thread, turn) WHERE ",
+    codex_phase_row!(),
+    ";"
+);
+
 /// Creates or checks the schema.
 fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
     let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -393,6 +406,7 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
         if old || !checkpoints {
             conn.execute_batch(&format!("BEGIN; {SCHEMA_9} {SCHEMA_9_PRUNE} COMMIT;"))?;
         }
+        conn.execute_batch(PHASE_INDEX)?;
         conn.execute_batch(RUNNER_BOXES)?;
         return Ok(());
     }
@@ -425,6 +439,7 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
         tx.execute_batch(SCHEMA_9)?;
         tx.execute_batch(SCHEMA_9_PRUNE)?;
     }
+    tx.execute_batch(PHASE_INDEX)?;
     tx.execute_batch(RUNNER_BOXES)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -2615,10 +2630,19 @@ const TURN_FINALS: &str = concat!(
 );
 
 /// [`turn_has_phase`], independent of the page of final texts read for the answer.
-const TURN_HAS_PHASE: &str = "SELECT EXISTS (
-    SELECT 1 FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
-    AND json_type(data, '$.ext.codex.phase') != 'null'
-)";
+const TURN_HAS_PHASE: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM events INDEXED BY events_codex_phase_turn
+     WHERE thread = ?1 AND turn = ?2 AND ",
+    codex_phase_row!(),
+    ")"
+);
+
+// For an existing archive that could be read but could not be upgraded.
+const TURN_HAS_PHASE_UNINDEXED: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM events WHERE thread = ?1 AND turn = ?2 AND ",
+    codex_phase_row!(),
+    ")"
+);
 
 /// [`next_final_text`].
 const NEXT_FINAL_TEXT: &str = concat!(
@@ -2778,7 +2802,15 @@ pub fn turn_finals(
 /// Whether any text of this turn, including a delta or empty final, carries a Codex phase.
 pub fn turn_has_phase(conn: &Connection, thread: &str, turn: u64) -> anyhow::Result<bool> {
     let found = conn
-        .prepare_cached(TURN_HAS_PHASE)?
+        .prepare_cached(TURN_HAS_PHASE)
+        .or_else(|e| match &e {
+            rusqlite::Error::SqliteFailure(_, Some(message))
+                if message == "no such index: events_codex_phase_turn" =>
+            {
+                conn.prepare_cached(TURN_HAS_PHASE_UNINDEXED)
+            }
+            _ => Err(e),
+        })?
         .query_row(params![thread, to_i64(turn)?], |row| row.get(0))?;
     Ok(found)
 }

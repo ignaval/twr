@@ -158,6 +158,28 @@ pub const ATTN_IDS_KEPT: usize = 4096;
 /// The `agentMessage` items whose phase the translator keeps for their deltas, at most.
 const PHASES_KEPT: usize = 256;
 
+/// Blank completions can recover at most a 64 KiB prefix for each of 32 unfinished items.
+const AGENT_TEXT_BYTES: usize = 64 * 1024;
+const AGENT_TEXT_ITEMS: usize = 32;
+
+#[derive(Default, Debug)]
+struct StreamedText {
+    turn: Option<String>,
+    text: String,
+    truncated: bool,
+}
+
+impl StreamedText {
+    fn append(&mut self, delta: &str) {
+        if !self.truncated {
+            let available = AGENT_TEXT_BYTES - self.text.len();
+            let end = delta.floor_char_boundary(available.min(delta.len()));
+            self.text.push_str(&delta[..end]);
+            self.truncated = end < delta.len();
+        }
+    }
+}
+
 /// JSON-RPC error code for server requests twr does not handle.
 const METHOD_NOT_FOUND: i64 = -32601;
 
@@ -449,7 +471,9 @@ pub struct Translator {
     /// reader knows a final answer from commentary as it streams.
     phases: Recent<Value>,
     /// Text streamed by unfinished items, keyed by item id with its Codex turn id.
-    agent_text: HashMap<String, (Option<String>, String)>,
+    agent_text: Recent<StreamedText>,
+    /// After eviction, only a start can establish that an unknown item's prefix is complete.
+    agent_text_evicted: bool,
     pending: Vec<Pending>,
     /// The last [`ATTN_IDS_KEPT`] attention ids raised (ids still pending are never reused
     /// either, see [`Translator::attn_id`]).
@@ -508,7 +532,8 @@ impl Translator {
             context_window: None,
             items: HashMap::new(),
             phases: Recent::new(PHASES_KEPT),
-            agent_text: HashMap::new(),
+            agent_text: Recent::new(AGENT_TEXT_ITEMS),
+            agent_text_evicted: false,
             pending: Vec::new(),
             used_attn_ids: Recent::new(ATTN_IDS_KEPT),
             usage: crate::usage::Reads::default(),
@@ -2312,11 +2337,15 @@ impl Translator {
                     // Its item's phase, as its start said (none for an item not seen start).
                     let item = str_at(p, "itemId");
                     if !item.is_empty() {
-                        self.agent_text
-                            .entry(item.to_string())
-                            .or_insert_with(|| (turn_id.clone(), String::new()))
-                            .1
-                            .push_str(delta);
+                        if !self.agent_text_evicted {
+                            self.start_agent_text(item, turn_id.as_deref());
+                        }
+                        if let Some(text) = self.agent_text.map.get_mut(item) {
+                            if text.turn.is_none() {
+                                text.turn.clone_from(&turn_id);
+                            }
+                            text.append(delta);
+                        }
                     }
                     let mut codex = Map::new();
                     if let Some(ph) = self.phases.get(item) {
@@ -2439,6 +2468,19 @@ impl Translator {
         }
     }
 
+    fn start_agent_text(&mut self, id: &str, turn: Option<&str>) {
+        if !self.agent_text.contains_key(id) {
+            self.agent_text_evicted |= self.agent_text.map.len() == AGENT_TEXT_ITEMS;
+            self.agent_text.insert_new(
+                id.to_string(),
+                StreamedText {
+                    turn: turn.map(String::from),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
     fn on_item_started(
         &mut self,
         item: &Value,
@@ -2449,6 +2491,9 @@ impl Translator {
         self.item_tasks(item, false, line, out);
         if str_at(item, "type") == "agentMessage" {
             let id = str_at(item, "id");
+            if !id.is_empty() {
+                self.start_agent_text(id, turn_id.as_deref());
+            }
             if let Some(ph) = item.get("phase").filter(|x| !x.is_null() && !id.is_empty()) {
                 self.phases.insert_new(id.to_string(), ph.clone());
             }
@@ -2664,20 +2709,28 @@ impl Translator {
                 let id = str_at(item, "id");
                 let phase = self.final_phase(item, id);
                 let streamed = self.agent_text.remove(id);
-                let text = if text.trim().is_empty() {
-                    streamed.as_ref().map_or("", |(_, text)| text.as_str())
+                let (text, truncated) = if text.trim().is_empty() {
+                    streamed
+                        .as_ref()
+                        .map_or(("", !id.is_empty() && self.agent_text_evicted), |s| {
+                            (s.text.as_str(), s.truncated)
+                        })
                 } else {
-                    text
+                    (text, false)
                 };
                 // Stored transcripts omit deltas, so an empty completion still carries
                 // the item's phase for readers classifying the rest of the turn.
-                if !text.is_empty() || phase.is_some() {
+                if !text.is_empty() || phase.is_some() || truncated {
                     let mut codex = Map::new();
+                    let phased = phase.is_some();
                     if let Some(ph) = phase {
                         codex.insert("phase".into(), ph);
-                        if !id.is_empty() {
-                            codex.insert("item".into(), Value::String(id.to_string()));
-                        }
+                    }
+                    if truncated {
+                        codex.insert("truncated".into(), Value::Bool(true));
+                    }
+                    if (phased || truncated) && !id.is_empty() {
+                        codex.insert("item".into(), Value::String(id.to_string()));
                     }
                     let body = EventBody::AgentText(AgentText {
                         text: text.into(),
@@ -2736,7 +2789,7 @@ impl Translator {
 
     fn on_turn_completed(&mut self, p: &Value, line: &str, out: &mut Translated) {
         let turn = p.pointer("/turn/id").and_then(Value::as_str);
-        self.agent_text.retain(|_, (id, _)| id.as_deref() != turn);
+        self.agent_text.retain(|s| s.turn.as_deref() != turn);
         self.on_turn_completed_at(p, line, self.tokens, out);
     }
 
@@ -3066,6 +3119,17 @@ impl<V> Recent<V> {
             }
         }
         true
+    }
+
+    fn remove(&mut self, key: &str) -> Option<V> {
+        let value = self.map.remove(key)?;
+        self.order.retain(|id| id != key);
+        Some(value)
+    }
+
+    fn retain(&mut self, keep: impl Fn(&V) -> bool) {
+        self.map.retain(|_, value| keep(value));
+        self.order.retain(|key| self.map.contains_key(key));
     }
 
     #[cfg(test)]
@@ -4014,6 +4078,87 @@ fn steer_text(questions: &[String], answers: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_text_fallback_is_bounded_and_marks_truncation() {
+        let mut t = Translator::new(
+            TranslatorOptions::default(),
+            Open {
+                method: "thread/start",
+                params: Value::Null,
+                mode_note: None,
+                added_instructions: None,
+                keep_own_mcp: false,
+            },
+        );
+        let notify = |t: &mut Translator, method, params| {
+            t.translate(&json!({"method": method, "params": params}).to_string())
+        };
+        let delta = |t: &mut Translator, id: &str, text: &str| {
+            notify(
+                t,
+                "item/agentMessage/delta",
+                json!({"itemId": id, "delta": text}),
+            )
+        };
+        let item = |t: &mut Translator, method, id: &str, text: &str| {
+            notify(
+                t,
+                method,
+                json!({"item": {
+                    "type": "agentMessage", "id": id, "phase": "final_answer", "text": text,
+                }}),
+            )
+        };
+        let complete = |t: &mut Translator, id: &str, text: &str| {
+            let result = item(t, "item/completed", id, text);
+            let EventBody::AgentText(final_text) = result.events.into_iter().next().unwrap().body
+            else {
+                panic!("no final text")
+            };
+            final_text
+        };
+
+        let prefix = "x".repeat(AGENT_TEXT_BYTES - 1);
+        let mut streamed = prefix.clone();
+        streamed.push('é');
+        item(&mut t, "item/started", "long", "");
+        let result = delta(&mut t, "long", &streamed);
+        let EventBody::AgentText(emitted) = &result.events[0].body else {
+            panic!("no delta")
+        };
+        assert_eq!(emitted.text, streamed);
+        delta(&mut t, "long", "suffix");
+        let final_text = complete(&mut t, "long", " ");
+        assert_eq!(final_text.text, prefix);
+        assert_eq!(
+            final_text.ext.unwrap()["codex"],
+            json!({
+                "phase": "final_answer", "item": "long", "truncated": true
+            })
+        );
+
+        // Missing turn ids and turns that never finish cannot keep more than 32 items.
+        for i in 0..AGENT_TEXT_ITEMS + 4 {
+            let id = i.to_string();
+            item(&mut t, "item/started", &id, "");
+            delta(&mut t, &id, "prefix");
+        }
+        assert_eq!(t.agent_text.len(), AGENT_TEXT_ITEMS);
+        delta(&mut t, "0", "suffix after eviction");
+        let evicted = complete(&mut t, "0", "");
+        assert!(evicted.text.is_empty());
+        assert_eq!(
+            evicted.ext.unwrap()["codex"],
+            json!({
+                "phase": "final_answer", "item": "0", "truncated": true
+            })
+        );
+        assert_eq!(complete(&mut t, "4", "").text, "prefix");
+        let full = complete(&mut t, "1", "authoritative completion");
+        assert_eq!(full.text, "authoritative completion");
+        assert!(full.ext.unwrap()["codex"].get("truncated").is_none());
+    }
 
     #[test]
     fn shell_unwrapping() {

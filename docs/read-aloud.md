@@ -391,10 +391,10 @@ never signals a program whose end it could not wait for: that sentence is `uncon
 A speaker's own stop and quit tell each guard of a sentence still under way to stop, and wait
 (at most a second) for every guard's outcome, whatever the engine, also after a sentence said
 to its end (whose group may not be empty yet); then, for `spd`, the speaker runs its own
-`spd-say -C`. Its `silenced` is true only once every guard of the sentences it stopped or saw
-end said `confirmed`. It says it may still be speaking while it waits for an outcome. It
-keeps reporting an utterance as unconfirmed if the guard said `unconfirmed` or died before
-reporting an outcome. The programs and their guards get neither the speaker's stdout nor its
+`spd-say -C`. Its `silenced` is true once every stopped or ended sentence is confirmed gone.
+A sentence whose guard failed to confirm it can be recovered if a signal-0 check finds its
+recorded process group gone before the speaker's own dispatcher cancel succeeds. The speaker
+reports that it may still be speaking while any sentence remains unconfirmed. The programs and their guards get neither the speaker's stdout nor its
 stderr, so a program that reads those sees them end with the speaker.
 `avspeech` and twr's own voices play inside the speaker and stop with it.
 
@@ -406,12 +406,11 @@ know the machine is quiet before it listens runs `twr speech silence --engine <e
 --speaker <instance>` on the speaker's machine, with the `engine` and `instance` the
 speaker's first `--control stdio` line named, once the speaker is gone. It signals nothing:
 
-1. it waits for the guard of every sentence of that speaker until it is gone, and reads what
-   it said: the speaker tracks them in `<data dir>/speech-live/<instance>/`, one file per
+1. it waits for the speaker's guards and reads their outcomes: the speaker tracks them in `<data dir>/speech-live/<instance>/`, one file per
    sentence, which only the sentence's guard holds locked (`flock`, exclusive), as long as it
    lives (the program and what it starts, speech-dispatcher included, never get the lock).
    The file is a log of one-line records. Only complete lines count. The speaker
-   makes it saying `new` (under another name, renamed once it is written and locked, so it is
+   records the engine name and `new` (under another name, renamed once it is written and locked, so it is
    never seen empty), the guard adds `started` before it starts the program (one that can't
    write it starts nothing: the sentence is not played, and its error says why), records the
    program's process group ID after it starts, and writes its outcome (`confirmed` or
@@ -423,17 +422,18 @@ speaker's first `--control stdio` line named, once the speaker is gone. It signa
    `unconfirmed` entry with a recorded process group ID, silence checks the group with
    signal 0, which delivers nothing. Only a response of `ESRCH` (no such group) confirms
    that the group is gone. A still-present or reused group ID keeps the entry unconfirmed.
+   Recovery and removal apply to entries for the named engine. Legacy entries without an
+   engine remain in place and still count if unconfirmed.
    Silence takes a shared lock. Concurrent checks can read the same entry without treating
    each other as its guard. At most 16 unconfirmed files are kept per speaker, and
-   those of 32 speakers: beyond, the oldest go (the silence that drops one still reports it).
+   those of 32 speakers during the speaker's tracking cleanup.
    A sentence whose file can't be made is not played (its error says why), so a speaker that
    played something has its files;
 2. then it stops what that engine may still be playing outside a speaker: for `spd`,
    `spd-say -C` (from `PATH`), waited for; `say`, `command`, `avspeech` and `neural` have
    nothing left once their programs are gone (or they played inside the speaker). Entries
    recovered by the group check are removed after any required dispatcher cancel succeeds;
-3. it exits 0 only once both are done: nothing of that speaker can hand speech on after the
-   cancel. That directory is removed.
+3. it exits 0 once the guards and the cancel are done and all entries are confirmed. It removes the tracking directory once empty.
 
 It takes at most 3 seconds (2 for the guards, the rest for the cancel), and exits non-zero
 with why when it can't confirm it: a sentence of the speaker not confirmed gone (its guard

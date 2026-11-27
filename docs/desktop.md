@@ -741,6 +741,13 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   request naming one is not sent to it). The companion's idle hub connections are dropped
   each time its control connection comes up or is lost, and one whose hydration failed is
   not reused.
+  A forwarded request may add `"deadline_ms":N` at the same top level. N must be a
+  positive integer in milliseconds and is capped at 600,000. The bridge measures from
+  receipt of the request line, including connection setup, and makes one delivery attempt.
+  If the hub has not replied by the deadline, the bridge closes the request's connection
+  without returning it to the pool, releases the call slot, and sends one error reply.
+  Its error is `delivery unknown: deadline exceeded` if writing started, or
+  `not sent: deadline exceeded` if no bytes of the request were written.
   The bridge-local `desktop.cancel` takes `{"id":N}` in `params`, where N is the ID
   of a pending request being forwarded to the hub. Its result is `{"cancelled":true}`
   if the request is still pending and unsent, or `{"cancelled":false}` for an unknown,
@@ -748,7 +755,8 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   hub session, the bridge checks cancellation immediately before writing, on each
   attempt. An accepted cancellation leaves the request unwritten and the original
   reply's error contains `not sent` and `cancelled`. Once writing starts, the bridge
-  completes the request normally and the client decides how to handle the reply.
+  waits for the reply subject to the request's deadline, and the client decides how to
+  handle the reply.
   Its transcript stream, `desktop.subscribe {thread, since?, subscription}` (the desktop and
   mobile apps', one at a time): `{"type":"thread","thread","subscription","event"}` per event
   after `since`. The ack is `{"ok":true,"head":N}`, `head` the thread's last seq as the hub's

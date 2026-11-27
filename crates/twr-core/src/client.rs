@@ -26,7 +26,10 @@ type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// A request that can be cancelled until its first bytes are accepted by the writer.
 #[derive(Default)]
-pub struct PendingSend(std::sync::Mutex<SendState>);
+pub struct PendingSend {
+    state: std::sync::Mutex<SendState>,
+    deadline: Option<tokio::time::Instant>,
+}
 
 #[derive(Default)]
 enum SendState {
@@ -38,9 +41,17 @@ enum SendState {
 }
 
 impl PendingSend {
+    /// Creates a pending send with the latest time its first write can start.
+    pub fn new(deadline: Option<tokio::time::Instant>) -> Self {
+        Self {
+            deadline,
+            ..Self::default()
+        }
+    }
+
     /// Marks an unsent request as cancelled. A write already in progress continues.
     pub fn cancel(&self) -> bool {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         match &*state {
             SendState::Cancelled => true,
             SendState::Written => false,
@@ -55,10 +66,15 @@ impl PendingSend {
         }
     }
 
+    /// Whether the writer accepted any bytes of this request.
+    pub fn write_started(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), SendState::Written)
+    }
+
     /// Fails when this request was cancelled.
     pub fn check(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !matches!(*self.0.lock().unwrap(), SendState::Cancelled),
+            !matches!(*self.state.lock().unwrap(), SendState::Cancelled),
             "not sent: request cancelled"
         );
         Ok(())
@@ -71,7 +87,7 @@ impl PendingSend {
     ) -> anyhow::Result<T> {
         let cancelled = std::future::poll_fn(|cx| {
             use std::task::Poll;
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             match &*state {
                 SendState::Cancelled => Poll::Ready(anyhow!("not sent: request cancelled")),
                 SendState::Written => Poll::Pending,
@@ -98,9 +114,16 @@ impl PendingSend {
     ) -> anyhow::Result<std::io::Result<usize>> {
         std::future::poll_fn(|cx| {
             use std::task::Poll;
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             if matches!(*state, SendState::Cancelled) {
                 return Poll::Ready(Err(anyhow!("not sent: request cancelled")));
+            }
+            if matches!(*state, SendState::Unsent | SendState::Waiting(_))
+                && self
+                    .deadline
+                    .is_some_and(|d| tokio::time::Instant::now() >= d)
+            {
+                return Poll::Ready(Err(anyhow!("not sent: deadline exceeded")));
             }
             let result = std::pin::Pin::new(&mut **writer).poll_write(cx, bytes);
             if !matches!(*state, SendState::Written) {

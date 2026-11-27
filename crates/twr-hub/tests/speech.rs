@@ -2883,6 +2883,29 @@ async fn transcript_phases_are_scoped_to_the_page_and_include_archived_deltas() 
 }
 
 #[tokio::test]
+async fn a_live_transcript_turn_gains_phase_evidence_on_a_later_page() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let cursor = say(h, "c1", 1, "No phase here.", None).seq;
+    let read = || {
+        th.call(
+            "thread.transcript",
+            json!({
+                "thread": "c1", "turn": 1, "since_seq": cursor
+            }),
+        )
+    };
+    assert_eq!(read().await.unwrap()["phased_turns"], json!([]));
+    codex(h, "c1", 1, "Checking.", "commentary", "m1", false);
+    let page = read().await.unwrap();
+    assert_eq!(page["events"], json!([]));
+    assert_eq!(page["phased_turns"], json!([1]));
+    th.stop().await;
+}
+
+#[tokio::test]
 async fn a_blank_final_closes_only_its_matching_streamed_answer() {
     let th = start().await;
     let h = &th.hub;
@@ -2918,6 +2941,19 @@ async fn a_blank_final_closes_only_its_matching_streamed_answer() {
     assert_eq!(
         part(&next_follow(&mut link).await),
         (1, "Two. ", false, false, false)
+    );
+    on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            is_final: true,
+            ext: Some(JsonMap::from_iter([(
+                "codex".into(),
+                json!({"phase": "final_answer"}),
+            )])),
+            ..Default::default()
+        }),
     );
     codex(h, "c1", 1, "Two. The tail", "final_answer", "m2", true);
     part_said(&mut link, 1, "The tail").await;

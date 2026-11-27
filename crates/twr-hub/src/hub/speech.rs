@@ -1460,11 +1460,12 @@ impl Follower {
             _ => t.text.clone(),
         };
         let item = codex_item(t);
+        let blank = text.trim().is_empty();
         let mine = self
             .cur
             .as_ref()
-            .is_some_and(|c| c.item.is_none() || item.is_none() || c.item == item);
-        if text.trim().is_empty() && !mine {
+            .is_some_and(|c| c.item == item || (!blank && (c.item.is_none() || item.is_none())));
+        if blank && !mine {
             return Next::Go;
         }
         if !mine && self.cur.is_some() && !self.end_current().await {
@@ -1480,7 +1481,7 @@ impl Follower {
                         n
                     }
                 };
-                let text = if text.trim().is_empty() { "" } else { &text };
+                let text = if blank { "" } else { &text };
                 match (cur.done, cur.text.finish(text)) {
                     // Ended already, cut at its size.
                     (true, _) => true,

@@ -4,10 +4,11 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{num::NonZeroU64, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::{mpsc, watch},
+    sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore},
+    time::Instant,
 };
 use twr_core::{
     client::{Client, PendingSend},
@@ -31,6 +32,51 @@ struct Call {
     /// `state` lines carried it; to no other, never.
     #[serde(default)]
     hub: Option<String>,
+    /// Time from receipt to the hub reply, in milliseconds. Implies one delivery attempt.
+    #[serde(default, deserialize_with = "positive_deadline")]
+    deadline_ms: Option<NonZeroU64>,
+}
+
+const MAX_DEADLINE_MS: u64 = 600_000;
+const MAX_CALLS: usize = 64;
+
+fn positive_deadline<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<NonZeroU64>, D::Error> {
+    NonZeroU64::deserialize(d).map(Some)
+}
+
+impl Call {
+    fn deadline(&self, received: Instant) -> Option<Instant> {
+        self.deadline_ms
+            .map(|ms| received + Duration::from_millis(ms.get().min(MAX_DEADLINE_MS)))
+    }
+}
+
+async fn before_deadline<T>(
+    deadline: Option<Instant>,
+    send: &PendingSend,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let Some(deadline) = deadline else {
+        return work.await;
+    };
+    tokio::pin!(work);
+    let expired = || {
+        if send.write_started() {
+            anyhow::anyhow!("delivery unknown: deadline exceeded")
+        } else {
+            anyhow::anyhow!("not sent: deadline exceeded")
+        }
+    };
+    if Instant::now() >= deadline {
+        return Err(expired());
+    }
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => Err(expired()),
+        result = &mut work => result,
+    }
 }
 
 /// Forwarded calls registered before the bridge reads the next stdin line.
@@ -44,13 +90,13 @@ struct PendingCall {
 }
 
 impl PendingCalls {
-    fn register(&self, id: u64) -> Result<PendingCall> {
+    fn register(&self, id: u64, deadline: Option<Instant>) -> Result<PendingCall> {
         use std::collections::hash_map::Entry;
         let mut calls = self.0.lock().unwrap();
         let Entry::Vacant(entry) = calls.entry(id) else {
             anyhow::bail!("A request with this ID is still pending");
         };
-        let send = entry.insert(Arc::default()).clone();
+        let send = entry.insert(Arc::new(PendingSend::new(deadline))).clone();
         Ok(PendingCall {
             calls: self.clone(),
             id,
@@ -429,6 +475,7 @@ fn stream_ended(thread: &str, subscription: &str, why: &str, error: Option<&str>
 ///   connection failed, followed for older clients by
 ///   `{"type":"transcript-error","thread","subscription","error"}` as before. (These have no
 ///   `event`: an older client that reads only `event`s passes over them.)
+#[allow(clippy::too_many_arguments)]
 async fn subscribe(
     params: &Value,
     socket: &std::path::Path,
@@ -436,6 +483,7 @@ async fn subscribe(
     streams: &Streams,
     hub: Option<&str>,
     pending: &PendingSend,
+    deadline: Option<Instant>,
 ) -> Result<Value> {
     let thread = params["thread"]
         .as_str()
@@ -447,25 +495,29 @@ async fn subscribe(
         .context("Subscription ID required")?
         .to_string();
     // Replacing a subscription closes its socket.
-    let (mut map, rpc) = pending
-        .before_send(async {
-            let map = streams.lock().await;
-            let rpc = Rpc::open(socket, RPC_POOL.epoch()).await?;
-            same_hub(&rpc, hub)?;
-            Ok((map, rpc))
-        })
-        .await?;
-    let mut sub = rpc
-        .c
-        .subscribe_guarded(
-            "thread.subscribe",
-            json!({"thread":thread,"since_seq":since}),
-            pending,
-        )
-        .await?;
+    let (mut map, mut sub, mut hydrate) = before_deadline(deadline, pending, async {
+        let (map, rpc) = pending
+            .before_send(async {
+                let map = streams.lock().await;
+                let rpc = Rpc::open(socket, RPC_POOL.epoch()).await?;
+                same_hub(&rpc, hub)?;
+                Ok((map, rpc))
+            })
+            .await?;
+        let hydrate = pending.before_send(client(socket)).await?;
+        let sub = rpc
+            .c
+            .subscribe_guarded(
+                "thread.subscribe",
+                json!({"thread":thread,"since_seq":since}),
+                pending,
+            )
+            .await?;
+        Ok((map, sub, hydrate))
+    })
+    .await?;
     let head = sub.ack().get("head").and_then(Value::as_u64);
     let stream_tx = tx.clone();
-    let mut hydrate = client(socket).await?;
     let stream_socket = socket.to_path_buf();
     let (replace, replaced) = tokio::sync::oneshot::channel::<()>();
     let stream_subscription = subscription.clone();
@@ -531,6 +583,8 @@ async fn subscribe(
 async fn run_call(
     call: Call,
     pending: Option<PendingCall>,
+    deadline: Option<Instant>,
+    slot: OwnedSemaphorePermit,
     socket: PathBuf,
     paths: Arc<Paths>,
     tx: mpsc::Sender<Value>,
@@ -541,6 +595,7 @@ async fn run_call(
 ) {
     let default_send = PendingSend::default();
     let send = pending.as_ref().map_or(&default_send, |p| &*p.send);
+    let once = call.once || deadline.is_some();
     let result: Result<Value> = async {
         send.check()?;
         if std::env::var_os("TWR_BRIDGE_READ_ONLY").is_some() {
@@ -640,39 +695,42 @@ async fn run_call(
             return Ok(json!({"ok":true}));
         }
         if call.method == "desktop.subscribe" {
-            return subscribe(&call.params, &socket, &tx, &streams, call.hub.as_deref(), send).await;
+            return subscribe(&call.params, &socket, &tx, &streams, call.hub.as_deref(), send, deadline).await;
         }
         crate::validate_call(&call.method, &call.params)?;
         if matches!(call.method.as_str(), "attention.respond" | "attention.dismiss") {
             let id = call.params["attn_id"].as_str().context("Request ID required")?;
             anyhow::ensure!(!presentation.lock().unwrap().incomplete.contains(id), "Load and review the full request before answering it.");
         }
-        let mut c = acquire(&RPC_POOL, &socket, call.hub.as_deref(), call.once, send).await?;
         let requested_turn = call.params["turn"].as_u64();
-        let mut params = call.params;
-        if call.method == "memory.save" && params["rev"].as_str().is_none() {
-            match send.before_send(c.c.call("memory.read", json!({"name":params["name"]}))).await {
-                Ok(_) => anyhow::bail!("This note already exists. Open it with Read / edit so its current revision is preserved."),
-                Err(error) if error.downcast_ref::<twr_core::proto::RpcError>().is_some_and(|e| e.code == twr_core::proto::codes::NOT_FOUND) => {},
-                Err(error) => return Err(error),
+        let (mut c, mut result) = before_deadline(deadline, send, async {
+            let mut c = acquire(&RPC_POOL, &socket, call.hub.as_deref(), once, send).await?;
+            let mut params = call.params;
+            if call.method == "memory.save" && params["rev"].as_str().is_none() {
+                match send.before_send(c.c.call("memory.read", json!({"name":params["name"]}))).await {
+                    Ok(_) => anyhow::bail!("This note already exists. Open it with Read / edit so its current revision is preserved."),
+                    Err(error) if error.downcast_ref::<twr_core::proto::RpcError>().is_some_and(|e| e.code == twr_core::proto::codes::NOT_FOUND) => {},
+                    Err(error) => return Err(error),
+                }
             }
-        }
-        if call.method == "thread.new" {
-            let cwd = params.as_object_mut().and_then(|params| params.remove("desktop_cwd")).and_then(|value| value.as_str().map(String::from));
-            if let Some(project) = params["project"].as_str() {
-                params["project"] = json!(if let Some(cwd) = &cwd {
-                    let base = std::path::Path::new(cwd);
-                    anyhow::ensure!(base.is_absolute() && base.is_dir(), "Choose an existing absolute working directory.");
-                    twr_core::paths::project_param_at(project, base)
-                } else { twr_core::paths::project_param(project) });
+            if call.method == "thread.new" {
+                let cwd = params.as_object_mut().and_then(|params| params.remove("desktop_cwd")).and_then(|value| value.as_str().map(String::from));
+                if let Some(project) = params["project"].as_str() {
+                    params["project"] = json!(if let Some(cwd) = &cwd {
+                        let base = std::path::Path::new(cwd);
+                        anyhow::ensure!(base.is_absolute() && base.is_dir(), "Choose an existing absolute working directory.");
+                        twr_core::paths::project_param_at(project, base)
+                    } else { twr_core::paths::project_param(project) });
+                }
             }
-        }
-        if call.method == "usage.threads" {
-            if let Some(since) = params["since"].as_str() {
-                params["since"] = json!(twr_core::usage::parse_since(since, std::time::SystemTime::now().into())?.to_rfc3339());
+            if call.method == "usage.threads" {
+                if let Some(since) = params["since"].as_str() {
+                    params["since"] = json!(twr_core::usage::parse_since(since, std::time::SystemTime::now().into())?.to_rfc3339());
+                }
             }
-        }
-        let mut result = deliver(&mut c, &socket, &call.method, params, call.once, call.hub.as_deref(), send).await?;
+            let result = deliver(&mut c, &socket, &call.method, params, once, call.hub.as_deref(), send).await?;
+            Ok((c, result))
+        }).await?;
         // A hydration that failed or timed out may leave a reply unread on `c`: not reused.
         let mut reusable = true;
         // Hydrate historical transcript/event payloads as well as live subscriptions.
@@ -716,7 +774,10 @@ async fn run_call(
         .as_deref()
         .map_or(Ok(()), PendingSend::check)
         .and(result);
-    let _ = tx.send(reply(call.id, result)).await;
+    if let Ok(output) = tx.reserve().await {
+        drop(slot);
+        output.send(reply(call.id, result));
+    }
 }
 
 fn reply(id: u64, result: Result<Value>) -> Value {
@@ -906,7 +967,10 @@ pub async fn run(workspace: String) -> Result<()> {
     });
     let mut calls = tokio::task::JoinSet::new();
     let pending = PendingCalls::default();
+    let slots = Arc::new(Semaphore::new(MAX_CALLS));
     while let Some(line) = lines.next_line().await? {
+        let received = Instant::now();
+        while calls.try_join_next().is_some() {}
         if line.len() > 16 * 1024 * 1024 {
             let _ = tx
                 .send(json!({"type":"error","error":"Desktop request too large"}))
@@ -920,16 +984,17 @@ pub async fn run(workspace: String) -> Result<()> {
                     continue;
                 }
                 // Bound in-flight work from the host. Never retry a mutation on a lost reply.
-                if calls.len() >= 64 {
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
                     let _ = tx
                         .send(json!({"id":call.id,"error":"Too many pending operations"}))
                         .await;
                     continue;
-                }
+                };
                 let forwards = call.method == "desktop.subscribe"
                     || (!call.method.starts_with("desktop.") && call.method != "notify.looking");
+                let deadline = call.deadline(received);
                 let request = if forwards {
-                    match pending.register(call.id) {
+                    match pending.register(call.id, deadline) {
                         Ok(request) => Some(request),
                         Err(e) => {
                             let _ = tx.send(reply(call.id, Err(e))).await;
@@ -942,6 +1007,8 @@ pub async fn run(workspace: String) -> Result<()> {
                 calls.spawn(run_call(
                     call,
                     request,
+                    deadline,
+                    slot,
                     socket.clone(),
                     paths.clone(),
                     tx.clone(),
@@ -957,7 +1024,6 @@ pub async fn run(workspace: String) -> Result<()> {
                     .await;
             }
         }
-        while calls.try_join_next().is_some() {}
     }
     if let Some(task) = control {
         task.abort();
@@ -980,7 +1046,7 @@ pub async fn run(workspace: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::{net::UnixListener, task::JoinHandle, time::Instant};
+    use tokio::{net::UnixListener, task::JoinHandle};
     use twr_core::proto::{read_frame, write_frame, Request, Response};
 
     /// A hub on `listener` that answers every request as the user's and keeps each connection
@@ -1091,7 +1157,7 @@ mod tests {
         let socket = dir.path().join("hub.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let pending = PendingCalls::default();
-        let original = pending.register(17).unwrap();
+        let original = pending.register(17, None).unwrap();
         assert_eq!(
             pending.cancel(&json!({"id": 99})).unwrap(),
             json!({"cancelled": false})
@@ -1142,7 +1208,7 @@ mod tests {
         let socket = dir.path().join("hub.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let pending = PendingCalls::default();
-        let original = pending.register(17).unwrap();
+        let original = pending.register(17, None).unwrap();
         let call = tokio::spawn(async move {
             let mut rpc = acquire(&Pool::new(), &socket, Some("A"), true, &original.send).await?;
             deliver(
@@ -1182,6 +1248,140 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(call.await.unwrap().unwrap(), result);
+    }
+
+    #[test]
+    fn deadline_field_only_accepts_positive_integers_and_is_capped() {
+        let parse = |value| {
+            serde_json::from_value::<Call>(json!({
+                "id": 1, "method": "hub.info", "deadline_ms": value
+            }))
+        };
+        for invalid in [json!(0), json!(-1), json!(1.5), json!("10"), Value::Null] {
+            assert!(parse(invalid).is_err());
+        }
+        let now = Instant::now();
+        let call = parse(json!(MAX_DEADLINE_MS + 1)).unwrap();
+        assert_eq!(call.deadline(now), Some(now + Duration::from_secs(600)));
+    }
+
+    #[tokio::test]
+    async fn deadlines_drop_stalled_connections_and_release_call_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let pending = PendingCalls::default();
+        let slots = Arc::new(Semaphore::new(MAX_CALLS));
+        let (tx, mut replies) = mpsc::channel(256);
+        let spawn = |id, method, received, ms| {
+            let slot = slots.clone().try_acquire_owned()?;
+            let call: Call = serde_json::from_value(json!({
+                "id": id, "method": method, "hub": "deadline-test", "deadline_ms": ms,
+            }))
+            .unwrap();
+            let deadline = call.deadline(received);
+            let request = pending.register(id, deadline).unwrap();
+            Ok::<_, tokio::sync::TryAcquireError>(tokio::spawn(run_call(
+                call,
+                Some(request),
+                deadline,
+                slot,
+                socket.clone(),
+                Arc::new(Paths::with_home(dir.path())),
+                tx.clone(),
+                Default::default(),
+                Default::default(),
+                watch::channel(false).0,
+                watch::channel(()).0,
+            )))
+        };
+        let hello = |id| {
+            Response::ok(
+                id,
+                json!({
+                    "identity": "user:test", "hub_session": "deadline-test"
+                }),
+            )
+        };
+
+        let begun = Instant::now();
+        let before_write = spawn(0, "thread.list", begun, 200).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, _write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let request: Request = read_frame(&mut read).await.unwrap().unwrap();
+        assert_eq!(request.method, "hello");
+        let error = message(&mut replies).await;
+        assert_eq!(error["id"], 0);
+        assert_eq!(error["error"], "not sent: deadline exceeded");
+        assert!(begun.elapsed() >= Duration::from_millis(200));
+        assert!(read_frame::<_, Request>(&mut read).await.unwrap().is_none());
+        before_write.await.unwrap();
+
+        // The hub receives all 64 writes, then never answers any of them.
+        let begun = Instant::now();
+        let stalled: Vec<_> = (1..=MAX_CALLS as u64)
+            .map(|id| spawn(id, "thread.list", begun, 1000).unwrap())
+            .collect();
+        assert!(spawn(65, "hub.info", begun, 1000).is_err());
+        let mut sockets = Vec::new();
+        for _ in 0..MAX_CALLS {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read);
+            let request: Request = read_frame(&mut read).await.unwrap().unwrap();
+            assert_eq!(request.method, "hello");
+            write_frame(&mut write, &hello(request.id)).await.unwrap();
+            let request: Request = read_frame(&mut read).await.unwrap().unwrap();
+            assert_eq!(request.method, "thread.list");
+            sockets.push((read, write));
+        }
+        assert_eq!(
+            pending.cancel(&json!({"id": 1})).unwrap(),
+            json!({"cancelled": false})
+        );
+        let first = message(&mut replies).await;
+        assert_eq!(first["error"], "delivery unknown: deadline exceeded");
+        assert!(begun.elapsed() >= Duration::from_secs(1));
+
+        // The first error already released its slot. This call can use a new connection.
+        let next = spawn(66, "hub.info", Instant::now(), 1000).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let request: Request = read_frame(&mut read).await.unwrap().unwrap();
+        assert_eq!(request.method, "hello");
+        write_frame(&mut write, &hello(request.id)).await.unwrap();
+        let request: Request = read_frame(&mut read).await.unwrap().unwrap();
+        assert_eq!(request.method, "hub.info");
+        write_frame(&mut write, &Response::ok(request.id, json!({"ok": true})))
+            .await
+            .unwrap();
+        let mut errors = std::collections::BTreeSet::from([first["id"].as_u64().unwrap()]);
+        for _ in 0..MAX_CALLS {
+            let reply = message(&mut replies).await;
+            let id = reply["id"].as_u64().unwrap();
+            if id == 66 {
+                assert_eq!(reply["result"], json!({"ok": true}));
+            } else {
+                assert_eq!(reply["error"], "delivery unknown: deadline exceeded");
+                assert!(errors.insert(id), "duplicate reply for {id}");
+            }
+        }
+        assert_eq!(errors, (1..=MAX_CALLS as u64).collect());
+        for task in stalled {
+            task.await.unwrap();
+        }
+        next.await.unwrap();
+        for (mut read, _write) in sockets {
+            assert!(read_frame::<_, Request>(&mut read).await.unwrap().is_none());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "no stalled request was tried again"
+        );
     }
 
     /// A request on a connection whose hub was stopping, and that never executed it: sent
@@ -1500,6 +1700,7 @@ mod tests {
             &streams,
             None,
             &PendingSend::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1511,6 +1712,7 @@ mod tests {
             &streams,
             None,
             &PendingSend::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1527,6 +1729,7 @@ mod tests {
             &streams,
             None,
             &PendingSend::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1556,6 +1759,7 @@ mod tests {
             &streams,
             None,
             &PendingSend::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1578,6 +1782,7 @@ mod tests {
             &streams,
             None,
             &PendingSend::default(),
+            None,
         )
         .await
         .unwrap();

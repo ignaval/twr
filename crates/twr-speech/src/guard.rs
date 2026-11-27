@@ -252,8 +252,12 @@ fn run(a: Args) -> ! {
             std::process::exit(127)
         }
     };
+    let pgid = format!("pgid {}\n", program.pid);
     if let Some(entry) = a.entry {
-        let _ = record(entry, &format!("pgid {}\n", program.pid));
+        let _ = record(entry, &pgid);
+    }
+    if !a.cancel.is_empty() {
+        tell(ctl, &pgid);
     }
     // The program has its standard descriptors: none is held open by the guard from now on
     // (its stdin's writer sees it end with the program, its stderr's reader too).
