@@ -279,7 +279,9 @@ fn run(a: Args) -> ! {
             let pgid = program.pid;
             match program.reap() {
                 Some(raw) => {
-                    tell(ctl, &format!("exited {raw}\n"));
+                    if a.cancel.is_empty() {
+                        tell(ctl, &format!("exited {raw}\n"));
+                    }
                     status = Some(raw);
                 }
                 // How it ended is not known: not said, and not confirmed.
@@ -299,6 +301,11 @@ fn run(a: Args) -> ! {
     if let Some(entry) = a.entry {
         // Not recorded: it still says `started`, which is not confirmed either.
         let _ = record(entry, outcome);
+    }
+    // For dispatcher utterances the speaker can advance as soon as it sees the exit.
+    // Publish it only once the cancel and the final record are complete.
+    if let Some(raw) = status.filter(|_| !a.cancel.is_empty()) {
+        tell(ctl, &format!("exited {raw}\n"));
     }
     tell(ctl, outcome);
     exit_like(status)

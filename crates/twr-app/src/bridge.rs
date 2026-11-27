@@ -496,7 +496,7 @@ async fn subscribe(
         .to_string();
     // Replacing a subscription closes its socket.
     let (mut map, mut sub, mut hydrate) = before_deadline(deadline, pending, async {
-        let (mut map, rpc) = pending
+        let (map, rpc) = pending
             .before_send(async {
                 let map = streams.lock().await;
                 let rpc = Rpc::open(socket, RPC_POOL.epoch()).await?;
@@ -513,14 +513,15 @@ async fn subscribe(
                 pending,
             )
             .await?;
-        for (_, old) in map.drain() {
-            // One that failed already said so: it takes no replace.
-            let _ = old.replace.send(());
-            let _ = old.task.await;
-        }
         Ok((map, sub, hydrate))
     })
     .await?;
+    // Commit the replacement only after the deadline-checked preflight. Once the
+    // old stream is told to end, wait for its final message before starting the new one.
+    for (_, old) in map.drain() {
+        let _ = old.replace.send(());
+        let _ = old.task.await;
+    }
     let head = sub.ack().get("head").and_then(Value::as_u64);
     let stream_tx = tx.clone();
     let stream_socket = socket.to_path_buf();
@@ -774,10 +775,8 @@ async fn run_call(
         .as_deref()
         .map_or(Ok(()), PendingSend::check)
         .and(result);
-    if let Ok(output) = tx.reserve().await {
-        drop(slot);
-        output.send(reply(call.id, result));
-    }
+    drop(slot);
+    let _ = tx.send(reply(call.id, result)).await;
 }
 
 fn reply(id: u64, result: Result<Value>) -> Value {
@@ -971,6 +970,11 @@ pub async fn run(workspace: String) -> Result<()> {
     while let Some(line) = lines.next_line().await? {
         let received = Instant::now();
         while calls.try_join_next().is_some() {}
+        // Completed RPCs release their slots even if stdout is blocked. Bound the
+        // extra tasks that can be waiting to write replies before reading more input.
+        if calls.len() >= 2 * MAX_CALLS {
+            let _ = calls.join_next().await;
+        }
         if line.len() > 16 * 1024 * 1024 {
             let _ = tx
                 .send(json!({"type":"error","error":"Desktop request too large"}))
@@ -1381,6 +1385,44 @@ mod tests {
                 .await
                 .is_err(),
             "no stalled request was tried again"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_call_releases_its_slot_while_stdout_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = Arc::new(Semaphore::new(1));
+        let slot = slots.clone().try_acquire_owned().unwrap();
+        let (tx, mut replies) = mpsc::channel(1);
+        tx.send(json!("backpressure")).await.unwrap();
+        let pending = PendingCalls::default();
+        let deadline = Some(Instant::now() - Duration::from_millis(1));
+        let call = run_call(
+            serde_json::from_value(json!({"id": 1, "method": "hub.info", "deadline_ms": 1}))
+                .unwrap(),
+            Some(pending.register(1, deadline).unwrap()),
+            deadline,
+            slot,
+            dir.path().join("hub.sock"),
+            Arc::new(Paths::with_home(dir.path())),
+            tx,
+            Default::default(),
+            Default::default(),
+            watch::channel(false).0,
+            watch::channel(()).0,
+        );
+        tokio::pin!(call);
+        tokio::select! {
+            biased;
+            () = &mut call => panic!("the reply should still be waiting for stdout"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(replies.recv().await, Some(json!("backpressure")));
+        call.await;
+        assert_eq!(
+            message(&mut replies).await["error"],
+            "not sent: deadline exceeded"
         );
     }
 
@@ -1813,6 +1855,64 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(rx.try_recv().is_err(), "nothing more");
         assert_eq!(streams.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_accepted_subscription_survives_backpressure_past_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        subscribing_hub(UnixListener::bind(&socket).unwrap(), Some(7));
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(json!("backpressure")).await.unwrap();
+        let streams: Streams = Default::default();
+        let (replace, replaced) = tokio::sync::oneshot::channel();
+        let (ending, waiting_to_end) = tokio::sync::oneshot::channel();
+        let old_tx = tx.clone();
+        streams.lock().await.insert(
+            "old".into(),
+            Stream {
+                replace,
+                task: tokio::spawn(async move {
+                    replaced.await.unwrap();
+                    let _ = ending.send(());
+                    old_tx
+                        .send(stream_ended("A", "old", "replaced", None))
+                        .await
+                        .unwrap();
+                }),
+            },
+        );
+        let params = json!({"thread": "B", "subscription": "new"});
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let pending = PendingSend::new(Some(deadline));
+        let replacement = subscribe(
+            &params,
+            &socket,
+            &tx,
+            &streams,
+            None,
+            &pending,
+            Some(deadline),
+        );
+        let drain = async {
+            tokio::time::timeout_at(deadline, waiting_to_end)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep_until(deadline + Duration::from_millis(20)).await;
+            assert_eq!(message(&mut rx).await, json!("backpressure"));
+            assert_eq!(
+                message(&mut rx).await,
+                stream_ended("A", "old", "replaced", None)
+            );
+        };
+        let (ack, ()) = tokio::join!(replacement, drain);
+        assert_eq!(ack.unwrap()["head"], 7);
+        let mut streams = streams.lock().await;
+        let stream = streams.remove("new").unwrap();
+        assert!(streams.is_empty());
+        stream.task.abort();
+        let _ = stream.task.await;
     }
 
     /// A stream whose hub connection fails ends with `ended: error` (and the older

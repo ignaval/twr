@@ -2352,6 +2352,10 @@ impl Translator {
                                 text.turn.clone_from(&turn_id);
                             }
                             text.append(delta);
+                        } else if !self.agent_text_evicted.contains_key(item) {
+                            // The overflow boundary prevented using this delta. Now that
+                            // text was actually discarded, remember it for completion.
+                            self.remember_lost_agent_text(item.into(), turn_id);
                         }
                     }
                     let mut codex = Map::new();
@@ -2483,6 +2487,16 @@ impl Translator {
                 .is_some_and(|turns| turn.is_none_or(|turn| !turns.contains_key(turn)))
     }
 
+    fn remember_lost_agent_text(&mut self, id: String, turn: Option<String>) {
+        if self.agent_text_evicted.map.len() == AGENT_TEXT_EVICTIONS {
+            // Forgotten ids can no longer be recognized individually. A later
+            // turn's start establishes a boundary beyond those evictions.
+            self.agent_text_evicted = Recent::new(AGENT_TEXT_EVICTIONS);
+            self.agent_text_new_turns = Some(Recent::new(TURN_IDS_KEPT));
+        }
+        self.agent_text_evicted.insert_new(id, turn);
+    }
+
     fn start_agent_text(&mut self, id: &str, turn: Option<&str>) {
         if self.agent_text.contains_key(id) || self.agent_text_evicted.contains_key(id) {
             return;
@@ -2491,13 +2505,7 @@ impl Translator {
             let old = self.agent_text.order.front().unwrap().clone();
             let evicted = self.agent_text.remove(&old).unwrap();
             if !evicted.text.is_empty() || evicted.truncated {
-                if self.agent_text_evicted.map.len() == AGENT_TEXT_EVICTIONS {
-                    // Forgotten ids can no longer be recognized individually. A later
-                    // turn's start establishes a boundary beyond those evictions.
-                    self.agent_text_evicted = Recent::new(AGENT_TEXT_EVICTIONS);
-                    self.agent_text_new_turns = Some(Recent::new(TURN_IDS_KEPT));
-                }
-                self.agent_text_evicted.insert_new(old, evicted.turn);
+                self.remember_lost_agent_text(old, evicted.turn);
             }
         }
         self.agent_text.insert_new(
@@ -2737,9 +2745,7 @@ impl Translator {
                 let id = str_at(item, "id");
                 let phase = self.final_phase(item, id);
                 let streamed = self.agent_text.remove(id);
-                let missing =
-                    !id.is_empty() && self.agent_text_may_be_missing(id, turn_id.as_deref());
-                self.agent_text_evicted.remove(id);
+                let missing = self.agent_text_evicted.remove(id).is_some();
                 let (text, truncated) = if text.trim().is_empty() {
                     streamed
                         .as_ref()
@@ -4201,13 +4207,26 @@ mod tests {
 
         // Bound even the eviction metadata. A forgotten id still cannot turn
         // its suffix into a final, and a subsequent turn can synthesize again.
+        notify(
+            &mut t,
+            "turn/started",
+            json!({"turn": {"id": "before-overflow"}}),
+        );
         for i in 0..AGENT_TEXT_ITEMS + AGENT_TEXT_EVICTIONS + 1 {
             delta(&mut t, &format!("overflow-{i}"), "prefix");
         }
         assert!(t.agent_text_evicted.len() <= AGENT_TEXT_EVICTIONS);
         assert!(t.agent_text_new_turns.is_some());
+        let blank = notify(
+            &mut t,
+            "item/completed",
+            json!({"turnId": "before-overflow", "item": {"type": "agentMessage", "id": "blank", "text": ""}}),
+        );
+        assert!(blank.events.is_empty());
         delta(&mut t, "overflow-0", "suffix");
-        assert!(complete(&mut t, "overflow-0", "").text.is_empty());
+        let known_lost = complete(&mut t, "overflow-0", "");
+        assert!(known_lost.text.is_empty());
+        assert_eq!(known_lost.ext.unwrap()["codex"]["truncated"], true);
         notify(&mut t, "turn/started", json!({"turn": {"id": "next"}}));
         notify(
             &mut t,

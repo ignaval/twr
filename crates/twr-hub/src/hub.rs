@@ -3158,15 +3158,20 @@ impl Hub {
         self.inner.workspace_name()
     }
 
-    pub(crate) fn start_phase_index_build(&self) {
+    pub(crate) fn start_optional_index_builds(&self) {
         let db = self.inner.db_path.clone();
         tokio::task::spawn_blocking(move || {
             let archive = crate::archive::path_of(&db);
-            for path in [db, archive] {
+            for path in [&db, &archive] {
                 if path.exists() {
-                    if let Err(error) = store::build_phase_index(&path) {
+                    if let Err(error) = store::build_phase_index(path) {
                         tracing::debug!(db = %path.display(), %error, "phase index unavailable");
                     }
+                }
+            }
+            if archive.exists() {
+                if let Err(error) = store::build_archive_kind_turn_index(&archive) {
+                    tracing::debug!(db = %archive.display(), %error, "archive kind index unavailable");
                 }
             }
         });

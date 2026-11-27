@@ -546,7 +546,7 @@ pub async fn serve(
     let sub_count = Arc::new(SubCount::default());
     tokio::pin!(signal);
     twr_core::trace::mark("hub: serving");
-    hub.start_phase_index_build();
+    hub.start_optional_index_builds();
     loop {
         tokio::select! {
             r = listener.accept() => match r {

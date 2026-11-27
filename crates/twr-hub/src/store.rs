@@ -382,29 +382,88 @@ pub(crate) const PHASE_INDEX: &str = concat!(
     ";"
 );
 
+const INDEX_BUILD_BUDGET: Duration = Duration::from_secs(1);
+const INDEX_BUILD_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Builds the optional phase index on a separate connection once the hub is serving.
-/// Bound the time spent holding SQLite's writer lock. A build that exceeds this budget
-/// leaves readers on the existing kind/thread/turn index.
 pub(crate) fn build_phase_index(path: &Path) -> anyhow::Result<()> {
+    build_optional_index(
+        path,
+        "events_codex_phase_turn",
+        PHASE_INDEX,
+        Some(codex_phase_row!()),
+        INDEX_BUILD_BUDGET,
+    )
+}
+
+pub(crate) const KIND_TURN_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS events_kind_turn ON events(kind, thread, turn);";
+
+pub(crate) fn build_archive_kind_turn_index(path: &Path) -> anyhow::Result<()> {
+    build_optional_index(
+        path,
+        "events_kind_turn",
+        KIND_TURN_INDEX,
+        None,
+        INDEX_BUILD_BUDGET,
+    )
+}
+
+/// The writer lock is held for a bounded build. Keep a failed attempt's timestamp
+/// beside the database so a restart doesn't immediately repeat the same work.
+fn build_optional_index(
+    path: &Path,
+    name: &str,
+    create: &str,
+    predicate: Option<&str>,
+    budget: Duration,
+) -> anyhow::Result<()> {
     let mut conn = connect_as_is(path)?;
     conn.busy_timeout(Duration::from_millis(100))?;
     let old: Option<String> = conn
         .query_row(
-            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'events_codex_phase_turn'",
-            [],
+            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+            [name],
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(sql) = old {
-        if sql.contains(codex_phase_row!()) {
-            return Ok(());
-        }
-        // Earlier builds used a predicate that could throw on malformed JSON.
-        conn.execute_batch("DROP INDEX IF EXISTS events_codex_phase_turn;")?;
+    if old
+        .as_ref()
+        .is_some_and(|sql| predicate.is_none_or(|predicate| sql.contains(predicate)))
+    {
+        return Ok(());
     }
-    let until = std::time::Instant::now() + Duration::from_secs(1);
+    let mut marker = path.as_os_str().to_os_string();
+    marker.push(format!(".{name}.retry"));
+    let marker = std::path::PathBuf::from(marker);
+    if std::fs::metadata(&marker)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < INDEX_BUILD_RETRY)
+    {
+        return Ok(());
+    }
+
+    let until = std::time::Instant::now() + budget;
     conn.progress_handler(1000, Some(move || std::time::Instant::now() >= until))?;
-    conn.execute_batch(PHASE_INDEX)?;
+    let result = (|| -> rusqlite::Result<()> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if old.is_some() {
+            // Keep the old index intact if the replacement is interrupted.
+            tx.execute_batch(&format!("DROP INDEX IF EXISTS {name};"))?;
+        }
+        tx.execute_batch(create)?;
+        tx.commit()
+    })();
+
+    if let Err(error) = result {
+        if let Err(marker_error) = std::fs::File::create(&marker) {
+            tracing::debug!(%marker_error, path = %marker.display(), "could not record index build backoff");
+        }
+        return Err(error.into());
+    }
+    let _ = std::fs::remove_file(marker);
     Ok(())
 }
 
@@ -3184,6 +3243,63 @@ mod tests {
             assert_phases();
             assert!(conn.prepare(TURN_HAS_PHASE).is_ok());
         }
+    }
+
+    #[test]
+    fn interrupted_index_replacement_keeps_the_old_index_and_backs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let store = Store::open(&db).unwrap();
+        let conn = store.conn();
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS events_codex_phase_turn;
+             CREATE INDEX events_codex_phase_turn ON events (thread) WHERE kind = 'turn.started';
+             WITH RECURSIVE rows(seq) AS (
+                 SELECT 1 UNION ALL SELECT seq + 1 FROM rows WHERE seq < 1000
+             ) INSERT INTO events (thread, seq, id, v, ts, turn, source, kind, data)
+                 SELECT 't1', seq, seq, 1, '', 1, '', 'agent.text',
+                        '{\"ext\":{\"codex\":{\"phase\":\"final_answer\"}}}' FROM rows;",
+        )
+        .unwrap();
+        let name = "events_codex_phase_turn";
+        let error = build_optional_index(
+            &db,
+            name,
+            PHASE_INDEX,
+            Some(codex_phase_row!()),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::OperationInterrupted
+        ));
+        let index_sql = || {
+            conn.query_row::<String, _, _>(
+                "SELECT sql FROM sqlite_schema WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(index_sql().contains("kind = 'turn.started'"));
+        assert!(turn_has_phase(conn, "t1", 1).unwrap());
+
+        let marker = dir.path().join(format!("twr.db.{name}.retry"));
+        assert!(marker.exists());
+        build_phase_index(&db).unwrap();
+        assert!(index_sql().contains("kind = 'turn.started'"));
+
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - INDEX_BUILD_RETRY - Duration::from_secs(1))
+            .unwrap();
+        build_phase_index(&db).unwrap();
+        assert!(index_sql().contains(codex_phase_row!()));
+        assert!(!marker.exists());
     }
 
     /// The lines a replay writes, with their `data` as stored, read back as exactly the items
