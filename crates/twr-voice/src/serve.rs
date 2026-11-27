@@ -168,19 +168,30 @@ const MAX_ANSWERS: usize = MAX_IN_FLIGHT + 4;
 /// watchdog waiting on (its pipe reader ignores it), so the watchdog is reaped only once the
 /// server was, and while the server is there its group can still be killed.
 const WATCHDOG: &str = r#"exec 3<&0 0</dev/null
-"$@" 3<&- &
-p=$!
-{ trap '' TERM; read -r _ <&3; kill -TERM 0 2>/dev/null; sleep 2; kill -KILL 0; } &
-w=$!
 t=
 trap 't=1' TERM
+trap ':' USR1
+"$@" 3<&- &
+p=$!
+{
+    trap '' TERM
+    trap 'exit 0' USR1
+    read -r _ <&3
+    kill -TERM 0 2>/dev/null
+    sleep 2
+    kill -KILL 0
+} &
+w=$!
 while :; do
 t=
 wait "$p" 2>/dev/null
 s=$?
 [ -n "$t" ] || break
 done
-kill -KILL "$w" 2>/dev/null
+# The server has exited. Interrupt the pipe reader by signalling our own group,
+# which still belongs to us even if the reader has already exited.
+kill -USR1 0 2>/dev/null
+wait "$w" 2>/dev/null
 exit "$s""#;
 
 /// How `serve` runs.
@@ -1015,7 +1026,23 @@ impl Warm {
             args.extend(["-t".into(), n.to_string().into()]);
         }
         keep_zombies();
-        let mut child = tokio::process::Command::new("/bin/sh")
+        let mut command = tokio::process::Command::new("/bin/sh");
+        // SAFETY: only async-signal-safe calls in the child. The shell needs to trap USR1
+        // even if the voice process inherited it ignored or blocked.
+        unsafe {
+            command.pre_exec(|| {
+                let mut signals: libc::sigset_t = std::mem::zeroed();
+                if libc::sigemptyset(&mut signals) == -1
+                    || libc::sigaddset(&mut signals, libc::SIGUSR1) == -1
+                    || libc::signal(libc::SIGUSR1, libc::SIG_DFL) == libc::SIG_ERR
+                    || libc::sigprocmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut()) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command
             .arg("-c")
             .arg(WATCHDOG)
             .arg("twr-whisper-server")
@@ -3450,6 +3477,34 @@ mod tests {
             .unwrap();
         assert_eq!(served, cli, "the CLI's words");
         warm.stop_server().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_exit_reaps_its_pipe_watcher_with_the_host_connected() {
+        let mut watchdog = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-xc",
+                WATCHDOG,
+                "twr-whisper-server",
+                "/bin/sh",
+                "-c",
+                "exit 17",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pipe = watchdog.stdin.take().unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(5), watchdog.wait_with_output())
+            .await
+            .expect("server exit closes the watcher's inherited stderr")
+            .unwrap();
+        assert_eq!(output.status.code(), Some(17));
+        let trace = String::from_utf8_lossy(&output.stderr);
+        assert!(trace.contains("kill -USR1 0"), "{trace}");
+        drop(pipe);
     }
 
     /// A server that ignores SIGTERM is killed: its watchdog outlives it, so the group is

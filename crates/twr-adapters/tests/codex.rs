@@ -709,9 +709,8 @@ fn deltas_carry_their_items_phase() {
     }
 }
 
-/// The final texts of the `resume` recording, as (item, phase), after `edit` rewrote each
-/// `agentMessage` completion.
-fn final_phases(edit: impl Fn(&mut Value)) -> Vec<(String, Option<String>)> {
+/// The final texts of the `resume` recording after `edit` rewrote each completion.
+fn edited_finals(edit: impl Fn(&mut Value)) -> Vec<AgentText> {
     let lines = fixture("resume")
         .into_iter()
         .map(|(dir, line)| {
@@ -732,17 +731,52 @@ fn final_phases(edit: impl Fn(&mut Value)) -> Vec<(String, Option<String>)> {
         1,
     );
     r.events
-        .iter()
-        .filter_map(|e| match &e.body {
-            EventBody::AgentText(t) if t.is_final => {
-                let codex = t.ext.as_ref().and_then(|x| x.get("codex"));
-                let item = codex.and_then(|c| c.get("item")).and_then(Value::as_str);
-                let phase = codex.and_then(|c| c.get("phase")).and_then(Value::as_str);
-                Some((item?.to_string(), phase.map(str::to_string)))
-            }
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EventBody::AgentText(t) if t.is_final => Some(t),
             _ => None,
         })
         .collect()
+}
+
+fn final_phases(edit: impl Fn(&mut Value)) -> Vec<(String, Option<String>)> {
+    edited_finals(edit)
+        .iter()
+        .filter_map(|t| {
+            let codex = t.ext.as_ref()?.get("codex")?;
+            let item = codex["item"].as_str()?;
+            let phase = codex["phase"].as_str();
+            Some((item.to_string(), phase.map(str::to_string)))
+        })
+        .collect()
+}
+
+#[test]
+fn an_empty_completion_records_its_streamed_commentary_phase() {
+    let recorded = final_phases(|_| {});
+    let id = recorded
+        .iter()
+        .find(|(_, p)| p.as_deref() == Some("commentary"))
+        .unwrap()
+        .0
+        .clone();
+    let finals = edited_finals(|item| {
+        if item["id"] == id.as_str() {
+            item["text"] = json!("");
+            item.as_object_mut().unwrap().remove("phase");
+        }
+    });
+    let empty = finals
+        .iter()
+        .find(|t| t.text.is_empty())
+        .expect("the empty final is recorded");
+    let json = serde_json::to_value(empty).unwrap();
+    assert_eq!(json["text"], "");
+    assert_eq!(json["final"], true);
+    assert_eq!(
+        json["ext"]["codex"],
+        json!({"phase": "commentary", "item": id})
+    );
 }
 
 /// A completion without a phase keeps the one its `item/started` gave (and its deltas carried):

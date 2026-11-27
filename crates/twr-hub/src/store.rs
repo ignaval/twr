@@ -2559,7 +2559,8 @@ const LAST_FINAL_TEXT: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
-     AND json_extract(data, '$.final') = 1 ORDER BY +seq DESC LIMIT 1"
+     AND json_extract(data, '$.final') = 1 AND json_extract(data, '$.text') != ''
+     ORDER BY +seq DESC LIMIT 1"
 );
 
 /// [`latest_final_text`]. Ordered by `turn` first, which `events_kind_turn` gives walking
@@ -2570,7 +2571,8 @@ const LATEST_FINAL_TEXT: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1
-     AND json_extract(data, '$.final') = 1 ORDER BY turn DESC, seq DESC LIMIT 1"
+     AND json_extract(data, '$.final') = 1 AND json_extract(data, '$.text') != ''
+     ORDER BY turn DESC, seq DESC LIMIT 1"
 );
 
 /// [`speakable_finals`]: the thread's events walked backwards by `seq` from `?2` (the
@@ -2582,7 +2584,8 @@ const FINALS_BEFORE: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE thread = ?1 AND seq < ?2 AND +kind = 'agent.text' AND turn IS NOT NULL
-     AND json_extract(data, '$.final') = 1 ORDER BY seq DESC LIMIT ?3"
+     AND json_extract(data, '$.final') = 1 AND json_extract(data, '$.text') != ''
+     ORDER BY seq DESC LIMIT ?3"
 );
 
 /// [`turn_finals`]: through `events_kind_turn` (the turn's texts alone; `+seq` keeps SQLite
@@ -2591,8 +2594,15 @@ const TURN_FINALS: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
-     AND json_extract(data, '$.final') = 1 ORDER BY +seq DESC LIMIT ?3"
+     AND json_extract(data, '$.final') = 1 AND json_extract(data, '$.text') != ''
+     ORDER BY +seq DESC LIMIT ?3"
 );
+
+/// [`turn_has_phase`], independent of the page of final texts read for the answer.
+const TURN_HAS_PHASE: &str = "SELECT EXISTS (
+    SELECT 1 FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
+    AND json_type(data, '$.ext.codex.phase') != 'null'
+)";
 
 /// [`next_final_text`].
 const NEXT_FINAL_TEXT: &str = concat!(
@@ -2747,6 +2757,14 @@ pub fn turn_finals(
     let mut st = conn.prepare_cached(TURN_FINALS)?;
     let rows = st.query_map(params![thread, to_i64(turn)?, limit as i64], row_to_raw)?;
     rows.map(|r| r?.into_event()).collect()
+}
+
+/// Whether any text of this turn, including a delta or empty final, carries a Codex phase.
+pub fn turn_has_phase(conn: &Connection, thread: &str, turn: u64) -> anyhow::Result<bool> {
+    let found = conn
+        .prepare_cached(TURN_HAS_PHASE)?
+        .query_row(params![thread, to_i64(turn)?], |row| row.get(0))?;
+    Ok(found)
 }
 
 /// The `turn.started` of turn `turn` of `thread`, as stored (possibly capped).
@@ -3365,6 +3383,7 @@ mod tests {
             at("t1", 6, 3, started()),
             at("t1", 7, 3, text("three")),
             at("t1", 8, 3, text("three, again")),
+            at("t1", 9, 3, text("")),
         ];
         for e in &log {
             s.append(e, false, AppendExtras::default()).unwrap();
@@ -3388,11 +3407,11 @@ mod tests {
         assert_eq!(seqs(latest_of_kind(c, "t1", kind, 2).unwrap()), [6, 4]);
         assert_eq!(
             seqs(latest_of_kind(c, "t1", "agent.text", 9).unwrap()),
-            [8, 7, 5, 3, 2]
+            [9, 8, 7, 5, 3, 2]
         );
         assert_eq!(seqs_of_kind(c, "t1", kind).unwrap(), [6, 4, 1]);
         assert_eq!(event_at(c, "t1", 7).unwrap(), Some(log[7].clone()));
-        assert_eq!(event_at(c, "t1", 9).unwrap(), None);
+        assert_eq!(event_at(c, "t1", 10).unwrap(), None);
     }
 
     /// `decision.made` items, newest first, before a control position, at most so many; read

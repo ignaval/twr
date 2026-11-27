@@ -1044,10 +1044,18 @@ fn orchestrator_created(ev: &Event) -> Option<String> {
     (role == Some("orchestrator")).then(|| ev.thread.clone())
 }
 
-/// What Codex says a text is (`ext.codex.phase`), if it says.
+/// The phase evidence on a text, including phases this version does not classify.
+fn codex_phase(t: &AgentText) -> Option<&Value> {
+    t.ext
+        .as_ref()?
+        .get("codex")?
+        .get("phase")
+        .filter(|p| !p.is_null())
+}
+
+/// What Codex says a text is (`ext.codex.phase`), if known.
 fn phase_kind(t: &AgentText) -> Option<MsgKind> {
-    let phase = t.ext.as_ref()?.get("codex")?.get("phase")?.as_str()?;
-    match phase {
+    match codex_phase(t)?.as_str()? {
         "final_answer" => Some(MsgKind::Reply),
         "commentary" => Some(MsgKind::Commentary),
         _ => None,
@@ -1137,6 +1145,9 @@ fn message(
     let EventBody::AgentText(t) = &full.body else {
         return None;
     };
+    if t.text.is_empty() {
+        return None;
+    }
     let (text, cut) = cap_text(&t.text, TEXT_MAX);
     Some(SpeechItem::Msg {
         thread: ev.thread.clone(),
@@ -1348,9 +1359,7 @@ impl Follower {
             };
         }
         if let EventBody::AgentText(t) = &ev.body {
-            if phase_kind(t).is_some() {
-                self.phased = true;
-            }
+            self.phased |= codex_phase(t).is_some();
         }
         match &ev.body {
             EventBody::TurnStarted(_) => {
@@ -2104,20 +2113,19 @@ impl Hub {
         // The turn's own texts, wherever they are in the log: a late text of an older turn
         // after them (a runtime's notice in a turn it reopened) hides none of them.
         let limit = PAGE * PAGES;
-        let mut texts = store::turn_finals(&self.inner.reader(), thread, turn, limit)?;
+        let hot = self.inner.reader();
+        let mut phased = store::turn_has_phase(&hot, thread, turn)?;
+        let mut texts = store::turn_finals(&hot, thread, turn, limit)?;
+        drop(hot);
         if let Some(a) = self.inner.archive_reader().as_ref() {
+            phased |= store::turn_has_phase(a, thread, turn)?;
             let have: std::collections::HashSet<u64> = texts.iter().map(|e| e.seq).collect();
             let archived = store::turn_finals(a, thread, turn, limit)?;
             texts.extend(archived.into_iter().filter(|e| !have.contains(&e.seq)));
             texts.sort_by_key(|e| std::cmp::Reverse(e.seq));
             texts.truncate(limit);
         }
-        texts.retain(|ev| matches!(&ev.body, EventBody::AgentText(t) if !t.text.is_empty()));
         texts.reverse();
-        let phased = texts.iter().any(|ev| match &ev.body {
-            EventBody::AgentText(t) => phase_kind(t).is_some(),
-            _ => false,
-        });
         Ok(if phased {
             texts
                 .into_iter()
@@ -2314,6 +2322,9 @@ impl Hub {
             };
             found.ok_or_else(|| bad(format!("the message at {seq} is still being written")))?
         };
+        if matches!(&ev.body, EventBody::AgentText(t) if t.text.is_empty()) {
+            return Err(bad(format!("event {seq} of {thread} is no message")));
+        }
         if !turn_readable(self, thread, turn, false) {
             return Err(bad(format!(
                 "the message at {seq} is not read aloud (a handoff, a compaction or a turn \

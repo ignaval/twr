@@ -2651,10 +2651,13 @@ impl Translator {
             }
             "agentMessage" => {
                 let text = str_at(item, "text");
-                if !text.is_empty() {
+                let id = str_at(item, "id");
+                let phase = self.final_phase(item, id);
+                // Stored transcripts omit deltas, so an empty completion still carries
+                // the item's phase for readers classifying the rest of the turn.
+                if !text.is_empty() || phase.is_some() {
                     let mut codex = Map::new();
-                    let id = str_at(item, "id");
-                    if let Some(ph) = self.final_phase(item, id) {
+                    if let Some(ph) = phase {
                         codex.insert("phase".into(), ph);
                         if !id.is_empty() {
                             codex.insert("item".into(), Value::String(id.to_string()));

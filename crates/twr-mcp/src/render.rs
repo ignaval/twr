@@ -337,7 +337,7 @@ pub fn transcript_line(ev: &Value) -> Option<String> {
             s
         }
         "agent.text" => {
-            if !d.get("final").and_then(Value::as_bool).unwrap_or(false) {
+            if d["final"].as_bool() != Some(true) || str_of(&d, "text").is_empty() {
                 return None;
             }
             format!("text: {}", clip.field(&d, "text", FIELD_CAP))
@@ -843,6 +843,12 @@ pub fn event_page(
     preview_note: Option<&str>,
 ) -> Result<String, String> {
     let seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    if str_of(ev, "kind") == "agent.text"
+        && ev["data"]["final"] == true
+        && ev["data"]["text"].as_str() == Some("")
+    {
+        return Err(format!("event #{seq} of {thread} has no message text"));
+    }
     let (field, text) = main_text(ev);
     let n = text.len();
     // The full text could not be read: the preview, from its start (an offset into the full
@@ -1876,17 +1882,20 @@ mod tests {
     }
 
     #[test]
-    fn transcript_skips_deltas_and_thinking() {
-        let r = json!({"thread": "t1", "last_seq": 3, "events": [
+    fn transcript_skips_deltas_thinking_and_empty_finals() {
+        let r = json!({"thread": "t1", "last_seq": 4, "events": [
             {"seq": 1, "turn": 1, "kind": "agent.text", "data": {"text": "par", "delta": true}},
             {"seq": 2, "turn": 1, "kind": "agent.thinking", "data": {"text": "hmm"}},
             {"seq": 3, "turn": 1, "kind": "agent.text", "data": {"text": "done", "final": true}},
+            {"seq": 4, "turn": 1, "kind": "agent.text", "data": {"text": "", "final": true}},
         ]});
         let s = transcript(&r, 0, None, OUTPUT_CAP);
         assert!(s.contains("#3 text: done"), "{s}");
         assert!(!s.contains("par"));
         assert!(!s.contains("hmm"));
-        assert!(s.ends_with("next since_seq=3\n"));
+        assert!(!s.contains("#4"), "{s}");
+        assert!(s.ends_with("next since_seq=4\n"));
+        assert!(event_page("t1", &r["events"][3], 0, TEXT_PAGE, None).is_err());
     }
 
     fn control_line(kind: &str, data: Value) -> String {

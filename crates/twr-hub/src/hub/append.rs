@@ -604,7 +604,7 @@ impl Core {
             }
             display_safe(&mut e.body);
             let full_final_text = match &e.body {
-                EventBody::AgentText(t) if t.is_final => Some(t.text.clone()),
+                EventBody::AgentText(t) if t.is_final && !t.text.is_empty() => Some(t.text.clone()),
                 _ => None,
             };
             // The payload is built once: checked, capped and written as the JSON the log

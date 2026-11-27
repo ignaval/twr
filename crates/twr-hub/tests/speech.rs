@@ -2749,6 +2749,65 @@ async fn an_unphased_text_is_never_read_beside_a_phased_answer() {
     th.stop().await;
 }
 
+#[tokio::test]
+async fn a_delta_or_empty_final_keeps_a_turn_phased() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    for (n, delta, final_phase) in [
+        (1, true, None),
+        (2, false, Some("final_answer")),
+        (3, true, Some("commentary")),
+        (4, false, Some("future_phase")),
+    ] {
+        turn(h, "c1", n, TurnFrom::User, None);
+        th.call("speech.request", json!({"thread": "c1", "follow": true}))
+            .await
+            .unwrap();
+        next_follow(&mut link).await;
+        let delta =
+            delta.then(|| codex(h, "c1", n, "SILENT checking.", "commentary", "item", false));
+        let empty = final_phase.map(|p| codex(h, "c1", n, "", p, "item", true));
+        say(h, "c1", n, "SILENT unphased text.", None);
+        end(h, "c1", n);
+        follow_ended(&mut link).await;
+
+        let r = th
+            .call(
+                "speech.request",
+                json!({"thread": "c1", "turn": n, "follow": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["count"], 0, "stored turn {n}");
+        replaced(&mut link, 0).await;
+        if let Some(empty) = empty {
+            let transcript = th
+                .call("thread.transcript", json!({"thread": "c1"}))
+                .await
+                .unwrap();
+            let events = transcript["events"].as_array().unwrap();
+            let ev = events.iter().find(|ev| ev["seq"] == empty.seq).unwrap();
+            assert_eq!(ev["data"]["text"], "");
+            assert_eq!(ev["data"]["ext"]["codex"]["phase"], final_phase.unwrap());
+            if let Some(delta) = delta {
+                assert!(events.iter().all(|ev| ev["seq"] != delta.seq));
+                assert!(th
+                    .call("speech.request", json!({"thread": "c1", "seq": delta.seq}))
+                    .await
+                    .is_err());
+            }
+            assert!(th
+                .call("speech.request", json!({"thread": "c1", "seq": empty.seq}))
+                .await
+                .is_err());
+        }
+    }
+    drop(link);
+    th.stop().await;
+}
+
 /// The `follow` item reaches the speaker as the request is taken, before the feed's live
 /// copy of the turn's reply: the speaker knows the turn is the follow's to read (and drops
 /// that copy) whichever comes first after.

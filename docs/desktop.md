@@ -741,6 +741,14 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   request naming one is not sent to it). The companion's idle hub connections are dropped
   each time its control connection comes up or is lost, and one whose hydration failed is
   not reused.
+  The bridge-local `desktop.cancel` takes `{"id":N}` in `params`, where N is the ID
+  of a pending request being forwarded to the hub. Its result is `{"cancelled":true}`
+  if the request is still pending and unsent, or `{"cancelled":false}` for an unknown,
+  finished, or already written request. After acquiring a connection and checking its
+  hub session, the bridge checks cancellation immediately before writing, on each
+  attempt. An accepted cancellation leaves the request unwritten and the original
+  reply's error contains `not sent` and `cancelled`. Once writing starts, the bridge
+  completes the request normally and the client decides how to handle the reply.
   Its transcript stream, `desktop.subscribe {thread, since?, subscription}` (the desktop and
   mobile apps', one at a time): `{"type":"thread","thread","subscription","event"}` per event
   after `since`. The ack is `{"ok":true,"head":N}`, `head` the thread's last seq as the hub's

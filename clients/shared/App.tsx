@@ -2562,7 +2562,10 @@ export default function App({
             );
           else if (cmd.kind === "This") {
             const event = events.findLast(
-              (event) => event.kind === "agent.text" && event.data.final,
+              (event) =>
+                event.kind === "agent.text" &&
+                event.data.final &&
+                event.data.text,
             );
             if (!target || !event)
               throw new Error(

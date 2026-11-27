@@ -10,7 +10,7 @@ use tokio::{
     sync::{mpsc, watch},
 };
 use twr_core::{
-    client::Client,
+    client::{Client, PendingSend},
     client_state::{ClientFold, FOLD},
     config::Config,
     paths::Paths,
@@ -31,6 +31,44 @@ struct Call {
     /// `state` lines carried it; to no other, never.
     #[serde(default)]
     hub: Option<String>,
+}
+
+/// Forwarded calls registered before the bridge reads the next stdin line.
+#[derive(Clone, Default)]
+struct PendingCalls(Arc<std::sync::Mutex<std::collections::HashMap<u64, Arc<PendingSend>>>>);
+
+struct PendingCall {
+    calls: PendingCalls,
+    id: u64,
+    send: Arc<PendingSend>,
+}
+
+impl PendingCalls {
+    fn register(&self, id: u64) -> Result<PendingCall> {
+        use std::collections::hash_map::Entry;
+        let mut calls = self.0.lock().unwrap();
+        let Entry::Vacant(entry) = calls.entry(id) else {
+            anyhow::bail!("A request with this ID is still pending");
+        };
+        let send = entry.insert(Arc::default()).clone();
+        Ok(PendingCall {
+            calls: self.clone(),
+            id,
+            send,
+        })
+    }
+
+    fn cancel(&self, params: &Value) -> Result<Value> {
+        let id = params["id"].as_u64().context("Request ID required")?;
+        let calls = self.0.lock().unwrap();
+        Ok(json!({"cancelled": calls.get(&id).is_some_and(|send| send.cancel())}))
+    }
+}
+
+impl Drop for PendingCall {
+    fn drop(&mut self) {
+        self.calls.0.lock().unwrap().remove(&self.id);
+    }
 }
 
 /// An authenticated RPC connection to a hub: the hub session its `hello` named (none: a hub
@@ -396,6 +434,8 @@ async fn subscribe(
     socket: &std::path::Path,
     tx: &mpsc::Sender<Value>,
     streams: &Streams,
+    hub: Option<&str>,
+    pending: &PendingSend,
 ) -> Result<Value> {
     let thread = params["thread"]
         .as_str()
@@ -408,11 +448,14 @@ async fn subscribe(
         .to_string();
     let mut map = streams.lock().await;
     // Replacing a subscription closes its socket.
-    let mut sub = client(socket)
-        .await?
-        .subscribe(
+    let rpc = Rpc::open(socket, RPC_POOL.epoch()).await?;
+    same_hub(&rpc, hub)?;
+    let mut sub = rpc
+        .c
+        .subscribe_guarded(
             "thread.subscribe",
             json!({"thread":thread,"since_seq":since}),
+            pending,
         )
         .await?;
     let head = sub.ack().get("head").and_then(Value::as_u64);
@@ -482,6 +525,7 @@ async fn subscribe(
 #[allow(clippy::too_many_arguments)]
 async fn run_call(
     call: Call,
+    pending: Option<PendingCall>,
     socket: PathBuf,
     paths: Arc<Paths>,
     tx: mpsc::Sender<Value>,
@@ -490,7 +534,10 @@ async fn run_call(
     looking: watch::Sender<bool>,
     hub_ready: watch::Sender<()>,
 ) {
+    let default_send = PendingSend::default();
+    let send = pending.as_ref().map_or(&default_send, |p| &*p.send);
     let result: Result<Value> = async {
+        send.check()?;
         if std::env::var_os("TWR_BRIDGE_READ_ONLY").is_some() {
             anyhow::ensure!(matches!(call.method.as_str(), "hub.info" | "attention.list" | "thread.list"), "Inbox connections only read workspace summaries");
         }
@@ -588,7 +635,7 @@ async fn run_call(
             return Ok(json!({"ok":true}));
         }
         if call.method == "desktop.subscribe" {
-            return subscribe(&call.params, &socket, &tx, &streams).await;
+            return subscribe(&call.params, &socket, &tx, &streams, call.hub.as_deref(), send).await;
         }
         crate::validate_call(&call.method, &call.params)?;
         if matches!(call.method.as_str(), "attention.respond" | "attention.dismiss") {
@@ -598,6 +645,7 @@ async fn run_call(
         let mut c = acquire(&RPC_POOL, &socket, call.hub.as_deref(), call.once).await?;
         let mut params = call.params;
         if call.method == "memory.save" && params["rev"].as_str().is_none() {
+            send.check()?;
             match c.c.call("memory.read", json!({"name":params["name"]})).await {
                 Ok(_) => anyhow::bail!("This note already exists. Open it with Read / edit so its current revision is preserved."),
                 Err(error) if error.downcast_ref::<twr_core::proto::RpcError>().is_some_and(|e| e.code == twr_core::proto::codes::NOT_FOUND) => {},
@@ -619,7 +667,7 @@ async fn run_call(
                 params["since"] = json!(twr_core::usage::parse_since(since, std::time::SystemTime::now().into())?.to_rfc3339());
             }
         }
-        let mut result = deliver(&mut c, &socket, &call.method, params, call.once, call.hub.as_deref()).await?;
+        let mut result = deliver(&mut c, &socket, &call.method, params, call.once, call.hub.as_deref(), send).await?;
         // A hydration that failed or timed out may leave a reply unread on `c`: not reused.
         let mut reusable = true;
         // Hydrate historical transcript/event payloads as well as live subscriptions.
@@ -650,13 +698,24 @@ async fn run_call(
         if reusable { RPC_POOL.put(c); }
         Ok(result)
     }.await;
-    let response = match result {
-        Ok(v) => json!({"id":call.id,"result":v}),
+    // Remove the id before checking the final mark: an accepted cancellation wins even
+    // when the attempt ended before it could write (e.g. a failed hello).
+    let send = pending.as_ref().map(|p| p.send.clone());
+    drop(pending);
+    let result = send
+        .as_deref()
+        .map_or(Ok(()), PendingSend::check)
+        .and(result);
+    let _ = tx.send(reply(call.id, result)).await;
+}
+
+fn reply(id: u64, result: Result<Value>) -> Value {
+    match result {
+        Ok(v) => json!({"id":id,"result":v}),
         Err(e) => {
-            json!({"id":call.id,"error":format!("{e:#}"),"rpc_error":e.downcast_ref::<twr_core::proto::RpcError>()})
+            json!({"id":id,"error":format!("{e:#}"),"rpc_error":e.downcast_ref::<twr_core::proto::RpcError>()})
         }
-    };
-    let _ = tx.send(response).await;
+    }
 }
 
 /// Calls `method` with `params` on `c`, a connection to the hub at `socket`. A read whose
@@ -674,11 +733,14 @@ async fn deliver(
     params: Value,
     once: bool,
     hub: Option<&str>,
+    send: &PendingSend,
 ) -> Result<Value> {
-    let error = match c.c.call(method, params.clone()).await {
+    same_hub(c, hub)?;
+    let error = match c.c.call_guarded(method, params.clone(), send).await {
         Ok(value) => return Ok(value),
         Err(error) => error,
     };
+    send.check()?;
     if once {
         let not_done = error
             .downcast_ref::<twr_core::client::HubClosed>()
@@ -695,7 +757,7 @@ async fn deliver(
     }
     *c = Rpc::open(socket, c.epoch).await?;
     same_hub(c, hub)?;
-    c.c.call(method, params).await
+    c.c.call_guarded(method, params, send).await
 }
 
 /// A connection for a request, `hub` its hub session if it names one: an idle one of this
@@ -823,6 +885,7 @@ pub async fn run(workspace: String) -> Result<()> {
         ))
     });
     let mut calls = tokio::task::JoinSet::new();
+    let pending = PendingCalls::default();
     while let Some(line) = lines.next_line().await? {
         if line.len() > 16 * 1024 * 1024 {
             let _ = tx
@@ -832,6 +895,10 @@ pub async fn run(workspace: String) -> Result<()> {
         }
         match serde_json::from_str::<Call>(&line) {
             Ok(call) => {
+                if call.method == "desktop.cancel" {
+                    let _ = tx.send(reply(call.id, pending.cancel(&call.params))).await;
+                    continue;
+                }
                 // Bound in-flight work from the host. Never retry a mutation on a lost reply.
                 if calls.len() >= 64 {
                     let _ = tx
@@ -839,8 +906,22 @@ pub async fn run(workspace: String) -> Result<()> {
                         .await;
                     continue;
                 }
+                let forwards = call.method == "desktop.subscribe"
+                    || (!call.method.starts_with("desktop.") && call.method != "notify.looking");
+                let request = if forwards {
+                    match pending.register(call.id) {
+                        Ok(request) => Some(request),
+                        Err(e) => {
+                            let _ = tx.send(reply(call.id, Err(e))).await;
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 calls.spawn(run_call(
                     call,
+                    request,
                     socket.clone(),
                     paths.clone(),
                     tx.clone(),
@@ -984,6 +1065,110 @@ mod tests {
         got
     }
 
+    #[tokio::test]
+    async fn desktop_cancel_during_hello_leaves_the_request_unsent() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let pending = PendingCalls::default();
+        let original = pending.register(17).unwrap();
+        assert_eq!(
+            pending.cancel(&json!({"id": 99})).unwrap(),
+            json!({"cancelled": false})
+        );
+        let call = tokio::spawn(async move {
+            let mut rpc = acquire(&Pool::new(), &socket, Some("A"), true).await?;
+            deliver(
+                &mut rpc,
+                &socket,
+                "say",
+                json!({"text": "hi"}),
+                true,
+                Some("A"),
+                &original.send,
+            )
+            .await
+        });
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let hello: Request = read_frame(&mut read).await.unwrap().unwrap();
+        assert_eq!(hello.method, "hello");
+        assert_eq!(
+            pending.cancel(&json!({"id": 17})).unwrap(),
+            json!({"cancelled": true})
+        );
+        write_frame(
+            &mut write,
+            &Response::ok(
+                hello.id,
+                json!({"identity": "user:test", "hub_session": "A"}),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let error = call.await.unwrap().unwrap_err().to_string();
+        assert!(
+            error.contains("not sent") && error.contains("cancelled"),
+            "{error}"
+        );
+        assert!(read_frame::<_, Request>(&mut read).await.unwrap().is_none());
+        assert_eq!(
+            pending.cancel(&json!({"id": 17})).unwrap(),
+            json!({"cancelled": false})
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_cancel_after_the_write_preserves_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let pending = PendingCalls::default();
+        let original = pending.register(17).unwrap();
+        let call = tokio::spawn(async move {
+            let mut rpc = acquire(&Pool::new(), &socket, Some("A"), true).await?;
+            deliver(
+                &mut rpc,
+                &socket,
+                "say",
+                json!({"text": "hi"}),
+                true,
+                Some("A"),
+                &original.send,
+            )
+            .await
+        });
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let hello: Request = read_frame(&mut read).await.unwrap().unwrap();
+        assert_eq!(hello.method, "hello");
+        write_frame(
+            &mut write,
+            &Response::ok(
+                hello.id,
+                json!({"identity": "user:test", "hub_session": "A"}),
+            ),
+        )
+        .await
+        .unwrap();
+        let say: Request = read_frame(&mut read).await.unwrap().unwrap();
+        assert_eq!(say.method, "say");
+        assert_eq!(
+            pending.cancel(&json!({"id": 17})).unwrap(),
+            json!({"cancelled": false})
+        );
+        let result = json!({"spoken": true});
+        write_frame(&mut write, &Response::ok(say.id, result.clone()))
+            .await
+            .unwrap();
+        assert_eq!(call.await.unwrap().unwrap(), result);
+    }
+
     /// A request on a connection whose hub was stopping, and that never executed it: sent
     /// again on a new connection (a replacement hub) unless it is `once`, which fails with
     /// `not sent` and never reaches another connection.
@@ -994,7 +1179,16 @@ mod tests {
             let socket = dir.path().join("hub.sock");
             let got = stopping_hub(UnixListener::bind(&socket).unwrap());
             let mut c = Rpc::open(&socket, 0).await.unwrap();
-            let result = deliver(&mut c, &socket, "say", json!({"text": "hi"}), once, None).await;
+            let result = deliver(
+                &mut c,
+                &socket,
+                "say",
+                json!({"text": "hi"}),
+                once,
+                None,
+                &PendingSend::default(),
+            )
+            .await;
             tokio::time::sleep(Duration::from_millis(100)).await;
             let got = got.lock().unwrap().clone();
             if once {
@@ -1043,9 +1237,17 @@ mod tests {
             }
         });
         let mut c = Rpc::open(&socket, 0).await.unwrap();
-        let e = deliver(&mut c, &socket, "say", json!({}), true, None)
-            .await
-            .unwrap_err();
+        let e = deliver(
+            &mut c,
+            &socket,
+            "say",
+            json!({}),
+            true,
+            None,
+            &PendingSend::default(),
+        )
+        .await
+        .unwrap_err();
         let e = format!("{e:#}");
         assert!(!e.contains("not sent"), "{e}");
         assert!(e.contains("may have been done"), "{e}");
@@ -1131,9 +1333,17 @@ mod tests {
         let mut a = session_hub(&socket, "A", gone_a.clone());
         // Same hub: sent; its connection is pooled.
         let mut c = acquire(&pool, &socket, Some("A"), true).await.unwrap();
-        deliver(&mut c, &socket, "say", json!({}), true, Some("A"))
-            .await
-            .unwrap();
+        deliver(
+            &mut c,
+            &socket,
+            "say",
+            json!({}),
+            true,
+            Some("A"),
+            &PendingSend::default(),
+        )
+        .await
+        .unwrap();
         pool.put(c);
         assert_eq!(drain(&mut a), ["hello", "say"]);
         // A exits; B takes the socket.
@@ -1145,9 +1355,17 @@ mod tests {
         // over it, to A, which is gone, and fails; never to B.
         let mut c = acquire(&pool, &socket, Some("A"), true).await.unwrap();
         assert_eq!(c.hub.as_deref(), Some("A"));
-        deliver(&mut c, &socket, "say", json!({}), true, Some("A"))
-            .await
-            .unwrap_err();
+        deliver(
+            &mut c,
+            &socket,
+            "say",
+            json!({}),
+            true,
+            Some("A"),
+            &PendingSend::default(),
+        )
+        .await
+        .unwrap_err();
         // A new connection reaches B: nothing is written to it.
         let e = format!(
             "{:#}",
@@ -1164,9 +1382,17 @@ mod tests {
         for hub in [Some("B"), None] {
             let mut c = acquire(&pool, &socket, hub, true).await.unwrap();
             assert_eq!(c.hub.as_deref(), Some("B"));
-            deliver(&mut c, &socket, "say", json!({}), true, hub)
-                .await
-                .unwrap();
+            deliver(
+                &mut c,
+                &socket,
+                "say",
+                json!({}),
+                true,
+                hub,
+                &PendingSend::default(),
+            )
+            .await
+            .unwrap();
             pool.put(c);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1187,9 +1413,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         std::fs::remove_file(&socket).unwrap();
         let mut b = session_hub(&socket, "B", Arc::new(tokio::sync::Notify::new()));
-        let e = deliver(&mut c, &socket, "thread.list", json!({}), false, Some("A"))
-            .await
-            .unwrap_err();
+        let e = deliver(
+            &mut c,
+            &socket,
+            "thread.list",
+            json!({}),
+            false,
+            Some("A"),
+            &PendingSend::default(),
+        )
+        .await
+        .unwrap_err();
         let e = format!("{e:#}");
         assert!(e.contains("not sent") && e.contains("hub changed"), "{e}");
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1243,6 +1477,8 @@ mod tests {
             &socket,
             &tx,
             &streams,
+            None,
+            &PendingSend::default(),
         )
         .await
         .unwrap();
@@ -1252,6 +1488,8 @@ mod tests {
             &socket,
             &tx,
             &streams,
+            None,
+            &PendingSend::default(),
         )
         .await
         .unwrap();
@@ -1266,6 +1504,8 @@ mod tests {
             &socket,
             &tx,
             &streams,
+            None,
+            &PendingSend::default(),
         )
         .await
         .unwrap();
@@ -1293,6 +1533,8 @@ mod tests {
             &socket,
             &tx,
             &streams,
+            None,
+            &PendingSend::default(),
         )
         .await
         .unwrap();
@@ -1313,6 +1555,8 @@ mod tests {
             &socket,
             &tx,
             &streams,
+            None,
+            &PendingSend::default(),
         )
         .await
         .unwrap();

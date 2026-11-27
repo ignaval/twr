@@ -493,10 +493,11 @@ fn look(path: &Path) -> Look {
 /// the directory, or the age of one of them, can't be read, none is dropped (which are the
 /// oldest is not known): the next one caps it.
 fn cap_dir(dir: &Path) {
-    let Ok(names) = read_names(dir) else {
-        return;
-    };
-    let dated: std::io::Result<Vec<(std::time::SystemTime, PathBuf)>> = entries(&names)
+    let _ = read_names(dir).and_then(|names| cap_names(&names));
+}
+
+fn cap_names(names: &[PathBuf]) -> std::io::Result<()> {
+    let mut unconfirmed = entries(names)
         .into_iter()
         .filter(|p| look(p) == Look::Unconfirmed)
         .filter_map(|p| match std::fs::metadata(&p).and_then(|m| m.modified()) {
@@ -505,17 +506,17 @@ fn cap_dir(dir: &Path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => Some(Err(e)),
         })
-        .collect();
-    let Ok(mut unconfirmed) = dated else {
-        return;
-    };
-    if unconfirmed.len() <= MAX_UNCONFIRMED {
-        return;
-    }
+        .collect::<std::io::Result<Vec<_>>>()?;
     unconfirmed.sort();
-    for (_, p) in &unconfirmed[..unconfirmed.len() - MAX_UNCONFIRMED] {
-        let _ = std::fs::remove_file(p);
+    let excess = unconfirmed.len().saturating_sub(MAX_UNCONFIRMED);
+    for (_, p) in &unconfirmed[..excess] {
+        if let Err(e) = std::fs::remove_file(p) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
     }
+    Ok(())
 }
 
 /// An utterance's entry in its speaker's tracking directory, locked by this process until
@@ -940,12 +941,13 @@ pub async fn quiet_dir(dir: &Path, limit: Duration) -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    cap_dir(dir);
     let left = waiting.len() + unconfirmed;
     if left == 0 {
         let _ = std::fs::remove_dir(dir);
         return Ok(());
     }
+    // Capping is only cleanup. A failed cap cannot turn an unconfirmed scan into success.
+    let _ = cap_names(&names);
     bail!(
         "{left} of the speaker's utterances not confirmed gone after {limit:?} ({} still \
          running, {unconfirmed} that something stayed in the process group of, or whose guard \
@@ -2511,8 +2513,7 @@ mod tests {
     const FD_LIMIT_DIR: &str = "TWR_TEST_QUIET_DIR_FD_LIMIT";
 
     /// Run by [`a_scan_that_fails_never_confirms_silence`] alone, in its own process: with
-    /// room for one more descriptor only (the tracking directory's, once: a second open of it,
-    /// or any other, fails with `EMFILE`), says `ok` or `err: …` of `quiet_dir`.
+    /// no room for another descriptor, says `ok` or `err: …` of `quiet_dir`.
     #[test]
     fn quiet_dir_out_of_descriptors_helper() {
         let Some(live) = std::env::var_os(FD_LIMIT_DIR) else {
@@ -2527,19 +2528,27 @@ mod tests {
         assert!(free >= 0);
         // SAFETY: `free` was just made by this thread.
         unsafe { libc::close(free) };
+        // SAFETY: getrlimit fills this struct and explicitly reports failure.
+        let mut saved = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, saved.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: getrlimit succeeded.
+        let saved = unsafe { saved.assume_init() };
         let limit = libc::rlimit {
-            rlim_cur: (free + 1) as libc::rlim_t,
-            rlim_max: libc::RLIM_INFINITY,
+            rlim_cur: free as libc::rlim_t,
+            ..saved
         };
-        // SAFETY: sets this process's own limit.
+        // SAFETY: changes this process's own soft limit only.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        assert_eq!(
+            std::fs::read_dir(&live).unwrap_err().raw_os_error(),
+            Some(libc::EMFILE)
+        );
         let result = runtime.block_on(quiet_dir(Path::new(&live), Duration::from_millis(200)));
-        let limit = libc::rlimit {
-            rlim_cur: 1024,
-            rlim_max: libc::RLIM_INFINITY,
-        };
-        // SAFETY: sets this process's own limit (back, to print).
-        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+        // SAFETY: restores this process's original limits.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &saved) }, 0);
         match result {
             Ok(()) => println!("QUIET ok"),
             Err(e) => println!("QUIET err: {e}"),
@@ -2547,16 +2556,13 @@ mod tests {
     }
 
     /// A tracking directory that can't be read whole is never taken for an empty one: out of
-    /// descriptors as it scans (room for one open of it only), with an utterance whose guard
-    /// still holds its entry, `quiet_dir` does not confirm silence; nor when the directory
-    /// can't be read at all (not a directory). Only a missing one means nothing was played.
+    /// descriptors when it opens the directory, or when the path is a file. An empty but
+    /// unreadable directory still cannot confirm silence.
     #[tokio::test]
     async fn a_scan_that_fails_never_confirms_silence() {
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("live");
-        // Held, as its guard holds it.
-        let mut entry = Live::create(&live).unwrap();
-        entry.file.write_all(guard::STARTED.as_bytes()).unwrap();
+        std::fs::create_dir(&live).unwrap();
         let out = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "engine::tests::quiet_dir_out_of_descriptors_helper",
@@ -2570,13 +2576,20 @@ mod tests {
             .await
             .unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{said}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let line = said
             .lines()
             .find(|l| l.starts_with("QUIET "))
             .unwrap_or_else(|| panic!("no outcome: {said}"));
-        assert!(line.starts_with("QUIET err:"), "{line}");
-        assert!(entry.path.exists(), "kept");
-        drop(entry);
+        assert!(
+            line.starts_with("QUIET err:") && line.contains("not confirmed gone"),
+            "{line}"
+        );
+        assert!(live.exists(), "kept");
         // Not a directory: unreadable, not empty.
         let file = dir.path().join("file");
         std::fs::write(&file, "").unwrap();
@@ -2951,6 +2964,50 @@ touch {}
         sweep(dir.path(), &dir.path().join("me"));
         assert!(!over_path.exists() && !empty.exists());
         assert_eq!(entries(&read_names(&live).unwrap()).len(), MAX_UNCONFIRMED);
+    }
+
+    #[tokio::test]
+    async fn silence_caps_only_entries_seen_in_the_initial_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let mut held = Live::create(&live).unwrap();
+        held.file.write_all(guard::UNCONFIRMED.as_bytes()).unwrap();
+        for _ in 1..MAX_UNCONFIRMED {
+            let entry = Live::create(&live).unwrap();
+            std::fs::write(&entry.path, guard::UNCONFIRMED).unwrap();
+        }
+
+        let quiet = quiet_dir(&live, Duration::from_secs(1));
+        tokio::pin!(quiet);
+        tokio::select! {
+            biased;
+            result = &mut quiet => panic!("the first scan should find a held entry: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+
+        let later = Live::create(&live).unwrap();
+        std::fs::write(&later.path, guard::UNCONFIRMED).unwrap();
+        later
+            .file
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let later_path = later.path.clone();
+        drop(later);
+        drop(held);
+
+        assert!(quiet
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not confirmed gone"));
+        assert!(
+            later_path.exists(),
+            "a new scan would have capped the oldest entry"
+        );
+        assert_eq!(
+            entries(&read_names(&live).unwrap()).len(),
+            MAX_UNCONFIRMED + 1
+        );
     }
 
     /// An utterance whose entry can't be made in its speaker's tracking directory is not
