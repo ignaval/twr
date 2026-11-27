@@ -49,6 +49,19 @@ impl Kind {
     }
 }
 
+/// `--local-only` (`twr voice transcribe`, `local_only` of `twr voice serve`): an error, and
+/// nothing run, unless `kind` keeps the audio on this machine.
+pub fn require_local(kind: &Kind) -> anyhow::Result<()> {
+    if kind.local() {
+        return Ok(());
+    }
+    bail!(
+        "the recognizer is not local ([voice] engine = \"{}\" runs your program, which may send \
+         the audio anywhere): local only was asked, so this recording was not given to it",
+        kind.name()
+    )
+}
+
 /// What `twr voice status` says.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Status {

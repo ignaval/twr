@@ -19,8 +19,8 @@ const api: DesktopAPI = {
   voiceStatus: () => ipcRenderer.invoke("twr:voice-status"),
   voiceSetup: () => ipcRenderer.invoke("twr:voice-setup"),
   voiceArm: (on) => ipcRenderer.invoke("twr:voice-arm", on),
-  voiceTranscribe: (recording, hint) =>
-    ipcRenderer.invoke("twr:voice-transcribe", recording, hint),
+  voiceTranscribe: (recording, hint, options) =>
+    ipcRenderer.invoke("twr:voice-transcribe", recording, hint, options),
   voiceSpeaker: (op) => ipcRenderer.invoke("twr:voice-speaker", op),
   readAloudVoices: {
     list: () => ipcRenderer.invoke("twr:voices-list"),

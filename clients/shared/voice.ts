@@ -81,6 +81,13 @@ export interface TranscribeOptions {
    * "hearing" for it, not "transcribing". To decline one (the recognizer is busy), reject:
    * the utterance is then recognized again, non-speculatively, when it ends. A resolved
    * value is taken as its transcript, an empty one included.
+   *
+   * Speculation is on by default only while the last `status()` said the recognizer is
+   * local, but `[voice]` may change during a capture. A host that must never send unfinished
+   * speech to a recognizer elsewhere maps `speculative: true` to `localOnly` of
+   * `DesktopVoice.transcribe` (desktop/voice.ts: `twr` checks the recognizer as it takes the
+   * recording, and refuses one that is not local); the refusal is a rejection, and the
+   * utterance is recognized again when it ends. TWR's desktop app does (desktop/main.ts).
    */
   speculative: boolean;
 }
@@ -675,7 +682,8 @@ export function createWebCapture(
     if (run.finished) return run.finished;
     // Release before inference and before final, including the automatically ended path.
     run.finished = release(run).then(async () => {
-      if (samples && current === run && run.mode === "one-shot") run.events.ended?.();
+      if (samples && current === run && run.mode === "one-shot")
+        run.events.ended?.();
       if (samples) recognize(run, samples);
       else discard(run);
       await run.chain;

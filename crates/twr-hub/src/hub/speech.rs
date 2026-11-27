@@ -313,6 +313,14 @@ impl Outbox {
             let Some(tx) = self.tx.upgrade() else {
                 return Delivery::Gone;
             };
+            // More than its whole queue: there is never room for it (tokio refuses such a
+            // reservation at once, as it does for a closed queue). The speaker is still
+            // there: what a replacement it was would have ended must still end
+            // ([`Outbox::send_replacing`]). [`fit_batch`] keeps batches within it.
+            if items.len() > tx.max_capacity() {
+                tracing::warn!(items = items.len(), "a send larger than a speaker's queue");
+                return Delivery::Full;
+            }
             let Ok(permits) = tx.reserve_many(items.len()).await else {
                 return Delivery::Gone;
             };
@@ -1594,6 +1602,13 @@ impl Follower {
     }
 }
 
+/// The last `room` of `finals` (a batch's messages, in order): what one batch sends a speaker
+/// fits in its queue with the `replace` before it. A turn's answer that long (only a runtime
+/// that writes over a thousand replies in one turn) is read from where it ends.
+fn fit_batch(finals: &[Event], room: usize) -> &[Event] {
+    &finals[finals.len().saturating_sub(room)..]
+}
+
 /// The runtime item a text is of, as Codex names it (`ext.codex.item`).
 fn codex_item(t: &AgentText) -> Option<String> {
     t.ext
@@ -1903,6 +1918,10 @@ impl Hub {
         targets: &[Arc<Outbox>],
         batch: u64,
     ) -> (u32, u32) {
+        // Kept within a speaker's queue, its `replace` with them, before any follow is
+        // ended for it: a batch that could never be sent would end the follow it replaces
+        // here and leave the speaker waiting for that follow's end.
+        let finals = fit_batch(finals, QUEUE - 1);
         let msgs: Vec<SpeechItem> = finals
             .iter()
             .filter_map(|ev| {
@@ -2618,6 +2637,53 @@ mod tests {
         }
         tokio::time::sleep(FOLLOW_END_RETRY * 4).await;
         assert!(rx.try_recv().is_err(), "nothing left to end");
+    }
+
+    /// A replacement larger than the speaker's whole queue is never taken for a speaker gone:
+    /// the follow it replaced still gets its end there. A batch is kept within the queue.
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_larger_than_the_queue_still_ends_the_follow_it_replaced() {
+        let (out, _tx, mut rx) = outbox();
+        let gen = out.supersede(1).unwrap();
+        let begin = [SpeechItem::Follow {
+            thread: "c1".into(),
+            turn: 1,
+            batch: 1,
+        }];
+        assert_eq!(
+            out.send_replacing(&begin, gen, 1, true).await,
+            Delivery::Sent
+        );
+        assert!(matches!(rx.recv().await, Some(SpeechItem::Follow { .. })));
+        let gen = out.supersede(2).unwrap();
+        let mut request = vec![SpeechItem::Ctl {
+            op: CtlOp::Replace,
+            value: Some(json!({"batch": 2, "count": 8})),
+        }];
+        request.extend(std::iter::repeat_n(part(), 8));
+        assert_eq!(
+            out.send_replacing(&request, gen, 2, false).await,
+            Delivery::Full,
+            "not gone: the speaker is there"
+        );
+        tokio::time::sleep(FOLLOW_END_RETRY * 2).await;
+        assert_eq!(rx.try_recv(), Ok(SpeechItem::FollowEnd { batch: 1 }));
+        assert!(rx.try_recv().is_err(), "nothing of the batch");
+
+        // A batch keeps its last messages, within the room it is given.
+        let ev = |seq| {
+            Event::new(
+                "c1",
+                seq,
+                Some(1),
+                twr_core::event::Source::Hub,
+                EventBody::TurnEnded(Default::default()),
+            )
+        };
+        let finals: Vec<Event> = (1..=10).map(ev).collect();
+        let fit: Vec<u64> = fit_batch(&finals, 7).iter().map(|e| e.seq).collect();
+        assert_eq!(fit, (4..=10).collect::<Vec<_>>());
+        assert_eq!(fit_batch(&finals, 20).len(), 10);
     }
 
     /// A follower whose subscription fails until [`FailingFollow::heal`].

@@ -141,6 +141,90 @@ fn voice_serve_ends_on_sigterm_with_stdin_open() {
     assert!(status.success(), "{status:?}");
 }
 
+/// `twr voice transcribe --local-only` runs only a recognizer of this machine: with
+/// `[voice] engine = "command"` it fails ("not local") and the program is never run.
+#[test]
+fn voice_transcribe_local_only_never_runs_a_command() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let prog = home.path().join("stt");
+    let ran = home.path().join("stt.ran");
+    std::fs::write(
+        &prog,
+        format!(
+            "#!/bin/sh\ntouch '{}'\ncat >/dev/null\necho sent away\n",
+            ran.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "[orchestrator]\nautostart = false\n\n[voice]\nengine = \"command\"\ncommand = [\"{}\"]\n",
+            prog.display()
+        ),
+    )
+    .unwrap();
+    // One second of a loud square wave, 16 kHz mono 16-bit.
+    let samples: Vec<i16> = (0..16000)
+        .map(|i| if i % 32 < 16 { 8000 } else { -8000 })
+        .collect();
+    let mut wav = Vec::new();
+    let data = (samples.len() * 2) as u32;
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&16000u32.to_le_bytes());
+    wav.extend_from_slice(&32000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data.to_le_bytes());
+    for s in &samples {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    let run = |local_only: bool| {
+        let mut args = vec!["voice", "transcribe", "--json"];
+        if local_only {
+            args.push("--local-only");
+        }
+        let mut child = twr_cmd()
+            .args(&args)
+            .env("TWR_HOME", home.path())
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It may refuse before reading the recording.
+        let _ = child.stdin.take().unwrap().write_all(&wav);
+        child.wait_with_output().unwrap()
+    };
+    let out = run(true);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not local"), "{err}");
+    assert!(out.stdout.is_empty());
+    assert!(!ran.exists(), "the command never ran");
+    let out = run(false);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["text"],
+        "sent away"
+    );
+    assert!(ran.exists());
+}
+
 #[test]
 fn hub_thread_send_events() {
     let home = tempfile::tempdir().unwrap();

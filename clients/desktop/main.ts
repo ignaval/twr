@@ -760,8 +760,16 @@ function register() {
     // first recording is recognized warm too (desktop/voice.ts; it never fails).
     if (microphoneArmed) voice?.warm();
   });
-  handleWithEnvironment("voice-transcribe", (recording, hint) =>
-    voice!.transcribe(recording, hint),
+  // What the user has not finished saying (`speculative`, shared/voice.ts) is recognized only
+  // by a recognizer of this computer, as `[voice]` names it then: one changed to a `command`
+  // since capture started never gets it.
+  handleWithEnvironment("voice-transcribe", (recording, hint, options) =>
+    voice!.transcribe(recording, hint, {
+      localOnly:
+        typeof options === "object" &&
+        options !== null &&
+        (options as { speculative?: unknown }).speculative === true,
+    }),
   );
   handleWithEnvironment("voice-speaker", (op) => voice!.speakerControl(op));
   // Settings › Read-aloud voice (desktop/voices.ts): the config edit goes through the

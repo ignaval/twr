@@ -983,6 +983,10 @@ enum VoiceCmd {
         /// `[A-Za-z0-9._-]` only, the rest left out.
         #[arg(long = "expect", value_name = "WORDS")]
         hint: Vec<String>,
+        /// Only with a recognizer that keeps the audio on this machine (whisper): with
+        /// `[voice] engine = "command"` it fails ("not local") and runs nothing.
+        #[arg(long)]
+        local_only: bool,
     },
     /// `transcribe` for a program that recognizes many recordings (the desktop apps): JSON
     /// lines on stdin and stdout, the model kept loaded by whisper.cpp's `whisper-server`
@@ -8761,8 +8765,15 @@ async fn voice(cmd: VoiceCmd, paths: &Paths) -> anyhow::Result<()> {
                 (false, None) => println!("voice: unavailable"),
             }
         }
-        VoiceCmd::Transcribe { json, hint } => {
+        VoiceCmd::Transcribe {
+            json,
+            hint,
+            local_only,
+        } => {
             let kind = twr_voice::resolve(&config.voice, &root.data_dir, path.as_deref())?;
+            if local_only {
+                twr_voice::engine::require_local(&kind)?;
+            }
             let mut recording = Vec::new();
             std::io::stdin()
                 .lock()

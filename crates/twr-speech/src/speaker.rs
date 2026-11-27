@@ -348,9 +348,22 @@ pub async fn run_with(
                     report("standing by: another speaker of this machine speaks for these hubs; this one takes over when it stops");
                     said_standby = true;
                 }
-                tokio::select! {
-                    _ = &mut shutdown => return Ok(()),
-                    () = tokio::time::sleep(OWNER_RETRY) => {}
+                // Its controls are read while it stands by: a quit (`q`, `quit`, the end of
+                // `--control stdio`'s input) ends it now. The others have nothing to act on
+                // yet (nothing is queued or playing): dropped.
+                let retry = tokio::time::sleep(OWNER_RETRY);
+                tokio::pin!(retry);
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown => return Ok(()),
+                        key = next_key(&mut keys) => match key {
+                            Some(Key::Quit) => return Ok(()),
+                            Some(_) => {}
+                            // The key reader ended (the terminal went away).
+                            None => keys = None,
+                        },
+                        () = &mut retry => break,
+                    }
                 }
             }
             Err(e) => {
@@ -1376,6 +1389,48 @@ mod tests {
             said[2].1.get("en").map(String::as_str),
             Some("kokoro/af_heart")
         );
+        r.shut().await;
+    }
+
+    /// A speaker standing by for another one of this machine still hears its controls: a
+    /// quit ends it there (the desktop app stopping it), the others wait for nothing, and one
+    /// left running takes over once the other lets go.
+    #[tokio::test(start_paused = true)]
+    async fn a_speaker_standing_by_quits_when_told() {
+        let (_d, store) = store();
+        let held = store.try_own(crate::state::LOCAL_HOST).unwrap().unwrap();
+        let r = start(&store, FakeEngine::manual());
+        let standing = |r: &Rig| {
+            r.notes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n.starts_with("standing by"))
+        };
+        until("standing by", || standing(&r)).await;
+        r.keys.send(Key::Quit).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), r.task)
+            .await
+            .expect("it quit while standing by")
+            .unwrap()
+            .unwrap();
+
+        // Other controls leave it standing by; it speaks once the other one is gone.
+        let mut r = start(&store, FakeEngine::manual());
+        until("standing by", || standing(&r)).await;
+        for key in [Key::Pause, Key::Stop, Key::Skip, Key::Resume] {
+            r.keys.send(key).await.unwrap();
+        }
+        tokio::time::sleep(OWNER_RETRY * 2).await;
+        assert!(!r.task.is_finished());
+        drop(held);
+        r.connect("default", None, 0).await;
+        assert!(r
+            .notes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == "this speaker speaks now"));
         r.shut().await;
     }
 

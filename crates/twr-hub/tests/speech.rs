@@ -3060,6 +3060,64 @@ async fn a_speaker_with_no_room_still_gets_the_follows_end() {
     th.stop().await;
 }
 
+/// A turn that ended with more replies than a speaker's queue holds, followed while the
+/// speaker follows another turn: its answer is read from where it ends, as much as the queue
+/// takes, and it replaces the follow there (the speaker is never taken for gone).
+#[tokio::test]
+async fn an_answer_longer_than_the_queue_is_read_and_replaces_the_follow() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let user = Caller::user("tui");
+    let replies = twr_hub::hub::SPEECH_QUEUE + 76;
+    turn(h, "c1", 1, TurnFrom::User, None);
+    for i in 1..=replies {
+        codex(
+            h,
+            "c1",
+            1,
+            &format!("Reply {i}."),
+            "final_answer",
+            &format!("m{i}"),
+            true,
+        );
+    }
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    let mut att = h.speech_attach(speaker("dev1"), &user).unwrap();
+    let follow = |turn| SpeechReadParams {
+        thread: Some("c1".into()),
+        follow: true,
+        turn: Some(turn),
+        ..Default::default()
+    };
+    assert_eq!(h.speech_read(&follow(2), &user).await.unwrap().speakers, 1);
+    let first = follow_batch(&taken(&mut att).await);
+    followers(&th, 1).await;
+    let r = h.speech_read(&follow(1), &user).await.unwrap();
+    let room = twr_hub::hub::SPEECH_QUEUE - 1;
+    assert_eq!((r.count as usize, r.speakers), (room, 1));
+    // The follow of turn 2 is over on the hub.
+    followers(&th, 0).await;
+    match taken(&mut att).await {
+        SpeechItem::Ctl {
+            op: CtlOp::Replace,
+            value: Some(v),
+        } => {
+            assert!(v["batch"].as_u64().unwrap() > first);
+            assert_eq!(v["count"], json!(room));
+        }
+        item => panic!("expected the replace, got {item:?}"),
+    }
+    let mut last = String::new();
+    for _ in 0..room {
+        let item = taken(&mut att).await;
+        last = msg(&item).2.to_string();
+    }
+    assert_eq!(last, format!("Reply {replies}."));
+    th.stop().await;
+}
+
 /// Whether `e` says the speaker an attachment named is gone (`not_found`).
 fn gone(e: &anyhow::Error) -> bool {
     code(e) == codes::NOT_FOUND && format!("{e:#}").contains("speaker is gone")

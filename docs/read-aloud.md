@@ -437,7 +437,7 @@ The answer says what happens:
 | Field | Meaning |
 |---|---|
 | `following: true` | the turn is running: the hub reads its answer by itself as it comes; nothing more to ask for it |
-| `following: false` | the turn had ended: `count` messages of its answer (Codex's final answer, else its last text) were sent now, as `seq` would |
+| `following: false` | the turn had ended: `count` messages of its answer (Codex's final answer, else its last text) were sent now, as `seq` would (an answer of more than 1023 messages, the most a speaker's queue takes with the `replace` before them, from its last 1023) |
 | `streaming` | following, and the runtime marks its answer as it streams (Codex): read from its first sentence. `false`: read once the turn ends |
 | `turn` | the turn followed |
 

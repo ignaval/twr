@@ -17,6 +17,13 @@ export const MAX_RECORDING = 16000 * 2 * 120 + 4096;
  */
 const TRANSCRIBE_TIMEOUT = 630_000;
 const STOP_GRACE = 5_000;
+/**
+ * How long the speaker has to end after `quit` before it is asked to (SIGTERM), and then
+ * before it is killed (SIGKILL). An older `twr speak` standing by for another speaker of this
+ * computer did not read its controls until it took over.
+ */
+export const SPEAKER_QUIT_GRACE = 1_500;
+export const SPEAKER_TERM_GRACE = 3_000;
 /** How long `twr voice serve` may take to say it is ready before the CLI is used instead. */
 const SERVE_READY_TIMEOUT = 10_000;
 /** `twr voice setup` downloads 148 MB: generous for a slow connection. */
@@ -30,6 +37,18 @@ export const recordingSchema = z
 export const hintSchema = z
   .array(z.string().regex(/^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$/))
   .max(64);
+/**
+ * `DesktopVoice.transcribe`'s options. `localOnly`: recognized only by a recognizer that keeps
+ * the audio on this computer, as `[voice]` names it when `twr` takes the recording (not as
+ * the last `status()` said: it may have changed since); with another (a `command` engine) it
+ * fails ("... not local ...") and nothing is run. A host passes it for what the user has not
+ * finished saying: `createWebCapture`'s `{ speculative: true }`.
+ */
+export const transcribeOptionsSchema = z
+  .object({ localOnly: z.boolean().optional() })
+  .optional();
+export type TranscribeHostOptions = z.infer<typeof transcribeOptionsSchema>;
+
 export const speakerOpSchema = z.enum([
   "start",
   "stop",
@@ -146,6 +165,8 @@ export interface SpeakerEvent {
 /** An answer of `twr voice serve` (crates/twr-voice/src/serve.rs, docs/voice.md). */
 interface ServeAnswer {
   id?: unknown;
+  type?: unknown;
+  features?: unknown;
   text?: unknown;
   error?: unknown;
   warm?: unknown;
@@ -157,6 +178,8 @@ interface Serve {
   child: ChildProcessWithoutNullStreams;
   /** Its first line came (`{"type":"ready"}`): it takes requests. False: it ended first. */
   ready: Promise<boolean>;
+  /** What its ready line said it takes beyond protocol 1 (`local_only`). */
+  features: string[];
   pending: Map<number, (answer: ServeAnswer | undefined) => void>;
   stderr: string;
   /**
@@ -167,12 +190,16 @@ interface Serve {
   retire: () => void;
 }
 
-/** How long `DesktopVoice` waits on `twr voice serve` before it gives up on it. */
+/** How long `DesktopVoice` waits on `twr voice serve`, and on its speaker, before it gives up. */
 export interface DesktopVoiceOptions {
   /** For a recording ({@link TRANSCRIBE_TIMEOUT} by default). */
   transcribeTimeout?: number;
   /** For it to say it is ready ({@link SERVE_READY_TIMEOUT} by default). */
   readyTimeout?: number;
+  /** For the speaker to end after `quit` ({@link SPEAKER_QUIT_GRACE} by default). */
+  speakerQuitGrace?: number;
+  /** For it to end after SIGTERM ({@link SPEAKER_TERM_GRACE} by default). */
+  speakerTermGrace?: number;
 }
 
 export class DesktopVoice {
@@ -276,19 +303,28 @@ export class DesktopVoice {
   /**
    * The text of `recording` (a 16 kHz mono 16-bit WAV), expecting the words of `hint`: through
    * `twr voice serve` when it runs, else `twr voice transcribe`, with the same result and
-   * errors either way.
+   * errors either way. `options.localOnly`: see {@link transcribeOptionsSchema} (`local_only`
+   * of `twr voice serve`, `--local-only` of `twr voice transcribe`; a `twr voice serve` that
+   * does not say it takes it is not asked, the CLI is).
    */
-  async transcribe(recording: unknown, hint: unknown) {
+  async transcribe(recording: unknown, hint: unknown, options?: unknown) {
     const wav = recordingSchema.parse(recording);
     const words = hintSchema.parse(hint);
+    const localOnly =
+      transcribeOptionsSchema.parse(options)?.localOnly === true;
     const serve = this.startServe();
-    if (serve && (await this.waitReady(serve))) {
+    if (
+      serve &&
+      (await this.waitReady(serve)) &&
+      (!localOnly || serve.features.includes("local_only"))
+    ) {
       const answer = await this.request(
         serve,
         {
           op: "transcribe",
           wav: Buffer.from(wav).toString("base64"),
           hint: words,
+          ...(localOnly ? { local_only: true } : {}),
         },
         this.options.transcribeTimeout ?? TRANSCRIBE_TIMEOUT,
       );
@@ -301,13 +337,19 @@ export class DesktopVoice {
         return { text: typeof answer.text === "string" ? answer.text : "" };
       }
     }
-    return this.transcribeOnce(wav, words);
+    return this.transcribeOnce(wav, words, localOnly);
   }
 
   /** `twr voice transcribe`, for one recording. */
-  private async transcribeOnce(wav: Uint8Array, words: string[]) {
+  private async transcribeOnce(
+    wav: Uint8Array,
+    words: string[],
+    localOnly: boolean,
+  ) {
     const args = ["voice", "transcribe", "--json"];
     if (words.length) args.push("--expect", words.join(" "));
+    // An older twr refuses the flag: an error, never the audio sent elsewhere.
+    if (localOnly) args.push("--local-only");
     const run = await runWithInput(
       this.twr(),
       args,
@@ -340,6 +382,7 @@ export class DesktopVoice {
     const serve: Serve = {
       child,
       ready: new Promise((resolve) => (ready = resolve)),
+      features: [],
       pending: new Map(),
       stderr: "",
       retire: () => {
@@ -362,13 +405,17 @@ export class DesktopVoice {
       while ((end = out.indexOf("\n")) >= 0) {
         const line = out.slice(0, end);
         out = out.slice(end + 1);
-        let v: ServeAnswer & { type?: unknown };
+        let v: ServeAnswer;
         try {
           v = JSON.parse(line);
         } catch {
           continue;
         }
         if (v.type === "ready") {
+          if (Array.isArray(v.features))
+            serve.features = v.features.filter(
+              (f): f is string => typeof f === "string",
+            );
           wasReady = true;
           ready(true);
         } else if (typeof v.id === "number") {
@@ -481,13 +528,32 @@ export class DesktopVoice {
     const action = speakerOpSchema.parse(op);
     if (action === "start") return this.startSpeaker();
     if (action === "stop") {
-      this.write("quit");
+      this.stopSpeaker();
       return this.state;
     }
     if (!this.speaker)
       throw new Error("This computer's speaker is not running");
     this.write(action === "silence" ? "stop" : action);
     return this.state;
+  }
+
+  /**
+   * Tells the speaker to quit, then, if it is still there after {@link SPEAKER_QUIT_GRACE},
+   * asks it to stop (SIGTERM), then kills it after {@link SPEAKER_TERM_GRACE} more. A speaker
+   * started since is left alone.
+   */
+  private stopSpeaker() {
+    const child = this.speaker;
+    if (!child) return;
+    this.write("quit");
+    const running = () => child.exitCode === null && child.signalCode === null;
+    setTimeout(() => {
+      if (!running()) return;
+      child.kill("SIGTERM");
+      setTimeout(() => {
+        if (running()) child.kill("SIGKILL");
+      }, this.options.speakerTermGrace ?? SPEAKER_TERM_GRACE).unref();
+    }, this.options.speakerQuitGrace ?? SPEAKER_QUIT_GRACE).unref();
   }
 
   private write(line: string) {
@@ -611,9 +677,7 @@ export class DesktopVoice {
   /** Stops the speaker and the recognizer kept warm (the app quits). */
   dispose() {
     this.disposed = true;
-    this.write("quit");
-    const child = this.speaker;
-    setTimeout(() => child?.kill("SIGTERM"), 1500).unref();
+    this.stopSpeaker();
     // The end of its input stops it (and its whisper-server) once what it was asked is
     // answered; SIGTERM at once if it is still there.
     const serve = this.serve?.child;

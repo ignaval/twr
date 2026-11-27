@@ -599,8 +599,8 @@ const [cmd, sub] = process.argv.slice(2);
 const mode = ${JSON.stringify(mode)};
 log(process.argv.slice(2).join(" "));
 if (cmd === "voice" && sub === "serve") {
-  if (mode === "old") { process.stderr.write("error: unrecognized subcommand 'serve'\\n"); process.exit(2); }
-  process.stdout.write(JSON.stringify({ type: "ready", protocol: 1 }) + "\\n");
+  if (mode === "old" || mode === "command-old") { process.stderr.write("error: unrecognized subcommand 'serve'\\n"); process.exit(2); }
+  process.stdout.write(JSON.stringify(mode === "unfeatured" ? { type: "ready", protocol: 1 } : { type: "ready", protocol: 1, features: ["local_only"] }) + "\\n");
   let buf = "";
   process.stdin.on("data", (d) => {
     buf += d;
@@ -608,11 +608,12 @@ if (cmd === "voice" && sub === "serve") {
     while ((end = buf.indexOf("\\n")) >= 0) {
       const req = JSON.parse(buf.slice(0, end));
       buf = buf.slice(end + 1);
-      log("request " + req.op + " " + (req.hint || []).join(",") + " " + (req.wav ? Buffer.from(req.wav, "base64").length : 0));
+      log("request " + req.op + " " + (req.hint || []).join(",") + " " + (req.wav ? Buffer.from(req.wav, "base64").length : 0) + (req.local_only === true ? " local" : ""));
       if (mode === "crash") process.exit(1);
       if (mode === "hang") continue;
       const answer = req.op === "warm" ? { id: req.id, warm: true }
         : mode === "error" ? { id: req.id, error: "whisper-cli: no text after 60 seconds" }
+        : mode === "command" && req.local_only ? { id: req.id, error: "the recognizer is not local" }
         : { id: req.id, text: "from serve", via: "whisper-server" };
       process.stdout.write(JSON.stringify(answer) + "\\n");
     }
@@ -621,6 +622,7 @@ if (cmd === "voice" && sub === "serve") {
   // As a twr whose blocking read of stdin held its exit up: SIGTERM alone never ends it.
   if (mode === "hang") process.on("SIGTERM", () => log("term"));
 } else if (cmd === "voice" && sub === "transcribe") {
+  if (mode.startsWith("command") && process.argv.includes("--local-only")) { process.stderr.write("twr: the recognizer is not local\\n"); process.exit(1); }
   process.stdin.resume();
   process.stdin.on("end", () => console.log(JSON.stringify({ text: "from cli" })));
 } else if (cmd === "speak") {
@@ -638,7 +640,12 @@ if (cmd === "voice" && sub === "serve") {
     setTimeout(() => state(false, true), 400);
     setTimeout(() => state(false, false), 450);
   }
-  process.stdin.on("data", (d) => { if (String(d).includes("quit")) process.exit(0); });
+  if (mode === "deaf-speak" || mode === "stubborn-speak") {
+    // As a speaker standing by in an older twr: its controls are not read.
+    process.stdin.on("data", () => {});
+    process.on("SIGTERM", () => { log("speak term"); if (mode === "deaf-speak") process.exit(0); });
+    setInterval(() => {}, 1000);
+  } else process.stdin.on("data", (d) => { if (String(d).includes("quit")) process.exit(0); });
 }
 `,
     );
@@ -684,6 +691,44 @@ if (cmd === "voice" && sub === "serve") {
     expect(runs.some((r) => r.startsWith("voice transcribe"))).toBe(false);
     f.voice.dispose();
     await until(() => f.runs().includes("eof"));
+  });
+  it("asks for a local recognizer only when told, on either path", async () => {
+    const f = fake("command");
+    // Through serve: `local_only`, and its refusal is the error.
+    await expect(
+      f.voice.transcribe(wav, [], { localOnly: true }),
+    ).rejects.toThrow("not local");
+    expect(await f.voice.transcribe(wav, [])).toEqual({ text: "from serve" });
+    expect(await f.voice.transcribe(wav, [], { localOnly: false })).toEqual({
+      text: "from serve",
+    });
+    const requests = f.runs().filter((r) => r.startsWith("request transcribe"));
+    expect(requests).toEqual([
+      `request transcribe  ${wav.length} local`,
+      `request transcribe  ${wav.length}`,
+      `request transcribe  ${wav.length}`,
+    ]);
+    await expect(
+      f.voice.transcribe(wav, [], { localOnly: "yes" }),
+    ).rejects.toThrow();
+    f.voice.dispose();
+    // A serve that does not say it takes `local_only` is not asked: the CLI is, with
+    // `--local-only`.
+    const old = fake("unfeatured");
+    expect(await old.voice.transcribe(wav, [], { localOnly: true })).toEqual({
+      text: "from cli",
+    });
+    expect(old.runs()).toContain("voice transcribe --json --local-only");
+    expect(
+      old.runs().filter((r) => r.startsWith("request transcribe")),
+    ).toEqual([]);
+    old.voice.dispose();
+    // The CLI's refusal is the error (no serve: an older twr).
+    const cli = fake("command-old");
+    await expect(
+      cli.voice.transcribe(wav, [], { localOnly: true }),
+    ).rejects.toThrow("not local");
+    expect(cli.runs()).toContain("voice transcribe --json --local-only");
   });
   it("says the recognizer's error as the CLI would", async () => {
     const f = fake("error");
@@ -812,6 +857,36 @@ if (cmd === "voice" && sub === "serve") {
     await f.voice.speakerControl("stop");
     await until(() => f.events.at(-1)!.speaker.running === false);
     expect(f.events.at(-1)!.speaker.attachments).toEqual({});
+  });
+  it("stops a speaker that ignores quit: SIGTERM, then SIGKILL", async () => {
+    const grace = { speakerQuitGrace: 200, speakerTermGrace: 300 };
+    const ended = (f: ReturnType<typeof fake>) =>
+      f.events.at(-1)?.speaker.running === false;
+    const deaf = fake("deaf-speak", grace);
+    await deaf.voice.speakerControl("start");
+    await until(() => deaf.events.some((e) => e.speaker.attached));
+    const t0 = Date.now();
+    await deaf.voice.speakerControl("stop");
+    await until(() => ended(deaf));
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(150);
+    expect(deaf.runs()).toContain("speak term");
+
+    const stubborn = fake("stubborn-speak", grace);
+    await stubborn.voice.speakerControl("start");
+    await until(() => stubborn.events.some((e) => e.speaker.attached));
+    const t1 = Date.now();
+    await stubborn.voice.speakerControl("stop");
+    await until(() => ended(stubborn));
+    expect(Date.now() - t1).toBeGreaterThanOrEqual(450);
+    expect(stubborn.runs()).toContain("speak term");
+
+    // One that quits when told is never signalled.
+    const ok = fake("ok", grace);
+    await ok.voice.speakerControl("start");
+    await ok.voice.speakerControl("stop");
+    await until(() => ended(ok));
+    await new Promise((r) => setTimeout(r, 600));
+    expect(ok.runs()).not.toContain("speak term");
   });
   it("with an older twr, whose attached line names no workspace, says only attached", async () => {
     const f = fake("old-speak");

@@ -139,6 +139,15 @@ speculative call now (its recognizer is busy) rejects it: the utterance is then 
 normally when it ends, and an error is reported only from that call. A resolved value is
 taken as the transcript, an empty one included.
 
+Speculation is on by default only while the last `status()` said the recognizer is local, and
+`[voice]` can change during a capture (`twr` reads it again for each recording). A host that
+must never send what the user has not finished saying to a recognizer elsewhere maps
+`speculative: true` to `localOnly` (`DesktopVoice.transcribe(wav, hint, { localOnly: true })`,
+desktop/voice.ts): `twr` then checks the recognizer as it takes the recording, and with one
+that is not local fails ("... not local ...") without running it. The capture takes that as a
+declined speculation, and the utterance is recognized when it ends, by the recognizer
+configured then. TWR's desktop app does this.
+
 ### Desktop recognizer setup
 
 On the desktop, twr recognizes speech with [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
@@ -237,6 +246,9 @@ it listens ("audio leaves this device").
 
 `twr voice transcribe < speech.wav` prints the text of one recording, for testing a setup or
 for scripts (`--json` for `{"text": ...}`, `--expect "api docs"` for words to expect).
+`--local-only` recognizes it only with a recognizer of this machine (whisper): with
+`engine = "command"` it exits non-zero, saying the recognizer is "not local", and runs
+nothing.
 
 ### A recognizer kept warm
 
@@ -262,13 +274,26 @@ the fitted CLI on CPU threads.
 
 It falls back to the CLI, for that recording, whenever the server is not ready yet (the
 first recording right after a start), missing, or failing (a server that failed is stopped
-and started again a little later, at most three times in a row). So it is never slower than
-`transcribe`. On an Apple M6 with `base` and `"auto"`, a command of two to five seconds took
+and started again a little later, at most three times in a row). The server recognizes one
+recording at a time, and a recording's time starts when its turn comes (a speculative
+recognition before it is not charged to it). It is then given three seconds (a quarter of a
+second more per second of audio), or three times what recognizing took here lately (its own
+answers, the CLI's runs for that model), whichever is longer, while the CLI keeps twice its
+own time (half of `timeout_secs` until it ran). A server that does not answer in that time is
+stopped and the CLI recognizes the recording. What the CLI then takes tells slow from hung:
+a server that had twice the CLI's time is hung, and that counts as a failure; one that had
+less was only slow (a larger model, or no GPU), and is started again and given more from then
+on. With `small` on two CPU threads (`-ng -t 2`, 5.7 s a command), the first recording after
+the start went to the CLI after 3.8 s, and every one after it to the server; two at once
+(speculative, then final) both did, the second in 11.4 s. So the server is never slower than
+`transcribe` but for that once. On an Apple M6 with `base` and `"auto"`, a command of two to five seconds took
 a median 78 ms instead of 207 ms with Metal, and 1.09 s instead of 1.30 s on CPU threads
 (`-ng`, as on a Linux machine without a GPU). The `command` engine runs your program for each
 recording, unchanged.
 
-The protocol is one JSON object per line. The first line out is `{"type":"ready","protocol":1}`.
+The protocol is one JSON object per line. The first line out is
+`{"type":"ready","protocol":1,"features":["local_only"]}` (an older `twr` names no `features`,
+and ignores `local_only`).
 
 ```text
 > {"id":1,"op":"transcribe","wav":"<the WAV, base64>","hint":["api","docs"]}
@@ -278,7 +303,10 @@ The protocol is one JSON object per line. The first line out is `{"type":"ready"
 < {"id":3,"error":"the recording is not a WAV file"}
 ```
 
-`hint` is the words of `--expect` (an array, or one string). `via` says what recognized it
+`hint` is the words of `--expect` (an array, or one string). With `"local_only":true` the
+recording is recognized only if the recognizer `[voice]` names as the request is taken is
+local, as with `--local-only`; else the answer is `{"id":1,"error":"... not local ..."}` and
+nothing was run. `via` says what recognized it
 (`whisper-server`, `whisper-cli`, `command`, or `silence`). `error` is what `transcribe`
 would print. `warm` starts the server now (an app calls it when it starts listening) and
 answers once it is ready, or `{"warm":false,"reason":...}` when there is none. Answers carry
