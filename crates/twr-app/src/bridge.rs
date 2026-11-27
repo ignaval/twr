@@ -437,16 +437,38 @@ async fn looking_link(
     }
 }
 
-/// A transcript stream of `desktop.subscribe`, as the bridge keeps it ([`subscribe`]).
-struct Stream {
-    task: tokio::task::JoinHandle<()>,
-    /// Ends it as replaced: the stream sends its own terminal message then, as it does when
-    /// it fails, so exactly one is sent, and last.
-    replace: tokio::sync::oneshot::Sender<()>,
+/// The one visible transcript, with subscription attempts ordered by hub preflight.
+#[derive(Default)]
+struct Transcript {
+    preflight: tokio::sync::Mutex<u64>,
+    active: std::sync::Mutex<ActiveStream>,
 }
 
-/// The transcript streams by subscription id: one at a time.
-type Streams = Arc<tokio::sync::Mutex<std::collections::HashMap<String, Stream>>>;
+#[derive(Default)]
+struct ActiveStream {
+    sequence: u64,
+    stream: Option<Stream>,
+}
+
+type Streams = Arc<Transcript>;
+
+struct Stream {
+    task: tokio::task::JoinHandle<()>,
+    replaced: Value,
+    // Serializes the actual enqueue with replacement. Capacity is obtained independently.
+    ended: Arc<std::sync::Mutex<bool>>,
+}
+
+impl Stream {
+    fn replace(self, permit: mpsc::Permit<'_, Value>) {
+        let mut ended = self.ended.lock().unwrap();
+        if !*ended {
+            *ended = true;
+            permit.send(self.replaced);
+        }
+        self.task.abort();
+    }
+}
 
 /// A stream's terminal message: `{"type":"thread","thread","subscription","ended"}` (`ended`:
 /// `replaced` or `error`, with `error` then), the last message of that subscription.
@@ -475,61 +497,94 @@ fn stream_ended(thread: &str, subscription: &str, why: &str, error: Option<&str>
 ///   connection failed, followed for older clients by
 ///   `{"type":"transcript-error","thread","subscription","error"}` as before. (These have no
 ///   `event`: an older client that reads only `event`s passes over them.)
-#[allow(clippy::too_many_arguments)]
 async fn subscribe(
-    params: &Value,
+    call: Call,
     socket: &std::path::Path,
     tx: &mpsc::Sender<Value>,
     streams: &Streams,
-    hub: Option<&str>,
-    pending: &PendingSend,
+    pending: Option<PendingCall>,
+    slot: OwnedSemaphorePermit,
     deadline: Option<Instant>,
-) -> Result<Value> {
-    let thread = params["thread"]
-        .as_str()
-        .context("Thread required")?
-        .to_string();
-    let since = params["since"].as_u64().unwrap_or(0);
-    let subscription = params["subscription"]
-        .as_str()
-        .context("Subscription ID required")?
-        .to_string();
-    // Replacing a subscription closes its socket.
-    let (mut map, mut sub, mut hydrate) = before_deadline(deadline, pending, async {
-        let (map, rpc) = pending
+) {
+    let default_send = PendingSend::default();
+    let send = pending.as_ref().map_or(&default_send, |p| &*p.send);
+    let prepared = before_deadline(deadline, send, async {
+        let thread = call.params["thread"].as_str().context("Thread required")?;
+        let since = call.params["since"].as_u64().unwrap_or(0);
+        let subscription = call.params["subscription"]
+            .as_str()
+            .context("Subscription ID required")?;
+        let (mut sequence, rpc) = send
             .before_send(async {
-                let map = streams.lock().await;
+                let sequence = streams.preflight.lock().await;
                 let rpc = Rpc::open(socket, RPC_POOL.epoch()).await?;
-                same_hub(&rpc, hub)?;
-                Ok((map, rpc))
+                same_hub(&rpc, call.hub.as_deref())?;
+                Ok((sequence, rpc))
             })
             .await?;
-        let hydrate = pending.before_send(client(socket)).await?;
+        let hydrate = send.before_send(client(socket)).await?;
         let sub = rpc
             .c
             .subscribe_guarded(
                 "thread.subscribe",
                 json!({"thread":thread,"since_seq":since}),
-                pending,
+                send,
             )
             .await?;
-        Ok((map, sub, hydrate))
+        *sequence += 1;
+        Ok((*sequence, thread, subscription, sub, hydrate))
     })
-    .await?;
-    // Commit the replacement only after the deadline-checked preflight. Once the
-    // old stream is told to end, wait for its final message before starting the new one.
-    for (_, old) in map.drain() {
-        let _ = old.replace.send(());
-        let _ = old.task.await;
+    .await;
+    drop(slot);
+
+    let prepared = async {
+        let (sequence, thread, subscription, sub, hydrate) = prepared?;
+        // Reserve the end and reply together. If this times out, dropping the pending
+        // hub stream closes its socket while the visible transcript keeps running.
+        let permits =
+            before_deadline(deadline, send, async { Ok(tx.reserve_many(2).await?) }).await?;
+        Ok((sequence, thread, subscription, sub, hydrate, permits))
     }
-    let head = sub.ack().get("head").and_then(Value::as_u64);
+    .await;
+    let send = pending.as_ref().map(|p| p.send.clone());
+    drop(pending);
+    let prepared = send
+        .as_deref()
+        .map_or(Ok(()), PendingSend::check)
+        .and(prepared);
+    let (sequence, thread, subscription, mut sub, mut hydrate, mut permits) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let _ = tx.send(reply(call.id, Err(error))).await;
+            return;
+        }
+    };
+
+    let mut ack = json!({"ok":true});
+    if let Some(head) = sub.ack().get("head").and_then(Value::as_u64) {
+        ack["head"] = json!(head);
+    }
+    let replaced = stream_ended(thread, subscription, "replaced", None);
+    let mut active = streams.active.lock().unwrap();
+    if sequence < active.sequence {
+        // A later hub ack committed first. This subscription is already replaced.
+        permits.next().unwrap().send(replaced);
+        permits.next().unwrap().send(reply(call.id, Ok(ack)));
+        return;
+    }
+    if let Some(old) = active.stream.take() {
+        old.replace(permits.next().unwrap());
+    }
+    permits.next().unwrap().send(reply(call.id, Ok(ack)));
+
+    let thread = thread.to_owned();
+    let subscription = subscription.to_owned();
     let stream_tx = tx.clone();
     let stream_socket = socket.to_path_buf();
-    let (replace, replaced) = tokio::sync::oneshot::channel::<()>();
-    let stream_subscription = subscription.clone();
+    let ended = Arc::new(std::sync::Mutex::new(false));
+    let stream_ended_flag = ended.clone();
     let task = tokio::spawn(async move {
-        let subscription = stream_subscription;
-        let events = async {
+        let events: Result<()> = async {
             while let Some(mut item) = sub.next().await? {
                 match tokio::time::timeout(
                     Duration::from_secs(5),
@@ -547,37 +602,41 @@ async fn subscribe(
                 }
                 let mut event = serde_json::to_value(&item.event)?;
                 crate::present_event(&mut event);
-                stream_tx.send(json!({"type":"thread","thread":thread,"subscription":subscription,"event":event})).await?;
+                let line = json!({"type":"thread","thread":thread,"subscription":subscription,"event":event});
+                let permit = stream_tx.reserve().await?;
+                let ended = stream_ended_flag.lock().unwrap();
+                if *ended {
+                    return Ok(());
+                }
+                permit.send(line);
             }
             anyhow::bail!("Transcript connection closed")
-        };
-        // Replaced: what it was sending is dropped, and its end is the last of it.
-        let result: Result<()> = tokio::select! {
-            biased;
-            Ok(()) = replaced => Ok(()),
-            result = events => result,
-        };
-        match result {
-            Ok(()) => {
-                let _ = stream_tx
-                    .send(stream_ended(&thread, &subscription, "replaced", None))
-                    .await;
-            }
-            Err(e) => {
+        }
+        .await;
+        if let Err(e) = events {
+            let Ok(mut permits) = stream_tx.reserve_many(2).await else {
+                return;
+            };
+            let mut ended = stream_ended_flag.lock().unwrap();
+            if !*ended {
+                *ended = true;
                 let error = e.to_string();
-                let _ = stream_tx
-                    .send(stream_ended(&thread, &subscription, "error", Some(&error)))
-                    .await;
-                let _ = stream_tx.send(json!({"type":"transcript-error","thread":thread,"subscription":subscription,"error":error})).await;
+                permits.next().unwrap().send(stream_ended(
+                    &thread,
+                    &subscription,
+                    "error",
+                    Some(&error),
+                ));
+                permits.next().unwrap().send(json!({"type":"transcript-error","thread":thread,"subscription":subscription,"error":error}));
             }
         }
     });
-    map.insert(subscription, Stream { task, replace });
-    let mut ack = json!({"ok":true});
-    if let Some(head) = head {
-        ack["head"] = json!(head);
-    }
-    Ok(ack)
+    active.sequence = sequence;
+    active.stream = Some(Stream {
+        task,
+        replaced,
+        ended,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -594,6 +653,9 @@ async fn run_call(
     looking: watch::Sender<bool>,
     hub_ready: watch::Sender<()>,
 ) {
+    if call.method == "desktop.subscribe" && std::env::var_os("TWR_BRIDGE_READ_ONLY").is_none() {
+        return subscribe(call, &socket, &tx, &streams, pending, slot, deadline).await;
+    }
     let default_send = PendingSend::default();
     let send = pending.as_ref().map_or(&default_send, |p| &*p.send);
     let once = call.once || deadline.is_some();
@@ -694,9 +756,6 @@ async fn run_call(
             let hash = call.params["hash"].as_str().context("Configuration revision required")?;
             twr_core::config_edit::write_text(&paths.config_file, content, hash).map_err(anyhow::Error::msg)?;
             return Ok(json!({"ok":true}));
-        }
-        if call.method == "desktop.subscribe" {
-            return subscribe(&call.params, &socket, &tx, &streams, call.hub.as_deref(), send, deadline).await;
         }
         crate::validate_call(&call.method, &call.params)?;
         if matches!(call.method.as_str(), "attention.respond" | "attention.dismiss") {
@@ -962,7 +1021,7 @@ pub async fn run(workspace: String) -> Result<()> {
             live,
         ))
     });
-    let streams = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let streams = Streams::default();
     let (looking_tx, looking_rx) = watch::channel(false);
     let looking = (!read_only).then(|| {
         tokio::spawn(looking_link(
@@ -992,7 +1051,7 @@ pub async fn run(workspace: String) -> Result<()> {
     if let Some(task) = state_pump {
         task.abort();
     }
-    for (_, stream) in streams.lock().await.drain() {
+    if let Some(stream) = streams.active.lock().unwrap().stream.take() {
         stream.task.abort();
     }
     drop(tx);
@@ -1898,6 +1957,15 @@ mod tests {
             .unwrap()
     }
 
+    fn subscription_call(id: u64, thread: &str, subscription: &str) -> Call {
+        serde_json::from_value(json!({
+            "id": id,
+            "method": "desktop.subscribe",
+            "params": {"thread": thread, "subscription": subscription},
+        }))
+        .unwrap()
+    }
+
     /// The client switched A then B, and A's subscribe reached the bridge last: B's stream is
     /// replaced, and says so (`ended: replaced`) as its last message, so the client subscribes
     /// to B again. The ack carries the replay boundary (`head`) of the subscription it opened.
@@ -1908,111 +1976,157 @@ mod tests {
         subscribing_hub(UnixListener::bind(&socket).unwrap(), Some(7));
         let (tx, mut rx) = mpsc::channel(256);
         let streams: Streams = Default::default();
-        let b = subscribe(
-            &json!({"thread": "B", "subscription": "2"}),
-            &socket,
-            &tx,
-            &streams,
-            None,
-            &PendingSend::default(),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(b, json!({"ok": true, "head": 7}));
-        let a = subscribe(
-            &json!({"thread": "A", "subscription": "1"}),
-            &socket,
-            &tx,
-            &streams,
-            None,
-            &PendingSend::default(),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(a["head"], 7);
-        assert_eq!(
-            message(&mut rx).await,
-            json!({"type": "thread", "thread": "B", "subscription": "2", "ended": "replaced"})
-        );
-        // B again: A's ends the same way, once.
-        subscribe(
-            &json!({"thread": "B", "subscription": "3"}),
-            &socket,
-            &tx,
-            &streams,
-            None,
-            &PendingSend::default(),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            message(&mut rx).await,
-            json!({"type": "thread", "thread": "A", "subscription": "1", "ended": "replaced"})
-        );
+        let slots = Arc::new(Semaphore::new(1));
+        for (id, thread, sub, previous) in [
+            (1, "B", "2", None),
+            (2, "A", "1", Some(("B", "2"))),
+            (3, "B", "3", Some(("A", "1"))),
+        ] {
+            subscribe(
+                subscription_call(id, thread, sub),
+                &socket,
+                &tx,
+                &streams,
+                None,
+                slots.clone().try_acquire_owned().unwrap(),
+                None,
+            )
+            .await;
+            if let Some((thread, sub)) = previous {
+                assert_eq!(
+                    message(&mut rx).await,
+                    stream_ended(thread, sub, "replaced", None)
+                );
+            }
+            assert_eq!(
+                message(&mut rx).await,
+                json!({"id":id,"result":{"ok":true,"head":7}})
+            );
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(rx.try_recv().is_err(), "nothing more");
-        assert_eq!(streams.lock().await.len(), 1);
+        let stream = streams.active.lock().unwrap().stream.take().unwrap();
+        stream.task.abort();
     }
 
     #[tokio::test]
-    async fn an_accepted_subscription_survives_backpressure_past_its_deadline() {
+    async fn an_acked_replacement_expires_without_ending_the_old_stream_when_stdout_is_full() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("hub.sock");
-        subscribing_hub(UnixListener::bind(&socket).unwrap(), Some(7));
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.send(json!("backpressure")).await.unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let hub = tokio::spawn(async move {
+            let hello = |id| Response::ok(id, json!({"identity":"user:test"}));
+            let mut transcripts = Vec::new();
+            let mut hydrators = Vec::new();
+            for thread in ["A", "B"] {
+                let (rpc, _) = listener.accept().await.unwrap();
+                let mut rpc = BufReader::new(rpc);
+                let request: Request = read_frame(&mut rpc).await.unwrap().unwrap();
+                assert_eq!(request.method, "hello");
+                write_frame(rpc.get_mut(), &hello(request.id))
+                    .await
+                    .unwrap();
+
+                let (hydrate, _) = listener.accept().await.unwrap();
+                let mut hydrate = BufReader::new(hydrate);
+                let request: Request = read_frame(&mut hydrate).await.unwrap().unwrap();
+                assert_eq!(request.method, "hello");
+                write_frame(hydrate.get_mut(), &hello(request.id))
+                    .await
+                    .unwrap();
+                hydrators.push(hydrate);
+
+                let request: Request = read_frame(&mut rpc).await.unwrap().unwrap();
+                assert_eq!(request.method, "thread.subscribe");
+                assert_eq!(request.params["thread"], thread);
+                write_frame(rpc.get_mut(), &Response::ok(request.id, json!({"head": 7})))
+                    .await
+                    .unwrap();
+                transcripts.push(rpc);
+            }
+            let mut replacement = transcripts.pop().unwrap();
+            assert!(read_frame::<_, Request>(&mut replacement)
+                .await
+                .unwrap()
+                .is_none());
+            (transcripts.pop().unwrap(), hydrators)
+        });
+        let (tx, mut rx) = mpsc::channel(2);
         let streams: Streams = Default::default();
-        let (replace, replaced) = tokio::sync::oneshot::channel();
-        let (ending, waiting_to_end) = tokio::sync::oneshot::channel();
-        let old_tx = tx.clone();
-        streams.lock().await.insert(
-            "old".into(),
-            Stream {
-                replace,
-                task: tokio::spawn(async move {
-                    replaced.await.unwrap();
-                    let _ = ending.send(());
-                    old_tx
-                        .send(stream_ended("A", "old", "replaced", None))
-                        .await
-                        .unwrap();
-                }),
-            },
-        );
-        let params = json!({"thread": "B", "subscription": "new"});
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let pending = PendingSend::new(Some(deadline));
-        let replacement = subscribe(
-            &params,
+        let slots = Arc::new(Semaphore::new(1));
+        subscribe(
+            subscription_call(1, "A", "old"),
             &socket,
             &tx,
             &streams,
             None,
-            &pending,
-            Some(deadline),
+            slots.clone().try_acquire_owned().unwrap(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            message(&mut rx).await,
+            json!({"id":1,"result":{"ok":true,"head":7}})
         );
-        let drain = async {
-            tokio::time::timeout_at(deadline, waiting_to_end)
-                .await
-                .unwrap()
-                .unwrap();
-            tokio::time::sleep_until(deadline + Duration::from_millis(20)).await;
-            assert_eq!(message(&mut rx).await, json!("backpressure"));
-            assert_eq!(
-                message(&mut rx).await,
-                stream_ended("A", "old", "replaced", None)
-            );
-        };
-        let (ack, ()) = tokio::join!(replacement, drain);
-        assert_eq!(ack.unwrap()["head"], 7);
-        let mut streams = streams.lock().await;
-        let stream = streams.remove("new").unwrap();
-        assert!(streams.is_empty());
+        tx.send(json!("backpressure 1")).await.unwrap();
+        tx.send(json!("backpressure 2")).await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let pending = PendingCalls::default();
+        let replacement = tokio::spawn(run_call(
+            subscription_call(2, "B", "new"),
+            Some(pending.register(2, Some(deadline)).unwrap()),
+            Some(deadline),
+            slots.clone().try_acquire_owned().unwrap(),
+            socket,
+            Arc::new(Paths::with_home(dir.path())),
+            tx,
+            streams.clone(),
+            Default::default(),
+            watch::channel(false).0,
+            watch::channel(()).0,
+        ));
+        let free = tokio::time::timeout_at(deadline, slots.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "the slot is free while output is still blocked"
+        );
+        assert!(streams.preflight.try_lock().is_ok());
+        assert!(streams.active.try_lock().is_ok());
+        drop(free);
+
+        let (mut old, _hydrators) = tokio::time::timeout(Duration::from_secs(5), hub)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(slots.available_permits(), 1);
+        assert!(
+            !replacement.is_finished(),
+            "the error reply is still waiting for stdout"
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                read_frame::<_, Request>(&mut old)
+            )
+            .await
+            .is_err(),
+            "the old hub stream stays open"
+        );
+        assert_eq!(message(&mut rx).await, json!("backpressure 1"));
+        assert_eq!(message(&mut rx).await, json!("backpressure 2"));
+        assert_eq!(
+            message(&mut rx).await["error"],
+            "delivery unknown: deadline exceeded"
+        );
+        replacement.await.unwrap();
+        assert!(rx.try_recv().is_err());
+        let stream = streams.active.lock().unwrap().stream.take().unwrap();
+        assert_eq!(stream.replaced["subscription"], "old");
         stream.task.abort();
-        let _ = stream.task.await;
     }
 
     /// A stream whose hub connection fails ends with `ended: error` (and the older
@@ -2025,18 +2139,18 @@ mod tests {
         subscribing_hub(UnixListener::bind(&socket).unwrap(), None);
         let (tx, mut rx) = mpsc::channel(256);
         let streams: Streams = Default::default();
-        let ack = subscribe(
-            &json!({"thread": "broken", "subscription": "1"}),
+        let slots = Arc::new(Semaphore::new(1));
+        subscribe(
+            subscription_call(1, "broken", "1"),
             &socket,
             &tx,
             &streams,
             None,
-            &PendingSend::default(),
+            slots.clone().try_acquire_owned().unwrap(),
             None,
         )
-        .await
-        .unwrap();
-        assert_eq!(ack, json!({"ok": true}));
+        .await;
+        assert_eq!(message(&mut rx).await, json!({"id":1,"result":{"ok":true}}));
         let end = message(&mut rx).await;
         assert_eq!(
             (
@@ -2049,18 +2163,20 @@ mod tests {
         assert!(end["error"].is_string(), "{end}");
         assert_eq!(message(&mut rx).await["type"], "transcript-error");
         subscribe(
-            &json!({"thread": "A", "subscription": "2"}),
+            subscription_call(2, "A", "2"),
             &socket,
             &tx,
             &streams,
             None,
-            &PendingSend::default(),
+            slots.try_acquire_owned().unwrap(),
             None,
         )
-        .await
-        .unwrap();
+        .await;
+        assert_eq!(message(&mut rx).await, json!({"id":2,"result":{"ok":true}}));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(rx.try_recv().is_err(), "one end only");
+        let stream = streams.active.lock().unwrap().stream.take().unwrap();
+        stream.task.abort();
     }
 
     /// A hub on `listener` that closes each connection it accepts: when each came.

@@ -390,10 +390,11 @@ const MAX_SPEAKERS: usize = 32;
 const MAX_RECOVERABLE: usize = MAX_UNCONFIRMED;
 
 /// One bounded file for pruned directories, with one 32-byte speaker id per line.
-/// A full file means any speaker may have lost records. Neither individual losses nor
-/// that global state expires: a discarded record cannot be recovered or rechecked.
+/// A full file or a global marker means any speaker may have lost records. Coverage
+/// is permanent: a discarded record cannot be recovered or rechecked.
 const DISCARDED_SPEAKERS: &str = "discarded-speakers";
 const MAX_DISCARDED_BYTES: usize = 33 * 4096;
+const ALL_SPEAKERS_DISCARDED: &str = "*\n";
 
 /// From now on, tracks the programs of every utterance this process runs (`say`, `spd-say`,
 /// `[speech] command`) in [`live_dir`] of `data_dir`, and returns this process's instance id
@@ -499,35 +500,52 @@ fn discard_inactive_speaker(parent: &Path, dir: &Path) -> std::io::Result<()> {
     std::fs::remove_dir(dir)
 }
 
-fn discarded_speakers(file: &std::fs::File) -> std::io::Result<String> {
+/// A ledger with global coverage has no individual IDs to check.
+fn discarded_speakers(file: &std::fs::File) -> std::io::Result<Option<String>> {
     use std::io;
     let mut ids = String::new();
     file.take((MAX_DISCARDED_BYTES + 1) as u64)
         .read_to_string(&mut ids)?;
+    if ids == ALL_SPEAKERS_DISCARDED {
+        return Ok(None);
+    }
     if ids.len() > MAX_DISCARDED_BYTES
         || (!ids.is_empty() && !ids.ends_with('\n'))
         || !ids.split_terminator('\n').all(valid_instance)
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(ids)
+    Ok((ids.len() < MAX_DISCARDED_BYTES).then_some(ids))
 }
 
 fn record_discarded_speaker(parent: &Path, id: &str) -> std::io::Result<()> {
+    use std::io::ErrorKind;
     use std::os::unix::fs::OpenOptionsExt;
+    let path = parent.join(DISCARDED_SPEAKERS);
     let mut file = std::fs::File::options()
         .read(true)
         .append(true)
         .create(true)
         .mode(0o600)
-        .open(parent.join(DISCARDED_SPEAKERS))?;
+        .open(&path)?;
     // SAFETY: an open descriptor of ours. Other sweeps must retry on a later startup.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let ids = discarded_speakers(&file)?;
-    if ids.len() < MAX_DISCARDED_BYTES && !ids.lines().any(|old| old == id) {
-        file.write_all(format!("{id}\n").as_bytes())?;
+    match discarded_speakers(&file) {
+        Ok(Some(ids)) if !ids.lines().any(|old| old == id) => {
+            file.write_all(format!("{id}\n").as_bytes())?;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            // A torn tail may be the only evidence for an ID. Atomically publish
+            // global coverage before allowing a prune. The rename changes the
+            // locked inode, but any writer on the old inode can only publish the
+            // same global marker, and writers opening the new one never append.
+            twr_core::workspaces::write_atomic(&path, ALL_SPEAKERS_DISCARDED)?;
+            return std::fs::File::open(parent)?.sync_all();
+        }
+        Err(e) => return Err(e),
     }
     file.sync_all()?;
     std::fs::File::open(parent)?.sync_all()
@@ -1251,12 +1269,15 @@ fn check_overflow(dir: &Path) -> anyhow::Result<()> {
         let ids = match file.and_then(|file| discarded_speakers(&file)) {
             Ok(ids) => ids,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // A reader can see a partial append or a torn ledger before a sweep
+            // repairs it. Either way, it has to assume global coverage.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
             Err(e) => bail!(
                 "checking discarded speakers in {}: {e}: the speaker's utterances are not confirmed gone",
                 parent.display()
             ),
         };
-        if ids.len() == MAX_DISCARDED_BYTES || ids.lines().any(|lost| lost == id) {
+        if ids.is_none_or(|ids| ids.lines().any(|lost| lost == id)) {
             bail!("the speaker's utterances are not confirmed gone: unresolved records were discarded");
         }
     }
@@ -2993,6 +3014,39 @@ echo next > "$0.log"
             MAX_DISCARDED_BYTES as u64
         );
         assert!(quiet_dir(&unseen, limit).await.is_err());
+    }
+
+    #[test]
+    fn pruning_repairs_a_torn_discarded_speaker_ledger_with_global_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        let ledger = parent.join(DISCARDED_SPEAKERS);
+        let speaker = |i| parent.join(format!("{i:032x}"));
+        let pruned = speaker(2);
+        let torn = format!("{:032x}\n{:031x}", 0, 1);
+        std::fs::write(&ledger, &torn).unwrap();
+        std::fs::create_dir(&pruned).unwrap();
+        std::fs::File::create(pruned.join(OVERFLOW)).unwrap();
+
+        assert!(check_overflow(&speaker(3)).is_err());
+        discard_inactive_speaker(parent, &pruned).unwrap();
+        assert!(!pruned.exists());
+        assert_eq!(
+            std::fs::read_to_string(&ledger).unwrap(),
+            ALL_SPEAKERS_DISCARDED
+        );
+        for i in 0..4 {
+            let speaker = speaker(i);
+            let error = check_overflow(&speaker).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("unresolved records were discarded"));
+            record_discarded_speaker(parent, speaker_id(&speaker).unwrap()).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&ledger).unwrap(),
+            ALL_SPEAKERS_DISCARDED
+        );
     }
 
     #[tokio::test]

@@ -426,7 +426,11 @@ speaker's first `--control stdio` line named, once the speaker is gone. It signa
    engine remain in place and still count if unconfirmed.
    Silence takes a shared lock. Concurrent checks can read the same entry without treating
    each other as its guard. At most 16 unconfirmed files are kept per speaker, and
-   those of 32 speakers during the speaker's tracking cleanup.
+   those of 32 speakers during the speaker's tracking cleanup. When pruning removes
+   unresolved records, an overflow marker or the parent `discarded-speakers` ledger
+   preserves that loss. If the ledger fills, silence treats every speaker ID as having
+   lost evidence. For a torn ledger, the next prune atomically publishes the same
+   global coverage before removing any more records.
    A sentence whose file can't be made is not played (its error says why), so a speaker that
    played something has its files;
 2. then it stops what that engine may still be playing outside a speaker: for `spd`,

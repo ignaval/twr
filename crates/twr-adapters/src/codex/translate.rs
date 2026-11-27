@@ -2359,7 +2359,7 @@ impl Translator {
                     // Its item's phase, as its start said (none for an item not seen start).
                     let item = str_at(p, "itemId");
                     if !item.is_empty() {
-                        self.start_agent_text(item, turn_id.as_deref());
+                        self.start_agent_text(item, turn_id.as_deref(), false);
                         if let Some(text) = self.agent_text.map.get_mut(item) {
                             if text.turn.is_none() {
                                 text.turn.clone_from(&turn_id);
@@ -2528,10 +2528,12 @@ impl Translator {
         self.agent_text_evicted.insert_new(id, text);
     }
 
-    fn start_agent_text(&mut self, id: &str, turn: Option<&str>) {
+    fn start_agent_text(&mut self, id: &str, turn: Option<&str>, saw_start: bool) {
+        // An item start establishes a fresh prefix even without a trusted turn start.
+        // A delta alone might be a suffix of an item whose eviction we forgot.
         if self.agent_text.contains_key(id)
             || self.agent_text_evicted.contains_key(id)
-            || self.agent_text_may_be_missing(turn)
+            || (!saw_start && self.agent_text_may_be_missing(turn))
         {
             return;
         }
@@ -2569,7 +2571,7 @@ impl Translator {
         if str_at(item, "type") == "agentMessage" {
             let id = str_at(item, "id");
             if !id.is_empty() {
-                self.start_agent_text(id, turn_id.as_deref());
+                self.start_agent_text(id, turn_id.as_deref(), true);
             }
             if let Some(ph) = item.get("phase").filter(|x| !x.is_null() && !id.is_empty()) {
                 self.phases.insert_new(id.to_string(), ph.clone());
@@ -4281,6 +4283,31 @@ mod tests {
         };
         assert!(forgotten.text.is_empty());
         assert_eq!(forgotten.ext.as_ref().unwrap()["codex"]["truncated"], true);
+        for turn in ["before-overflow", "without-turn-start"] {
+            let item = json!({"type": "agentMessage", "id": format!("fresh-{turn}"), "text": ""});
+            let params = json!({"turnId": turn, "item": item});
+            notify(&mut t, "item/started", params.clone());
+            // A genuinely blank, unphased message needs no final event.
+            assert!(notify(&mut t, "item/completed", params.clone())
+                .events
+                .is_empty());
+
+            let mut params = params;
+            let id = format!("streamed-{turn}");
+            params["item"]["id"] = json!(id);
+            notify(&mut t, "item/started", params.clone());
+            notify(
+                &mut t,
+                "item/agentMessage/delta",
+                json!({"turnId": turn, "itemId": id, "delta": "whole fresh message"}),
+            );
+            let result = notify(&mut t, "item/completed", params);
+            let EventBody::AgentText(final_text) = &result.events[0].body else {
+                panic!("no final text for a fresh item")
+            };
+            assert_eq!(final_text.text, "whole fresh message");
+            assert!(final_text.ext.is_none());
+        }
         notify(&mut t, "turn/started", json!({"turn": {"id": "next"}}));
         // Deltas suppressed by an existing loss must not consume eviction slots or
         // reset the status of the newer turn.
