@@ -442,6 +442,150 @@ fn twr_speak_reads_a_live_reply_to_its_engine() {
     assert!(status.success(), "{status}");
 }
 
+/// `twr speak` killed (SIGKILL, as the desktop app's last resort) while its `command` engine
+/// says an utterance that would go on for minutes, ignoring SIGTERM: the engine's process
+/// group, in which it started a child of its own, is gone within half a second. The engine
+/// never had the speaker's stdout or stderr: they end with the speaker.
+#[test]
+fn a_killed_speaker_leaves_no_voice_behind() {
+    let bin = tempfile::tempdir().unwrap();
+    let pid = bin.path().join("synth.pid");
+    let synth = script(
+        bin.path(),
+        "synth",
+        &format!(
+            "trap '' TERM\nsleep 300 &\necho $$ > {0}.tmp && mv {0}.tmp {0}\nwait\n",
+            pid.display()
+        ),
+    );
+    let home = home_with(&format!(
+        "[speech]\nengine = \"command\"\ncommand = [{:?}]\n",
+        synth.to_str().unwrap()
+    ));
+    let home = home.path();
+    twr_speech::StateStore::in_data_dir(&Paths::with_home(home).root().data_dir)
+        .update(|s| {
+            s.live
+                .insert(twr_speech::state::live_key("local", "default"), true);
+        })
+        .unwrap();
+    let _hub = start_hub(home);
+    let mut speak = Proc(
+        command(home, &["speak", "--name", "killed speaker"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (out, err) = (
+        speak.0.stdout.take().unwrap(),
+        speak.0.stderr.take().unwrap(),
+    );
+    let notes = lines(err);
+    line_with(&notes, "default: connected; live reading on");
+    wait_for_speaker(home, "killed speaker");
+    ok(home, &["say", "Read this aloud, please."]);
+    let synth_pid: i32 = poll("the engine's pid", || {
+        std::fs::read_to_string(&pid)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+    });
+    // SAFETY: getpgid only reads.
+    let pgid = unsafe { libc::getpgid(synth_pid) };
+    assert!(pgid > 0);
+    assert_ne!(pgid, speak.0.id() as i32, "in a group of its own");
+    /// Kills the group if the test fails (it outlived the speaker): a failure leaves nothing.
+    /// Never once it passed: the group is gone then, and its id may be someone else's.
+    struct KillGroup(i32);
+    impl Drop for KillGroup {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                // SAFETY: a negative pid signals that group, still there when this fails.
+                unsafe {
+                    libc::kill(-self.0, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let _cleanup = KillGroup(pgid);
+    // SAFETY: signal 0 only checks; a negative pid names the group.
+    let group_alive = || unsafe { libc::kill(-pgid, 0) == 0 };
+    assert!(group_alive());
+    // The speaker's output, read to its end: it ends with the speaker.
+    let eof = {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut { out }, &mut std::io::sink());
+            let _ = tx.send(());
+        });
+        rx
+    };
+    // SAFETY: the speaker is this test's child, not reaped yet.
+    unsafe {
+        libc::kill(speak.0.id() as i32, libc::SIGKILL);
+    }
+    let begun = Instant::now();
+    let _ = speak.0.wait();
+    while group_alive() && begun.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let took = begun.elapsed();
+    assert!(!group_alive(), "the engine outlived its speaker");
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    eof.recv_timeout(Duration::from_secs(2))
+        .expect("the speaker's stdout ended with it");
+    // Its stderr too (the notes' reader ends).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match notes.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the speaker's stderr is held open"),
+        }
+    }
+}
+
+/// `twr speak --control stdio` says it reports disconnects (`features` of its first line),
+/// and once its hub is gone, says that workspace is detached on stdout, the line a driver
+/// drops that workspace's registration and state on.
+#[test]
+fn the_control_output_says_a_workspace_detached() {
+    let bin = tempfile::tempdir().unwrap();
+    let recorder = script(bin.path(), "recorder", "cat > /dev/null\n");
+    let home = home_with(&format!(
+        "[speech]\nengine = \"command\"\ncommand = [{:?}]\n",
+        recorder.to_str().unwrap()
+    ));
+    let home = home.path();
+    let hub = start_hub(home);
+    let mut speak = Proc(
+        command(
+            home,
+            &["speak", "--name", "detaching", "--control", "stdio"],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    let out = lines(speak.0.stdout.take().unwrap());
+    let first: Value = serde_json::from_str(&next_line(&out, "the speaker line")).unwrap();
+    assert_eq!(first["type"], "speaker", "{first}");
+    assert_eq!(first["features"], json!(["detached"]), "{first}");
+    line_with(&out, "\"type\":\"attached\"");
+    drop(hub);
+    let detached: Value = serde_json::from_str(&line_with(&out, "\"type\":\"detached\"")).unwrap();
+    assert_eq!(
+        detached,
+        json!({"type": "detached", "workspace": "default"})
+    );
+    drop(speak.0.stdin.take());
+    let status = poll("the speaker to quit", || speak.0.try_wait().unwrap());
+    assert!(status.success(), "{status}");
+}
+
 /// `speech.request` of `home`'s default hub, as a client of the user's (the test token).
 fn speech_request(home: &Path, params: Value) -> Value {
     let socket = Paths::with_home(home).socket;

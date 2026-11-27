@@ -225,19 +225,26 @@ not held up: the TUI's own speaker on your laptop and `twr speak --ssh myserver`
 what it plays on stdout, one line each. The desktop app's voice mode runs one
 ([voice.md](voice.md#where-it-plays)). Its stdout lines:
 
-- `{"type":"speaker","device":"…","name":"…"}` first, as it starts;
+- `{"type":"speaker","device":"…","name":"…","features":["detached"]}` first, as it starts
+  (`features`: what it says beyond these lines; `detached`, the line below. An older `twr`
+  has none);
 - `{"type":"attached","device":"<device id>","workspace":"<workspace id>","attachment":"<attachment id>"}`
   (keys in this order) once a workspace's hub has registered the speaker, once per
   workspace, and again after each reconnect: from then on a request through that hub may
   name it. The workspace id is the one that hub's `speech.status` gives as `workspace`
   (`default` for the root's), so a program speaking through one hub waits for the line
-  naming its workspace; its `: disconnected (…)` note on stderr says when that workspace is
-  gone. The attachment id is that hub's id of this registration, new each time (random,
+  naming its workspace; the `detached` line says when that workspace is gone. The attachment id is that hub's id of this registration, new each time (random,
   never another speaker's): a request or control naming it (`attachment`, below) reaches
   this speaker and no other. Aim at it rather than at the device id (`speaker`), which every
   speaker of the machine shares: a request that is held up while this speaker quits and the
   TUI's own takes over the device would otherwise play on that one. An older hub gives none
   (the line has no `attachment`), and an older `twr` no line with it;
+- `{"type":"detached","workspace":"<workspace id>"}` once that workspace's connection ended:
+  its registration and its attachment id are gone (a request naming it fails). What the
+  speaker still says of that workspace (a request under way) keeps its `state` lines, only its
+  own message counting as `playing`, until it is over: the last one is idle, and none follows
+  until it attaches again. An older `twr` has no such line, only its `: disconnected (…)` note
+  on stderr, and says nothing more of that workspace;
 - `{"type":"state","workspace":…,"playing":…,"paused":…,"queued":…,"live":…,"following":…,"error":…}`
   when what it plays changes. A followed answer stays `playing` while the speaker waits for
   its next sentence. `following` is true while a follow of that workspace's hub is under way:
@@ -330,6 +337,14 @@ command = []             # engine = "command": a program and its arguments, no s
 | `avspeech` | macOS | AVSpeechSynthesizer in-process: pauses mid-sentence, volume. Not yet run on a real Mac; opt in with `engine = "avspeech"` |
 | `spd` | Linux (the default when `spd-say` is installed) | speech-dispatcher's `spd-say`, the text on its stdin. The voice depends on its output module, often espeak-ng. Install speech-dispatcher from your distribution |
 | `command` | anywhere | your program, run without a shell, each sentence (up to 300 characters) on its stdin; stopping ends its process group. For Piper, espeak-ng, or a hosted voice through your own script |
+
+`say`, `spd-say` and your `command` each run in a process group of their own, beside a small
+`sh` watchdog in that group: if the speaker ends while one speaks, however it ends (even
+killed with SIGKILL, which skips its own cleanup), the watchdog kills the whole group at once,
+after `spd-say -C` for `spd` (speech-dispatcher, not `spd-say`, plays the text). No voice
+outlives its speaker. They get neither the speaker's stdout nor its stderr, so a program that
+reads those sees them end with the speaker. `avspeech` and twr's own voices play inside the
+speaker and stop with it.
 
 ### macOS's voices
 

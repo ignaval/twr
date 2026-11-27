@@ -364,11 +364,13 @@ thread's name, never what the request says. Answer it on screen, or ask the orch
 lists it, and it stops when the app quits. If the TUI's own speaker already speaks for this
 machine, the app's waits, and voice mode pauses and resumes the one that speaks through the hub:
 speakers of one machine share a device id, which `twr speak --control stdio` prints first
-(`{"type": "speaker", "device", "name"}`). Once a workspace's hub has registered it, and
-again after each reconnect, it prints `{"type": "attached", "device", "workspace",
-"attachment"}`. The desktop host publishes that as `attachedWorkspaces` on its speaker's
-state (the workspace added with each such line, removed when it disconnects, all cleared
-while it stands by and once it ends), `attached: true` while any workspace has it, and
+(`{"type": "speaker", "device", "name", "features"}`). Once a workspace's hub has registered
+it, and again after each reconnect, it prints `{"type": "attached", "device", "workspace",
+"attachment"}`, and `{"type": "detached", "workspace"}` once that workspace disconnects. The
+desktop host publishes that as `attachedWorkspaces` on its speaker's state (the workspace added with each such line, removed when it disconnects, all cleared
+while it stands by and once it ends; a workspace that disconnected stops counting toward
+`playing`, `queued`, `following` and `reading` once what the speaker still says of it is over,
+or at once with an older `twr`), `attached: true` while any workspace has it, and
 `attachments` (workspace to that hub's id of this registration, kept and cleared the same
 way), so an app can wait for its own hub's workspace (`speech.status`'s `workspace`) before
 it speaks through that hub, and aim its requests at its own speaker's `attachment` rather

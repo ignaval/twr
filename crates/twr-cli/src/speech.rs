@@ -846,14 +846,16 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
         request_only: args.request_only,
     };
     // The device id this speaker speaks as, shared by every speaker of this machine (the
-    // TUI's own too): a driver aims `speech.control` at it when this one stands by.
+    // TUI's own too): a driver aims `speech.control` at it when this one stands by. Its
+    // `features`: `detached`, it says each disconnect ([`detached_line`]) and the states of
+    // what it still says of that workspace until it is over.
     if args.control_stdio {
         let device = opts.state.load()?.device;
         let mut out = std::io::stdout().lock();
         writeln!(
             out,
             "{}",
-            json!({"type": "speaker", "device": device, "name": opts.name})
+            json!({"type": "speaker", "device": device, "name": opts.name, "features": ["detached"]})
         )?;
         out.flush()?;
     }
@@ -869,6 +871,13 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
                 let _ = writeln!(out, "{line}");
                 let _ = out.flush();
             }) as twr_speech::AttachedHook
+        }),
+        detached: args.control_stdio.then(|| {
+            Arc::new(move |ws: &str| {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{}", detached_line(ws));
+                let _ = out.flush();
+            }) as twr_speech::DetachedHook
         }),
     };
     // `run` restores the terminal before it returns, so an error prints on a normal one.
@@ -905,6 +914,14 @@ fn attached_line(
         json(device),
         json(workspace)
     )
+}
+
+/// `--control stdio`'s line once a workspace's connection ended (its registration, and the
+/// attachment id its `attached` line gave, are gone): `{"type":"detached","workspace":"<workspace id>"}`.
+/// What the speaker still says of that workspace (a request under way) keeps its `state`
+/// lines, only its own message counting as `playing`, until it is over: the last one is idle.
+fn detached_line(workspace: &str) -> String {
+    json!({"type": "detached", "workspace": workspace}).to_string()
 }
 
 /// `--control stdio`'s controls: one per line on stdin. The end of stdin (the program that
@@ -1432,6 +1449,17 @@ mod tests {
             Some(ANNOUNCE_MAX)
         );
         assert_eq!(announce_line(Some("work: "), " \u{200B} "), None);
+    }
+
+    /// The line that says a workspace's registration is gone: this exact shape.
+    #[test]
+    fn the_detached_line_is_exact() {
+        assert_eq!(
+            detached_line("default"),
+            r#"{"type":"detached","workspace":"default"}"#
+        );
+        let v: Value = serde_json::from_str(&detached_line("w\"y")).unwrap();
+        assert_eq!(v, json!({"type": "detached", "workspace": "w\"y"}));
     }
 
     /// The line a driver waits for before it aims a request at the speaker: this exact

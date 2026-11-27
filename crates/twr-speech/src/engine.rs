@@ -10,7 +10,9 @@
 //! The programs (`say`, `spd-say`, `[speech] command`) are run without a shell, with fixed
 //! arguments: the text goes to their stdin, never into an argument, so a message can't name an
 //! option or a file. Each runs in a process group of its own, killed whole when the chunk is
-//! stopped.
+//! stopped, beside a watchdog that kills that group if this process ends first, even killed
+//! (SIGKILL): no voice outlives its speaker. They never get this process's stdout or stderr.
+//! (AVSpeech and twr's own voices play in this process, and stop with it.)
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -254,8 +256,8 @@ pub fn which(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
         .find(|p| runnable(p))
 }
 
-/// The process group of a program being run: killed whole when dropped before the program
-/// was reaped (its id can't be reused until then).
+/// The process group of a program being run: killed whole when dropped before its leader
+/// (the program's watchdog) was reaped (its id can't be reused until then).
 struct Group(Option<i32>);
 
 impl Drop for Group {
@@ -276,41 +278,129 @@ const STDERR_MAX: usize = 4096;
 /// How long `spd-say -C` may take.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Runs `program` with `args` (no shell, its own process group, stdout discarded) with `text`
-/// and a newline on its stdin, until it ends. `label` names it in errors. Dropping the future
-/// kills its process group.
+/// The watchdog every engine's program runs beside (`sh -c`, the cancel program and its
+/// arguments after it, never through the shell's parsing). It leads the program's process
+/// group and holds the read end of a pipe whose write end only this process has:
+///
+/// - a line on it (this process reaped the program) lets it go: it exits;
+/// - the pipe's end without a line (this process ended before the program did, however it
+///   ended, SIGKILL included, which skips every cleanup of ours) kills the whole group at
+///   once, the program and whatever it started, after the cancel program ran (`spd-say -C`:
+///   speech-dispatcher, not `spd-say`, plays the text; it gets at most 2 s).
+///
+/// It ignores SIGTERM, so a group asked to stop stays watched until it is gone.
+///
+/// (Linux's `PR_SET_PDEATHSIG` is not used: it fires when the *thread* that forked the
+/// program ends, and tokio's threads come and go, which would cut an utterance short. The
+/// watchdog covers SIGKILL on every system.)
+const WATCHDOG: &str = r#"trap '' TERM
+if read -r _; then exit 0; fi
+if [ "$#" -gt 0 ]; then
+"$@" </dev/null >/dev/null 2>&1 &
+c=$!
+{ sleep 2; kill -KILL 0; } &
+wait "$c"
+fi
+kill -KILL 0"#;
+
+/// The shell the watchdog runs in.
+const WATCHDOG_SHELL: &str = "/bin/sh";
+
+/// A program started under its watchdog ([`WATCHDOG`]), in the watchdog's process group.
+struct Watched {
+    /// Their group: dropped first, so it is killed while the watchdog leading it is not
+    /// reaped yet.
+    group: Group,
+    child: tokio::process::Child,
+    watchdog: tokio::process::Child,
+    /// The watchdog's pipe: a line on it lets the watchdog go ([`Watched::release`]); its end
+    /// without one kills the group.
+    pipe: Option<tokio::process::ChildStdin>,
+}
+
+impl Watched {
+    /// Starts `program` with `args`, its stdin and stderr piped, stdout discarded, under a watchdog that runs `cancel` (a program and its arguments; none:
+    /// nothing) if this process ends first. Neither inherits this process's stdout or stderr:
+    /// whoever reads those (the desktop app) sees them end with this process.
+    async fn spawn(program: &Path, args: &[String], cancel: &[&OsStr]) -> std::io::Result<Watched> {
+        let mut watchdog = tokio::process::Command::new(WATCHDOG_SHELL)
+            .arg("-c")
+            .arg(WATCHDOG)
+            .arg("twr-speech-watchdog")
+            .args(cancel)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0)
+            .spawn()?;
+        let Some(pgid) = watchdog.id().and_then(|p| i32::try_from(p).ok()) else {
+            return Err(std::io::Error::other("the watchdog has no process id"));
+        };
+        // From now on the group is killed whatever happens: the watchdog leads it.
+        let group = Group(Some(pgid));
+        let pipe = watchdog.stdin.take();
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(pgid);
+        // "Text file busy" (ETXTBSY): a program written just now (a script) whose write
+        // descriptor a process forked meanwhile still holds until its own exec. It passes in
+        // a moment: tried again a few times.
+        let mut tries = 0;
+        let child = loop {
+            match cmd.spawn() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(20 * tries)).await;
+                }
+                r => break r?,
+            }
+        };
+        Ok(Watched {
+            group,
+            child,
+            watchdog,
+            pipe,
+        })
+    }
+
+    /// Once the program was reaped: lets the watchdog go (a line on its pipe) and reaps it,
+    /// then the group is no longer signalled. One that does not end in a moment is left to
+    /// the group's kill (on drop).
+    async fn release(&mut self) {
+        if let Some(mut pipe) = self.pipe.take() {
+            // An error: it is gone already (killed by someone else), reaped below.
+            let _ = pipe.write_all(b"\n").await;
+        }
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), self.watchdog.wait()).await
+        {
+            self.group.0 = None;
+        }
+    }
+}
+
+/// Runs `program` with `args` (no shell, stdout discarded) with `text` and a newline on its
+/// stdin, until it ends. `label` names it in errors. It runs in a process group of its own,
+/// under a watchdog ([`WATCHDOG`]) that kills that group if this process ends first, after
+/// running `cancel` (none: nothing). Dropping the future kills the group.
 pub(crate) async fn run_program(
     label: &str,
     program: &Path,
     args: &[String],
     text: &str,
+    cancel: &[&OsStr],
 ) -> anyhow::Result<()> {
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
-    // "Text file busy" (ETXTBSY): a program written just now (a script) whose write
-    // descriptor a process forked meanwhile still holds until its own exec. It passes in a
-    // moment: tried again a few times.
-    let mut tries = 0;
-    let spawned = loop {
-        match cmd.spawn() {
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
-                tries += 1;
-                tokio::time::sleep(Duration::from_millis(20 * tries)).await;
-            }
-            r => break r,
-        }
-    };
-    let mut child = spawned.map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => anyhow!("{label}: {} not found", program.display()),
-        _ => anyhow!("{label}: running {}: {e}", program.display()),
-    })?;
-    let mut group = Group(child.id().and_then(|p| i32::try_from(p).ok()));
-    let mut stdin = child.stdin.take();
+    let mut run = Watched::spawn(program, args, cancel)
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow!("{label}: {} not found", program.display()),
+            _ => anyhow!("{label}: running {}: {e}", program.display()),
+        })?;
+    let mut stdin = run.child.stdin.take();
     // One line: an utterance holds no line break (`clean` makes them spaces), but a line
     // reader (`spd-say -e`) needs the newline.
     let line = format!("{}\n", text.replace(['\n', '\r'], " "));
@@ -327,7 +417,7 @@ pub(crate) async fn run_program(
     // Stderr is read meanwhile (so a chatty program never blocks on it), keeping the start.
     let kept = Arc::new(Mutex::new(Vec::new()));
     // Aborted when this future is dropped (stop, skip, quit), not left reading on its own.
-    let reader = child.stderr.take().map(|mut err| {
+    let reader = run.child.stderr.take().map(|mut err| {
         let kept = kept.clone();
         crate::link::AbortOnDrop(tokio::spawn(async move {
             let mut buf = [0u8; 1024];
@@ -341,9 +431,9 @@ pub(crate) async fn run_program(
             }
         }))
     });
-    let (written, status) = tokio::join!(write, child.wait());
-    // Reaped: its id may be reused from now on.
-    group.0 = None;
+    let (written, status) = tokio::join!(write, run.child.wait());
+    // Reaped: nothing is left to cancel, and its watchdog goes.
+    run.release().await;
     let status = status.map_err(|e| anyhow!("{label}: waiting for it: {e}"))?;
     if let Some(mut r) = reader {
         // A program that left a process holding its stderr would keep the reader: it ends
@@ -419,7 +509,7 @@ impl Engine for SayEngine {
 
     fn speak(&mut self, chunk: &str, prefs: &Prefs) -> SpeakFuture {
         let (program, args, text) = (self.program.clone(), Self::args(prefs), apple_text(chunk));
-        Box::pin(async move { run_program("say", &program, &args, &text).await })
+        Box::pin(async move { run_program("say", &program, &args, &text, &[]).await })
     }
 }
 
@@ -507,14 +597,18 @@ impl Engine for SpdEngine {
 
     fn speak(&mut self, chunk: &str, prefs: &Prefs) -> SpeakFuture {
         let (program, args, text) = (self.program.clone(), Self::args(prefs), spd_text(chunk));
-        Box::pin(async move { run_program("spd-say", &program, &args, &text).await })
+        Box::pin(async move {
+            // This process gone mid-utterance: speech-dispatcher is told to stop too.
+            let cancel = [program.as_os_str(), OsStr::new("-C")];
+            run_program("spd-say", &program, &args, &text, &cancel).await
+        })
     }
 
     fn after_stop(&mut self) -> QuietFuture {
         let program = self.program.clone();
         Box::pin(async move {
             let args = ["-C".to_string()];
-            let cancel = run_program("spd-say -C", &program, &args, "");
+            let cancel = run_program("spd-say -C", &program, &args, "", &[]);
             match tokio::time::timeout(SILENCE_TIMEOUT, cancel).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => tracing::debug!("{e}"),
@@ -553,7 +647,7 @@ impl Engine for CommandEngine {
 
     fn speak(&mut self, chunk: &str, _prefs: &Prefs) -> SpeakFuture {
         let (program, args, text) = (self.program.clone(), self.args.clone(), chunk.to_string());
-        Box::pin(async move { run_program("speech command", &program, &args, &text).await })
+        Box::pin(async move { run_program("speech command", &program, &args, &text, &[]).await })
     }
 }
 
@@ -1012,6 +1106,105 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!ids.iter().any(|&p| alive(p)), "still running: {ids:?}");
+    }
+
+    /// Whether a process of group `pgid` is still there (a zombie counts until reaped).
+    fn group_alive(pgid: i32) -> bool {
+        // SAFETY: signal 0 only checks; a negative pid names the group.
+        unsafe { libc::kill(-pgid, 0) == 0 }
+    }
+
+    /// Waits up to `limit` for `pid`'s file to hold a pid: that pid.
+    async fn pid_in(path: &Path, limit: Duration) -> i32 {
+        let until = tokio::time::Instant::now() + limit;
+        loop {
+            if let Some(pid) = std::fs::read_to_string(path)
+                .ok()
+                .filter(|s| s.ends_with('\n'))
+                .and_then(|s| s.trim().parse().ok())
+            {
+                return pid;
+            }
+            assert!(tokio::time::Instant::now() < until, "no pid in {path:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// This process gone mid-utterance (its end of the watchdog's pipe closed without the
+    /// line that lets the watchdog go, as a SIGKILL closes it): the program, which ignores
+    /// SIGTERM, and everything of its group are killed at once, after the cancel program ran.
+    #[tokio::test]
+    async fn the_watchdog_kills_the_group_once_this_process_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let synth = dir.path().join("synth");
+        let pid = dir.path().join("pid");
+        crate::test_support::install(
+            &synth,
+            format!(
+                "#!/bin/sh\ntrap '' TERM\nsleep 300 &\necho $$ > {}\nwait\n",
+                pid.display()
+            ),
+        );
+        let cancel = recorder(dir.path(), "cancel");
+        let mut run = Watched::spawn(&synth, &[], &[cancel.as_os_str(), OsStr::new("-C")])
+            .await
+            .unwrap();
+        let synth_pid = pid_in(&pid, Duration::from_secs(10)).await;
+        let pgid = run.group.0.unwrap();
+        // SAFETY: getpgid only reads.
+        assert_eq!(
+            unsafe { libc::getpgid(synth_pid) },
+            pgid,
+            "in the watchdog's group"
+        );
+        assert_ne!(
+            pgid,
+            unsafe { libc::getpgrp() },
+            "not in this process's group"
+        );
+        // As a SIGKILL of this process would leave it: nothing of ours kills the group.
+        run.group.0 = None;
+        let begun = std::time::Instant::now();
+        drop(run.pipe.take());
+        let status = tokio::time::timeout(Duration::from_secs(5), run.child.wait())
+            .await
+            .expect("the program was killed")
+            .unwrap();
+        assert!(!status.success());
+        let _ = run.watchdog.wait().await;
+        while group_alive(pgid) && begun.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!group_alive(pgid), "the group's own child is gone too");
+        assert!(
+            begun.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            begun.elapsed()
+        );
+        assert_eq!(read(&cancel, "args"), "-C\n--\n", "the cancel ran");
+    }
+
+    /// An utterance said to its end lets the watchdog go: nothing is cancelled, and nothing
+    /// of it is left.
+    #[tokio::test]
+    async fn an_utterance_said_to_its_end_cancels_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = recorder(dir.path(), "spd-say");
+        let mut e = SpdEngine::with_program(&p);
+        e.speak("hello", &Prefs::default()).await.unwrap();
+        e.speak("again", &Prefs::default()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!read(&p, "args").contains("-C"), "{}", read(&p, "args"));
+        // The program's error is still its own, its status too.
+        let failing = dir.path().join("failing");
+        crate::test_support::install(&failing, "#!/bin/sh\necho 'no voice' >&2\nexit 3\n");
+        let e = CommandEngine::new(vec![failing.display().to_string()])
+            .unwrap()
+            .speak("hi", &Prefs::default())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("no voice"), "{e}");
+        assert!(e.to_string().contains('3'), "{e}");
     }
 
     #[test]

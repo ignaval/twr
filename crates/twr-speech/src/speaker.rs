@@ -218,17 +218,25 @@ impl Shared {
 /// reaches this speaker only; `None` from an older hub).
 pub type AttachedHook = Arc<dyn Fn(&str, &str, Option<&str>) + Send + Sync>;
 
+/// Told each time a workspace's connection ends (its registration is gone): the workspace.
+/// What the speaker still has of it (a request being said) is observed
+/// ([`SpeakerOpts::observe`]) until it is over, its last state the idle one.
+pub type DetachedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// What [`run_with`] tells beyond [`SpeakerOpts`].
 #[derive(Clone, Default)]
 pub struct Hooks {
     /// [`AttachedHook`]; `None`: nobody.
     pub attached: Option<AttachedHook>,
+    /// [`DetachedHook`]; `None`: nobody.
+    pub detached: Option<DetachedHook>,
 }
 
 impl std::fmt::Debug for Hooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Hooks")
             .field("attached", &self.attached.is_some())
+            .field("detached", &self.detached.is_some())
             .finish()
     }
 }
@@ -448,6 +456,9 @@ pub async fn run_with(
     let mut key_guard: Option<KeyGuard> = None;
     let mut player = Player::new(engine, prefs);
     let mut connected: BTreeSet<String> = BTreeSet::new();
+    // Workspaces whose connection ended while something of theirs was under way (a request
+    // still said): observed until it is over, so an observer's last word of each is idle.
+    let mut draining: BTreeSet<String> = BTreeSet::new();
     let mut said_error: Option<String> = None;
     let mut saver = Saver {
         store: store.clone(),
@@ -534,12 +545,19 @@ pub async fn run_with(
                                 (false, false) => "off",
                             }
                         ));
+                        draining.remove(&ws);
                         connected.insert(ws);
                     }
                     LinkEvent::Detached { ws, why } => {
                         report(&format!("{}: disconnected ({why})", place(&host, &ws)));
+                        if let Some(detached) = &hooks.detached {
+                            detached(&ws);
+                        }
                         connected.remove(&ws);
                         player.machine.detached(&ws);
+                        if opts.observe.is_some() {
+                            draining.insert(ws);
+                        }
                     }
                     LinkEvent::Note(n) => report(&n),
                     LinkEvent::Item { ws, item } => {
@@ -601,6 +619,16 @@ pub async fn run_with(
             }
             link.report(ws, state);
         }
+        // A workspace gone: what is left of it, until nothing is. Only its own message counts
+        // as playing (another workspace's says what the speaker says), and its last line is
+        // the idle one.
+        draining.retain(|ws| {
+            let state = player.machine.state_for(ws);
+            if let Some(observe) = &opts.observe {
+                observe(ws, &state, false);
+            }
+            state.playing.is_some() || state.queued > 0 || state.following
+        });
     }
     // Quitting stops the voice, also what speech-dispatcher still has of the chunk.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), player.silence()).await;
@@ -986,6 +1014,8 @@ mod tests {
         notes: Arc<Mutex<Vec<String>>>,
         /// What the attached hook was told.
         attached: Arc<Mutex<Vec<Told>>>,
+        /// What the detached hook was told.
+        detached: Arc<Mutex<Vec<String>>>,
     }
 
     fn opts(store: &StateStore, notes: &Arc<Mutex<Vec<String>>>) -> SpeakerOpts {
@@ -1024,6 +1054,8 @@ mod tests {
         change(&mut opts);
         let attached = Arc::new(Mutex::new(Vec::new()));
         let told = attached.clone();
+        let detached = Arc::new(Mutex::new(Vec::new()));
+        let gone = detached.clone();
         let hooks = Hooks {
             attached: Some(Arc::new(
                 move |ws: &str, device: &str, attachment: Option<&str>| {
@@ -1034,6 +1066,9 @@ mod tests {
                     ))
                 },
             )),
+            detached: Some(Arc::new(move |ws: &str| {
+                gone.lock().unwrap().push(ws.to_string())
+            })),
         };
         let task = tokio::spawn(run_with(
             opts,
@@ -1054,6 +1089,7 @@ mod tests {
             task,
             notes,
             attached,
+            detached,
         }
     }
 
@@ -1337,6 +1373,78 @@ mod tests {
         r.item("default", msg(3, "Unheard.", Origin::Catchup));
         until("said", || r.fake.finished().len() == 1).await;
         assert_eq!(r.fake.spoken(), vec!["Unheard."]);
+        r.shut().await;
+    }
+
+    /// A workspace whose connection ends is told (the detached hook) at once; a request of it
+    /// still being said is observed until it is over, and its last state is the idle one:
+    /// what watches the states never keeps that workspace playing. Another workspace's
+    /// changes are not its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_workspace_gone_is_observed_until_its_request_is_said() {
+        let (_d, store) = store();
+        type Seen = (String, bool, u32, bool);
+        let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+        let watch = seen.clone();
+        let mut r = start_with(&store, FakeEngine::manual(), move |o| {
+            o.observe = Some(Arc::new(move |ws, state, speaking| {
+                watch.lock().unwrap().push((
+                    ws.to_string(),
+                    state.playing.is_some(),
+                    state.queued,
+                    speaking,
+                ))
+            }));
+        });
+        r.connect("default", Some("T"), 30).await;
+        r.connect("work", Some("W"), 1).await;
+        r.item(
+            "default",
+            ctl(CtlOp::Replace, Some(json!({"batch": 1, "count": 2}))),
+        );
+        r.item("default", req(30, "Asked for.", 1));
+        r.item("default", req(31, "And this.", 1));
+        until("speaking", || r.fake.speaking()).await;
+        r.send(ManualEvent::Disconnect {
+            ws: "default".into(),
+        });
+        until("told", || {
+            r.detached.lock().unwrap().as_slice() == ["default"]
+        })
+        .await;
+        let last = |ws: &str| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|s| s.0 == ws)
+                .cloned()
+        };
+        // Still said after the disconnect: observed as its own (playing, the next queued).
+        until("observed gone", || {
+            last("default")
+                .is_some_and(|(_, playing, queued, speaking)| playing && queued == 1 && !speaking)
+        })
+        .await;
+        // Its announcement ("Reading 2 messages."), then both.
+        for n in 1..=3 {
+            r.fake.finish();
+            until("said", || r.fake.finished().len() == n).await;
+        }
+        assert_eq!(r.fake.finished()[1..], ["Asked for.", "And this."]);
+        until("idle", || {
+            last("default") == Some(("default".into(), false, 0, false))
+        })
+        .await;
+        // Over: no more of it, whatever the others do.
+        let count = seen.lock().unwrap().len();
+        r.item("work", ctl(CtlOp::Live, Some(json!(true))));
+        until("work observed", || seen.lock().unwrap().len() > count).await;
+        assert!(
+            seen.lock().unwrap()[count..].iter().all(|s| s.0 == "work"),
+            "{:?}",
+            &seen.lock().unwrap()[count..]
+        );
         r.shut().await;
     }
 

@@ -110,27 +110,55 @@ export function runWithInput(
   });
 }
 
+/** A line clap prints after a usage error's own (`error: ...`). */
+const USAGE_TRAILER = /^(tip:|Usage:|For more information)/;
+
 /**
- * Why a `twr` that failed says it did, from its stderr: the line of a usage error
- * (`error: unexpected argument '--request-only' found`, from a `twr` older than a flag; its
- * last line is only "For more information, try '--help'."), without its `error:`; else the
- * last line. Each line without `prefix` (`twr:`, `twr speak:`, a timestamp before it).
+ * Why a `twr` that failed says it did, from its stderr (and its exit `code`): the line of a
+ * usage error (`error: unexpected argument '--request-only' found`, from a `twr` older than a
+ * flag; its last line is only "For more information, try '--help'."), without its `error:`;
+ * else the last line. A usage error is the last `error:` line when clap ended the run (exit
+ * code 2), or when only clap's own lines (`tip:`, `Usage:`, "For more information") follow
+ * it: an `error:` line said earlier in a run that ended for another reason is not the
+ * reason. Each line without `prefix` (`twr:`, `twr speak:`, a timestamp before it).
  */
 export function stderrError(
   stderr: string,
   prefix = /^twr:\s*/,
+  code?: number | null,
 ): string | undefined {
   const lines = stderr
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
-  const usage = lines.find((l) => /^error:/.test(l))?.replace(/^error:\s*/, "");
-  if (usage) return usage;
+  let at = lines.length - 1;
+  while (at >= 0 && !/^error:/.test(lines[at])) at--;
+  if (
+    at >= 0 &&
+    (code === 2 || lines.slice(at + 1).every((l) => USAGE_TRAILER.test(l)))
+  ) {
+    const usage = lines[at].replace(/^error:\s*/, "");
+    if (usage) return usage;
+  }
   return lines.pop()?.replace(prefix, "").trim() || undefined;
 }
 
 const cliError = (run: Run) =>
-  stderrError(run.stderr) || `twr exited with ${run.code}`;
+  stderrError(run.stderr, undefined, run.code) || `twr exited with ${run.code}`;
+
+/** What the speaker plays for one workspace (its `state` lines). */
+interface WorkspaceState {
+  playing: boolean;
+  paused: boolean;
+  queued: number;
+  following: boolean;
+  reading?: { thread: string; seq: number };
+  error?: string;
+}
+
+/** Nothing of that workspace is under way: it adds nothing to what is shown. */
+const idle = (w: WorkspaceState) =>
+  !w.playing && !w.queued && !w.following && !w.reading;
 
 export interface SpeakerEvent {
   running: boolean;
@@ -250,18 +278,15 @@ export class DesktopVoice {
   private requestId = 0;
   /** The download under way: a second click waits for it rather than starting another. */
   private setupRun?: Promise<unknown>;
-  /** What it plays per workspace: the state shown is all of them together. */
-  private workspaces = new Map<
-    string,
-    {
-      playing: boolean;
-      paused: boolean;
-      queued: number;
-      following: boolean;
-      reading?: { thread: string; seq: number };
-      error?: string;
-    }
-  >();
+  /**
+   * What it plays per workspace: the state shown is all of them together. A workspace's entry
+   * goes once it disconnected and is idle: a speaker that says `detached` (`features` of its
+   * first line) reports what it still says of that workspace until its idle line; with an
+   * older one, at its disconnect (it says nothing more of it).
+   */
+  private workspaces = new Map<string, WorkspaceState>();
+  /** The workspaces that disconnected (`detached` lines) and were not attached since. */
+  private gone = new Set<string>();
   /** The workspaces whose hubs have the speaker attached (`attachedWorkspaces`). */
   private attachedTo = new Set<string>();
   /** Their hubs' ids of its registration (`attachments`). */
@@ -565,6 +590,37 @@ export class DesktopVoice {
     };
   }
 
+  /**
+   * `workspace` disconnected: its registration is gone, and its state with it once it is
+   * idle (`now`: at once, an older speaker that says nothing more of it).
+   */
+  private leave(workspace: string, now: boolean) {
+    this.gone.add(workspace);
+    const state = this.workspaces.get(workspace);
+    const forgot =
+      state !== undefined &&
+      (now || idle(state)) &&
+      this.workspaces.delete(workspace);
+    this.publish({
+      ...this.attachedPatch(workspace, false),
+      ...(forgot ? this.aggregate() : {}),
+    });
+  }
+
+  /** What every workspace plays, together. */
+  private aggregate(): Partial<SpeakerEvent> {
+    const all = [...this.workspaces.values()];
+    const reading = [...this.workspaces].find(([, w]) => w.reading);
+    return {
+      playing: all.some((w) => w.playing),
+      paused: all.some((w) => w.paused),
+      queued: all.reduce((n, w) => n + w.queued, 0),
+      following: all.some((w) => w.following),
+      reading: reading && { workspace: reading[0], ...reading[1].reading! },
+      error: all.find((w) => w.error)?.error,
+    };
+  }
+
   /** Detached from every workspace (standing by, ended). */
   private detachedPatch(): Partial<SpeakerEvent> {
     this.attachedTo.clear();
@@ -633,8 +689,14 @@ export class DesktopVoice {
       { env: this.env(), stdio: "pipe" },
     );
     this.speaker = child;
+    this.workspaces.clear();
+    this.gone.clear();
     // A control written as the speaker exits fails with EPIPE: its close says what happened.
     child.stdin.on("error", () => {});
+    /** It says each disconnect on stdout (`detached`): its notes are not read for them. */
+    let saysDetached = false;
+    /** Why it could not be started (`error` before it ran), said once it closed. */
+    let spawnError: string | undefined;
     this.publish({
       running: true,
       active: false,
@@ -650,10 +712,16 @@ export class DesktopVoice {
         out = out.slice(end + 1);
         try {
           const v = JSON.parse(line);
-          if (v.type === "speaker" && typeof v.device === "string")
-            this.publish({ device: v.device });
+          if (v.type === "speaker") {
+            saysDetached =
+              Array.isArray(v.features) && v.features.includes("detached");
+            if (typeof v.device === "string")
+              this.publish({ device: v.device });
+          }
           // A workspace's hub registered it (once connected, and again after each
           // reconnect).
+          if (v.type === "attached" && typeof v.workspace === "string")
+            this.gone.delete(v.workspace);
           if (v.type === "attached")
             this.publish({
               ...(typeof v.workspace === "string"
@@ -668,8 +736,12 @@ export class DesktopVoice {
                 : { attached: true, requestOnly: false }),
               ...(typeof v.device === "string" ? { device: v.device } : {}),
             });
+          // Its registration is gone; what it still says of it comes in `state` lines,
+          // until the idle one.
+          if (v.type === "detached" && typeof v.workspace === "string")
+            this.leave(v.workspace, false);
           if (v.type === "state" && typeof v.workspace === "string") {
-            this.workspaces.set(v.workspace, {
+            const state: WorkspaceState = {
               playing: Boolean(v.playing),
               paused: Boolean(v.paused),
               queued: Number(v.queued) || 0,
@@ -681,21 +753,11 @@ export class DesktopVoice {
                   ? { thread: v.reading.thread, seq: v.reading.seq }
                   : undefined,
               error: typeof v.error === "string" ? v.error : undefined,
-            });
-            const all = [...this.workspaces.values()];
-            const reading = [...this.workspaces].find(([, w]) => w.reading);
-            this.publish({
-              active: true,
-              playing: all.some((w) => w.playing),
-              paused: all.some((w) => w.paused),
-              queued: all.reduce((n, w) => n + w.queued, 0),
-              following: all.some((w) => w.following),
-              reading: reading && {
-                workspace: reading[0],
-                ...reading[1].reading!,
-              },
-              error: all.find((w) => w.error)?.error,
-            });
+            };
+            if (this.gone.has(v.workspace) && idle(state))
+              this.workspaces.delete(v.workspace);
+            else this.workspaces.set(v.workspace, state);
+            this.publish({ active: true, ...this.aggregate() });
           }
         } catch {
           /* A line of a newer speaker. */
@@ -711,30 +773,54 @@ export class DesktopVoice {
       while ((end = errLine.indexOf("\n")) >= 0) {
         const line = errLine.slice(0, end);
         errLine = errLine.slice(end + 1);
-        if (/standing by/.test(line))
-          this.publish({ active: false, ...this.detachedPatch() });
-        // `twr speak: <workspace>: disconnected (why)`, a timestamp before it off a terminal.
+        if (/standing by/.test(line)) {
+          // An older speaker says nothing more of a workspace it stands by for.
+          const had = this.workspaces.size;
+          if (!saysDetached) {
+            const ws = /twr speak: (.+?): another speaker of this device/.exec(
+              line,
+            );
+            if (ws) this.workspaces.delete(ws[1]);
+            else this.workspaces.clear();
+          }
+          this.publish({
+            active: false,
+            ...this.detachedPatch(),
+            ...(this.workspaces.size !== had ? this.aggregate() : {}),
+          });
+        }
+        // `twr speak: <workspace>: disconnected (why)`, a timestamp before it off a terminal:
+        // read only from an older speaker, which has no `detached` line (from a newer one it
+        // could come after the stdout of a reconnect that followed it).
         const gone = /twr speak: (.+?): disconnected \(/.exec(line);
-        if (gone) this.publish(this.attachedPatch(gone[1], false));
-        else if (/: disconnected \(/.test(line))
-          this.publish(this.detachedPatch());
+        if (saysDetached) {
+          /* Its `detached` lines say it. */
+        } else if (gone) this.leave(gone[1], true);
+        else if (/: disconnected \(/.test(line)) {
+          const had = this.workspaces.size;
+          this.workspaces.clear();
+          this.publish({
+            ...this.detachedPatch(),
+            ...(had ? this.aggregate() : {}),
+          });
+        }
         if (/this speaker speaks now|connected; live reading/.test(line))
           this.publish({ active: true });
       }
     });
+    // Running until it closed: `close` comes once it exited and its output ended (all its
+    // lines read), also after an `error` that it could not be started; an `error` while it
+    // runs (a signal that could not be sent) leaves it running. Its engines never hold its
+    // stdout or stderr (twr speak gives them neither), so a speaker killed closes at once.
     child.on("error", (error) => {
-      this.speaker = undefined;
-      this.publish({
-        running: false,
-        active: false,
-        ...this.detachedPatch(),
-        error: error.message,
-      });
+      if (child.pid === undefined) spawnError = error.message;
     });
     child.on("close", (code) => {
       if (this.speaker === child) this.speaker = undefined;
+      else if (this.speaker) return;
       this.workspaces.clear();
-      const last = stderrError(err, /^.*twr speak:\s*/);
+      this.gone.clear();
+      const last = stderrError(err, /^.*twr speak:\s*/, code);
       this.publish({
         running: false,
         active: false,
@@ -744,7 +830,7 @@ export class DesktopVoice {
         queued: 0,
         following: false,
         reading: undefined,
-        error: code ? last : undefined,
+        error: spawnError ?? (code ? last : undefined),
       });
     });
     return this.state;

@@ -581,6 +581,23 @@ else echo '{"available":false,"local":false,"problem":"no speech model yet","set
       ),
     ).toBe("no engine");
     expect(stderrError("\n\n")).toBeUndefined();
+    // An `error:` line said earlier in a run that ended for another reason is not why.
+    const stale =
+      "error: speech engine: say not found on PATH\n2026-11-27 10:00:00 twr speak: default: connected\ntwr speak: the hub went away\n";
+    expect(stderrError(stale, /^.*twr speak:\s*/, 1)).toBe("the hub went away");
+    expect(stderrError(stale, /^.*twr speak:\s*/)).toBe("the hub went away");
+    // Clap ended it (exit code 2): its error line, whatever follows it.
+    expect(
+      stderrError(
+        "error: invalid value 'x' for '--rate <WPM>'\n\nUsage: twr speak [OPTIONS]\n       twr speak --ssh <HOST>\n\nFor more information, try '--help'.\n",
+        undefined,
+        2,
+      ),
+    ).toBe("invalid value 'x' for '--rate <WPM>'");
+    // An error line that is the last one is the reason.
+    expect(stderrError("twr: starting\nerror: no voice\n", undefined, 1)).toBe(
+      "no voice",
+    );
   });
   it.runIf(existsSync(builtTwr))(
     "says the built twr's usage error",
@@ -668,7 +685,31 @@ if (cmd === "voice" && sub === "serve") {
   if (mode.startsWith("command") && process.argv.includes("--local-only")) { process.stderr.write("twr: the recognizer is not local\\n"); process.exit(1); }
   process.stdin.resume();
   process.stdin.on("end", () => console.log(JSON.stringify({ text: "from cli" })));
+} else if (cmd === "speak" && (mode === "detach" || mode === "old-detach")) {
+  const say = (v) => console.log(JSON.stringify(v));
+  const state = (ws, playing, reading) => say({ type: "state", workspace: ws, playing, paused: false, queued: 0, live: true, following: false, error: null, ...(reading ? { reading } : {}) });
+  const note = (s) => setTimeout(() => process.stderr.write(s + "\\n"), 0);
+  say({ type: "speaker", device: "dev-1", name: "x", ...(mode === "detach" ? { features: ["detached"] } : {}) });
+  const at = (ms, f) => setTimeout(f, ms);
+  at(50, () => { say({ type: "attached", device: "dev-1", workspace: "default", attachment: "att-1" }); say({ type: "attached", device: "dev-1", workspace: "ws-2", attachment: "att-2" }); });
+  // ws-2's reply is read (every workspace's line says the speaker speaks).
+  at(100, () => { state("ws-2", true, { thread: "c-2", seq: 3 }); state("default", true); });
+  if (mode === "detach") {
+    // ws-2 disconnects while its request is still said: it goes on being reported.
+    at(150, () => { say({ type: "detached", workspace: "ws-2" }); note("twr speak: ws-2: disconnected (the hub stopped)"); });
+    at(200, () => { state("ws-2", false); });
+    at(250, () => say({ type: "attached", device: "dev-1", workspace: "ws-2", attachment: "att-3" }));
+    // A note of a disconnect read after the reconnect's line: not the speaker's word on it.
+    at(300, () => note("twr speak: ws-2: disconnected (late)"));
+  } else {
+    at(150, () => note("2026-11-27 10:00:00 twr speak: ws-2: disconnected (the hub stopped)"));
+  }
+  // Another workspace's idle update: the speaker is quiet now.
+  at(350, () => state("default", false));
+  at(400, () => log("speak done"));
+  process.stdin.on("data", (d) => { if (String(d).includes("quit")) process.exit(0); });
 } else if (cmd === "speak") {
+  if (mode === "stale-error") { process.stderr.write("error: speech engine: say not found on PATH\\n2026-11-27 10:00:00 twr speak: default: connected; live reading on\\ntwr speak: the state file is unreadable\\n"); process.exit(1); }
   if (mode === "unknown-flag") { process.stderr.write("error: unexpected argument '--request-only' found\\n\\n  tip: to pass '--request-only' as a value, use '-- --request-only'\\n\\nUsage: twr speak --control <MODE>\\n\\nFor more information, try '--help'.\\n"); process.exit(2); }
   console.log(JSON.stringify({ type: "speaker", device: "dev-1", name: "x" }));
   let n = 0;
@@ -990,6 +1031,80 @@ if (cmd === "voice" && sub === "serve") {
     await until(() => ended(ok));
     await new Promise((r) => setTimeout(r, 600));
     expect(ok.runs()).not.toContain("speak term");
+  });
+  it("forgets a workspace that disconnected once what it still said of it is over", async () => {
+    const f = fake("detach");
+    await f.voice.speakerControl("start");
+    type Seen = {
+      playing?: boolean;
+      reading?: unknown;
+      attachments?: Record<string, string>;
+    };
+    const seen = () => f.events.map((e) => e.speaker as Seen);
+    await until(() => f.runs().includes("speak done"));
+    // Detached (its registration gone) while its request is still read: still playing.
+    const both = seen().findIndex((s) => s.attachments?.["ws-2"] === "att-2");
+    expect(both).toBeGreaterThan(0);
+    const detached = seen().findIndex(
+      (s, i) => i > both && s.attachments && !("ws-2" in s.attachments),
+    );
+    expect(detached).toBeGreaterThan(both);
+    expect(seen()[detached]).toMatchObject({
+      playing: true,
+      reading: { workspace: "ws-2", thread: "c-2", seq: 3 },
+    });
+    // Its idle line, then another workspace's: quiet, nothing being read. The late note of
+    // the disconnect drops nothing of the registration made since.
+    expect(seen().at(-1)).toMatchObject({
+      playing: false,
+      reading: undefined,
+      attachments: { default: "att-1", "ws-2": "att-3" },
+    });
+    await f.voice.speakerControl("stop");
+  });
+  it("with an older twr, forgets a workspace's state at its disconnect", async () => {
+    const f = fake("old-detach");
+    await f.voice.speakerControl("start");
+    await until(() => f.runs().includes("speak done"));
+    const last = f.events.at(-1)!.speaker as {
+      playing?: boolean;
+      reading?: unknown;
+      attachedWorkspaces?: string[];
+    };
+    // Without it, ws-2's last state (playing, reading c-2) would stay for good.
+    expect(last).toMatchObject({
+      playing: false,
+      reading: undefined,
+      attachedWorkspaces: ["default"],
+    });
+    expect(
+      f.events.some(
+        (e) =>
+          (e.speaker as { reading?: { thread: string } }).reading?.thread ===
+          "c-2",
+      ),
+    ).toBe(true);
+    await f.voice.speakerControl("stop");
+  });
+  it("says why the speaker could not start, once it is over", async () => {
+    const events: { speaker: { running?: boolean; error?: string } }[] = [];
+    const voice = new DesktopVoice(
+      () => join(tmpdir(), "no-such-twr-here"),
+      () => process.env,
+      (e) => events.push(e as never),
+    );
+    await voice.speakerControl("start");
+    await until(() => events.at(-1)?.speaker.running === false);
+    expect(events.at(-1)!.speaker.error).toMatch(/ENOENT/);
+    expect(events.filter((e) => e.speaker.running === false)).toHaveLength(1);
+  });
+  it("says why the speaker ended, not an error line it said before", async () => {
+    const f = fake("stale-error");
+    await f.voice.speakerControl("start");
+    await until(() => f.events.at(-1)?.speaker.running === false);
+    expect((f.events.at(-1)!.speaker as { error?: string }).error).toBe(
+      "the state file is unreadable",
+    );
   });
   it("with an older twr, whose attached line names no workspace, says only attached", async () => {
     const f = fake("old-speak");
