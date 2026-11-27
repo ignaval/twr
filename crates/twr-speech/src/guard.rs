@@ -3,24 +3,37 @@
 //! anything of it.
 //!
 //! A speaker ([`crate::engine`]) runs it for each program, as
-//! `twr speech guard [--entry] [--cancel ARG]... -- PROGRAM [ARG]...`, in a process group of
-//! its own, with:
+//! `twr speech guard --control FD [--entry FD] [--cancel ARG]... -- PROGRAM [ARG]...`, in a
+//! process group of its own, with:
 //!
 //! - its standard input, output and error the program's (the speaker's pipes: the text goes
 //!   in, the program's error comes back); the guard hands them to the program and keeps
 //!   `/dev/null` on its own;
-//! - descriptor [`CONTROL_FD`]: one end of a Unix socket pair whose other end only the speaker
+//! - descriptor `--control FD`: one end of a Unix socket pair whose other end only the speaker
 //!   has;
-//! - with `--entry`, descriptor [`ENTRY_FD`]: the utterance's entry in the speaker's tracking
-//!   directory (`engine::live_dir`), locked (`flock`, exclusive) by the speaker as it made
-//!   it. The guard alone holds that lock from then on, for as long as it lives: neither the
-//!   program nor anything it starts gets the descriptor (nor the socket's).
+//! - with `--entry FD`: the utterance's entry in the speaker's tracking directory
+//!   (`engine::live_dir`), locked (`flock`, exclusive) by the speaker as it made it, which
+//!   holds [`NEW`] already. The guard alone holds that lock from then on, for as long as it
+//!   lives: neither the program nor anything it starts gets the descriptor (nor the socket's).
+//!
+//! The speaker passes both by number, as they are in its own table (10 or more): nothing is
+//! moved onto a fixed number as the guard starts, so nothing of the spawn's own (the pipe
+//! that reports an `exec` error) can be overwritten.
+//!
+//! An entry is a log of records, one line each, only ever appended ([`record`]): `new` (the
+//! speaker's, as it made it), `started`, then `confirmed` or `unconfirmed`. A write that fails
+//! midway leaves at most a line without its end, which counts for nothing: what the entry says
+//! is its last whole line ([`last_record`]). So no failed write ever leaves it empty, nor
+//! makes it say less than what happened.
 //!
 //! What it does:
 //!
-//! 1. With an entry, it writes `started` in it, then starts the program in a new process group
-//!    of the program's own (its id the program's pid), outside the guard's. A program it can't
-//!    start: `failed <errno>` on the socket, `confirmed` (nothing runs), exit 127.
+//! 1. With an entry, it records `started` in it, whole, before anything starts: when it can't
+//!    (the disk full, a file size limit), the program is not started: `unrecorded <errno>`
+//!    on the socket, `confirmed` (nothing runs, and the entry still says `new`), exit 125.
+//!    Then it starts the program in a new process group of the program's own (its id the
+//!    program's pid), outside the guard's. A program it can't start: `failed <errno>` on the
+//!    socket, `confirmed` (nothing runs), exit 127.
 //! 2. It waits for the first of: the program's end, a line on the socket (the speaker's
 //!    `stop`), the socket's end without one (the speaker is gone, however it ended: SIGKILL
 //!    too).
@@ -39,18 +52,22 @@
 //!    run their own and say how it went).
 //! 6. Its outcome: `confirmed` when the program's group was seen empty, `unconfirmed`
 //!    otherwise (the program did not exit, or something stayed in its group: a process that
-//!    can't be killed, a zombie its parent does not reap). Written in the entry first, then
-//!    said on the socket; then the guard exits as the program did (its exit code, or the
-//!    signal that ended it), releasing the lock.
+//!    can't be killed, a zombie its parent does not reap; or whether it exited could not be
+//!    known). Recorded in the entry first, then said on the socket; then the guard exits as
+//!    the program did (its exit code, or the signal that ended it), releasing the lock.
 //!
 //! A process that left the program's group (`setsid`, a daemon such as speech-dispatcher) is
 //! not tracked: for a daemon, the cancel is what silences it. The guard ignores SIGTERM,
-//! SIGINT, SIGHUP, SIGQUIT and SIGPIPE (the program gets them back at their default), so a
-//! speaker's group or terminal asked to stop leaves it to finish.
+//! SIGINT, SIGHUP, SIGQUIT, SIGPIPE and SIGXFSZ (the program gets them back at their default),
+//! so a speaker's group or terminal asked to stop leaves it to finish, and a write past a file
+//! size limit fails instead of killing it. It sets SIGCHLD to its default whatever it
+//! inherited (ignored, the system would reap its children for it, and their ids could be
+//! another's as it signals them).
 //!
 //! Every signal it sends goes through [`Unreaped::kill_group`]: to the group of a child of its
-//! own that it has not reaped yet, whose id no other process can take while that child, alive
-//! or a zombie, holds its pid. No pid of another process is ever signalled.
+//! own that it has not reaped yet (and that the system says is still its own to wait for),
+//! whose id no other process can take while that child, alive or a zombie, holds its pid. No
+//! pid of another process is ever signalled.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -60,13 +77,10 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// The guard's end of its control socket.
-pub const CONTROL_FD: RawFd = 3;
+/// The record a speaker makes its entry with, before any guard has it: nothing started.
+pub const NEW: &str = "new\n";
 
-/// The utterance's entry, locked, with `--entry`.
-pub const ENTRY_FD: RawFd = 4;
-
-/// What an entry holds once the guard started the program (and until it says its outcome).
+/// The record the guard makes before it starts the program.
 pub const STARTED: &str = "started\n";
 
 /// An entry's outcome, or the socket's: the program's group was seen empty.
@@ -74,6 +88,14 @@ pub const CONFIRMED: &str = "confirmed\n";
 
 /// An entry's outcome, or the socket's: the program's group was not seen empty.
 pub const UNCONFIRMED: &str = "unconfirmed\n";
+
+/// What an entry's records (`text`, all of it) say: its last whole line, without its end
+/// (`new`, `started`, `confirmed`, `unconfirmed`); none when it has no whole line. A line
+/// without its end (a write that failed midway) counts for nothing.
+pub fn last_record(text: &str) -> Option<&str> {
+    let whole = &text[..text.rfind('\n')?];
+    Some(whole.rsplit('\n').next().unwrap_or(whole))
+}
 
 /// How long a stopped program (or a cancel past its time) is waited for once killed.
 pub const LEADER_WAIT: Duration = Duration::from_secs(1);
@@ -89,18 +111,20 @@ pub const CANCEL_WAIT: Duration = Duration::from_secs(1);
 pub const TEST_ENV: &str = "TWR_SPEECH_GUARD_TEST";
 
 /// The signals the guard ignores (and its children get back at their default).
-const IGNORED: [libc::c_int; 5] = [
+const IGNORED: [libc::c_int; 6] = [
     libc::SIGTERM,
     libc::SIGINT,
     libc::SIGHUP,
     libc::SIGQUIT,
     libc::SIGPIPE,
+    libc::SIGXFSZ,
 ];
 
 /// What the guard was asked to run.
 #[derive(Debug, PartialEq)]
 struct Args {
-    entry: bool,
+    control: RawFd,
+    entry: Option<RawFd>,
     cancel: Vec<OsString>,
     program: OsString,
     args: Vec<OsString>,
@@ -108,10 +132,21 @@ struct Args {
 
 fn parse(args: Vec<OsString>) -> Result<Args, String> {
     let mut it = args.into_iter();
-    let (mut entry, mut cancel) = (false, Vec::new());
+    let (mut control, mut entry, mut cancel) = (None, None, Vec::new());
+    let fd = |flag: &str, v: Option<OsString>| -> Result<RawFd, String> {
+        let v = v.ok_or(format!("{flag} needs a descriptor"))?;
+        match v.to_str().and_then(|s| s.parse::<RawFd>().ok()) {
+            // Never a standard one: those are the program's.
+            Some(n) if n > 2 => Ok(n),
+            _ => Err(format!(
+                "{flag} {v:?}: not a descriptor past the standard ones"
+            )),
+        }
+    };
     loop {
         match it.next() {
-            Some(a) if a == "--entry" => entry = true,
+            Some(a) if a == "--control" => control = Some(fd("--control", it.next())?),
+            Some(a) if a == "--entry" => entry = Some(fd("--entry", it.next())?),
             Some(a) if a == "--cancel" => {
                 cancel.push(it.next().ok_or("--cancel needs an argument")?);
             }
@@ -120,8 +155,13 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
             None => return Err("no program: `-- PROGRAM [ARG]...`".into()),
         }
     }
+    let control = control.ok_or("no --control descriptor")?;
+    if entry == Some(control) {
+        return Err("--control and --entry name the same descriptor".into());
+    }
     let program = it.next().ok_or("no program: `-- PROGRAM [ARG]...`")?;
     Ok(Args {
+        control,
         entry,
         cancel,
         program,
@@ -138,8 +178,7 @@ pub fn main(args: Vec<OsString>) -> ! {
         std::process::exit(125)
     };
     let args = parse(args).unwrap_or_else(|e| fail(e));
-    let fds = [Some(CONTROL_FD), args.entry.then_some(ENTRY_FD)];
-    for fd in fds.into_iter().flatten() {
+    for fd in [Some(args.control), args.entry].into_iter().flatten() {
         // SAFETY: only sets a flag of a descriptor of this process.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
             fail(format!(
@@ -148,11 +187,14 @@ pub fn main(args: Vec<OsString>) -> ! {
             ));
         }
     }
-    for s in IGNORED {
-        // SAFETY: sets this process's disposition of a signal that has no handler of ours.
-        unsafe {
+    // SAFETY: sets this process's dispositions of signals that have no handler of ours.
+    unsafe {
+        for s in IGNORED {
             libc::signal(s, libc::SIG_IGN);
         }
+        // Ignored, its children would be reaped by the system as they exit: their ids (and
+        // their groups') free for another process while the guard still takes them as its own.
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
     }
     run(args)
 }
@@ -172,56 +214,86 @@ pub fn test_entry() {
 }
 
 fn run(a: Args) -> ! {
-    if a.entry {
-        record(STARTED);
+    let ctl = a.control;
+    if let Some(entry) = a.entry {
+        if let Err(e) = record(entry, STARTED) {
+            // Not started: the entry still says `new` (a line cut short counts for nothing).
+            tell(
+                ctl,
+                &format!("unrecorded {}\n", e.raw_os_error().unwrap_or(0)),
+            );
+            tell(ctl, CONFIRMED);
+            std::process::exit(125)
+        }
     }
     let mut cmd = Command::new(&a.program);
     cmd.args(&a.args);
     let mut program = match Unreaped::spawn(&mut cmd) {
         Ok(p) => p,
         Err(e) => {
-            tell(&format!("failed {}\n", e.raw_os_error().unwrap_or(0)));
-            if a.entry {
-                record(CONFIRMED);
+            tell(ctl, &format!("failed {}\n", e.raw_os_error().unwrap_or(0)));
+            if let Some(entry) = a.entry {
+                // Not recorded: it says `started`, not confirmed (nothing ran, though).
+                let _ = record(entry, CONFIRMED);
             }
-            tell(CONFIRMED);
+            tell(ctl, CONFIRMED);
             std::process::exit(127)
         }
     };
     // The program has its standard descriptors: none is held open by the guard from now on
     // (its stdin's writer sees it end with the program, its stderr's reader too).
     quiet_stdio();
-    let stopped = program.wait_or_stop();
+    let stopped = program.wait_or_stop(ctl);
     let mut confirmed = true;
-    if stopped {
+    if stopped && program.state == Exit::Running {
         program.kill_group();
-        if !program.wait_exit(LEADER_WAIT, true) {
-            confirmed = false;
-        }
+        program.wait_exit(LEADER_WAIT, true);
     }
     let mut status = None;
-    if program.exited() {
-        // A zombie now: its pid still holds the group's id. What it left there goes.
-        program.kill_group();
-        std::thread::sleep(Duration::from_millis(1));
-        program.kill_group();
-        let pgid = program.pid;
-        let raw = program.reap();
-        tell(&format!("exited {raw}\n"));
-        if !group_gone(pgid, GROUP_WAIT) {
-            confirmed = false;
+    match program.state {
+        Exit::Exited => {
+            // A zombie now: its pid still holds the group's id. What it left there goes.
+            program.kill_group();
+            std::thread::sleep(Duration::from_millis(1));
+            program.kill_group();
+            let pgid = program.pid;
+            match program.reap() {
+                Some(raw) => {
+                    tell(ctl, &format!("exited {raw}\n"));
+                    status = Some(raw);
+                }
+                // How it ended is not known: not said, and not confirmed.
+                None => confirmed = false,
+            }
+            if !group_gone(pgid, GROUP_WAIT) {
+                confirmed = false;
+            }
         }
-        status = Some(raw);
+        // It did not exit (it can't be killed), or whether it did can't be known.
+        Exit::Running | Exit::Lost => confirmed = false,
     }
     if stopped && !a.cancel.is_empty() {
         cancel(&a.cancel);
     }
     let outcome = if confirmed { CONFIRMED } else { UNCONFIRMED };
-    if a.entry {
-        record(outcome);
+    if let Some(entry) = a.entry {
+        // Not recorded: it still says `started`, which is not confirmed either.
+        let _ = record(entry, outcome);
     }
-    tell(outcome);
+    tell(ctl, outcome);
     exit_like(status)
+}
+
+/// What is known of an [`Unreaped`] child's end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Exit {
+    /// Not seen to exit.
+    Running,
+    /// Exited (a zombie, not reaped yet).
+    Exited,
+    /// Waiting for it failed: whether it exited is not known (nor, then, whether its id is
+    /// still its own), so it is never signalled again.
+    Lost,
 }
 
 /// A child of the guard, in a process group of its own, not reaped yet: its pid, and the id
@@ -229,16 +301,18 @@ fn run(a: Args) -> ! {
 /// over while the pid that made it is held, alive or a zombie).
 struct Unreaped {
     pid: libc::pid_t,
-    /// Readable once it exited (a thread waits for that without reaping it: `WNOWAIT`).
+    /// A byte on it once its watcher's wait ended (`waitid` with `WNOWAIT`, which leaves it
+    /// unreaped): `x` it exited, anything else (or its end) the wait failed.
     exits: UnixStream,
-    exited: bool,
+    state: Exit,
 }
 
 impl Unreaped {
     /// Starts `cmd` as the leader of a new process group, its signals at their default and
-    /// [`TEST_ENV`] out of its environment. "Text file busy" (ETXTBSY: a program written just
-    /// now, whose write descriptor a process forked meanwhile holds until its own exec) passes
-    /// in a moment: tried again a few times.
+    /// [`TEST_ENV`] out of its environment. Its watcher (a thread) is made first: one that
+    /// can't be is an error before anything runs. "Text file busy" (ETXTBSY: a program written
+    /// just now, whose write descriptor a process forked meanwhile holds until its own exec)
+    /// passes in a moment: tried again a few times.
     fn spawn(cmd: &mut Command) -> std::io::Result<Unreaped> {
         cmd.process_group(0).env_remove(TEST_ENV);
         // SAFETY: `signal` is async-signal-safe and touches only the child's dispositions.
@@ -251,6 +325,31 @@ impl Unreaped {
             });
         }
         let (exits, tell_exit) = UnixStream::pair()?;
+        let (pid_tx, pid_rx) = std::sync::mpsc::channel::<libc::pid_t>();
+        std::thread::Builder::new().spawn(move || {
+            // No child: nothing started.
+            let Ok(pid) = pid_rx.recv() else { return };
+            let said = loop {
+                // SAFETY: a zeroed siginfo_t is a valid out-parameter; `WNOWAIT` leaves the
+                // child as it is (a zombie, once it exited).
+                let r = unsafe {
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if r == 0 {
+                    break b"x";
+                }
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break b"?";
+                }
+            };
+            let _ = (&tell_exit).write_all(said);
+        })?;
         let mut tries = 0;
         let child = loop {
             match cmd.spawn() {
@@ -264,62 +363,92 @@ impl Unreaped {
         let pid = child.id() as libc::pid_t;
         // Dropping a `std::process::Child` neither waits for it nor signals it.
         drop(child);
-        std::thread::spawn(move || {
-            loop {
-                // SAFETY: a zeroed siginfo_t is a valid out-parameter; `WNOWAIT` leaves the
-                // child as it is (a zombie, once it exited).
-                let r = unsafe {
-                    let mut info: libc::siginfo_t = std::mem::zeroed();
-                    libc::waitid(
-                        libc::P_PID,
-                        pid as libc::id_t,
-                        &mut info,
-                        libc::WEXITED | libc::WNOWAIT,
-                    )
-                };
-                if r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break;
-                }
-            }
-            let _ = (&tell_exit).write_all(b"x");
-        });
-        Ok(Unreaped {
+        let mut it = Unreaped {
             pid,
             exits,
-            exited: false,
-        })
+            state: Exit::Running,
+        };
+        if pid_tx.send(pid).is_err() {
+            // Its watcher is gone (it can't be, short of a panic): not left running unwatched.
+            it.kill_group();
+            it.reap();
+            return Err(std::io::Error::other("its watcher ended"));
+        }
+        Ok(it)
     }
 
-    /// Kills its process group whole (SIGKILL). The only signal the guard sends.
-    fn kill_group(&self) {
+    /// Whether it is still this process's to wait for (running, or a zombie not reaped), as
+    /// the system says now, without waiting. Only this process can change that (by reaping
+    /// it: SIGCHLD is at its default), so it holds until [`Unreaped::reap`].
+    fn ours(&self) -> bool {
+        loop {
+            // SAFETY: a zeroed siginfo_t is a valid out-parameter; `WNOWAIT | WNOHANG` neither
+            // reaps nor waits.
+            let r = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(
+                    libc::P_PID,
+                    self.pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                )
+            };
+            if r == 0 {
+                return true;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return false;
+            }
+        }
+    }
+
+    /// Kills its process group whole (SIGKILL). The only signal the guard sends; never once
+    /// whether it is still its own is not known ([`Exit::Lost`], [`Unreaped::ours`]).
+    fn kill_group(&mut self) {
+        if self.state == Exit::Lost {
+            return;
+        }
+        if !self.ours() {
+            self.state = Exit::Lost;
+            return;
+        }
         // SAFETY: a negative pid names the group of a child of ours not reaped yet (`reap`
-        // consumes `self`), whose id is still its own.
+        // consumes `self`, and nothing else reaps it), whose id is still its own.
         unsafe {
             libc::kill(-self.pid, libc::SIGKILL);
         }
     }
 
-    /// Whether it exited, without waiting.
-    fn exited(&mut self) -> bool {
-        self.wait_exit(Duration::ZERO, false)
+    /// Reads what its watcher said, waiting at most `limit` (none: as long as it takes);
+    /// whether it said (its state is no longer [`Exit::Running`]).
+    fn watch(&mut self, limit: Option<Duration>) -> bool {
+        if self.state != Exit::Running {
+            return true;
+        }
+        if !readable(&[self.exits.as_raw_fd()], limit)[0] {
+            return false;
+        }
+        let mut b = [0u8; 1];
+        self.state = match std::io::Read::read(&mut &self.exits, &mut b) {
+            Ok(1) if b[0] == b'x' => Exit::Exited,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return false,
+            _ => Exit::Lost,
+        };
+        true
     }
 
-    /// Waits at most `limit` until it exited (not reaping it), killing its group again every
-    /// 50 ms with `rekill`; whether it did.
+    /// Waits at most `limit` until it exited (not reaping it), or waiting for it failed,
+    /// killing its group again every 50 ms with `rekill`; whether either came.
     fn wait_exit(&mut self, limit: Duration, rekill: bool) -> bool {
         let until = Instant::now() + limit;
         loop {
-            if self.exited {
-                return true;
-            }
             let left = until.saturating_duration_since(Instant::now());
             let step = if rekill {
                 left.min(Duration::from_millis(50))
             } else {
                 left
             };
-            if readable(&[self.exits.as_raw_fd()], Some(step))[0] {
-                self.exited = true;
+            if self.watch(Some(step)) {
                 return true;
             }
             if Instant::now() >= until {
@@ -331,19 +460,18 @@ impl Unreaped {
         }
     }
 
-    /// Waits until it exits or the speaker says stop (a line on the socket, or its end):
-    /// whether the speaker did first.
-    fn wait_or_stop(&mut self) -> bool {
+    /// Waits until it exits (or waiting for it fails) or the speaker says stop on `ctl` (a
+    /// line, or its end): whether the speaker did first.
+    fn wait_or_stop(&mut self, ctl: RawFd) -> bool {
         loop {
-            let ready = readable(&[self.exits.as_raw_fd(), CONTROL_FD], None);
-            if ready[0] {
-                self.exited = true;
+            let ready = readable(&[self.exits.as_raw_fd(), ctl], None);
+            if ready[0] && self.watch(Some(Duration::ZERO)) {
                 return false;
             }
             if ready[1] {
                 let mut b = [0u8; 64];
                 // SAFETY: reads into a buffer of ours.
-                let n = unsafe { libc::read(CONTROL_FD, b.as_mut_ptr().cast(), b.len()) };
+                let n = unsafe { libc::read(ctl, b.as_mut_ptr().cast(), b.len()) };
                 let again = n == -1
                     && matches!(
                         std::io::Error::last_os_error().raw_os_error(),
@@ -357,17 +485,21 @@ impl Unreaped {
         }
     }
 
-    /// Reaps it (once it exited): its wait status. Its pid, and its group's id, may be another
-    /// process's from now on.
-    fn reap(self) -> i32 {
+    /// Reaps it (once it exited): its wait status; none when waiting for it failed (then how
+    /// it ended is not known). Its pid, and its group's id, may be another process's from now
+    /// on.
+    fn reap(self) -> Option<i32> {
         let mut status = 0;
         loop {
             // SAFETY: waits for a child of ours.
             let r = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+            if r == self.pid {
+                return Some(status);
+            }
             if r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            return status;
+            return None;
         }
     }
 }
@@ -426,9 +558,10 @@ fn cancel(argv: &[OsString]) {
     };
     if !c.wait_exit(CANCEL_WAIT, false) {
         c.kill_group();
-        if !c.wait_exit(LEADER_WAIT, true) {
-            return;
-        }
+        c.wait_exit(LEADER_WAIT, true);
+    }
+    if c.state != Exit::Exited {
+        return;
     }
     c.kill_group();
     c.reap();
@@ -451,21 +584,43 @@ fn quiet_stdio() {
     }
 }
 
-/// Says `line` on the control socket (nothing when the speaker is gone).
-fn tell(line: &str) {
+/// Says `line` on the control socket `ctl` (nothing when the speaker is gone).
+fn tell(ctl: RawFd, line: &str) {
     // SAFETY: writes a buffer of ours; SIGPIPE is ignored.
     unsafe {
-        libc::write(CONTROL_FD, line.as_ptr().cast(), line.len());
+        libc::write(ctl, line.as_ptr().cast(), line.len());
     }
 }
 
-/// Makes the entry hold `what`, only that.
-fn record(what: &str) {
-    // SAFETY: truncates and writes the entry's descriptor, from a buffer of ours.
+/// Appends record `what` (one line) to the entry `fd`: `Ok` once it is there whole. A write
+/// that fails midway leaves the line without its end, which counts for nothing
+/// ([`last_record`]): what came before still stands.
+fn record(fd: RawFd, what: &str) -> std::io::Result<()> {
+    let err = std::io::Error::last_os_error;
+    // SAFETY: reads and sets the status flags of a descriptor of ours.
     unsafe {
-        libc::ftruncate(ENTRY_FD, 0);
-        libc::pwrite(ENTRY_FD, what.as_ptr().cast(), what.len(), 0);
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags == -1 {
+            return Err(err());
+        }
+        if flags & libc::O_APPEND == 0
+            && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_APPEND) == -1
+        {
+            return Err(err());
+        }
     }
+    let mut left = what.as_bytes();
+    while !left.is_empty() {
+        // SAFETY: writes a buffer of ours (SIGXFSZ is ignored: past a size limit, an error).
+        let n = unsafe { libc::write(fd, left.as_ptr().cast(), left.len()) };
+        match n {
+            -1 if err().raw_os_error() == Some(libc::EINTR) => {}
+            -1 => return Err(err()),
+            0 => return Err(std::io::ErrorKind::WriteZero.into()),
+            n => left = &left[n as usize..],
+        }
+    }
+    Ok(())
 }
 
 /// Exits as the program did, of its wait status `raw` (its code, or its signal, raised on the
@@ -504,22 +659,60 @@ mod tests {
     fn its_arguments_are_parsed_or_refused() {
         let a = |s: &[&str]| parse(s.iter().map(OsString::from).collect());
         assert_eq!(
-            a(&["--entry", "--cancel", "spd-say", "--cancel", "-C", "--", "p", "-x", "--"]),
+            a(&[
+                "--control",
+                "11",
+                "--entry",
+                "12",
+                "--cancel",
+                "spd-say",
+                "--cancel",
+                "-C",
+                "--",
+                "p",
+                "-x",
+                "--"
+            ]),
             Ok(Args {
-                entry: true,
+                control: 11,
+                entry: Some(12),
                 cancel: vec!["spd-say".into(), "-C".into()],
                 program: "p".into(),
                 args: vec!["-x".into(), "--".into()],
             })
         );
-        assert!(a(&["--"]).is_err());
-        assert!(a(&["p"]).is_err());
-        assert!(a(&["--cancel"]).is_err());
+        assert_eq!(a(&["--control", "10", "--", "p"]).unwrap().entry, None);
+        assert!(a(&["--control", "10", "--"]).is_err());
+        assert!(a(&["--control", "10", "p"]).is_err());
+        assert!(a(&["--control", "10", "--cancel"]).is_err());
+        assert!(a(&["--", "p"]).is_err(), "no control");
+        for bad in ["2", "0", "-1", "x", ""] {
+            assert!(a(&["--control", bad, "--", "p"]).is_err(), "{bad}");
+            assert!(
+                a(&["--control", "10", "--entry", bad, "--", "p"]).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(a(&["--control", "10", "--entry", "10", "--", "p"]).is_err());
+    }
+
+    /// What an entry says is its last whole record: a line cut short counts for nothing.
+    #[test]
+    fn an_entry_says_its_last_whole_record() {
+        assert_eq!(last_record(""), None);
+        assert_eq!(last_record("ne"), None);
+        assert_eq!(last_record(NEW), Some("new"));
+        assert_eq!(last_record("new\nsta"), Some("new"));
+        assert_eq!(last_record("new\nstarted\n"), Some("started"));
+        assert_eq!(last_record("new\nstarted\nconf"), Some("started"));
+        assert_eq!(last_record("new\nstarted\nconfirmed\n"), Some("confirmed"));
+        assert_eq!(last_record("\n"), Some(""));
     }
 
     /// Every signal of the guard's goes through [`Unreaped::kill_group`] (a group whose leader
     /// is an unreaped child of its own); the only other `kill` checks (signal 0). Nothing of
-    /// the speaker's ([`crate::engine`]) signals a process at all.
+    /// the speaker's ([`crate::engine`]) signals a process at all, nor moves a descriptor onto
+    /// a fixed number as a guard starts (it could be one the spawn itself uses).
     #[test]
     fn only_the_guard_signals_and_only_its_unreaped_childrens_groups() {
         let code = |src: &'static str| src.split("#[cfg(test)]\nmod tests").next().unwrap();
@@ -549,8 +742,9 @@ mod tests {
             ".kill()",
             "kill_on_drop(true)",
             "libc::raise(",
+            "dup2(",
         ] {
-            assert!(!engine.contains(signal), "the speaker signals: {signal}");
+            assert!(!engine.contains(signal), "the speaker does it: {signal}");
         }
     }
 }

@@ -329,7 +329,10 @@ The server starts on first use, is stopped after five minutes without a recordin
 stops with `twr voice serve` however it ends: it runs under a small watchdog (`sh`, with
 fixed arguments) that stops it when the pipe to `twr` closes, even if `twr` was killed. A
 server that ignores SIGTERM is killed two seconds later (the watchdog outlives it, so its
-process group is still there to kill).
+process group is still there to kill). `twr` signals that group only while the watchdog, its
+child, is not reaped yet, and reaps it only where it signals (one owner, one lock): it sees the
+watchdog exit without reaping it, so a signal can't reach a group whose id was freed and taken
+by another process.
 While it runs, the model stays in memory (148 MB for `base`, 488 MB for `small`).
 
 It listens only on 127.0.0.1, on a free port, and answers only under a random 128-bit path

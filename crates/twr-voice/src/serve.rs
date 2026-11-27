@@ -475,6 +475,112 @@ enum Phase {
     Failed(String),
 }
 
+/// The watchdog of a server ([`WATCHDOG`]), a child of this process and the leader of the
+/// server's process group: the one owner of what signals that group and of what reaps the
+/// watchdog. Both happen under `child`'s lock, and the watchdog is reaped (taken out of it)
+/// only there, so a signal goes out only while the watchdog, alive or a zombie, still holds
+/// the group's id: never to a group whose id was freed and taken over. Its end is seen
+/// without reaping it (`waitid` with `WNOWAIT`, on a thread of its own: [`Leader::start`]),
+/// then it is reaped under the lock.
+struct Leader {
+    /// The watchdog's pid, its group's id.
+    pgid: i32,
+    /// The watchdog, until reaped.
+    child: Mutex<Option<tokio::process::Child>>,
+    /// Set (under the lock) once it was reaped: its group id is not signalled any more.
+    exited: Arc<AtomicBool>,
+}
+
+impl Leader {
+    /// Takes `child` over (the leader of its own process group): a thread waits until it
+    /// exits, reaps it, and gives `ended` how it ended. A thread that can't be made is an
+    /// error, its group killed first.
+    fn start(
+        child: tokio::process::Child,
+        ended: impl FnOnce(String) + Send + 'static,
+    ) -> anyhow::Result<Arc<Leader>> {
+        let pgid = child
+            .id()
+            .and_then(|p| i32::try_from(p).ok())
+            .context("the server's process id")?;
+        let leader = Arc::new(Leader {
+            pgid,
+            child: Mutex::new(Some(child)),
+            exited: Arc::new(AtomicBool::new(false)),
+        });
+        let watched = leader.clone();
+        let made = std::thread::Builder::new()
+            .name("twr-voice-watchdog".into())
+            .spawn(move || ended(watched.reap_once_exited()));
+        if let Err(e) = made {
+            leader.signal(libc::SIGKILL);
+            return Err(anyhow::Error::new(e).context("watching the server"));
+        }
+        Ok(leader)
+    }
+
+    /// Waits (blocking) until the watchdog exited, without reaping it, then reaps it under the
+    /// lock: how it ended.
+    fn reap_once_exited(&self) -> String {
+        let waited = loop {
+            // SAFETY: a zeroed siginfo_t is a valid out-parameter; `WNOWAIT` leaves the child
+            // as it is (a zombie, once it exited).
+            let r = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(
+                    libc::P_PID,
+                    self.pgid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if r == 0 {
+                break Ok(());
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                break Err(e);
+            }
+        };
+        let mut slot = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        let why = match (slot.take(), waited) {
+            (Some(mut child), Ok(())) => loop {
+                // A zombie: reaped at once.
+                match child.try_wait() {
+                    Ok(Some(status)) => break format!("it exited ({status})"),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(e) => {
+                        // Not ours to wait for any more: never signalled, nor handed to
+                        // anything that would wait for (or signal) its pid.
+                        std::mem::forget(child);
+                        break format!("waiting for it: {e}");
+                    }
+                }
+            },
+            (Some(child), Err(e)) => {
+                std::mem::forget(child);
+                format!("waiting for it: {e}")
+            }
+            (None, _) => "it was reaped".into(),
+        };
+        self.exited.store(true, Ordering::SeqCst);
+        why
+    }
+
+    /// Sends `sig` to its group, while the watchdog is not reaped (under the lock that
+    /// reaping takes): whether it was sent.
+    fn signal(&self, sig: i32) -> bool {
+        let child = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        if child.is_none() {
+            return false;
+        }
+        // SAFETY: a negative pid signals the process group led by our child, which is not
+        // reaped (it is in the slot, and only taken out of it, under this lock, to be reaped),
+        // so the id still names it.
+        unsafe { libc::kill(-self.pgid, sig) == 0 }
+    }
+}
+
 /// A `whisper-server` under its watchdog, in a process group of its own.
 struct Server {
     key: Key,
@@ -483,6 +589,8 @@ struct Server {
     /// The secret path prefix, `/` and 32 hex digits.
     prefix: String,
     pgid: i32,
+    /// Its watchdog, which alone signals its group ([`Leader::signal`]).
+    leader: Arc<Leader>,
     /// Set once its watchdog was reaped: its group id is not signalled any more.
     exited: Arc<AtomicBool>,
     phase: watch::Sender<Phase>,
@@ -501,13 +609,7 @@ struct Server {
 
 impl Server {
     fn signal(&self, sig: i32) {
-        if !self.exited.load(Ordering::SeqCst) {
-            // SAFETY: a negative pid signals the process group led by our child, which is
-            // not reaped yet (`exited`), so the id still names it.
-            unsafe {
-                libc::kill(-self.pgid, sig);
-            }
-        }
+        self.leader.signal(sig);
     }
 
     /// Stops it: SIGTERM, then SIGKILL to the group if the server is still there after two
@@ -860,14 +962,9 @@ impl Warm {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
             .process_group(0)
             .spawn()
             .with_context(|| format!("running {}", key.program.display()))?;
-        let pgid = child
-            .id()
-            .and_then(|p| i32::try_from(p).ok())
-            .context("the server's process id")?;
         let pipe = child.stdin.take().context("the server's watchdog pipe")?;
         let stderr = Arc::new(Mutex::new(String::new()));
         if let Some(mut err) = child.stderr.take() {
@@ -889,17 +986,11 @@ impl Warm {
                 }
             });
         }
-        let exited = Arc::new(AtomicBool::new(false));
         let (phase, _) = watch::channel(Phase::Starting);
-        {
-            let (exited, phase) = (exited.clone(), phase.clone());
-            tokio::spawn(async move {
-                let status = child.wait().await;
-                exited.store(true, Ordering::SeqCst);
-                let why = match status {
-                    Ok(s) => format!("it exited ({s})"),
-                    Err(e) => format!("waiting for it: {e}"),
-                };
+        let leader = {
+            let phase = phase.clone();
+            // Its end, once its watchdog was reaped (and its group is never signalled again).
+            Leader::start(child, move |why| {
                 phase.send_if_modified(|p| {
                     if matches!(p, Phase::Failed(_)) {
                         return false;
@@ -907,15 +998,16 @@ impl Warm {
                     *p = Phase::Failed(why.clone());
                     true
                 });
-            });
-        }
+            })?
+        };
         Ok(Server {
             key: key.clone(),
             id: self.ids.fetch_add(1, Ordering::SeqCst),
             port,
             prefix,
-            pgid,
-            exited,
+            pgid: leader.pgid,
+            exited: leader.exited.clone(),
+            leader,
             phase,
             _pipe: pipe,
             _public: public,
@@ -3349,6 +3441,51 @@ mod tests {
             .unwrap();
         assert!(!status.success());
         assert!(gone(pid).await);
+    }
+
+    /// The watchdog is reaped only by its owner ([`Leader`]), under the lock its signals
+    /// take: seen exited, it stays a zombie (its pid, the group's id, held) while a signal may
+    /// be under way, and once reaped nothing is signalled any more.
+    #[tokio::test]
+    async fn the_watchdog_is_reaped_only_where_its_group_is_signalled() {
+        let child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 3")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let (tx, ended) = std::sync::mpsc::channel();
+        let leader = Leader::start(child, move |why| {
+            let _ = tx.send(why);
+        })
+        .unwrap();
+        let pid = leader.pgid;
+        let zombie = || {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().starts_with('Z')
+        };
+        {
+            // As a signal holds it.
+            let held = leader.child.lock().unwrap();
+            let until = Instant::now() + Duration::from_secs(10);
+            while !zombie() {
+                assert!(Instant::now() < until, "it did not exit");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(zombie(), "reaped while its group could be signalled");
+            assert!(alive(pid), "its id is still held");
+            assert!(!leader.exited.load(Ordering::SeqCst));
+            drop(held);
+        }
+        let why = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(why.contains('3'), "{why}");
+        assert!(leader.exited.load(Ordering::SeqCst));
+        assert!(leader.child.lock().unwrap().is_none(), "reaped");
+        assert!(!leader.signal(0), "nothing is signalled once it was reaped");
     }
 
     #[tokio::test]

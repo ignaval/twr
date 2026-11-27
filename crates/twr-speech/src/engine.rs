@@ -296,18 +296,26 @@ pub fn which(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
 /// ([`track`]): one `<random>.lock` file per utterance. Only the utterance's guard
 /// ([`crate::guard`], the parent of its program) holds the file locked (`flock`, exclusive),
 /// for as long as it lives: the program and whatever it starts never get the lock, so a daemon
-/// one of them starts (speech-dispatcher's) can't keep it. The guard writes in it what came of
-/// the utterance: `started` as it starts the program, then, as it ends, `confirmed` (the
-/// program's process group was seen empty) or `unconfirmed`. Whoever looks at a file
-/// ([`look`]) takes a shared lock, so two of them never take each other for its guard, and
-/// only reads it; nothing here signals a process:
+/// one of them starts (speech-dispatcher's) can't keep it. It is a log of records, one line
+/// each, only appended, of which the last whole line counts ([`guard::last_record`]: a write
+/// that failed midway leaves a line cut short, which counts for nothing): `new` (the speaker
+/// made it, [`Live::create`]: a file under that name never is without it), `started` (its
+/// guard wrote it, whole, before it started the program: one it could not write it in starts
+/// nothing), then, as the guard ends, `confirmed` (the program's process group was seen empty)
+/// or `unconfirmed`. Whoever looks at a file ([`look`]) takes a shared lock, so two of them
+/// never take each other for its guard, and only reads it; nothing here signals a process:
 ///
-/// - held (its guard lives): not over yet;
-/// - free and empty: its guard never started the program (nothing was played): removed;
+/// - held (its guard lives, or its speaker is making it): not over yet;
+/// - free and `new`: no guard started a program for it (nothing was played): removed;
 /// - free and `confirmed`: over: removed;
-/// - free and anything else (`unconfirmed`, or `started` from a guard that died before it
-///   could say): not confirmed, however old, and kept (at most [`MAX_UNCONFIRMED`] of them,
+/// - free and anything else (`unconfirmed`, `started` from a guard that died before it could
+///   say or could not write its outcome, or what can't be read as a record at all, empty
+///   included): not confirmed, however old, and kept (at most [`MAX_UNCONFIRMED`] of them,
 ///   the oldest dropped beyond: [`cap_dir`]).
+///
+/// A speaker makes an entry as `<random>.new` and renames it once it holds `new` and is
+/// locked; one left under that name (its speaker died meanwhile) never went to a guard, and is
+/// removed once free ([`remove_strays`]).
 pub fn live_dir(data_dir: &Path, instance: &str) -> PathBuf {
     data_dir.join("speech-live").join(instance)
 }
@@ -371,6 +379,7 @@ fn sweep(parent: &Path, own: &Path) {
     };
     let mut kept = Vec::new();
     for other in all.flatten().map(|e| e.path()).filter(|p| p != own) {
+        remove_strays(&other);
         for entry in entries(&other) {
             look(&entry);
         }
@@ -407,12 +416,34 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Removes the entries of `dir` left half made (`*.new`, [`Live::create`]) that are free: their
+/// speaker died before it could hand them to a guard, so nothing was played for them.
+fn remove_strays(dir: &Path) {
+    let strays = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension() == Some(OsStr::new("new")));
+    for stray in strays {
+        let Ok(file) = std::fs::File::open(&stray) else {
+            continue;
+        };
+        // SAFETY: an open descriptor of ours.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            // Under the lock: a speaker that made it and had not locked it yet fails to, or
+            // finds it gone as it renames it, and makes another.
+            let _ = std::fs::remove_file(&stray);
+        }
+    }
+}
+
 /// What an entry says of its utterance ([`look`], [`live_dir`]).
 #[derive(Debug, PartialEq)]
 enum Look {
     /// Its guard holds it: not over yet.
     Held,
-    /// Over (confirmed, or never started), or not there: removed.
+    /// Over (confirmed, or `new`: never started), or not there: removed.
     Over,
     /// Its guard is gone without confirming it: it may still be speaking.
     Unconfirmed,
@@ -434,16 +465,18 @@ fn look(path: &Path) -> Look {
         };
     }
     let mut said = String::new();
-    if file.read_to_string(&mut said).is_err() {
+    // A few records; a file much longer is none of a speaker's.
+    if (&mut file).take(4096).read_to_string(&mut said).is_err() {
         return Look::Unconfirmed;
     }
-    if said.is_empty() || said == guard::CONFIRMED {
-        // Removed under the lock: a speaker that made this file and had not locked it yet
-        // finds it gone once it does, and makes another ([`Live::create`]).
-        let _ = std::fs::remove_file(path);
-        return Look::Over;
+    match guard::last_record(&said) {
+        Some("new" | "confirmed") => {
+            let _ = std::fs::remove_file(path);
+            Look::Over
+        }
+        // `started`, `unconfirmed`, or no record at all (empty, or cut short).
+        _ => Look::Unconfirmed,
     }
-    Look::Unconfirmed
 }
 
 /// Keeps at most [`MAX_UNCONFIRMED`] unconfirmed entries in `dir`, dropping the oldest.
@@ -475,37 +508,49 @@ struct Live {
 }
 
 impl Live {
-    /// A new entry in `dir` (made, private, if missing), locked by this process. Locked
-    /// before anyone could take it for over: one found free (and empty) between its creation
-    /// and its lock, and removed, is made again, and so is the directory, removed as it was
-    /// empty.
+    /// A new entry in `dir` (made, private, if missing), locked by this process, which says
+    /// `new` ([`guard::NEW`]): made as `<random>.new`, locked, written, then renamed to
+    /// `<random>.lock`, so an entry is never seen empty nor free before it is handed to a
+    /// guard. One that can't be written is an error (its utterance is not played). One found
+    /// free before it was locked, and removed ([`remove_strays`]), is made again, and so is
+    /// the directory, removed as it was empty.
     fn create(dir: &Path) -> std::io::Result<Live> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         for _ in 0..4 {
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)?;
-            let path = dir.join(format!("{}.lock", uuid::Uuid::new_v4().simple()));
-            let file = match std::fs::OpenOptions::new()
+            let id = uuid::Uuid::new_v4().simple();
+            let made = dir.join(format!("{id}.new"));
+            let mut file = match std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(&path)
+                .open(&made)
             {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 r => r?,
             };
             // SAFETY: an open descriptor of ours.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let _ = std::fs::remove_file(&made);
                 continue;
             }
-            let ours = file.metadata()?;
-            if std::fs::symlink_metadata(&path)
-                .is_ok_and(|m| m.ino() == ours.ino() && m.dev() == ours.dev())
-            {
-                return Ok(Live { path, file });
+            if let Err(e) = file.write_all(guard::NEW.as_bytes()) {
+                let _ = std::fs::remove_file(&made);
+                return Err(e);
+            }
+            let path = dir.join(format!("{id}.lock"));
+            match std::fs::rename(&made, &path) {
+                // Removed as it was free, before it was locked: not this file any more.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&made);
+                    return Err(e);
+                }
+                Ok(()) => return Ok(Live { path, file }),
             }
         }
         Err(std::io::Error::other("its entry was taken as it was made"))
@@ -518,8 +563,7 @@ impl Live {
 }
 
 /// A close-on-exec copy of descriptor `fd` numbered 10 or more: out of the way of the
-/// standard descriptors and of the guard's ([`guard::CONTROL_FD`], [`guard::ENTRY_FD`]),
-/// whatever this process has open.
+/// standard descriptors, whatever this process has open.
 fn dup_high(fd: std::os::fd::RawFd) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
     // SAFETY: an open descriptor of ours; the copy is owned by the result alone.
@@ -593,11 +637,57 @@ pub fn test_guard(test: &str) -> GuardCommand {
     }
 }
 
+/// The command that runs guard `g` for `program` with `args`, with `control` (this process's
+/// copy of the guard's end of its socket) and `entry` (a copy of the utterance's locked
+/// entry), both close-on-exec here and 10 or more ([`dup_high`]), passed to it by number
+/// (`--control`, `--entry`): in the child alone they are kept open across its `exec`, where
+/// they are, so nothing the spawn itself has open (the pipe that reports an `exec` error) is
+/// ever overwritten. In a process group of its own.
+fn guard_invocation(
+    g: &GuardCommand,
+    control: std::os::fd::RawFd,
+    entry: Option<std::os::fd::RawFd>,
+    cancel: &[&OsStr],
+    program: &Path,
+    args: &[String],
+) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(&g.program);
+    cmd.args(&g.args).arg("--control").arg(control.to_string());
+    if let Some(e) = entry {
+        cmd.arg("--entry").arg(e.to_string());
+    }
+    for c in cancel {
+        cmd.arg("--cancel").arg(c);
+    }
+    cmd.arg("--")
+        .arg(program)
+        .args(args)
+        .envs(g.env.iter().cloned())
+        .process_group(0);
+    // SAFETY: `fcntl` is async-signal-safe and only clears a flag of the child's own copies
+    // of descriptors this process keeps open until the spawn returned.
+    unsafe {
+        cmd.pre_exec(move || {
+            for fd in [Some(control), entry].into_iter().flatten() {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    cmd
+}
+
 /// What a guard said on its control socket ([`crate::guard`]), as far as it was read.
 #[derive(Debug, Default)]
 struct Said {
     /// `failed <errno>`: the program could not be started.
     failed: Option<i32>,
+    /// `unrecorded <errno>`: the guard could not record `started` in the entry, and so
+    /// started nothing.
+    unrecorded: Option<i32>,
     /// `exited <wait status>`: the program ended (and was reaped).
     exited: Option<i32>,
     /// `confirmed` (true) or `unconfirmed`.
@@ -634,6 +724,9 @@ impl Control {
             let number = |w: Option<&str>| w.and_then(|n| n.parse::<i32>().ok());
             match words.next() {
                 Some("failed") => self.said.failed = number(words.next()).or(Some(0)),
+                Some("unrecorded") => {
+                    self.said.unrecorded = number(words.next()).or(Some(0));
+                }
                 Some("exited") => self.said.exited = number(words.next()),
                 Some("confirmed") => self.said.outcome = Some(true),
                 Some("unconfirmed") => self.said.outcome = Some(false),
@@ -643,8 +736,8 @@ impl Control {
     }
 
     /// The guard's outcome once known: what it said; once it is gone without saying (killed,
-    /// or misused), what its `entry` says once free ([`look`]: never started is confirmed),
-    /// else `false`.
+    /// or misused), what its `entry` says once free ([`look`]: `new`, never started, is
+    /// confirmed), else `false`.
     fn outcome(&mut self, entry: Option<&Path>) -> Option<bool> {
         self.pump();
         if self.said.outcome.is_some() || !self.said.eof {
@@ -808,6 +901,7 @@ pub async fn quiet_dir(dir: &Path, limit: Duration) -> anyhow::Result<()> {
         Err(e) => bail!("reading {}: {e}", dir.display()),
     };
     let mut unconfirmed = 0;
+    remove_strays(dir);
     loop {
         waiting.retain(|path| match look(path) {
             Look::Held => true,
@@ -848,6 +942,8 @@ enum Ended {
     Exited(i32),
     /// It could not be started: the error number.
     Failed(i32),
+    /// Its guard could not record it in its entry, so started nothing: the error number.
+    Unrecorded(i32),
     /// The guard ended without saying: how it ended.
     Gone(Option<std::process::ExitStatus>),
 }
@@ -908,42 +1004,17 @@ impl Watched {
             Err(e) => return fail(entry, e),
         };
         drop(theirs);
-        let g = guard_command();
-        let mut cmd = tokio::process::Command::new(&g.program);
-        cmd.args(&g.args);
-        if entry.is_some() {
-            cmd.arg("--entry");
-        }
-        for c in cancel {
-            cmd.arg("--cancel").arg(c);
-        }
-        cmd.arg("--")
-            .arg(program)
-            .args(args)
-            .envs(g.env.iter().cloned())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .process_group(0);
-        let (c, l) = (
+        let mut cmd = tokio::process::Command::from(guard_invocation(
+            guard_command(),
             control_fd.as_raw_fd(),
             lock_fd.as_ref().map(|f| f.as_raw_fd()),
-        );
-        // SAFETY: `dup2` is async-signal-safe and touches only the child's descriptor table;
-        // `c` and `l` are 10 or more, so neither is a descriptor it makes.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::dup2(c, guard::CONTROL_FD) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if let Some(l) = l {
-                    if libc::dup2(l, guard::ENTRY_FD) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
+            cancel,
+            program,
+            args,
+        ));
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
         let spawned = cmd.spawn();
         drop((control_fd, lock_fd));
         let guard = match spawned {
@@ -973,22 +1044,25 @@ impl Watched {
     async fn ended(&mut self) -> Ended {
         let said = self
             .control
-            .wait(None, |s| s.exited.is_some() || s.failed.is_some())
+            .wait(None, |s| {
+                s.exited.is_some() || s.failed.is_some() || s.unrecorded.is_some()
+            })
             .await;
-        if said {
-            return match (self.control.said.failed, self.control.said.exited) {
-                (Some(errno), _) => Ended::Failed(errno),
-                (None, raw) => Ended::Exited(raw.unwrap_or_default()),
-            };
-        }
-        let status = self.guard().wait().await.ok();
-        self.guard = None;
-        // What it said before it went.
-        self.control.pump();
-        match (self.control.said.failed, self.control.said.exited) {
-            (Some(errno), _) => Ended::Failed(errno),
-            (None, Some(raw)) => Ended::Exited(raw),
-            (None, None) => Ended::Gone(status),
+        let status = if said {
+            None
+        } else {
+            let status = self.guard().wait().await.ok();
+            self.guard = None;
+            // What it said before it went.
+            self.control.pump();
+            status
+        };
+        let s = &self.control.said;
+        match (s.unrecorded, s.failed, s.exited) {
+            (Some(errno), _, _) => Ended::Unrecorded(errno),
+            (None, Some(errno), _) => Ended::Failed(errno),
+            (None, None, Some(raw)) => Ended::Exited(raw),
+            (None, None, None) => Ended::Gone(status),
         }
     }
 
@@ -1012,7 +1086,8 @@ impl Drop for Watched {
         if self.done {
             return;
         }
-        if self.control.said.exited.is_none() && self.control.said.failed.is_none() {
+        let said = &self.control.said;
+        if said.exited.is_none() && said.failed.is_none() && said.unrecorded.is_none() {
             // A stop: the guard kills the program, waits for its group, runs its cancel.
             self.control.stop();
         }
@@ -1158,6 +1233,13 @@ async fn run_program_in(
                 std::io::ErrorKind::NotFound => anyhow!("{label}: {} not found", program.display()),
                 _ => anyhow!("{label}: running {}: {e}", program.display()),
             });
+        }
+        Ended::Unrecorded(errno) => {
+            bail!(
+                "{label}: not played: its guard could not record it in {}: {}",
+                live.map(|d| d.display().to_string()).unwrap_or_default(),
+                std::io::Error::from_raw_os_error(errno)
+            )
         }
         Ended::Gone(status) => {
             let how = status.map(|s| format!(" ({s})")).unwrap_or_default();
@@ -2054,7 +2136,7 @@ mod tests {
             );
         }
         assert_eq!(look(&path), Look::Held, "only the guard holds it");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), guard::STARTED);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\nstarted\n");
         let begun = std::time::Instant::now();
         let mut g = vanish(run);
         let status = tokio::time::timeout(Duration::from_secs(5), g.wait())
@@ -2069,7 +2151,10 @@ mod tests {
             begun.elapsed()
         );
         assert_eq!(read(&cancel, "args"), "-C\n--\n", "the cancel ran");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), guard::CONFIRMED);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "new\nstarted\nconfirmed\n"
+        );
         assert!(
             other.try_wait().unwrap().is_none(),
             "another group signalled"
@@ -2389,7 +2474,7 @@ mod tests {
         quiet_dir(&live, Duration::from_millis(200)).await.unwrap();
         assert!(!live.exists());
         drop(looking);
-        // Never started (its guard never wrote): over.
+        // Never started (its guard never wrote: it says `new`): over.
         drop(Live::create(&live).unwrap());
         quiet_dir(&live, Duration::from_millis(50)).await.unwrap();
         assert!(!live.exists());
@@ -2422,7 +2507,7 @@ mod tests {
         g.start_kill().unwrap();
         g.wait().await.unwrap();
         drop(run);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), guard::STARTED);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\nstarted\n");
         assert!(pid_alive(synth_pid), "the program plays on");
         assert!(quiet_dir(&live, Duration::from_millis(100)).await.is_err());
         let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
@@ -2442,8 +2527,8 @@ mod tests {
     }
 
     /// A guard gone without saying its outcome (its socket ended): its entry decides once
-    /// free: held still, not yet; empty (it never started the program), confirmed; `started`,
-    /// not. Without an entry, not confirmed.
+    /// free: held still, not yet; `new` (it never started the program), confirmed; `started`,
+    /// empty, or no whole record, not. Without an entry, not confirmed.
     #[test]
     fn a_guard_gone_without_an_outcome_is_judged_by_its_entry() {
         let dir = tempfile::tempdir().unwrap();
@@ -2478,7 +2563,200 @@ mod tests {
         drop(started);
         std::fs::write(&path, guard::STARTED).unwrap();
         assert_eq!(free(&path), Some(false));
+        // Emptied, or cut short: not "never started".
+        for text in ["", "new", "garbage"] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(free(&path), Some(false), "{text:?}");
+            assert!(path.exists(), "kept");
+        }
         assert_eq!(gone().outcome(None), Some(false));
+    }
+
+    /// Runs this binary's guard for `program` with `args` and a new entry in `live`, as
+    /// [`Watched::spawn`] does ([`guard_invocation`]), with `setup` run in it before its exec:
+    /// all it said on its socket (once it ended), how it ended, and the entry's path.
+    fn guard_run(
+        program: &Path,
+        args: &[&str],
+        live: &Path,
+        setup: impl Fn() + Send + Sync + 'static,
+    ) -> (String, std::process::ExitStatus, PathBuf) {
+        use std::os::unix::process::CommandExt;
+        let entry = Live::create(live).unwrap();
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let c = dup_high(theirs.as_raw_fd()).unwrap();
+        let l = dup_high(entry.file.as_raw_fd()).unwrap();
+        drop(theirs);
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let mut cmd = guard_invocation(
+            guard_command(),
+            c.as_raw_fd(),
+            Some(l.as_raw_fd()),
+            &[],
+            program,
+            &args,
+        );
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // SAFETY: `setup` only calls async-signal-safe functions (setrlimit, signal).
+        unsafe {
+            cmd.pre_exec(move || {
+                setup();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop((c, l));
+        let path = entry.path.clone();
+        // The guard alone holds it now.
+        drop(entry);
+        let mut said = String::new();
+        (&ours).read_to_string(&mut said).unwrap();
+        (said, child.wait().unwrap(), path)
+    }
+
+    /// A file size limit of `bytes` for the process it runs in (and its children).
+    fn file_size_limit(bytes: u64) -> impl Fn() + Send + Sync + 'static {
+        move || {
+            let limit = libc::rlimit {
+                rlim_cur: bytes as libc::rlim_t,
+                rlim_max: bytes as libc::rlim_t,
+            };
+            // SAFETY: sets this process's own limit.
+            unsafe {
+                libc::setrlimit(libc::RLIMIT_FSIZE, &limit);
+            }
+        }
+    }
+
+    /// A guard that can't record `started` in its entry (here a file size limit that leaves
+    /// room for `new` alone) starts nothing, and says so: the utterance is not played, and the
+    /// entry still says `new` (never started), not an empty file nor one cut short.
+    #[test]
+    fn a_guard_that_cannot_record_its_start_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let synth = dir.path().join("synth");
+        crate::test_support::install(
+            &synth,
+            format!(
+                "#!/bin/sh
+touch {}
+",
+                marker.display()
+            ),
+        );
+        let live = dir.path().join("live");
+        let (said, status, path) =
+            guard_run(&synth, &[], &live, file_size_limit(guard::NEW.len() as u64));
+        assert!(said.starts_with("unrecorded "), "{said:?}");
+        assert!(said.ends_with(guard::CONFIRMED), "{said:?}");
+        assert!(!said.contains("exited"), "{said:?}");
+        assert_eq!(status.code(), Some(125), "not killed by SIGXFSZ: {status}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!marker.exists(), "the program ran");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), guard::NEW);
+        assert_eq!(look(&path), Look::Over);
+        assert!(!path.exists());
+    }
+
+    /// A guard whose outcome can't be recorded (the limit past `started`, or midway through
+    /// its outcome) leaves its entry at `started`: not confirmed, never empty nor read as
+    /// never started. The socket still says how it went.
+    #[test]
+    fn an_outcome_that_cannot_be_recorded_leaves_the_entry_unconfirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let room = (guard::NEW.len() + guard::STARTED.len()) as u64;
+        for (limit, left) in [(room, "new\nstarted\n"), (room + 3, "new\nstarted\ncon")] {
+            let (said, status, path) = guard_run(
+                Path::new("/bin/sh"),
+                &["-c", "exit 0"],
+                &live,
+                file_size_limit(limit),
+            );
+            assert_eq!(said, "exited 0\nconfirmed\n", "{limit}");
+            assert!(status.success(), "{status}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), left);
+            assert_eq!(look(&path), Look::Unconfirmed, "{left:?}");
+            assert!(path.exists(), "kept");
+        }
+    }
+
+    /// A guard started with SIGCHLD ignored (inherited: the system would reap its program
+    /// for it) still waits for its program as its own: its exit status, not a guess.
+    #[test]
+    fn a_guard_waits_for_its_program_whatever_sigchld_it_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let (said, status, path) =
+            guard_run(Path::new("/bin/sh"), &["-c", "exit 3"], &live, || {
+                // SAFETY: sets this (forked) process's disposition, kept across its exec.
+                unsafe {
+                    libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                }
+            });
+        assert_eq!(said, format!("exited {}\nconfirmed\n", 3 << 8));
+        assert_eq!(status.code(), Some(3));
+        assert_eq!(look(&path), Look::Over);
+    }
+
+    /// An entry is never seen empty or free before a guard has it: it is made under another
+    /// name, locked, says `new`, then renamed. One left under that name, free (its speaker died
+    /// as it made it), is removed; one being made (locked) is not.
+    #[tokio::test]
+    async fn an_entry_is_made_whole_and_strays_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let entry = Live::create(&live).unwrap();
+        assert_eq!(entry.path.extension(), Some(OsStr::new("lock")));
+        assert_eq!(std::fs::read_to_string(&entry.path).unwrap(), guard::NEW);
+        assert_eq!(look(&entry.path), Look::Held);
+        assert_eq!(entries(&live), std::slice::from_ref(&entry.path));
+        entry.discard();
+        let stray = live.join("0123.new");
+        std::fs::write(&stray, "").unwrap();
+        let making = std::fs::File::create(live.join("4567.new")).unwrap();
+        // SAFETY: an open descriptor of ours.
+        assert_eq!(
+            unsafe { libc::flock(making.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        quiet_dir(&live, Duration::from_millis(50)).await.unwrap();
+        assert!(!stray.exists(), "a free stray is removed");
+        assert!(live.join("4567.new").exists(), "one being made is kept");
+        drop(making);
+        // Once free: a process another test forks holds a copy of the lock until it execs.
+        for _ in 0..500 {
+            sweep(dir.path(), &dir.path().join("me"));
+            if !live.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !live.exists(),
+            "removed, once free, by another speaker's start"
+        );
+    }
+
+    /// The guard gets its descriptors by number, where they are: nothing is moved onto a
+    /// fixed one in the child, so the spawn's own report of an `exec` error still comes back.
+    #[test]
+    fn a_guard_that_cannot_run_is_an_error_of_the_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = GuardCommand {
+            program: dir.path().join("missing"),
+            args: Vec::new(),
+            env: Vec::new(),
+        };
+        let (_ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let c = dup_high(theirs.as_raw_fd()).unwrap();
+        let e = guard_invocation(&g, c.as_raw_fd(), None, &[], Path::new("/bin/sh"), &[])
+            .spawn()
+            .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
     }
 
     /// At most [`MAX_UNCONFIRMED`] unconfirmed entries stay in a speaker's directory: a

@@ -717,6 +717,17 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   `ClientFold` snapshots and gap-free subscriptions. Snapshot fold mismatches fall back
   to replay. Missing blobs leave a visibly incomplete, non-actionable request, rather than
   repeatedly breaking the entire stream. A mutation is retried only when the hub protocol proves it was not executed; uncertain outcomes are never blindly replayed.
+  A request the companion reads on its stdin is one JSON line, `{"id":N,"method":"…",
+  "params":{…}}`; one that must never reach the hub twice (Dilo's `say`, which a client may
+  cancel meanwhile) adds `"once":true` at that top level, beside `id`, `method` and `params`
+  (not inside `params`). It is sent on one hub connection at most and never again, not even
+  when the hub proved it never executed it (a hub stopping, replaced by another): if that one
+  attempt fails, the reply is `{"id":N,"error":…}` whose `error` contains `not sent` when the
+  companion knows the hub did not execute it (no connection could be made, or the hub closed it
+  before taking the request), so the client may decide itself whether to send it again;
+  otherwise the usual error, which says the request may have been done. An answer of the hub's
+  (`rpc_error`) is passed on as for any request. Without `once` (or with `false`), a request
+  behaves as before; an older companion ignores the field.
   Its transcript stream, `desktop.subscribe {thread, since?, subscription}` (the desktop and
   mobile apps', one at a time): `{"type":"thread","thread","subscription","event"}` per event
   after `since`. The ack is `{"ok":true,"head":N}`, `head` the thread's last seq as the hub's

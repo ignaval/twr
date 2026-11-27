@@ -383,8 +383,11 @@ most 5 seconds) until the group is empty, and says its outcome: `confirmed`, or
 not reap, one it may not signal). What leaves the group is not tracked and not waited for: a
 daemon one of them starts (speech-dispatcher, which `spd-say` may start, `setsid`), whose
 speech `spd-say -C` cancels. A `command` whose player leaves its group (`setsid`) is not
-tracked: keep yours in it. The guard ignores SIGTERM, SIGINT, SIGHUP and SIGQUIT (the program
-gets them at their default), so a stop of the speaker's terminal or group leaves it to finish.
+tracked: keep yours in it. The guard ignores SIGTERM, SIGINT, SIGHUP, SIGQUIT and SIGXFSZ (the
+program gets them at their default), so a stop of the speaker's terminal or group leaves it to
+finish, and a write past a file size limit fails rather than killing it. It puts SIGCHLD back at
+its default whatever it inherited (ignored, the system would reap its program for it), and it
+never signals a program whose end it could not wait for: that sentence is `unconfirmed`.
 
 A speaker's own stop and quit tell each guard of a sentence still under way to stop, and wait
 (at most a second) for every guard's outcome, whatever the engine, also after a sentence said
@@ -408,11 +411,17 @@ speaker's first `--control stdio` line named, once the speaker is gone. It signa
    it said: the speaker tracks them in `<data dir>/speech-live/<instance>/`, one file per
    sentence, which only the sentence's guard holds locked (`flock`, exclusive), as long as it
    lives (the program and what it starts, speech-dispatcher included, never get the lock).
-   The guard writes `started` in it as it starts the program, and its outcome (`confirmed`
-   or `unconfirmed`) last, before it exits and lets the lock go. A file that is free and says
-   `confirmed`, or nothing (its guard never started the program), is over and removed; one
-   that says anything else (`unconfirmed`, or `started` from a guard killed before it could
-   say) is not confirmed, however old, and kept. A silence takes the lock shared, so two of
+   The file is a log of one-line records, only appended, whose last whole line counts (a
+   write cut short leaves a line without its end, which counts for nothing): the speaker
+   makes it saying `new` (under another name, renamed once it is written and locked, so it is
+   never seen empty), the guard adds `started` before it starts the program (one that can't
+   write it starts nothing: the sentence is not played, and its error says why), and its
+   outcome (`confirmed` or `unconfirmed`) last, before it exits and lets the lock go. A file
+   that is free and says `confirmed`, or `new` (no guard started a program for it), is over
+   and removed; one that says anything else (`unconfirmed`, `started` from a guard killed
+   before it could say or that could not write its outcome, or nothing that reads as a
+   record, an empty file included) is not confirmed, however old, and kept. A silence takes
+   the lock shared, so two of
    them at once (or a speaker's start, which removes what other speakers left that is over)
    never take each other for a guard. At most 16 unconfirmed files are kept per speaker, and
    those of 32 speakers: beyond, the oldest go (the silence that drops one still reports it).

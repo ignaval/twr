@@ -22,6 +22,10 @@ struct Call {
     method: String,
     #[serde(default)]
     params: Value,
+    /// `"once": true` beside `id`, `method` and `params`: sent to the hub on one connection at
+    /// most, never again ([`deliver`]).
+    #[serde(default)]
+    once: bool,
 }
 // Each bridge serves one workspace. Reuse authenticated RPC connections; keep
 // streams on their own sockets and permit concurrent long operations.
@@ -484,7 +488,10 @@ async fn run_call(
             anyhow::ensure!(!presentation.lock().unwrap().incomplete.contains(id), "Load and review the full request before answering it.");
         }
         let cached = rpc_clients().lock().await.pop();
-        let mut c = if let Some(c) = cached { c } else { client(&socket).await? };
+        let mut c = match cached {
+            Some(c) => c,
+            None => client(&socket).await.map_err(|e| unsent(e, call.once))?,
+        };
         let mut params = call.params;
         if call.method == "memory.save" && params["rev"].as_str().is_none() {
             match c.call("memory.read", json!({"name":params["name"]})).await {
@@ -508,19 +515,7 @@ async fn run_call(
                 params["since"] = json!(twr_core::usage::parse_since(since, std::time::SystemTime::now().into())?.to_rfc3339());
             }
         }
-        let result = c.call(&call.method, params.clone()).await;
-        let mut result = match result {
-            Ok(value) => value,
-            Err(error) if error.downcast_ref::<twr_core::client::HubClosed>().is_some_and(twr_core::client::HubClosed::resendable)
-                || (error.downcast_ref::<twr_core::proto::RpcError>().is_none()
-                && twr_core::devices::method_scope(&call.method) == Some("read")) => {
-                // Retry reads, or a mutation only when the protocol proves it
-                // was never executed. Uncertain mutations are never retried.
-                c = client(&socket).await?;
-                c.call(&call.method, params).await?
-            }
-            Err(error) => return Err(error),
-        };
+        let mut result = deliver(&mut c, &socket, &call.method, params, call.once).await?;
         // Hydrate historical transcript/event payloads as well as live subscriptions.
         if matches!(call.method.as_str(), "thread.events" | "thread.transcript") {
             if let Some(events) = result["events"].as_array_mut() {
@@ -556,6 +551,52 @@ async fn run_call(
         }
     };
     let _ = tx.send(response).await;
+}
+
+/// Calls `method` with `params` on `c`, a connection to the hub at `socket`. A read whose
+/// reply was lost, or a mutation the hub proved it never executed (it closed the connection
+/// first: [`twr_core::client::HubClosed::resendable`], as a hub that is stopping does), is sent
+/// again on a new connection (then `c`); an uncertain mutation never is. A `once` request is
+/// never sent again, whatever happened: when the first attempt fails and the hub is known not
+/// to have executed it, the error says `not sent` ([`unsent`]); else it is the usual one (it
+/// may have been done).
+async fn deliver(
+    c: &mut Client,
+    socket: &std::path::Path,
+    method: &str,
+    params: Value,
+    once: bool,
+) -> Result<Value> {
+    let error = match c.call(method, params.clone()).await {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if once {
+        let not_done = error
+            .downcast_ref::<twr_core::client::HubClosed>()
+            .is_some_and(|closed| !closed.maybe_done);
+        return Err(if not_done { unsent(error, true) } else { error });
+    }
+    let resend = error
+        .downcast_ref::<twr_core::client::HubClosed>()
+        .is_some_and(twr_core::client::HubClosed::resendable)
+        || (error.downcast_ref::<twr_core::proto::RpcError>().is_none()
+            && twr_core::devices::method_scope(method) == Some("read"));
+    if !resend {
+        return Err(error);
+    }
+    *c = client(socket).await?;
+    c.call(method, params).await
+}
+
+/// `error`, for a request the hub did not get (or did not execute), marked as not sent when
+/// the request is `once` (whose sender may then send it again itself).
+fn unsent(error: anyhow::Error, once: bool) -> anyhow::Error {
+    if once {
+        error.context("not sent (a `once` request is never sent again)")
+    } else {
+        error
+    }
 }
 
 /// The bridge for `workspace`, on stdin and stdout until stdin ends: what `twr-desktop-bridge
@@ -754,6 +795,126 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// A hub on `listener` whose first connection, past its `hello`, closes as a stopping hub
+    /// does (request 0, `stopping`) at the next request, which it never executes; later
+    /// connections answer every request as the user's. What each connection executed.
+    fn stopping_hub(listener: UnixListener) -> Arc<std::sync::Mutex<Vec<Vec<String>>>> {
+        let got: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Default::default();
+        let log = got.clone();
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((stream, _)) = listener.accept().await {
+                let stopping = std::mem::take(&mut first);
+                let n = {
+                    let mut got = log.lock().unwrap();
+                    got.push(Vec::new());
+                    got.len() - 1
+                };
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut read = tokio::io::BufReader::new(read);
+                    while let Ok(Some(request)) = read_frame::<_, Request>(&mut read).await {
+                        if stopping && request.method != "hello" {
+                            let gone = twr_core::proto::RpcError::new(
+                                twr_core::proto::codes::STOPPING,
+                                "the hub is stopping",
+                            );
+                            let _ = write_frame(&mut write, &Response::err(0, gone)).await;
+                            return;
+                        }
+                        log.lock().unwrap()[n].push(request.method);
+                        let answer = Response::ok(request.id, json!({"identity": "user:test"}));
+                        if write_frame(&mut write, &answer).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        got
+    }
+
+    /// A request on a connection whose hub was stopping, and that never executed it: sent
+    /// again on a new connection (a replacement hub) unless it is `once`, which fails with
+    /// `not sent` and never reaches another connection.
+    #[tokio::test]
+    async fn a_once_request_is_never_sent_again() {
+        for once in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("hub.sock");
+            let got = stopping_hub(UnixListener::bind(&socket).unwrap());
+            let mut c = client(&socket).await.unwrap();
+            let result = deliver(&mut c, &socket, "say", json!({"text": "hi"}), once).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let got = got.lock().unwrap().clone();
+            if once {
+                let e = format!("{:#}", result.unwrap_err());
+                assert!(e.contains("not sent"), "{e}");
+                assert_eq!(got, [vec!["hello".to_string()]], "no other connection");
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    got,
+                    [
+                        vec!["hello".to_string()],
+                        vec!["hello".into(), "say".into()]
+                    ],
+                    "sent again on a new connection"
+                );
+            }
+        }
+    }
+
+    /// A `once` request the hub may have executed (it closed the connection after reading it
+    /// whole, before answering) fails with the usual uncertain error, not `not sent`, and is
+    /// not sent again either.
+    #[tokio::test]
+    async fn a_once_request_that_may_have_been_done_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut read = tokio::io::BufReader::new(read);
+                    while let Ok(Some(request)) = read_frame::<_, Request>(&mut read).await {
+                        if request.method != "hello" {
+                            // Read whole, then gone without answering (a crash).
+                            return;
+                        }
+                        let answer = Response::ok(request.id, json!({"identity": "user:test"}));
+                        let _ = write_frame(&mut write, &answer).await;
+                    }
+                });
+            }
+        });
+        let mut c = client(&socket).await.unwrap();
+        let e = deliver(&mut c, &socket, "say", json!({}), true)
+            .await
+            .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(!e.contains("not sent"), "{e}");
+        assert!(e.contains("may have been done"), "{e}");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// `"once"` is read beside `id`, `method` and `params`; absent, false.
+    #[test]
+    fn once_is_read_at_the_top_of_a_request() {
+        let call: Call =
+            serde_json::from_str(r#"{"id":1,"method":"m","params":{"once":true},"once":true}"#)
+                .unwrap();
+        assert!(call.once);
+        let call: Call =
+            serde_json::from_str(r#"{"id":1,"method":"m","params":{"once":true}}"#).unwrap();
+        assert!(!call.once, "only at the top");
     }
 
     async fn message(rx: &mut mpsc::Receiver<Value>) -> Value {
