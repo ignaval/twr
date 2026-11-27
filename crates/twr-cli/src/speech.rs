@@ -568,6 +568,8 @@ async fn text_workspace(
             watermarks.retain(|t, _| *t == orch);
             watermarks.entry(orch).or_insert(ack.head);
         }
+        // A follow's first words came.
+        let mut follow_started = false;
         while let Some(item) = link.next().await {
             let Ok(item) = item else { break };
             match item {
@@ -620,6 +622,33 @@ async fn text_workspace(
                         }
                     }
                 }
+                // A follow's text, as it is written: printed as it comes (a request's, so
+                // no watermark).
+                SpeechItem::Part { mut text, n, .. } => {
+                    if text.len() > twr_core::speech::TEXT_MAX {
+                        let mut end = twr_core::speech::TEXT_MAX;
+                        while !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        text.truncate(end);
+                    }
+                    let lines = if n == 0 && !follow_started {
+                        follow_started = true;
+                        utterances(&text, &opts)
+                    } else {
+                        twr_core::speech::utterances_more(&text, &opts)
+                    };
+                    for line in lines {
+                        let line = match &label {
+                            Some(l) => format!("{l}{line}"),
+                            None => line,
+                        };
+                        if out.send(line).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                SpeechItem::Follow { .. } => follow_started = false,
                 SpeechItem::Ctl { .. } | SpeechItem::Retract { .. } => {}
             }
         }
@@ -820,8 +849,26 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
         out.flush()?;
     }
     let keys = args.control_stdio.then(stdio_keys);
+    // Once a hub registered this speaker (again after each reconnect), a driver may aim a
+    // request at it.
+    let hooks = twr_speech::Hooks {
+        attached: args.control_stdio.then(|| {
+            Arc::new(|_ws: &str, device: &str| {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{}", attached_line(device));
+                let _ = out.flush();
+            }) as twr_speech::AttachedHook
+        }),
+    };
     // `run` restores the terminal before it returns, so an error prints on a normal one.
-    twr_speech::run(opts, link, engine, keys, shutdown).await
+    twr_speech::run_with(opts, link, engine, keys, shutdown, hooks).await
+}
+
+/// `--control stdio`'s line once a hub has registered the speaker:
+/// `{"type":"attached","device":"<device id>"}`, exactly so (its keys in this order).
+fn attached_line(device: &str) -> String {
+    let device = serde_json::to_string(device).unwrap_or_else(|_| "\"\"".into());
+    format!("{{\"type\":\"attached\",\"device\":{device}}}")
 }
 
 /// `--control stdio`'s controls: one per line on stdin. The end of stdin (the program that
@@ -1328,6 +1375,18 @@ mod tests {
             Some(ANNOUNCE_MAX)
         );
         assert_eq!(announce_line(Some("work: "), " \u{200B} "), None);
+    }
+
+    /// The line a driver waits for before it aims a request at the speaker: this exact
+    /// shape, keys in this order.
+    #[test]
+    fn the_attached_line_is_exact() {
+        assert_eq!(
+            attached_line("0a1b2c3d4e5f6a7b"),
+            r#"{"type":"attached","device":"0a1b2c3d4e5f6a7b"}"#
+        );
+        let v: Value = serde_json::from_str(&attached_line("d\"x")).unwrap();
+        assert_eq!(v, json!({"type": "attached", "device": "d\"x"}));
     }
 
     #[test]

@@ -24,8 +24,8 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use twr_core::config::SpeechConfig;
 use twr_core::speech::{
-    name_error, utterances, CtlOp, SpeakOpts, SpeechAttachParams, SpeechItem, SpeechStateParams,
-    TEXT_MAX,
+    name_error, utterances, utterances_more, CtlOp, SpeakOpts, SpeechAttachParams, SpeechItem,
+    SpeechStateParams, TEXT_MAX,
 };
 
 use crate::engine::{Engine, Prefs};
@@ -201,6 +201,25 @@ impl Shared {
     }
 }
 
+/// Told each time a workspace's hub has attached this speaker (registered it, so a request
+/// may name it), again after each reconnect: the workspace and the speaker's device id.
+pub type AttachedHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// What [`run_with`] tells beyond [`SpeakerOpts`].
+#[derive(Clone, Default)]
+pub struct Hooks {
+    /// [`AttachedHook`]; `None`: nobody.
+    pub attached: Option<AttachedHook>,
+}
+
+impl std::fmt::Debug for Hooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hooks")
+            .field("attached", &self.attached.is_some())
+            .finish()
+    }
+}
+
 /// Runs a speaker on `link` with `engine` until `shutdown` resolves or `q` is pressed
 /// (`keys`; `None`: no keys, as in a TUI). Fails at start on a bad name or an unusable state
 /// file; afterwards errors are reported and the speaker goes on.
@@ -208,8 +227,20 @@ pub async fn run(
     opts: SpeakerOpts,
     link: LinkSpec,
     engine: Box<dyn Engine>,
+    keys: Option<KeyInput>,
+    shutdown: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    run_with(opts, link, engine, keys, shutdown, Hooks::default()).await
+}
+
+/// [`run`], telling `hooks`.
+pub async fn run_with(
+    opts: SpeakerOpts,
+    link: LinkSpec,
+    engine: Box<dyn Engine>,
     mut keys: Option<KeyInput>,
     shutdown: impl Future<Output = ()>,
+    hooks: Hooks,
 ) -> anyhow::Result<()> {
     if let Some(e) = name_error("name", &opts.name, 64) {
         bail!("speaker {e}");
@@ -414,10 +445,18 @@ pub async fn run(
                             }
                         }
                         // As last saved or read: the voice follows every save ([`Shared::adopt`]).
-                        let (live, voice, rate) = {
+                        let (live, voice, rate, device) = {
                             let s = shared.lock().unwrap_or_else(|p| p.into_inner());
-                            (s.state.live(&host, &ws), s.voice.clone(), s.state.rate)
+                            (
+                                s.state.live(&host, &ws),
+                                s.voice.clone(),
+                                s.state.rate,
+                                s.state.device.clone(),
+                            )
                         };
+                        if let Some(attached) = &hooks.attached {
+                            attached(&ws, &device);
+                        }
                         player.machine.set_live(&ws, live);
                         // The voice and rate as the state file has them now (another speaker
                         // of this device may have changed them), unless given on the command
@@ -596,6 +635,7 @@ fn item_to_player(
         SpeechItem::Msg {
             thread,
             seq,
+            turn,
             mut text,
             mut truncated,
             origin,
@@ -612,14 +652,42 @@ fn item_to_player(
                 truncated = true;
             }
             m.push(Msg {
-                ws: ws.to_string(),
-                thread,
-                seq,
-                chunks: utterances(&text, speak),
-                origin,
                 batch,
                 truncated,
+                turn,
+                ..Msg::new(ws, &thread, seq, utterances(&text, speak), origin)
             })
+        }
+        SpeechItem::Follow {
+            thread,
+            turn,
+            batch,
+        } => m.follow(ws, &thread, turn, batch),
+        SpeechItem::Part {
+            batch,
+            n,
+            seq,
+            mut text,
+            end,
+            mut truncated,
+            drop,
+        } => {
+            // No more than a hub sends of a message, whatever this one sent.
+            if text.len() > TEXT_MAX {
+                let mut cut = TEXT_MAX;
+                while !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
+                truncated = true;
+            }
+            // Only a message's first words have their first chunk cut short.
+            let chunks = if m.part_is_first(ws, batch, n) {
+                utterances(&text, speak)
+            } else {
+                utterances_more(&text, speak)
+            };
+            m.part(ws, batch, n, seq, chunks, end || truncated, truncated, drop)
         }
         SpeechItem::Ctl { op, value } => match op {
             CtlOp::Stop => m.stop(),
@@ -819,6 +887,8 @@ mod tests {
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         task: tokio::task::JoinHandle<anyhow::Result<()>>,
         notes: Arc<Mutex<Vec<String>>>,
+        /// What the attached hook was told: (workspace, device).
+        attached: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     fn opts(store: &StateStore, notes: &Arc<Mutex<Vec<String>>>) -> SpeakerOpts {
@@ -854,7 +924,16 @@ mod tests {
         let notes = Arc::new(Mutex::new(Vec::new()));
         let mut opts = opts(store, &notes);
         change(&mut opts);
-        let task = tokio::spawn(run(
+        let attached = Arc::new(Mutex::new(Vec::new()));
+        let told = attached.clone();
+        let hooks = Hooks {
+            attached: Some(Arc::new(move |ws: &str, device: &str| {
+                told.lock()
+                    .unwrap()
+                    .push((ws.to_string(), device.to_string()))
+            })),
+        };
+        let task = tokio::spawn(run_with(
             opts,
             LinkSpec::Manual(link),
             Box::new(engine),
@@ -862,6 +941,7 @@ mod tests {
             async move {
                 let _ = stopped.await;
             },
+            hooks,
         ));
         Rig {
             hub,
@@ -871,6 +951,7 @@ mod tests {
             stop: Some(stop),
             task,
             notes,
+            attached,
         }
     }
 
@@ -1567,6 +1648,75 @@ mod tests {
         until("two said", || r.fake.speaking()).await;
         until("two saved", || r.state().watermark("T") == Some(2)).await;
         r.task.abort();
+    }
+
+    /// The attached hook hears of each attach, a reconnect's too, with the device's id: a
+    /// program driving the speaker knows when a request may name it.
+    #[tokio::test(start_paused = true)]
+    async fn the_attached_hook_hears_each_attach() {
+        let (_d, store) = store();
+        let mut r = start(&store, FakeEngine::timed(Duration::from_secs(1)));
+        r.connect("w1", None, 0).await;
+        let device = r.state().device;
+        until("told", || r.attached.lock().unwrap().len() == 1).await;
+        r.send(ManualEvent::Disconnect { ws: "w1".into() });
+        r.connect("w1", None, 0).await;
+        until("told again", || r.attached.lock().unwrap().len() == 2).await;
+        assert_eq!(
+            *r.attached.lock().unwrap(),
+            vec![
+                ("w1".to_string(), device.clone()),
+                ("w1".to_string(), device)
+            ]
+        );
+        r.shut().await;
+    }
+
+    /// A follow's parts are said as they come, live off or on: the first words with their
+    /// first chunk cut at a clause, the later ones as they are.
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_is_said_part_by_part() {
+        let (_d, store) = store();
+        let mut r = start(&store, FakeEngine::timed(Duration::from_millis(100)));
+        r.connect("default", Some("T"), 0).await;
+        r.item(
+            "default",
+            SpeechItem::Follow {
+                thread: "T".into(),
+                turn: 1,
+                batch: 1,
+            },
+        );
+        let part = |text: &str, end: bool| SpeechItem::Part {
+            batch: 1,
+            n: 0,
+            seq: 4,
+            text: text.into(),
+            end,
+            truncated: false,
+            drop: false,
+        };
+        let first = "Revisé el módulo de pagos que mencionaste ayer por la tarde, y encontré dos errores en la validación. ";
+        r.item("default", part(first, false));
+        until("first words", || r.fake.finished().len() == 2).await;
+        assert_eq!(
+            r.fake.spoken(),
+            vec![
+                "Revisé el módulo de pagos que mencionaste ayer por la tarde,",
+                "y encontré dos errores en la validación."
+            ]
+        );
+        let later = "Ya corregí los dos errores de validación que encontré, y agregué pruebas para cada uno de ellos. ";
+        r.item("default", part(later, false));
+        r.item("default", part("**Listo.**", true));
+        until("all", || r.fake.finished().len() == 4).await;
+        assert_eq!(&r.fake.spoken()[2..], [later.trim(), "Listo."]);
+        assert_eq!(
+            r.state().watermark("T"),
+            Some(0),
+            "a request's: no watermark"
+        );
+        r.shut().await;
     }
 
     #[tokio::test(start_paused = true)]

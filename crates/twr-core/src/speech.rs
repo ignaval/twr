@@ -10,7 +10,12 @@
 //!   characters, emoji and box drawing are dropped. No model rewrites anything.
 //! - **Chunks.** Utterances are at most [`CHUNK_MAX`] characters, cut at a sentence end, then
 //!   at a comma or semicolon, then at a space: stop, pause and skip act within one chunk on
-//!   any engine, and an engine that cannot pause restarts the chunk.
+//!   any engine, and an engine that cannot pause restarts the chunk. A message's first chunk
+//!   ends at a clause when its first sentence is long ([`first_clause_cut`]), so its first
+//!   audio is made sooner.
+//! - **As it is written** ([`Streamed`]): a text being streamed, cut into pieces that read
+//!   by themselves (whole blocks or sentences, never inside an open code block), for a
+//!   follow (`speech.request` with `follow`, [`SpeechItem::Follow`], [`SpeechItem::Part`]).
 //! - **Which turns speak** ([`speakable_turn`]): conversation turns, never maintenance (a
 //!   handoff, a compaction).
 //! - **Announcements** ([`announcement`]): with [`ReadKind::Attention`], the hub also says
@@ -619,10 +624,152 @@ fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A message's first sentence longer than this many characters has its first chunk cut at a
+/// clause ([`chunk`]): a voice that makes a sentence before it plays it (twr's own) starts
+/// sooner.
+pub const FIRST_SENTENCE_LONG: usize = 80;
+
+/// The shortest first clause [`chunk`] cuts off by itself, and the least it leaves after it,
+/// in characters.
+const FIRST_CLAUSE_MIN: usize = 12;
+
+/// Sentences joined into utterances of at most [`CHUNK_MAX`] characters ([`chunk_more`]),
+/// the first one cut at a clause when the message's first sentence is longer than
+/// [`FIRST_SENTENCE_LONG`] ([`first_clause_cut`]): its first audio is made sooner. Every word
+/// stays, in order.
+pub fn chunk(sentences: &[String]) -> Vec<String> {
+    let mut out = chunk_more(sentences);
+    if let Some(cut) = out.first().and_then(|c| first_clause_cut(c)) {
+        let first = std::mem::take(&mut out[0]);
+        let (head, tail) = first.split_at(cut);
+        out[0] = head.trim().to_string();
+        out.insert(1, tail.trim().to_string());
+    }
+    out
+}
+
+/// The utterances of more of a message already being read ([`SpeechItem::Part`]): as
+/// [`utterances`], without the first chunk's cut (only a message's first chunk is cut).
+pub fn utterances_more(markdown: &str, opts: &SpeakOpts) -> Vec<String> {
+    chunk_more(&sentences(markdown, opts))
+}
+
+/// Where the first chunk of a message is cut ([`chunk`]), as a byte index into `chunk`: when
+/// its first sentence (up to a `.`, `!`, `?` or `…` followed by a space) is longer than
+/// [`FIRST_SENTENCE_LONG`] characters, after the last clause mark (`,` `;` `:`, their
+/// full-width forms, or before a Spanish `¿` / `¡` or a spaced dash) that leaves a head of
+/// [`FIRST_CLAUSE_MIN`] to [`FIRST_SENTENCE_LONG`] characters, else after the first one past
+/// that which still leaves [`FIRST_CLAUSE_MIN`] after it. Never inside brackets or quotes,
+/// between two numbers (`1, 2`), or after a token that looks like a URL, a path or code.
+/// `None`: no cut.
+pub fn first_clause_cut(chunk: &str) -> Option<usize> {
+    let chars: Vec<(usize, char)> = chunk.char_indices().collect();
+    let n = chars.len();
+    // The first sentence's end, in characters.
+    let mut end = n;
+    for i in 0..n {
+        let c = chars[i].1;
+        if matches!(c, '.' | '!' | '?' | '…' | '。' | '！' | '？')
+            && chars.get(i + 1).is_none_or(|(_, n)| n.is_whitespace())
+        {
+            end = i + 1;
+            break;
+        }
+    }
+    if end <= FIRST_SENTENCE_LONG {
+        return None;
+    }
+    let total = n;
+    // Each clause mark of the first sentence: (characters in the head, byte index of the cut).
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let mut depth = 0i32;
+    let mut quoted = false;
+    for i in 0..end {
+        let c = chars[i].1;
+        match c {
+            '(' | '[' | '{' | '«' | '“' => depth += 1,
+            ')' | ']' | '}' | '»' | '”' => depth -= 1,
+            '"' => quoted = !quoted,
+            _ => {}
+        }
+        if depth != 0 || quoted {
+            continue;
+        }
+        let next = chars.get(i + 1).map(|(_, c)| *c);
+        let after = chars.get(i + 2).map(|(_, c)| *c);
+        let at = if matches!(c, ',' | ';' | ':' | '，' | '；' | '：' | '、')
+            && next.is_some_and(char::is_whitespace)
+        {
+            // Not "1, 2", nor after something a voice reads as code, a URL or a path.
+            let prev = i.checked_sub(1).map(|p| chars[p].1);
+            let numbers = prev.is_some_and(|p| p.is_ascii_digit())
+                && after.is_some_and(|a| a.is_ascii_digit());
+            let start = chars[..i]
+                .iter()
+                .rposition(|(_, c)| c.is_whitespace())
+                .map_or(0, |p| p + 1);
+            let token: String = chars[start..i].iter().map(|(_, c)| *c).collect();
+            if numbers || prev.is_none_or(|p| !p.is_alphanumeric()) || codeish(&token) {
+                continue;
+            }
+            Some(i + 1)
+        } else if c.is_whitespace()
+            && (matches!(next, Some('¿' | '¡'))
+                || (matches!(next, Some('—' | '–')) && after.is_some_and(char::is_whitespace)))
+            && i > 0
+            && chars[i - 1].1.is_alphanumeric()
+        {
+            Some(i)
+        } else {
+            None
+        };
+        if let Some(head) = at {
+            let byte = chars.get(head).map_or(chunk.len(), |(b, _)| *b);
+            cuts.push((head, byte));
+        }
+    }
+    let fits = |h: usize| h >= FIRST_CLAUSE_MIN && total - h >= FIRST_CLAUSE_MIN;
+    cuts.iter()
+        .rev()
+        .find(|(h, _)| *h <= FIRST_SENTENCE_LONG && fits(*h))
+        .or_else(|| {
+            cuts.iter()
+                .find(|(h, _)| *h > FIRST_SENTENCE_LONG && fits(*h))
+        })
+        .map(|(_, b)| *b)
+}
+
+/// Whether a token reads as code, a URL or a path: a clause mark after it is no pause of
+/// the sentence's.
+fn codeish(token: &str) -> bool {
+    token.contains("://")
+        || token.contains("::")
+        || token.contains("->")
+        || token.chars().any(|c| {
+            matches!(
+                c,
+                '/' | '\\'
+                    | '='
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '`'
+                    | '$'
+                    | '_'
+                    | '@'
+            )
+        })
+}
+
 /// Sentences joined into utterances of at most [`CHUNK_MAX`] characters: whole sentences
 /// while they fit, a longer one cut at a sentence end, a comma or semicolon, a space, or
 /// (a word longer than a chunk) anywhere.
-pub fn chunk(sentences: &[String]) -> Vec<String> {
+pub fn chunk_more(sentences: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     for s in sentences {
@@ -681,6 +828,483 @@ fn last_cut(window: &str, marks: &[&str]) -> Option<usize> {
         .filter_map(|m| window.rfind(m).map(|i| i + m.len() - 1))
         .filter(|&i| i >= window.len() / 4)
         .max()
+}
+
+// ---- Reading a text as it is written ----
+
+/// Abbreviations a `.` after does not end a sentence in (lowercase, without the dot).
+const ABBREVIATIONS: &[&str] = &[
+    "mr", "mrs", "ms", "dr", "sr", "sra", "srta", "st", "vs", "etc", "approx", "no", "nr", "núm",
+    "pág", "ud", "uds", "ej", "eg", "ie", "cf", "fig",
+];
+
+/// A text being written (a message's deltas), cut into pieces that read by themselves: each
+/// piece is whole Markdown blocks or whole sentences of a paragraph, so [`utterances`] reads it
+/// as it would read it inside the whole text (`docs/read-aloud.md`, "As it is written").
+///
+/// - **Where it cuts:** after a block (a blank line; a heading's, a closed code block's or a
+///   thread section tag's line; before a line that starts a new top-level list item, or one
+///   that ends a paragraph), and inside a plain paragraph after a sentence (`.`, `!`, `?`, `…`
+///   followed by a space or a line break, not after an abbreviation, an initial or a number)
+///   where no inline markup is open (code, emphasis, a link, an autolink).
+/// - **Never** inside a code block whose fence is not closed yet, nor inside a list item, a
+///   table, a quote or an HTML block: those wait for their end.
+/// - **The whole text** ([`Streamed::finish`]): what was not handed out yet, when the
+///   final text goes on from what was (whitespace aside); `None` when it doesn't (the text
+///   changed): nothing more of it is read.
+#[derive(Debug, Clone, Default)]
+pub struct Streamed {
+    text: String,
+    /// Bytes of `text` handed out.
+    said: usize,
+    /// Where the block holding `said` starts (a line's start, outside any code block).
+    block: usize,
+}
+
+/// What a block is, as its first line says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Block {
+    /// A plain paragraph: cut after its sentences.
+    Para,
+    /// A list: cut before its next top-level item.
+    List,
+    /// A table, a quote, an HTML block, indented code: cut at its end only.
+    Other,
+}
+
+impl Streamed {
+    /// Nothing written yet.
+    pub fn new() -> Streamed {
+        Streamed::default()
+    }
+
+    /// The text written so far.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// What was handed out.
+    pub fn said(&self) -> &str {
+        &self.text[..self.said]
+    }
+
+    /// Adds `delta`; the piece that can be read now (from where the last one ended to the
+    /// latest place to cut), if there is one with something to say.
+    pub fn push(&mut self, delta: &str) -> Option<String> {
+        self.text.push_str(delta);
+        let (cut, block) = safe_cut(&self.text, self.said, self.block);
+        if cut <= self.said {
+            return None;
+        }
+        let piece = self.text[self.said..cut].to_string();
+        self.said = cut;
+        self.block = block;
+        piece.chars().any(char::is_alphanumeric).then_some(piece)
+    }
+
+    /// The final text `full`: what of it was not handed out yet, if it goes on from what was
+    /// (leading and trailing whitespace aside); `None` when it doesn't. Either way nothing
+    /// more is handed out after it.
+    pub fn finish(&mut self, full: &str) -> Option<String> {
+        let said = self.said().trim();
+        let start = full.len() - full.trim_start().len();
+        let rest = if said.is_empty() {
+            Some(full)
+        } else {
+            full[start..].strip_prefix(said)
+        };
+        // A piece never starts with the blank lines or spaces between it and the one before
+        // (an indented line after a line break keeps its indent).
+        let rest = rest.map(|rest| {
+            let lead = &rest[..rest.len() - rest.trim_start().len()];
+            match lead.rfind('\n') {
+                Some(i) => rest[i + 1..].to_string(),
+                None => rest.trim_start().to_string(),
+            }
+        });
+        self.text = full.to_string();
+        self.said = full.len();
+        self.block = full.len();
+        rest
+    }
+}
+
+/// The latest place to cut `text` at or after `from` ([`Streamed`]), scanning from `block`
+/// (a block's start at or before `from`), and the start of the block that place is in.
+fn safe_cut(text: &str, from: usize, block: usize) -> (usize, usize) {
+    let mut best = (from, block);
+    let mut pos = block;
+    let mut kind: Option<Block> = None;
+    let mut block_start = block;
+    // An open code fence: its character and length, and the block it is in (a list item's).
+    let mut fence: Option<(char, usize, Option<Block>)> = None;
+    // A paragraph's inline state, from its start.
+    let mut inline = Inline::default();
+    let cut = |best: &mut (usize, usize), at: usize, block: usize| {
+        if at > best.0 {
+            *best = (at, block);
+        }
+    };
+    while pos < text.len() {
+        let (line, complete, next) = match text[pos..].find('\n') {
+            Some(i) => (&text[pos..pos + i], true, pos + i + 1),
+            None => (&text[pos..], false, text.len()),
+        };
+        if let Some((fc, flen, inside)) = fence {
+            if complete && closes_fence(line, fc, flen) {
+                fence = None;
+                kind = inside;
+                if inside.is_none() {
+                    block_start = next;
+                    cut(&mut best, next, next);
+                }
+            }
+            pos = next;
+            continue;
+        }
+        let blank = line.trim().is_empty();
+        // A line that ends what comes before it, or starts a block of its own.
+        let starts = line_block(line);
+        match kind {
+            Some(_) if blank => {
+                if complete {
+                    kind = None;
+                    block_start = next;
+                    cut(&mut best, next, next);
+                }
+                pos = next;
+                continue;
+            }
+            Some(Block::List) if starts == Some(LineKind::Item) && !line.starts_with(' ') => {
+                cut(&mut best, pos, pos);
+                block_start = pos;
+                pos = next;
+                continue;
+            }
+            // A code block inside a list item or another block: nothing is cut in it.
+            Some(k @ (Block::List | Block::Other)) => {
+                if let Some(LineKind::Fence(c, n)) = starts {
+                    if !complete {
+                        break;
+                    }
+                    fence = Some((c, n, Some(k)));
+                }
+                pos = next;
+                continue;
+            }
+            Some(Block::Para) if starts.is_some_and(LineKind::interrupts) => {
+                cut(&mut best, pos, pos);
+                kind = None;
+                block_start = pos;
+                // This line starts the next block: looked at again below.
+            }
+            Some(_) => {}
+            None => {}
+        }
+        if kind.is_none() {
+            if blank {
+                if complete {
+                    block_start = next;
+                    cut(&mut best, next, next);
+                }
+                pos = next;
+                continue;
+            }
+            block_start = pos;
+            inline = Inline::default();
+            match starts {
+                Some(LineKind::Fence(c, n)) => {
+                    // A fence is known once its line is whole (the info string may follow).
+                    if !complete {
+                        break;
+                    }
+                    fence = Some((c, n, None));
+                    pos = next;
+                    continue;
+                }
+                Some(LineKind::Heading | LineKind::Section | LineKind::Rule) => {
+                    if complete {
+                        block_start = next;
+                        cut(&mut best, next, next);
+                    }
+                    pos = next;
+                    continue;
+                }
+                Some(LineKind::Item) => kind = Some(Block::List),
+                Some(LineKind::Other) => kind = Some(Block::Other),
+                None => kind = Some(Block::Para),
+            }
+        }
+        if kind == Some(Block::Para) {
+            if let Some(at) = inline.sentence_ends(text, pos, pos + line.len(), complete) {
+                cut(&mut best, at, block_start);
+            }
+        }
+        pos = next;
+    }
+    best
+}
+
+/// What a line starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineKind {
+    /// A code fence: its character and length.
+    Fence(char, usize),
+    /// An ATX heading.
+    Heading,
+    /// A thread section's tag (`<thread name="api">`, `</thread>`).
+    Section,
+    /// A thematic break.
+    Rule,
+    /// A list item.
+    Item,
+    /// A table row, a quote, an HTML block, indented code.
+    Other,
+}
+
+impl LineKind {
+    /// Whether a line of this kind ends a paragraph before it (an indented line, a table's or
+    /// a quote's goes on with it here: cut at the paragraph's end).
+    fn interrupts(self) -> bool {
+        !matches!(self, LineKind::Other)
+    }
+}
+
+/// What `line` starts, if it starts anything but a paragraph's text.
+fn line_block(line: &str) -> Option<LineKind> {
+    let t = line.trim_start();
+    let indent = line.len() - t.len();
+    for fc in ['`', '~'] {
+        let n = t.chars().take_while(|&c| c == fc).count();
+        if n >= 3 {
+            return Some(LineKind::Fence(fc, n));
+        }
+    }
+    if indent >= 4 || line.starts_with('\t') {
+        return Some(LineKind::Other);
+    }
+    let tt = t.trim_end();
+    if (tt.starts_with("<thread name=\"") && tt.ends_with("\">")) || tt == "</thread>" {
+        return Some(LineKind::Section);
+    }
+    if t.starts_with('#') && t.trim_start_matches('#').starts_with([' ', '\t']) || t == "#" {
+        return Some(LineKind::Heading);
+    }
+    let bare: String = tt.chars().filter(|c| !c.is_whitespace()).collect();
+    if bare.len() >= 3
+        && (bare.chars().all(|c| c == '-')
+            || bare.chars().all(|c| c == '*')
+            || bare.chars().all(|c| c == '_'))
+    {
+        return Some(LineKind::Rule);
+    }
+    if t.starts_with(['-', '*', '+']) && t[1..].starts_with([' ', '\t']) {
+        return Some(LineKind::Item);
+    }
+    let digits = t.chars().take_while(char::is_ascii_digit).count();
+    if (1..=9).contains(&digits) && t[digits..].starts_with(['.', ')']) {
+        let rest = &t[digits + 1..];
+        if rest.is_empty() || rest.starts_with([' ', '\t']) {
+            return Some(LineKind::Item);
+        }
+    }
+    if t.starts_with(['|', '>', '<']) {
+        return Some(LineKind::Other);
+    }
+    None
+}
+
+/// Whether `line` closes a fence of `len` `fc`s.
+fn closes_fence(line: &str, fc: char, len: usize) -> bool {
+    let t = line.trim();
+    t.chars().take_while(|&c| c == fc).count() >= len && t.chars().all(|c| c == fc)
+}
+
+/// A paragraph's inline markup open so far.
+#[derive(Debug, Clone, Copy, Default)]
+struct Inline {
+    /// A code span's backticks.
+    code: usize,
+    /// `[` not yet closed.
+    brackets: i32,
+    /// Inside a link's `(destination)`: its parentheses.
+    dest: i32,
+    /// Inside `<...>`.
+    angle: bool,
+    /// Emphasis open: `*`, `**`, `_`, `__`, `~~`.
+    em: bool,
+    strong: bool,
+    em_: bool,
+    strong_: bool,
+    strike: bool,
+}
+
+impl Inline {
+    /// Whether nothing is open.
+    fn closed(&self) -> bool {
+        self.code == 0
+            && self.brackets == 0
+            && self.dest == 0
+            && !self.angle
+            && !(self.em || self.strong || self.em_ || self.strong_ || self.strike)
+    }
+
+    /// A run of `k` emphasis characters `c` opens or closes what it marks.
+    fn run(&mut self, c: char, k: usize) {
+        match c {
+            '*' | '_' => {
+                let (em, strong) = if c == '*' {
+                    (&mut self.em, &mut self.strong)
+                } else {
+                    (&mut self.em_, &mut self.strong_)
+                };
+                if k % 2 == 1 {
+                    *em = !*em;
+                }
+                if (k / 2) % 2 == 1 {
+                    *strong = !*strong;
+                }
+            }
+            '~' if k >= 2 => self.strike = !self.strike,
+            _ => {}
+        }
+    }
+
+    /// Reads `text[from..to]` (a line of a paragraph; `complete`: its line break follows),
+    /// and the place after the last sentence end in it where nothing is open (after the
+    /// space or line break that follows it), if any.
+    fn sentence_ends(
+        &mut self,
+        text: &str,
+        from: usize,
+        to: usize,
+        complete: bool,
+    ) -> Option<usize> {
+        let line = &text[from..to];
+        let chars: Vec<(usize, char)> = line.char_indices().collect();
+        let mut best = None;
+        let mut i = 0;
+        while i < chars.len() {
+            let (_, c) = chars[i];
+            let prev = i.checked_sub(1).map(|p| chars[p].1);
+            let next = chars.get(i + 1).map(|(_, c)| *c);
+            if c == '`' {
+                let run = chars[i..].iter().take_while(|(_, c)| *c == '`').count();
+                if self.code == 0 {
+                    self.code = run;
+                } else if self.code == run {
+                    self.code = 0;
+                }
+                i += run;
+                continue;
+            }
+            if self.code > 0 {
+                i += 1;
+                continue;
+            }
+            match c {
+                '\\' => {
+                    i += 2;
+                    continue;
+                }
+                '[' => self.brackets += 1,
+                ']' => {
+                    self.brackets = (self.brackets - 1).max(0);
+                    if next == Some('(') && self.brackets == 0 {
+                        self.dest = 1;
+                        i += 2;
+                        continue;
+                    }
+                }
+                '(' if self.dest > 0 => self.dest += 1,
+                ')' if self.dest > 0 => self.dest -= 1,
+                '<' if next.is_some_and(|n| n.is_ascii_alphabetic() || n == '/') => {
+                    self.angle = true
+                }
+                '>' if self.angle => self.angle = false,
+                '*' | '~' | '_' => {
+                    let run = chars[i..].iter().take_while(|(_, x)| *x == c).count();
+                    let after = chars.get(i + run).map(|(_, c)| *c);
+                    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+                    // An underscore inside a word (`snake_case`) marks nothing.
+                    if !(c == '_' && word(prev) && word(after)) {
+                        self.run(c, run);
+                    }
+                    i += run;
+                    continue;
+                }
+                _ => {}
+            }
+            if matches!(c, '.' | '!' | '?' | '…' | '。' | '！' | '？') && self.dest == 0 {
+                // The mark's run and what closes after it (`**`, a quote, a parenthesis).
+                let mut j = i + 1;
+                while j < chars.len() && matches!(chars[j].1, '.' | '!' | '?' | '…') {
+                    j += 1;
+                }
+                let mut probe = *self;
+                while j < chars.len()
+                    && matches!(
+                        chars[j].1,
+                        ')' | '"' | '\'' | '”' | '’' | '»' | '*' | '_' | '~'
+                    )
+                {
+                    let c = chars[j].1;
+                    let run = chars[j..].iter().take_while(|(_, x)| *x == c).count();
+                    probe.run(c, run);
+                    j += run;
+                }
+                let spaced = match chars.get(j) {
+                    Some((_, w)) => w.is_whitespace(),
+                    // The line's end: its line break, once it came.
+                    None => complete,
+                };
+                if spaced && probe.closed() && sentence_word(&chars[..i]) {
+                    // After the spaces that follow (a piece never starts with them).
+                    let mut k = j;
+                    while k < chars.len() && chars[k].1.is_whitespace() {
+                        k += 1;
+                    }
+                    best = Some(match chars.get(k) {
+                        Some((b, _)) => from + b,
+                        None if complete => to + 1,
+                        None => from + line.len(),
+                    });
+                }
+            }
+            i += 1;
+        }
+        best
+    }
+}
+
+/// Whether the word before a `.` (the characters before it, back to a space) can end a
+/// sentence: not empty, not an initial, a number, an abbreviation or a dotted word (`e.g`).
+fn sentence_word(before: &[(usize, char)]) -> bool {
+    let start = before
+        .iter()
+        .rposition(|(_, c)| c.is_whitespace())
+        .map_or(0, |p| p + 1);
+    let word: String = before[start..]
+        .iter()
+        .map(|(_, c)| *c)
+        .filter(|c| {
+            !matches!(
+                c,
+                '(' | '"' | '\'' | '“' | '‘' | '«' | '¿' | '¡' | '*' | '_'
+            )
+        })
+        .collect();
+    let letters = word.chars().filter(|c| c.is_alphanumeric()).count();
+    if letters == 0 || word.contains('.') {
+        return false;
+    }
+    if letters == 1 && word.chars().all(char::is_alphabetic) {
+        return false;
+    }
+    if word.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    !ABBREVIATIONS.contains(&word.to_lowercase().as_str())
 }
 
 /// About how long `chunks` take to say at `wpm` words per minute (0: [`DEFAULT_WPM`]), in
@@ -1008,6 +1632,42 @@ pub enum SpeechItem {
         /// The announcement's key.
         key: String,
     },
+    /// A follow (`speech.request` with `follow`) has something to read: stop, empty the queue
+    /// and read its messages next, as their [`SpeechItem::Part`]s come (batch `batch`, as a
+    /// `replace` of it would; a speaker older than follows skips this and its parts). Sent
+    /// with the follow's first part.
+    Follow {
+        /// The thread.
+        thread: String,
+        /// The turn followed.
+        turn: u64,
+        /// Its batch.
+        batch: u64,
+    },
+    /// More of message `n` (from 0) of follow `batch`: Markdown that reads by itself (whole
+    /// blocks, or whole sentences of a paragraph, never inside a code block: [`Streamed`]), in
+    /// order. A message's first part starts it, after the follow's messages before it.
+    Part {
+        /// The follow's batch.
+        batch: u64,
+        /// Which of its messages.
+        n: u32,
+        /// The seq of the message's first delta, then of its final text once stored.
+        seq: u64,
+        /// The text (may be empty: an `end` alone).
+        #[serde(default)]
+        text: String,
+        /// Nothing more of this message comes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        end: bool,
+        /// With `end`: not all of it was sent (the text changed from what was read, or was too
+        /// long); the speaker says so.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+        /// With `end`: what of it was not said yet is dropped (the user took the turn back).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drop: bool,
+    },
 }
 
 /// The longest announcement ([`SpeechItem::Announce`]), in characters.
@@ -1113,15 +1773,80 @@ pub struct SpeechRequestParams {
     pub speaker: Option<String>,
 }
 
+/// `speech.request` params as the hub takes them: [`SpeechRequestParams`]'s, and following a
+/// turn's answer as it is written (`follow`). A hub older than `follow` refuses it as an
+/// unknown field (`bad_request`): a client then asks again once the answer is stored.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeechReadParams {
+    /// The thread (id, name or alias); the orchestrator by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    /// The last this many messages (1 to [`REQUEST_MAX`]). Not with `follow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<u32>,
+    /// The message whose final `agent.text` (or a delta of it) has this seq; with `follow`,
+    /// the turn of the event with this seq.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// With `follow`: the turn to follow (one that has not started yet is waited for, up to
+    /// [`FOLLOW_START_SECS`]). Without `turn` and `seq`: the thread's turn running now, else
+    /// its last one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+    /// Read the turn's answer as it is written ([`SpeechItem::Follow`]), from its start;
+    /// once the turn ended, its answer as stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow: bool,
+    /// Only the speaker named so (its name or device).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+}
+
+impl From<SpeechRequestParams> for SpeechReadParams {
+    fn from(p: SpeechRequestParams) -> SpeechReadParams {
+        SpeechReadParams {
+            thread: p.thread,
+            last: p.last,
+            seq: p.seq,
+            speaker: p.speaker,
+            ..Default::default()
+        }
+    }
+}
+
+/// What a hub's `speech.*` does beyond the first version, as `speech.status` lists it
+/// (`features`): `follow`, [`SpeechReadParams::follow`] and the items it sends.
+pub const FEATURES: &[&str] = &["follow"];
+
+/// How long a follow waits for its turn to start, in seconds.
+pub const FOLLOW_START_SECS: u64 = 120;
+
+/// The longest a follow reads a turn for, in seconds: its end is sent then, the rest of the
+/// answer not read.
+pub const FOLLOW_MAX_SECS: u64 = 3600;
+
 /// `speech.request`'s answer.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SpeechRequestResult {
-    /// The messages sent.
+    /// The messages sent (with `follow`: those of a turn that had ended; 0 while following).
     pub count: u32,
-    /// The speakers they were sent to.
+    /// The speakers they were (or a follow's are) sent to.
     pub speakers: u32,
     /// The thread read.
     pub thread: String,
+    /// The turn followed (`follow` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+    /// `follow` only: the turn had not ended, and the hub reads its answer as it comes,
+    /// nothing more to ask; `false`, it had ended and `count` messages of its answer were sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub following: Option<bool>,
+    /// Following, and the thread's runtime marks its answer as it streams (Codex): it is read
+    /// from its first sentence on. `false`: the runtime tells its answer only once it is
+    /// stored (the turn's last text), read then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
 }
 
 /// `speech.control` params.
@@ -1498,6 +2223,274 @@ mod tests {
         assert_eq!(
             chunk(&["One.".into(), "Two.".into()]),
             vec!["One. Two.".to_string()]
+        );
+    }
+
+    /// A long first sentence's first chunk is cut at a clause; a short one, numbers, URLs,
+    /// paths and code are not cut; later chunks are as before.
+    #[test]
+    fn a_long_first_sentence_is_cut_at_a_clause() {
+        let es = "Revisé el módulo de pagos que mencionaste ayer por la tarde, y encontré dos errores en la validación de tarjetas. Ya los arreglé.";
+        let c = utterances(es, &SpeakOpts::default());
+        assert_eq!(
+            c[0],
+            "Revisé el módulo de pagos que mencionaste ayer por la tarde,"
+        );
+        assert_eq!(
+            c[1],
+            "y encontré dos errores en la validación de tarjetas. Ya los arreglé."
+        );
+        let words: Vec<&str> = c.iter().flat_map(|c| c.split_whitespace()).collect();
+        assert_eq!(words, es.split_whitespace().collect::<Vec<_>>());
+        // Short first sentence: whole chunks, as before.
+        let short = "Listo, ya está. Ahora reviso el resto de los archivos, uno por uno, y te aviso cuando termine con todos ellos.";
+        assert_eq!(utterances(short, &SpeakOpts::default()), vec![short]);
+        // Spanish marks: before an opening ¿, after a semicolon.
+        let q = "Terminé de revisar los cambios del instalador para Omarchy y del script de arranque ¿quieres que los publique ahora?";
+        let c = chunk(&[q.to_string()]);
+        assert_eq!(
+            c[0],
+            "Terminé de revisar los cambios del instalador para Omarchy y del script de arranque"
+        );
+        assert!(c[1].starts_with("¿quieres"));
+        let semi = "Ya revisé las pruebas del paquete de voz; fallan dos de ellas por un tiempo de espera demasiado corto.";
+        assert_eq!(
+            chunk(&[semi.to_string()])[0],
+            "Ya revisé las pruebas del paquete de voz;"
+        );
+        // Never between numbers, inside parentheses, or after code, a URL or a path.
+        for s in [
+            "The totals for the three runs were 1, 2 and 3 seconds which is far below the budget we set for it.",
+            "The new build (which compiles on macOS, Linux and Omarchy too) passes every test that we have in the suite.",
+            "I changed src/speech.rs, crates/twr-core/src/lib.rs and the docs so that the first chunk is shorter.",
+            "Call speak(text, prefs), then wait for the future to end before you start the next chunk of the reply.",
+        ] {
+            let c = chunk(&[s.to_string()]);
+            assert!(
+                !c[0].ends_with("1,")
+                    && !c[0].ends_with("macOS,")
+                    && !c[0].ends_with("speech.rs,")
+                    && !c[0].ends_with("prefs),"),
+                "{c:?}"
+            );
+        }
+        // A cut needs a clause of some length on both sides.
+        let tiny = "Sí, the change you asked for is in and every test passes on both platforms that we support now";
+        assert_eq!(chunk(&[tiny.to_string()]).len(), 1);
+    }
+
+    /// Feeds `deltas` to a [`Streamed`]; the pieces handed out.
+    fn stream(deltas: &[&str]) -> (Streamed, Vec<String>) {
+        let mut s = Streamed::new();
+        let out = deltas.iter().filter_map(|d| s.push(d)).collect();
+        (s, out)
+    }
+
+    /// One character at a time, as a runtime may stream it.
+    fn by_char(text: &str) -> Vec<String> {
+        text.chars().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_streamed_text_is_cut_after_whole_sentences() {
+        let (_, p) = stream(&["Hello", " world. This", " is more"]);
+        assert_eq!(p, vec!["Hello world. "]);
+        let (mut s, p) = stream(&["Done. ", "Next"]);
+        assert_eq!(p, vec!["Done. "]);
+        assert_eq!(s.finish("Done. Next one.").as_deref(), Some("Next one."));
+        // Abbreviations, initials, numbers and versions are no sentence end.
+        for t in [
+            "Use e.g. this one",
+            "Ask J. Smith now",
+            "Use v1.2. Then",
+            "See no. 4 here",
+        ] {
+            let (_, p) = stream(&[t, " and"]);
+            assert!(p.is_empty(), "{t}: {p:?}");
+        }
+        // Not inside open markup.
+        for t in [
+            "Run `a. b` now. ",
+            "It **is. done** now. ",
+            "See [the docs. here](https://x.dev/a. b) now. ",
+        ] {
+            let (_, p) = stream(&[t, "x"]);
+            assert_eq!(p, vec![t.to_string()], "{t}");
+        }
+        let (_, p) = stream(&["It **is. done", " still"]);
+        assert!(p.is_empty(), "{p:?}");
+        // A sentence end needs the space after it.
+        let (_, p) = stream(&["Hello."]);
+        assert!(p.is_empty());
+        let (_, p) = stream(&["Hello.", "\n"]);
+        assert_eq!(p, vec!["Hello.\n"]);
+        // Spanish.
+        let (_, p) = stream(&["¿Listo? Sí, ", "ya está"]);
+        assert_eq!(p, vec!["¿Listo? "]);
+    }
+
+    #[test]
+    fn a_streamed_code_block_is_never_cut_open() {
+        let text = "Run this:\n\n```sh\ncargo test. It works.\n\nmore\n```\n\nThen go.";
+        let mut s = Streamed::new();
+        let mut pieces = Vec::new();
+        let mut open_at = Vec::new();
+        for d in by_char(text) {
+            if let Some(p) = s.push(&d) {
+                open_at.push(s.said().matches("```").count());
+                pieces.push(p);
+            }
+        }
+        // Every piece ends with its fences closed.
+        assert!(open_at.iter().all(|n| n % 2 == 0), "{pieces:?}");
+        assert_eq!(pieces[0], "Run this:\n\n");
+        assert!(pieces
+            .iter()
+            .any(|p| p.contains("```sh") && p.contains("more\n```")));
+        assert_eq!(s.finish(text).as_deref(), Some("Then go."));
+        // The pieces read as the whole does.
+        let whole = utterances_more(text, &SpeakOpts::default());
+        let mut parts: Vec<String> = pieces
+            .iter()
+            .flat_map(|p| utterances_more(p, &SpeakOpts::default()))
+            .collect();
+        parts.extend(utterances_more("Then go.", &SpeakOpts::default()));
+        assert_eq!(parts.join(" "), whole.join(" "));
+    }
+
+    #[test]
+    fn a_streamed_list_is_cut_between_items() {
+        let text =
+            "Found two:\n\n1. The parser. It fails.\n2. The docs\n   - nested. item\n3. Last";
+        let (_, p) = stream(&by_char(text).iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(
+            p,
+            vec![
+                "Found two:\n\n",
+                "1. The parser. It fails.\n",
+                "2. The docs\n   - nested. item\n"
+            ]
+        );
+        // Each piece reads as it would in the whole message.
+        let said: Vec<String> = p
+            .iter()
+            .flat_map(|x| sentences(x, &SpeakOpts::default()))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                "Found two:",
+                "1. The parser. It fails.",
+                "2. The docs.",
+                "nested. item."
+            ]
+        );
+        // Headings and thread sections end at their line; tables and quotes at their end.
+        let (_, p) = stream(&["## Title\n", "Text. ", "x"]);
+        assert_eq!(p, vec!["## Title\n", "Text. "]);
+        let (_, p) = stream(&["## Title", " here. More"]);
+        assert!(p.is_empty(), "a heading ends at its line: {p:?}");
+        let (_, p) = stream(&["<thread name=\"api\">\n", "Built. ", "x"]);
+        assert_eq!(p, vec!["<thread name=\"api\">\n", "Built. "]);
+        // A piece is everything up to the latest place to cut.
+        let (_, p) = stream(&["## Title\nText. ", "x"]);
+        assert_eq!(p, vec!["## Title\nText. "]);
+        let (_, p) = stream(&["| a | b |\n|---|---|\n| 1. x | y. |\n", "| 2"]);
+        assert!(p.is_empty(), "{p:?}");
+        let (_, p) = stream(&["Para line\n    still para. ", "x"]);
+        assert_eq!(p, vec!["Para line\n    still para. "]);
+    }
+
+    #[test]
+    fn a_final_that_differs_reads_nothing_more() {
+        let (mut s, p) = stream(&["One. Two", "."]);
+        assert_eq!(p, vec!["One. "]);
+        // Whitespace aside, it goes on from what was read.
+        assert_eq!(
+            s.finish("  One. Two. Three.").as_deref(),
+            Some("Two. Three.")
+        );
+        let (mut s, _) = stream(&["One. Two"]);
+        assert_eq!(s.finish("Uno. Dos."), None);
+        // Nothing read yet: all of it.
+        let (mut s, _) = stream(&["Hel"]);
+        assert_eq!(s.finish("Hello.").as_deref(), Some("Hello."));
+    }
+
+    #[test]
+    fn follow_params_and_items() {
+        let p: SpeechReadParams = serde_json::from_value(
+            json!({"thread": "o", "turn": 3, "follow": true, "speaker": "d"}),
+        )
+        .unwrap();
+        assert!(p.follow);
+        assert_eq!(p.turn, Some(3));
+        // An older request is the same as before.
+        let old: SpeechReadParams = serde_json::from_value(json!({"seq": 4})).unwrap();
+        assert_eq!(
+            old,
+            SpeechRequestParams {
+                seq: Some(4),
+                ..Default::default()
+            }
+            .into()
+        );
+        assert!(
+            serde_json::from_value::<SpeechRequestParams>(json!({"seq": 4, "follow": true}))
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field `follow`")
+        );
+        // What an older client reads of a follow's answer.
+        let r = SpeechRequestResult {
+            count: 0,
+            speakers: 1,
+            thread: "o".into(),
+            turn: Some(3),
+            following: Some(true),
+            streaming: Some(true),
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            v,
+            json!({"count": 0, "speakers": 1, "thread": "o", "turn": 3, "following": true, "streaming": true})
+        );
+        let plain = SpeechRequestResult::default();
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"count": 0, "speakers": 0, "thread": ""})
+        );
+        for it in [
+            SpeechItem::Follow {
+                thread: "o".into(),
+                turn: 3,
+                batch: 7,
+            },
+            SpeechItem::Part {
+                batch: 7,
+                n: 0,
+                seq: 12,
+                text: "Hi. ".into(),
+                end: false,
+                truncated: false,
+                drop: false,
+            },
+        ] {
+            let v = serde_json::to_value(&it).unwrap();
+            assert_eq!(serde_json::from_value::<SpeechItem>(v).unwrap(), it);
+        }
+        assert_eq!(
+            serde_json::to_value(SpeechItem::Part {
+                batch: 7,
+                n: 1,
+                seq: 20,
+                text: String::new(),
+                end: true,
+                truncated: false,
+                drop: false,
+            })
+            .unwrap(),
+            json!({"item": "part", "batch": 7, "n": 1, "seq": 20, "text": "", "end": true})
         );
     }
 

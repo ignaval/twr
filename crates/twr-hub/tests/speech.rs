@@ -2010,3 +2010,440 @@ async fn announcements_are_never_caught_up() {
     drop(ears);
     th.stop().await;
 }
+
+// ---- Following a turn's answer as it is written (`speech.request` with `follow`) ----
+
+/// A thread `id` of runtime `runtime` (stopped: nothing runs; the test writes its events).
+fn thread_of(hub: &Hub, id: &str, runtime: &str) {
+    hub.append(
+        id,
+        None,
+        Source::Hub,
+        EventBody::ThreadCreated(ThreadCreated {
+            name: id.into(),
+            box_name: "local".into(),
+            runtime: runtime.into(),
+            ..Default::default()
+        }),
+        None,
+    )
+    .unwrap();
+}
+
+/// A text of turn `n` as Codex writes it: of `item`, in `phase`, a delta or the final one.
+fn codex(hub: &Hub, thread: &str, n: u64, text: &str, phase: &str, item: &str, fin: bool) -> Event {
+    let mut ext = JsonMap::new();
+    ext.insert("codex".into(), json!({"phase": phase, "item": item}));
+    on(
+        hub,
+        thread,
+        n,
+        EventBody::AgentText(AgentText {
+            text: text.into(),
+            delta: !fin,
+            is_final: fin,
+            ext: Some(ext),
+            ..Default::default()
+        }),
+    )
+}
+
+/// The next follow item (a live message the feed sends meanwhile is skipped).
+async fn next_follow(link: &mut SpeechLink) -> SpeechItem {
+    loop {
+        let item = next(link).await;
+        match item {
+            SpeechItem::Msg {
+                origin: Origin::Live,
+                ..
+            } => continue,
+            _ => return item,
+        }
+    }
+}
+
+/// A part's fields: (n, text, end, truncated, drop).
+fn part(item: &SpeechItem) -> (u32, &str, bool, bool, bool) {
+    match item {
+        SpeechItem::Part {
+            n,
+            text,
+            end,
+            truncated,
+            drop,
+            ..
+        } => (*n, text, *end, *truncated, *drop),
+        _ => panic!("not a part: {item:?}"),
+    }
+}
+
+/// Asks for message `seq` the old way, and checks that its `replace` is the next item a
+/// follow would have sent before: nothing of the follow came meanwhile.
+async fn nothing_more_followed(th: &TestHub, link: &mut SpeechLink, seq: u64) {
+    th.call("speech.request", json!({"thread": "c1", "seq": seq}))
+        .await
+        .unwrap();
+    let item = next_follow(link).await;
+    assert!(
+        matches!(
+            item,
+            SpeechItem::Ctl {
+                op: CtlOp::Replace,
+                ..
+            }
+        ),
+        "{item:?}"
+    );
+    next_follow(link).await;
+}
+
+/// Codex's final answer is read as it is written, sentence by sentence, never inside an open
+/// code block; commentary never; its final text adds only what was not read.
+#[tokio::test]
+async fn a_codex_answer_is_followed_as_it_is_written() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let r = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "follow": true, "speaker": "dev1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r,
+        json!({"count": 0, "speakers": 1, "thread": "c1", "turn": 1, "following": true, "streaming": true})
+    );
+    codex(
+        h,
+        "c1",
+        1,
+        "COMMENTARY I will check. ",
+        "commentary",
+        "m0",
+        false,
+    );
+    codex(
+        h,
+        "c1",
+        1,
+        "COMMENTARY I will check. Then more.",
+        "commentary",
+        "m0",
+        true,
+    );
+    let first = codex(
+        h,
+        "c1",
+        1,
+        "Hola, ya revisé el módulo. ",
+        "final_answer",
+        "m1",
+        false,
+    );
+    let item = next_follow(&mut link).await;
+    assert_eq!(
+        item,
+        SpeechItem::Follow {
+            thread: "c1".into(),
+            turn: 1,
+            batch: match &item {
+                SpeechItem::Follow { batch, .. } => *batch,
+                _ => 0,
+            }
+        }
+    );
+    let p = next_follow(&mut link).await;
+    assert_eq!(
+        part(&p),
+        (0, "Hola, ya revisé el módulo. ", false, false, false)
+    );
+    let SpeechItem::Part { seq, .. } = p else {
+        unreachable!()
+    };
+    assert_eq!(seq, first.seq, "the first delta's seq");
+    let rest = [
+        "Encontré dos ",
+        "errores en la validación.\n\n```rust\nfn x() {\n\n",
+        "  y.\n}\n",
+        "```\n\nListo, ",
+        "ya está.",
+    ];
+    for d in rest {
+        codex(h, "c1", 1, d, "final_answer", "m1", false);
+    }
+    let full = format!("Hola, ya revisé el módulo. {}", rest.concat());
+    let fin = codex(h, "c1", 1, &full, "final_answer", "m1", true);
+    end(h, "c1", 1);
+    let mut got = vec!["Hola, ya revisé el módulo. ".to_string()];
+    loop {
+        let p = next_follow(&mut link).await;
+        let (n, text, end, truncated, _) = part(&p);
+        assert_eq!(n, 0);
+        assert!(!text.contains("COMMENTARY"));
+        got.push(text.to_string());
+        // Never a part ending inside the code block.
+        assert_eq!(got.concat().matches("```").count() % 2, 0, "{got:?}");
+        if end {
+            assert!(!truncated);
+            let SpeechItem::Part { seq, .. } = p else {
+                unreachable!()
+            };
+            assert_eq!(seq, fin.seq, "the final text's seq at its end");
+            break;
+        }
+    }
+    assert_eq!(got.concat(), full, "each word once, none again: {got:?}");
+    assert_eq!(got[1], "Encontré dos errores en la validación.\n\n");
+    assert_eq!(got.last().unwrap(), "Listo, ya está.");
+    nothing_more_followed(&th, &mut link, fin.seq).await;
+    drop(link);
+    th.stop().await;
+}
+
+/// Another runtime says which text is the reply only at the turn's end: its last final text
+/// is sent whole then, never what came before it.
+#[tokio::test]
+async fn another_runtimes_reply_is_read_at_the_turns_end() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let r = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 1, "follow": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (r["following"].clone(), r["streaming"].clone()),
+        (json!(true), json!(false))
+    );
+    delta(h, "c1", 1, "Let me look. ");
+    say(h, "c1", 1, "Let me look.", None);
+    delta(h, "c1", 1, "It works. Done.");
+    let reply = say(h, "c1", 1, "It works. Done.", None);
+    end(h, "c1", 1);
+    assert!(matches!(
+        next_follow(&mut link).await,
+        SpeechItem::Follow { turn: 1, .. }
+    ));
+    let p = next_follow(&mut link).await;
+    assert_eq!(part(&p), (0, "It works. Done.", true, false, false));
+    nothing_more_followed(&th, &mut link, reply.seq).await;
+    drop(link);
+    th.stop().await;
+}
+
+/// A turn that had ended is read as stored, its answer only; a request without `follow` is
+/// as before, and `turn` alone is refused.
+#[tokio::test]
+async fn a_turn_that_ended_reads_its_answer_and_old_requests_are_unchanged() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    // A client tells a hub that follows from an older one by `speech.status`.
+    let st = th.call("speech.status", Value::Null).await.unwrap();
+    assert_eq!(st["features"], json!(["follow"]));
+    turn(h, "c1", 1, TurnFrom::User, None);
+    codex(h, "c1", 1, "Checking.", "commentary", "m0", true);
+    let answer = codex(h, "c1", 1, "All good.", "final_answer", "m1", true);
+    end(h, "c1", 1);
+    let r = th
+        .call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        r,
+        json!({"count": 1, "speakers": 1, "thread": "c1", "turn": 1, "following": false, "streaming": false})
+    );
+    assert!(matches!(
+        next_follow(&mut link).await,
+        SpeechItem::Ctl {
+            op: CtlOp::Replace,
+            ..
+        }
+    ));
+    let m = next_follow(&mut link).await;
+    assert_eq!(msg(&m).2, "All good.");
+    assert_eq!(msg(&m).3, MsgKind::Reply);
+    // The old way: as before, no follow fields.
+    let r = th
+        .call("speech.request", json!({"thread": "c1", "seq": answer.seq}))
+        .await
+        .unwrap();
+    assert_eq!(r, json!({"count": 1, "speakers": 1, "thread": "c1"}));
+    let e = th
+        .call("speech.request", json!({"thread": "c1", "turn": 1}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), codes::BAD_REQUEST);
+    let e = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "follow": true, "last": 2}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), codes::BAD_REQUEST);
+    drop(link);
+    th.stop().await;
+}
+
+/// A turn that is never read aloud is refused as a message of it is; one that turns out to be
+/// one (a compaction followed before it started) reads nothing; one taken back drops what was
+/// not said.
+#[tokio::test]
+async fn turns_not_read_aloud_are_never_followed() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    // A message to ask for the old way: what comes after a follow would have sent.
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let readable = codex(h, "c1", 1, "Readable.", "final_answer", "m1", true);
+    end(h, "c1", 1);
+    turn(
+        h,
+        "c1",
+        2,
+        TurnFrom::Orchestrator,
+        Some(json!({"compact": true})),
+    );
+    let e = th
+        .call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("is not read aloud"), "{e:#}");
+    end(h, "c1", 2);
+    // Turn 3, followed before it starts: a handoff.
+    let r = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 3, "follow": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["following"], true);
+    turn(
+        h,
+        "c1",
+        3,
+        TurnFrom::Orchestrator,
+        Some(json!({"handoff": "o0"})),
+    );
+    codex(h, "c1", 3, "SILENT summary. ", "final_answer", "m3", false);
+    codex(
+        h,
+        "c1",
+        3,
+        "SILENT summary. Done.",
+        "final_answer",
+        "m3",
+        true,
+    );
+    end(h, "c1", 3);
+    nothing_more_followed(&th, &mut link, readable.seq).await;
+    // Turn 4, taken back while it streams.
+    turn(h, "c1", 4, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    codex(h, "c1", 4, "First. ", "final_answer", "m4", false);
+    assert!(matches!(
+        next_follow(&mut link).await,
+        SpeechItem::Follow { turn: 4, .. }
+    ));
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "First. ", false, false, false)
+    );
+    on(
+        h,
+        "c1",
+        4,
+        EventBody::TurnWithdrawn(TurnWithdrawn {
+            msg_ref: 7,
+            turn: 4,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "", true, false, true)
+    );
+    codex(
+        h,
+        "c1",
+        4,
+        "First. SILENT after.",
+        "final_answer",
+        "m4",
+        true,
+    );
+    end(h, "c1", 4);
+    nothing_more_followed(&th, &mut link, readable.seq).await;
+    drop(link);
+    th.stop().await;
+}
+
+/// `stop` mid-stream ends the follow on that speaker: nothing more of the turn is sent; a
+/// final that changed from what was read sends nothing more of it, said to be cut short.
+#[tokio::test]
+async fn stop_ends_a_follow_and_a_changed_final_is_cut_short() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    codex(h, "c1", 1, "One. ", "final_answer", "m1", false);
+    next_follow(&mut link).await;
+    assert_eq!(part(&next_follow(&mut link).await).1, "One. ");
+    th.call("speech.control", json!({"op": "stop"}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_follow(&mut link).await,
+        SpeechItem::Ctl {
+            op: CtlOp::Stop,
+            ..
+        }
+    ));
+    codex(h, "c1", 1, "SILENT two. ", "final_answer", "m1", false);
+    let fin = codex(h, "c1", 1, "One. SILENT two.", "final_answer", "m1", true);
+    end(h, "c1", 1);
+    nothing_more_followed(&th, &mut link, fin.seq).await;
+
+    turn(h, "c1", 2, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    codex(h, "c1", 2, "Uno. ", "final_answer", "m2", false);
+    next_follow(&mut link).await;
+    assert_eq!(part(&next_follow(&mut link).await).1, "Uno. ");
+    codex(
+        h,
+        "c1",
+        2,
+        "Something else entirely.",
+        "final_answer",
+        "m2",
+        true,
+    );
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "", true, true, false)
+    );
+    end(h, "c1", 2);
+    drop(link);
+    th.stop().await;
+}

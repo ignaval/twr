@@ -36,6 +36,11 @@
 //!   the speakers asked (a name or device; all by default) as one batch: a `replace` and its
 //!   messages, oldest first, with nothing else sent to that speaker in between (one sender at
 //!   a time per speaker), so two requests never interleave.
+//! - **Follows** (`speech.request` with `follow`): a turn's answer read as it is written, by a
+//!   [`Follower`] task reading the turn from its start (see there): Codex's final answer from
+//!   its first sentence (its deltas carry `ext.codex.phase`), another runtime's reply at the
+//!   turn's end; a turn that had ended is read as stored, a batch as `seq` would. A request or
+//!   a `stop` sent to a speaker since ends it there ([`Outbox::follows`]).
 //! - **Controls** (`speech.control`): stop, pause, resume, skip, live, voice, rate, sent to the
 //!   speakers asked.
 //! - **Announcements**, only to a speaker whose attach reads `attention` (an older speaker
@@ -71,8 +76,8 @@ use twr_core::proto::{codes, RpcError};
 use twr_core::speech::{
     announcement, cap_text, clean, name_error, speakable_turn, turn_is_users, CtlOp, MsgKind,
     Origin, ReadKind, SpeakerStatus, SpeechAttachAck, SpeechAttachParams, SpeechControlParams,
-    SpeechControlResult, SpeechItem, SpeechRequestParams, SpeechRequestResult, SpeechStateParams,
-    SpeechStatus, TurnsRead, REQUEST_MAX, TEXT_MAX,
+    SpeechControlResult, SpeechItem, SpeechReadParams, SpeechRequestResult, SpeechStateParams,
+    SpeechStatus, Streamed, TurnsRead, FOLLOW_MAX_SECS, FOLLOW_START_SECS, REQUEST_MAX, TEXT_MAX,
 };
 
 use super::{internal, rpc, Caller, ControlSubscription, Hub, ThreadSubscription};
@@ -127,6 +132,23 @@ struct Speaker {
 struct Outbox {
     turn: tokio::sync::Mutex<()>,
     tx: mpsc::WeakSender<SpeechItem>,
+    /// Bumped by every request and every `stop` sent to the speaker: a follow begun under an
+    /// older value sends it nothing more ([`Follower`]).
+    follows: std::sync::atomic::AtomicU64,
+}
+
+impl Outbox {
+    /// Ends the follows that send to this speaker; the value a new one goes on under.
+    fn replace_follows(&self) -> u64 {
+        self.follows
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    /// Whether a follow begun under `gen` may still send here.
+    fn follows_at(&self, gen: u64) -> bool {
+        self.follows.load(std::sync::atomic::Ordering::SeqCst) == gen
+    }
 }
 
 impl Outbox {
@@ -901,6 +923,378 @@ fn message(
     })
 }
 
+/// An answer message a [`Follower`] reads as it streams.
+struct Answer {
+    /// Its runtime item (`ext.codex.item`), if the runtime names it.
+    item: Option<String>,
+    /// Which of the follow's messages it is, once a part of it was sent.
+    n: Option<u32>,
+    /// Its first delta's seq.
+    seq: u64,
+    text: Streamed,
+    /// Bytes of it sent.
+    sent: usize,
+    /// Nothing more of it is sent (past [`TEXT_MAX`]).
+    done: bool,
+}
+
+/// What a [`Follower`] does after an event.
+enum Next {
+    Go,
+    /// The turn is over: send what it holds and end.
+    Finish,
+    /// End now (the turn is not read, or no speaker is left).
+    Quit,
+}
+
+/// A follow (`speech.request` with `follow`): reads turn `turn` of `thread` from its start,
+/// and sends its answer to `targets` as it is written (`docs/read-aloud.md`, "As it is
+/// written"):
+///
+/// - **Answer only.** A delta Codex marks `final_answer` (`ext.codex.phase`, from its item's
+///   start) is read as it comes, cut where it reads by itself ([`Streamed`]); commentary, and
+///   a delta of no phase, never. Its final text sends what was not read yet (none of it again),
+///   and ends the message; a final text that does not go on from what was read sends nothing
+///   more of it (`truncated`). A final answer that streamed nothing (no phase on its deltas)
+///   is sent whole as it is stored.
+/// - **Other runtimes** say what a text is only with the turn's end: the turn's last final
+///   text is its reply, sent whole at the end; texts before it are commentary.
+/// - **What is not read:** a turn that is not a conversation turn ([`speakable_turn`]), or the
+///   user took back (`turn.withdrawn`: what was not said yet of it is dropped).
+/// - **Until:** the turn's end (or its thread's crash, stop, or a later turn's start), at most
+///   [`FOLLOW_MAX_SECS`]; [`FOLLOW_START_SECS`] for a turn that had not started. A speaker
+///   sent a request or a `stop` since gets nothing more of it ([`Outbox::follows`]); with
+///   none left, it ends.
+struct Follower {
+    hub: Hub,
+    thread: String,
+    turn: u64,
+    /// The speakers, each with the value of [`Outbox::follows`] it began under.
+    targets: Vec<(Arc<Outbox>, u64)>,
+    /// Its batch, from its first send.
+    batch: Option<u64>,
+    /// The next message's `n`.
+    next_n: u32,
+    /// The answer streaming.
+    cur: Option<Answer>,
+    /// The turn's last final text of no phase: its reply, at the turn's end.
+    held: Option<Arc<Event>>,
+    /// Its `turn.started` was seen (or stored before the request).
+    started: bool,
+}
+
+impl Follower {
+    async fn run(mut self, mut sub: ThreadSubscription) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(FOLLOW_MAX_SECS);
+        let start_by = tokio::time::Instant::now() + Duration::from_secs(FOLLOW_START_SECS);
+        let mut last = 0u64;
+        let mut retry = RETRY_FIRST;
+        loop {
+            let until = if self.started {
+                deadline
+            } else {
+                start_by.min(deadline)
+            };
+            let ev = match tokio::time::timeout_at(until, sub.next()).await {
+                Ok(Ok(Some(ev))) => ev,
+                // The hub stops.
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => {
+                    tracing::debug!(thread = %self.thread, error = %format!("{e:#}"), "a follow lost its thread; subscribing again");
+                    tokio::time::sleep(retry).await;
+                    retry = (retry * 2).min(RETRY_MAX);
+                    match self.hub.subscribe_thread(&self.thread, 0) {
+                        Ok(mut s) => {
+                            s.start_after(last);
+                            sub = s;
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                Err(_) => {
+                    tracing::debug!(thread = %self.thread, turn = self.turn, "a follow timed out");
+                    if self.started {
+                        self.end_current().await;
+                    }
+                    return;
+                }
+            };
+            last = last.max(ev.seq);
+            match self.on_event(&ev).await {
+                Next::Go => {}
+                Next::Finish => break,
+                Next::Quit => return,
+            }
+        }
+        self.finish().await;
+    }
+
+    async fn on_event(&mut self, ev: &Arc<Event>) -> Next {
+        if ev.turn != Some(self.turn) {
+            if ev.turn.is_some_and(|t| t > self.turn) && self.started {
+                return Next::Finish;
+            }
+            return match ev.body {
+                EventBody::ThreadCrashed(_)
+                | EventBody::ThreadStopped(_)
+                | EventBody::ThreadDeleted(_)
+                    if self.started =>
+                {
+                    Next::Finish
+                }
+                _ => Next::Go,
+            };
+        }
+        match &ev.body {
+            EventBody::TurnStarted(_) => {
+                self.started = true;
+                let readable = !turn_withdrawn(&self.hub, &self.thread, self.turn)
+                    && start_readable(&self.hub, ev, false);
+                if !readable {
+                    return Next::Quit;
+                }
+                Next::Go
+            }
+            EventBody::TurnWithdrawn(_) => {
+                if let Some(n) = self.cur.as_ref().and_then(|c| c.n) {
+                    let seq = self.cur.as_ref().map_or(ev.seq, |c| c.seq);
+                    self.send_part(n, seq, String::new(), true, false, true)
+                        .await;
+                }
+                Next::Quit
+            }
+            EventBody::TurnEnded(_) | EventBody::TurnInterrupted(_) => Next::Finish,
+            EventBody::AgentText(t) if t.delta && !t.is_final => {
+                if phase_kind(t) == Some(MsgKind::Reply) {
+                    self.on_delta(ev, t).await
+                } else {
+                    Next::Go
+                }
+            }
+            EventBody::AgentText(t) if t.is_final && !t.text.is_empty() => match phase_kind(t) {
+                Some(MsgKind::Reply) => self.on_answer(ev, t).await,
+                Some(_) => Next::Go,
+                None => {
+                    self.held = Some(Arc::clone(ev));
+                    Next::Go
+                }
+            },
+            _ => Next::Go,
+        }
+    }
+
+    /// A delta of the final answer.
+    async fn on_delta(&mut self, ev: &Event, t: &AgentText) -> Next {
+        let item = codex_item(t);
+        // Another item's: the one before ended without its final text.
+        if self
+            .cur
+            .as_ref()
+            .is_some_and(|c| c.item.is_some() && item.is_some() && c.item != item)
+            && !self.end_current().await
+        {
+            return Next::Quit;
+        }
+        let cur = self.cur.get_or_insert_with(|| Answer {
+            item,
+            n: None,
+            seq: ev.seq,
+            text: Streamed::new(),
+            sent: 0,
+            done: false,
+        });
+        if cur.done {
+            return Next::Go;
+        }
+        let Some(piece) = cur.text.push(&t.text) else {
+            return Next::Go;
+        };
+        let (n, seq) = (
+            self.n_of_current(),
+            self.cur.as_ref().map_or(ev.seq, |c| c.seq),
+        );
+        if self.send_text(n, seq, piece, false).await {
+            Next::Go
+        } else {
+            Next::Quit
+        }
+    }
+
+    /// A final text of the final answer: what was not read of it, and its end.
+    async fn on_answer(&mut self, ev: &Event, t: &AgentText) -> Next {
+        let (full, whole) = hydrated(&self.hub, ev);
+        let text = match &full.body {
+            EventBody::AgentText(f) => f.text.clone(),
+            _ => t.text.clone(),
+        };
+        let item = codex_item(t);
+        let mine = self
+            .cur
+            .as_ref()
+            .is_some_and(|c| c.item.is_none() || item.is_none() || c.item == item);
+        if !mine && self.cur.is_some() && !self.end_current().await {
+            return Next::Quit;
+        }
+        let ok = match self.cur.take().filter(|_| mine) {
+            Some(mut cur) => {
+                let n = match cur.n {
+                    Some(n) => n,
+                    None => {
+                        let n = self.next_n;
+                        self.next_n += 1;
+                        n
+                    }
+                };
+                match (cur.done, cur.text.finish(&text)) {
+                    // Ended already, cut at its size.
+                    (true, _) => true,
+                    (false, Some(rest)) => {
+                        let rest = self.cap(&mut cur, rest);
+                        let cut = rest.1 || !whole;
+                        self.send_part(n, ev.seq, rest.0, true, cut, false).await
+                    }
+                    // It changed from what was read: nothing more of it.
+                    (false, None) => {
+                        self.send_part(n, ev.seq, String::new(), true, true, false)
+                            .await
+                    }
+                }
+            }
+            None => {
+                let n = self.next_n;
+                self.next_n += 1;
+                let (text, cut) = cap_text(&text, TEXT_MAX);
+                self.send_part(n, ev.seq, text, true, cut || !whole, false)
+                    .await
+            }
+        };
+        if ok {
+            Next::Go
+        } else {
+            Next::Quit
+        }
+    }
+
+    /// The current answer's `n`, given it now.
+    fn n_of_current(&mut self) -> u32 {
+        let next = &mut self.next_n;
+        let cur = self.cur.as_mut().expect("an answer streams");
+        *cur.n.get_or_insert_with(|| {
+            let n = *next;
+            *next += 1;
+            n
+        })
+    }
+
+    /// `text` as much as fits in what is left of the answer's [`TEXT_MAX`]; whether it was
+    /// cut (then nothing more of it is sent).
+    fn cap(&self, cur: &mut Answer, text: String) -> (String, bool) {
+        let room = TEXT_MAX.saturating_sub(cur.sent);
+        let (text, cut) = cap_text(&text, room);
+        cur.sent += text.len();
+        if cut {
+            cur.done = true;
+        }
+        (text, cut)
+    }
+
+    /// Sends `piece` of the current answer (message `n`): its end too when it was cut.
+    async fn send_text(&mut self, n: u32, seq: u64, piece: String, end: bool) -> bool {
+        let mut cur = self.cur.take().expect("an answer streams");
+        let (text, cut) = self.cap(&mut cur, piece);
+        self.cur = Some(cur);
+        self.send_part(n, seq, text, end || cut, cut, false).await
+    }
+
+    /// Ends the current answer (it got no final text): `truncated` when some of what it
+    /// streamed was not read. `false` once no speaker is left.
+    async fn end_current(&mut self) -> bool {
+        let Some(cur) = self.cur.take().filter(|c| !c.done) else {
+            return true;
+        };
+        let Some(n) = cur.n else {
+            return true;
+        };
+        let unsaid = cur.text.text()[cur.text.said().len()..]
+            .chars()
+            .any(char::is_alphanumeric);
+        self.send_part(n, cur.seq, String::new(), true, unsaid, false)
+            .await
+    }
+
+    /// The turn is over: the answer streaming ends, and a reply held is sent whole.
+    async fn finish(&mut self) {
+        if !self.end_current().await {
+            return;
+        }
+        if let Some(h) = self.held.take() {
+            let (full, whole) = hydrated(&self.hub, &h);
+            if let EventBody::AgentText(t) = &full.body {
+                let (text, cut) = cap_text(&t.text, TEXT_MAX);
+                let n = self.next_n;
+                self.next_n += 1;
+                self.send_part(n, h.seq, text, true, cut || !whole, false)
+                    .await;
+            }
+        }
+    }
+
+    /// Sends a part (with the follow's start, the first time) to every speaker still
+    /// following; `false` once none is.
+    async fn send_part(
+        &mut self,
+        n: u32,
+        seq: u64,
+        text: String,
+        end: bool,
+        truncated: bool,
+        drop: bool,
+    ) -> bool {
+        let mut items = Vec::with_capacity(2);
+        let batch = match self.batch {
+            Some(b) => b,
+            None => {
+                let b = self.hub.new_batch();
+                self.batch = Some(b);
+                items.push(SpeechItem::Follow {
+                    thread: self.thread.clone(),
+                    turn: self.turn,
+                    batch: b,
+                });
+                b
+            }
+        };
+        items.push(SpeechItem::Part {
+            batch,
+            n,
+            seq,
+            text,
+            end,
+            truncated,
+            drop,
+        });
+        let mut kept = Vec::with_capacity(self.targets.len());
+        for (out, gen) in std::mem::take(&mut self.targets) {
+            if out.follows_at(gen) && out.send_all(&items).await {
+                kept.push((out, gen));
+            }
+        }
+        self.targets = kept;
+        !self.targets.is_empty()
+    }
+}
+
+/// The runtime item a text is of, as Codex names it (`ext.codex.item`).
+fn codex_item(t: &AgentText) -> Option<String> {
+    t.ext
+        .as_ref()?
+        .get("codex")?
+        .get("item")?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// Refuses the orchestrator.
 fn users_only(caller: &Caller) -> Result<(), RpcError> {
     if caller.is_orchestrator() {
@@ -975,6 +1369,7 @@ impl Hub {
         let out = Arc::new(Outbox {
             turn: tokio::sync::Mutex::new(()),
             tx: tx.downgrade(),
+            follows: std::sync::atomic::AtomicU64::new(0),
         });
         let key = {
             let mut speakers = self.speakers();
@@ -1086,11 +1481,27 @@ impl Hub {
         Ok((targets, speakers.next_batch))
     }
 
-    /// `speech.request` (users only): reads messages to the speakers now (see the module
-    /// docs).
+    /// A new batch id.
+    fn new_batch(&self) -> u64 {
+        let mut speakers = self.speakers();
+        speakers.next_batch += 1;
+        speakers.next_batch
+    }
+
+    /// `speech.request` without `follow` (users only): reads messages to the speakers now.
     pub async fn speech_request(
         &self,
-        p: &SpeechRequestParams,
+        p: &twr_core::speech::SpeechRequestParams,
+        caller: &Caller,
+    ) -> Result<SpeechRequestResult, RpcError> {
+        self.speech_read(&p.clone().into(), caller).await
+    }
+
+    /// `speech.request` (users only): reads messages to the speakers now, or follows a turn's
+    /// answer (`follow`; see the module docs).
+    pub async fn speech_read(
+        &self,
+        p: &SpeechReadParams,
         caller: &Caller,
     ) -> Result<SpeechRequestResult, RpcError> {
         users_only(caller)?;
@@ -1100,6 +1511,12 @@ impl Hub {
                 .orchestrator_thread()
                 .ok_or_else(|| rpc(codes::NOT_FOUND, "there is no orchestrator yet"))?,
         };
+        if p.follow {
+            return self.speech_follow(p, thread).await;
+        }
+        if p.turn.is_some() {
+            return Err(rpc(codes::BAD_REQUEST, "turn goes with follow"));
+        }
         let finals = match (p.last, p.seq) {
             (Some(n), None) if (1..=REQUEST_MAX).contains(&n) => {
                 self.last_messages(&thread, n as usize)?
@@ -1111,6 +1528,23 @@ impl Hub {
             _ => return Err(rpc(codes::BAD_REQUEST, "give exactly one of last and seq")),
         };
         let (targets, batch) = self.speech_targets(p.speaker.as_deref())?;
+        let (count, speakers) = self.send_batch(&finals, &targets, batch).await;
+        Ok(SpeechRequestResult {
+            count,
+            speakers,
+            thread,
+            ..Default::default()
+        })
+    }
+
+    /// Sends `finals` to `targets` as batch `batch` (a `replace` and its messages), ending the
+    /// follows that send to them: how many messages, and to how many speakers.
+    async fn send_batch(
+        &self,
+        finals: &[Event],
+        targets: &[Arc<Outbox>],
+        batch: u64,
+    ) -> (u32, u32) {
         let msgs: Vec<SpeechItem> = finals
             .iter()
             .filter_map(|ev| {
@@ -1129,14 +1563,150 @@ impl Hub {
         items.extend(msgs);
         let mut speakers = 0;
         for out in targets {
+            out.replace_follows();
             if out.send_all(&items).await {
                 speakers += 1;
             }
         }
+        (count, speakers)
+    }
+
+    /// `speech.request` with `follow`: the turn's answer as it is written, by a [`Follower`]
+    /// (one that ended: its answer as stored, as a batch).
+    async fn speech_follow(
+        &self,
+        p: &SpeechReadParams,
+        thread: String,
+    ) -> Result<SpeechRequestResult, RpcError> {
+        let bad = |m: String| rpc(codes::BAD_REQUEST, m);
+        if p.last.is_some() {
+            return Err(bad("follow reads one turn: no last".into()));
+        }
+        let view = self.thread_view(&thread)?;
+        let turn = match (p.turn, p.seq) {
+            (Some(t), None) => t,
+            (None, Some(seq)) => self
+                .event_at(&thread, seq)
+                .map_err(internal)?
+                .ok_or_else(|| rpc(codes::NOT_FOUND, format!("{thread} has no event {seq}")))?
+                .turn
+                .ok_or_else(|| bad(format!("event {seq} of {thread} is of no turn")))?,
+            (None, None) => view.current_turn.unwrap_or(view.turns),
+            (Some(_), Some(_)) => return Err(bad("give at most one of turn and seq".into())),
+        };
+        if turn == 0 {
+            return Err(rpc(codes::NOT_FOUND, format!("{thread} has no turn yet")));
+        }
+        let started = turn <= view.turns;
+        if started && !turn_readable(self, &thread, turn, false) {
+            return Err(bad(format!(
+                "turn {turn} is not read aloud (a handoff, a compaction or a turn taken back)"
+            )));
+        }
+        let running = !started || view.current_turn == Some(turn);
+        let (targets, batch) = self.speech_targets(p.speaker.as_deref())?;
+        if !running {
+            let answers = self.turn_answers(&thread, turn).map_err(internal)?;
+            let (count, speakers) = self.send_batch(&answers, &targets, batch).await;
+            return Ok(SpeechRequestResult {
+                count,
+                speakers,
+                thread,
+                turn: Some(turn),
+                following: Some(false),
+                streaming: Some(false),
+            });
+        }
+        // Subscribed first, then its start looked up: a start after the subscription's head
+        // comes through it, one before is read from there.
+        let mut sub = self.subscribe_thread(&thread, 0)?;
+        let start = self.turn_start(&thread, turn).map_err(internal)?;
+        sub.start_after(match &start {
+            Some(ev) => ev.seq.saturating_sub(1),
+            None => sub.head(),
+        });
+        let targets: Vec<(Arc<Outbox>, u64)> = targets
+            .into_iter()
+            .map(|o| {
+                let gen = o.replace_follows();
+                (o, gen)
+            })
+            .collect();
+        let speakers = targets.len() as u32;
+        let streaming = view.runtime == "codex";
+        let follower = Follower {
+            hub: self.clone(),
+            thread: thread.clone(),
+            turn,
+            targets,
+            batch: None,
+            next_n: 0,
+            cur: None,
+            held: None,
+            started: start.is_some(),
+        };
+        tokio::spawn(follower.run(sub));
         Ok(SpeechRequestResult {
-            count,
+            count: 0,
             speakers,
             thread,
+            turn: Some(turn),
+            following: Some(true),
+            streaming: Some(streaming),
+        })
+    }
+
+    /// Turn `turn` of `thread`'s `turn.started`, from `twr.db`, then the archive.
+    fn turn_start(&self, thread: &str, turn: u64) -> anyhow::Result<Option<Event>> {
+        match store::turn_start(&self.inner.reader(), thread, turn)? {
+            Some(e) => Ok(Some(e)),
+            None => match self.inner.archive_reader().as_ref() {
+                Some(a) => store::turn_start(a, thread, turn),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// The answer of turn `turn` of `thread`, as stored, oldest first: its final texts Codex
+    /// says are the final answer; without a phase, its last final text (its reply).
+    fn turn_answers(&self, thread: &str, turn: u64) -> anyhow::Result<Vec<Event>> {
+        let mut texts = Vec::new();
+        let mut before = None;
+        'pages: for _ in 0..PAGES {
+            let page = self.finals_page(thread, before, PAGE)?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            before = Some(last.seq);
+            let full = page.len() == PAGE;
+            for ev in page {
+                match ev.turn {
+                    Some(t) if t == turn => {}
+                    Some(t) if t < turn => break 'pages,
+                    _ => continue,
+                }
+                if matches!(&ev.body, EventBody::AgentText(t) if !t.text.is_empty()) {
+                    texts.push(ev);
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+        texts.reverse();
+        let phased = texts.iter().any(|ev| match &ev.body {
+            EventBody::AgentText(t) => phase_kind(t).is_some(),
+            _ => false,
+        });
+        Ok(if phased {
+            texts
+                .into_iter()
+                .filter(|ev| {
+                    matches!(&ev.body, EventBody::AgentText(t) if phase_kind(t) == Some(MsgKind::Reply))
+                })
+                .collect()
+        } else {
+            texts.pop().into_iter().collect()
         })
     }
 
@@ -1157,6 +1727,10 @@ impl Hub {
         }];
         let mut speakers = 0;
         for out in targets {
+            // Stopped: nothing more of a turn being followed is read.
+            if p.op == CtlOp::Stop {
+                out.replace_follows();
+            }
             if out.send_all(&item).await {
                 speakers += 1;
             }

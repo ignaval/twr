@@ -668,6 +668,47 @@ fn interrupt_waits_for_the_turn_id() {
     assert_eq!(tr.interrupt(), None, "sent once");
 }
 
+/// Every streamed text carries its item's phase (`item/started` says it) and the item's id,
+/// as its final text does: a reader knows the final answer from commentary as it streams
+/// (`docs/read-aloud.md`, "As it is written").
+#[test]
+fn deltas_carry_their_items_phase() {
+    for name in ["resume", "mcp_elicitation", "cancel", "approve"] {
+        let r = replay(name);
+        // Item id -> phase of the final texts.
+        let mut finals = std::collections::HashMap::new();
+        let mut deltas = Vec::new();
+        for e in &r.events {
+            let EventBody::AgentText(t) = &e.body else {
+                continue;
+            };
+            let codex = t.ext.as_ref().and_then(|x| x.get("codex"));
+            let phase = codex.and_then(|c| c.get("phase")).and_then(Value::as_str);
+            let item = codex.and_then(|c| c.get("item")).and_then(Value::as_str);
+            if t.is_final {
+                if let (Some(i), Some(p)) = (item, phase) {
+                    finals.insert(i.to_string(), p.to_string());
+                }
+            } else {
+                deltas.push((item.map(str::to_string), phase.map(str::to_string)));
+            }
+        }
+        assert!(!deltas.is_empty(), "{name}");
+        for (item, phase) in deltas {
+            let item = item.unwrap_or_else(|| panic!("{name}: a delta without its item"));
+            assert!(phase.is_some(), "{name}: {item}");
+            // An interrupted item has no final text.
+            if let Some(f) = finals.get(&item) {
+                assert_eq!(Some(f), phase.as_ref(), "{name}: {item}");
+            }
+        }
+        assert!(
+            finals.values().any(|p| p == "commentary") || name != "resume",
+            "{name}: both phases"
+        );
+    }
+}
+
 /// A `turn/started` (and even the turn's completion) before the `turn/start` answer: the turn's
 /// events and its end wait for the answer to name it twr's, then all go to twr's turn.
 #[test]

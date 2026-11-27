@@ -17,7 +17,8 @@ the server.
 
 A message is one finished text of the current orchestrator: a reply, or a text it wrote before
 a tool call ("Let me check the api thread"). Each one is read when it is complete, not while it
-streams.
+streams; only a program that asks to follow a turn hears its answer as it is written
+([below](#as-it-is-written)).
 
 Never read:
 
@@ -88,6 +89,45 @@ The words are read as written. Only markup changes:
 - control characters, invisible characters, emoji and box drawing are dropped.
 
 No model rewrites anything.
+
+A voice says a message in chunks of up to 300 characters, whole sentences while they fit. When
+a message's first sentence is longer than 80 characters, its first chunk ends at a clause
+instead (after a comma, a semicolon or a colon, or before a Spanish `¿` or `¡`, leaving at
+least 12 characters on each side): twr's own voices make a sentence before they play it, and
+a shorter first one is heard sooner (Kokoro: about half the wait for a 100-character sentence).
+The cut is never between two numbers (`1, 2`), inside brackets or quotes, or after something
+read as code, a URL or a path. Every word stays, in order; only the first chunk is cut so.
+
+### As it is written
+
+A program that drives a speaker (the desktop app's voice mode) can ask the hub to read a
+turn's answer while the orchestrator is still writing it: `speech.request` with `follow`. The
+speaker starts on the answer's first complete sentence and goes on as more comes; once the
+answer is stored, it says only what it had not said yet. What is read is the answer only, cut
+where it reads by itself:
+
+- whole blocks (a paragraph, a heading, a list item, a closed code block, a table at its end),
+  or whole sentences of a paragraph where no emphasis, inline code or link is still open; never
+  inside a code block whose closing fence has not come (it is announced once it closes), and
+  never after an abbreviation, an initial or a number;
+- each piece is read the same way a finished message is (links, paths, code blocks).
+
+If the stored answer does not go on from what was read (the runtime rewrote it), nothing more
+of it is read and the speaker says "message cut short; the rest is on screen". Nothing is read
+twice.
+
+How early depends on the runtime:
+
+| Runtime | Followed |
+|---|---|
+| Codex | Codex says when it starts a text whether it is commentary or the final answer (`phase`), and twr carries that onto each streamed piece: the final answer is read from its first sentence on; commentary never. A final answer whose pieces carry no phase (an older twr adapter on a runner) is read whole once stored |
+| Claude Code, ACP agents, Grok Build, others | which text is the reply is known only at the turn's end (the last one; the ones before are commentary): it is read whole then, as before |
+
+Everything else stays as it is: stop, pause, skip and live mode act on a followed answer as on
+any message (stopped, nothing more of that turn is read; skipped, the rest of that message is
+dropped); handoffs, compactions and turns taken back are never read (taken back while it is
+read, what was not said yet is dropped); a request with `speaker` reads on that speaker only.
+A later request, or `/read stop`, ends the follow on the speakers it reaches.
 
 ## Live mode and on-demand reading
 
@@ -177,7 +217,14 @@ not held up: the TUI's own speaker on your laptop and `twr speak --ssh myserver`
 
 `twr speak --control stdio` is for a program that drives a speaker: controls on stdin and
 what it plays on stdout, one line each. The desktop app's voice mode runs one
-([voice.md](voice.md#where-it-plays)).
+([voice.md](voice.md#where-it-plays)). Its stdout lines:
+
+- `{"type":"speaker","device":"…","name":"…"}` first, as it starts;
+- `{"type":"attached","device":"<device id>"}` once a hub has registered the speaker, and
+  again after each reconnect: from then on a request may name it (`speaker`);
+- `{"type":"state","workspace":…,"playing":…,"paused":…,"queued":…,"live":…,"error":…}`
+  when what it plays changes. A followed answer stays `playing` while the speaker waits for
+  its next sentence.
 
 To keep a speaker running whenever you're logged in, `twr speak --ssh myserver --print-service`
 prints a LaunchAgent (macOS) or a systemd user unit (Linux) to install yourself. twr installs
@@ -348,7 +395,34 @@ shell's `eval` or `sh -c "...$line..."`: the text is the orchestrator's, and the
 writes what its agents read.
 
 `twr speech feed` without `--text` speaks the speaker protocol `twr speak --ssh` uses
-([SKILL.md](../SKILL.md), `speech.*`).
+([SKILL.md](../SKILL.md), `speech.*`). A followed answer's pieces are printed as they come.
+
+### Following a turn, for a program
+
+`speech.request` takes, besides `thread`, `seq`, `last` and `speaker`:
+
+- `follow: true`: read the answer of a turn as it is written;
+- `turn`: which turn (one that has not started yet is waited for, two minutes at most); else
+  the turn of the event `seq`, else the thread's turn running now, else its last one.
+
+The answer says what happens:
+
+| Field | Meaning |
+|---|---|
+| `following: true` | the turn is running: the hub reads its answer by itself as it comes; nothing more to ask for it |
+| `following: false` | the turn had ended: `count` messages of its answer (Codex's final answer, else its last text) were sent now, as `seq` would |
+| `streaming` | following, and the runtime marks its answer as it streams (Codex): read from its first sentence. `false`: read once the turn ends |
+| `turn` | the turn followed |
+
+A turn never read aloud is refused as a message of it is (`… is not read aloud …`). A hub that
+can follow lists `"follow"` in `speech.status`'s `features`; an older one refuses the `follow`
+field (`unknown field`), and the program then asks for the stored answer by `seq` as before.
+Requests without `follow` are answered as before.
+
+The speaker gets a follow as items of its stream: `{"item":"follow","thread","turn","batch"}`
+(stop, empty the queue, read this next), then `{"item":"part","batch","n","seq","text","end"}`
+for each piece of message `n` of the turn's answer (`end` with its last; `truncated` when it is
+cut short, `drop` when the user took the turn back). A speaker older than follows skips them.
 
 ## Who can make it speak
 

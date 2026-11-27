@@ -2438,8 +2438,8 @@ async fn call_async(
         }
         // Sent to the speakers attached, each in its turn (`hub::speech`).
         "speech.request" => {
-            let p: twr_core::speech::SpeechRequestParams = params(p)?;
-            let out = hub.speech_request(&p, caller).await?;
+            let p: twr_core::speech::SpeechReadParams = params(p)?;
+            let out = hub.speech_read(&p, caller).await?;
             serde_json::to_value(out).map_err(internal)
         }
         "speech.control" => {
@@ -3211,7 +3211,11 @@ fn call(
         }
         "speech.status" => {
             let _: EmptyParams = params(p)?;
-            serde_json::to_value(hub.speech_status(caller)?).map_err(internal)
+            let mut v = serde_json::to_value(hub.speech_status(caller)?).map_err(internal)?;
+            // What this hub's `speech.*` can do beyond the first version: a client asks for a
+            // follow only of one that says `follow`.
+            v["features"] = serde_json::json!(twr_core::speech::FEATURES);
+            Ok(v)
         }
         "thread.activity" => Ok(hub.thread_activity()),
         "hub.glance" => hub.glance(),

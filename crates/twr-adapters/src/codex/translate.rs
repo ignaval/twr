@@ -155,6 +155,9 @@ pub const TURN_IDS_KEPT: usize = 64;
 /// Attention ids remembered for uniqueness.
 pub const ATTN_IDS_KEPT: usize = 4096;
 
+/// The `agentMessage` items whose phase the translator keeps for their deltas, at most.
+const PHASES_KEPT: usize = 256;
+
 /// JSON-RPC error code for server requests twr does not handle.
 const METHOD_NOT_FOUND: i64 = -32601;
 
@@ -441,6 +444,10 @@ pub struct Translator {
     context_window: Option<u64>,
     /// Item id → summary of its `item/started` (tool calls already reported).
     items: HashMap<String, String>,
+    /// `agentMessage` item id → its `phase`, from its `item/started` until its
+    /// `item/completed`: carried onto its deltas (`ext.codex.phase`, `ext.codex.item`), so a
+    /// reader knows a final answer from commentary as it streams.
+    phases: Recent<Value>,
     pending: Vec<Pending>,
     /// The last [`ATTN_IDS_KEPT`] attention ids raised (ids still pending are never reused
     /// either, see [`Translator::attn_id`]).
@@ -498,6 +505,7 @@ impl Translator {
             context: None,
             context_window: None,
             items: HashMap::new(),
+            phases: Recent::new(PHASES_KEPT),
             pending: Vec::new(),
             used_attn_ids: Recent::new(ATTN_IDS_KEPT),
             usage: crate::usage::Reads::default(),
@@ -2298,9 +2306,17 @@ impl Translator {
                 let delta = str_at(p, "delta");
                 if !delta.is_empty() {
                     let turn = self.turn_of(turn_id.as_deref());
+                    // Its item's phase, as its start said (none for an item not seen start).
+                    let item = str_at(p, "itemId");
+                    let mut codex = Map::new();
+                    if let Some(ph) = self.phases.get(item) {
+                        codex.insert("phase".into(), ph.clone());
+                        codex.insert("item".into(), Value::String(item.to_string()));
+                    }
                     let body = EventBody::AgentText(AgentText {
                         text: delta.into(),
                         delta: true,
+                        ext: ext_of(codex),
                         ..Default::default()
                     });
                     self.push(out, body, turn, None);
@@ -2421,6 +2437,12 @@ impl Translator {
         out: &mut Translated,
     ) {
         self.item_tasks(item, false, line, out);
+        if str_at(item, "type") == "agentMessage" {
+            let id = str_at(item, "id");
+            if let Some(ph) = item.get("phase").filter(|x| !x.is_null() && !id.is_empty()) {
+                self.phases.insert_new(id.to_string(), ph.clone());
+            }
+        }
         if str_at(item, "type") == "contextCompaction" {
             let manual = self
                 .current
@@ -2619,6 +2641,10 @@ impl Translator {
                     let mut codex = Map::new();
                     if let Some(ph) = item.get("phase").filter(|x| !x.is_null()) {
                         codex.insert("phase".into(), ph.clone());
+                        let id = str_at(item, "id");
+                        if !id.is_empty() {
+                            codex.insert("item".into(), Value::String(id.to_string()));
+                        }
                     }
                     let body = EventBody::AgentText(AgentText {
                         text: text.into(),
