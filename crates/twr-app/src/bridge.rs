@@ -48,13 +48,32 @@ async fn client(socket: &std::path::Path) -> Result<Client> {
     Ok(c)
 }
 
+/// How long a connection loop waits after a failed attempt before its next one.
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// A connection loop's wait after a failed attempt: [`RETRY_DELAY`], or less when
+/// `desktop.ensure_hub` confirms a hub answers (a new value on `hub_ready`), as on a cold launch,
+/// where the first attempt finds no hub and `desktop.ensure_hub` starts one meanwhile. A
+/// confirmation that came while the attempt ran counts too. Each loop marks the value seen as it
+/// starts an attempt, so one confirmation brings at most one early attempt per loop: a hub that
+/// still fails is tried again only after the delay. The loop's attempts stay one at a time.
+async fn retry_pause(hub_ready: &mut watch::Receiver<()>) {
+    tokio::select! {
+        _ = tokio::time::sleep(RETRY_DELAY) => {}
+        // A closed channel (the bridge is ending) disables this branch: the delay still holds.
+        Ok(()) = hub_ready.changed() => {}
+    }
+}
+
 async fn control(
     socket: PathBuf,
     tx: mpsc::Sender<Value>,
     state: watch::Sender<Value>,
     presentation: Arc<std::sync::Mutex<crate::Presentation>>,
+    mut hub_ready: watch::Receiver<()>,
 ) {
     loop {
+        hub_ready.borrow_and_update();
         let result: Result<()> = async {
             let mut c = client(&socket).await?;
             let mut sub = c
@@ -142,12 +161,17 @@ async fn control(
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        retry_pause(&mut hub_ready).await;
     }
 }
 
-async fn looking_link(socket: PathBuf, mut wanted: watch::Receiver<bool>) {
+async fn looking_link(
+    socket: PathBuf,
+    mut wanted: watch::Receiver<bool>,
+    mut hub_ready: watch::Receiver<()>,
+) {
     loop {
+        hub_ready.borrow_and_update();
         let result: Result<()> = async {
             let mut link = client(&socket).await?;
             loop {
@@ -166,10 +190,11 @@ async fn looking_link(socket: PathBuf, mut wanted: watch::Receiver<bool>) {
         if result.is_ok() {
             break;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        retry_pause(&mut hub_ready).await;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_call(
     call: Call,
     socket: PathBuf,
@@ -180,6 +205,7 @@ async fn run_call(
     >,
     presentation: Arc<std::sync::Mutex<crate::Presentation>>,
     looking: watch::Sender<bool>,
+    hub_ready: watch::Sender<()>,
 ) {
     let result: Result<Value> = async {
         if std::env::var_os("TWR_BRIDGE_READ_ONLY").is_some() {
@@ -230,7 +256,10 @@ async fn run_call(
             let config = Config::load_from(&paths)?;
             anyhow::ensure!(config.socket_path(&paths) == socket, "Configuration changed the socket. Reconnect to the workspace to use it.");
             let binary = PathBuf::from(call.params["binary"].as_str().context("Bundled executable required")?);
-            return crate::runtime::ensure_hub(&paths, &socket, &binary).await;
+            let info = crate::runtime::ensure_hub(&paths, &socket, &binary).await?;
+            // A hub answers on the socket now: loops waiting out a failed attempt try again.
+            hub_ready.send_replace(());
+            return Ok(info);
         }
         if call.method == "desktop.config.set" {
             use twr_core::config_edit::Scalar;
@@ -453,17 +482,26 @@ pub async fn run(workspace: String) -> Result<()> {
         })
     });
     let presentation = Arc::new(std::sync::Mutex::new(crate::Presentation::default()));
+    // Each successful `desktop.ensure_hub` sends on it ([`retry_pause`]).
+    let (hub_ready, _) = watch::channel(());
     let control = (!read_only).then(|| {
         tokio::spawn(control(
             socket.clone(),
             tx.clone(),
             state_tx,
             presentation.clone(),
+            hub_ready.subscribe(),
         ))
     });
     let streams = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     let (looking_tx, looking_rx) = watch::channel(false);
-    let looking = (!read_only).then(|| tokio::spawn(looking_link(socket.clone(), looking_rx)));
+    let looking = (!read_only).then(|| {
+        tokio::spawn(looking_link(
+            socket.clone(),
+            looking_rx,
+            hub_ready.subscribe(),
+        ))
+    });
     let mut calls = tokio::task::JoinSet::new();
     while let Some(line) = lines.next_line().await? {
         if line.len() > 16 * 1024 * 1024 {
@@ -489,6 +527,7 @@ pub async fn run(workspace: String) -> Result<()> {
                     streams.clone(),
                     presentation.clone(),
                     looking_tx.clone(),
+                    hub_ready.clone(),
                 ));
             }
             Err(e) => {
@@ -515,4 +554,163 @@ pub async fn run(workspace: String) -> Result<()> {
     drop(tx);
     writer.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{net::UnixListener, task::JoinHandle, time::Instant};
+    use twr_core::proto::{read_frame, write_frame, Request, Response};
+
+    /// A hub on `listener` that answers every request as the user's and keeps each connection
+    /// open: the methods it was asked, in order.
+    fn answering_hub(listener: UnixListener) -> mpsc::UnboundedReceiver<String> {
+        let (log, methods) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut read = tokio::io::BufReader::new(read);
+                    while let Ok(Some(request)) = read_frame::<_, Request>(&mut read).await {
+                        let _ = log.send(request.method);
+                        let answer = Response::ok(request.id, json!({"identity": "user:test"}));
+                        if write_frame(&mut write, &answer).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        methods
+    }
+
+    /// A hub on `listener` that closes each connection it accepts: when each came.
+    fn failing_hub(listener: UnixListener) -> mpsc::UnboundedReceiver<Instant> {
+        let (log, accepted) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let _ = log.send(Instant::now());
+                drop(stream);
+            }
+        });
+        accepted
+    }
+
+    fn control_loop(socket: PathBuf, hub_ready: watch::Receiver<()>) -> JoinHandle<()> {
+        let (tx, mut rx) = mpsc::channel(256);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let (state, _) = watch::channel(Value::Null);
+        tokio::spawn(control(socket, tx, state, Default::default(), hub_ready))
+    }
+
+    fn looking_loop(socket: PathBuf, hub_ready: watch::Receiver<()>) -> JoinHandle<()> {
+        let (wanted, looking) = watch::channel(true);
+        tokio::spawn(async move {
+            let _wanted = wanted;
+            looking_link(socket, looking, hub_ready).await
+        })
+    }
+
+    /// Without a confirmation the pause is the whole delay, also once the bridge is ending (no
+    /// busy loop); a confirmation during the attempt or the pause ends it at once, and only once.
+    #[tokio::test(start_paused = true)]
+    async fn a_hub_confirmation_ends_the_retry_pause_once() {
+        let (ready, mut hub_ready) = watch::channel(());
+        async fn paused(hub_ready: &mut watch::Receiver<()>) -> Duration {
+            let start = Instant::now();
+            retry_pause(hub_ready).await;
+            start.elapsed()
+        }
+        assert_eq!(paused(&mut hub_ready).await, RETRY_DELAY);
+        // Confirmed while the attempt ran.
+        ready.send_replace(());
+        assert_eq!(paused(&mut hub_ready).await, Duration::ZERO);
+        // The next attempt marks it seen: failing again waits the delay.
+        hub_ready.borrow_and_update();
+        assert_eq!(paused(&mut hub_ready).await, RETRY_DELAY);
+        // Confirmed during the pause.
+        hub_ready.borrow_and_update();
+        let later = ready.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            later.send_replace(());
+        });
+        assert_eq!(paused(&mut hub_ready).await, Duration::from_millis(300));
+        hub_ready.borrow_and_update();
+        drop(ready);
+        assert_eq!(paused(&mut hub_ready).await, RETRY_DELAY);
+    }
+
+    /// A cold launch: the first attempt finds no hub; once `desktop.ensure_hub` has one answer,
+    /// the control loop connects and projects its first state at once, not after the delay, on
+    /// one subscription, which a later confirmation leaves alone.
+    #[tokio::test]
+    async fn the_first_state_follows_the_hub_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let (tx, mut rx) = mpsc::channel(256);
+        let (state, mut first_state) = watch::channel(Value::Null);
+        let (ready, _) = watch::channel(());
+        let task = tokio::spawn(control(
+            socket.clone(),
+            tx,
+            state,
+            Default::default(),
+            ready.subscribe(),
+        ));
+        let failed = rx.recv().await.unwrap();
+        assert_eq!(failed["connected"], false, "{failed}");
+        let mut methods = answering_hub(UnixListener::bind(&socket).unwrap());
+        let confirmed = Instant::now();
+        ready.send_replace(());
+        tokio::time::timeout(Duration::from_secs(1), first_state.changed())
+            .await
+            .expect("the first state waited out the retry delay")
+            .unwrap();
+        assert!(confirmed.elapsed() < RETRY_DELAY / 2);
+        assert_eq!(rx.recv().await.unwrap()["connected"], true);
+        ready.send_replace(());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut subscriptions = 0;
+        while let Ok(method) = methods.try_recv() {
+            subscriptions += usize::from(method == "control.subscribe");
+        }
+        assert_eq!(subscriptions, 1);
+        assert!(rx.try_recv().is_err(), "the connection was not disturbed");
+        task.abort();
+    }
+
+    /// Each loop tries a hub that keeps failing once per delay, and once more at once for each
+    /// confirmation, never two attempts together.
+    #[tokio::test]
+    async fn a_failing_hub_is_retried_after_the_delay() {
+        async fn check(spawn: fn(PathBuf, watch::Receiver<()>) -> JoinHandle<()>) {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("hub.sock");
+            let mut accepted = failing_hub(UnixListener::bind(&socket).unwrap());
+            let (ready, _) = watch::channel(());
+            let task = spawn(socket, ready.subscribe());
+            async fn next(
+                accepted: &mut mpsc::UnboundedReceiver<Instant>,
+                within: Duration,
+            ) -> Option<Instant> {
+                tokio::time::timeout(within, accepted.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            next(&mut accepted, Duration::from_secs(1)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let confirmed = Instant::now();
+            ready.send_replace(());
+            let early = next(&mut accepted, Duration::from_secs(1)).await.unwrap();
+            assert!(early - confirmed < RETRY_DELAY / 4);
+            assert!(next(&mut accepted, RETRY_DELAY * 3 / 4).await.is_none());
+            let late = next(&mut accepted, Duration::from_secs(1)).await.unwrap();
+            assert!(late - early >= RETRY_DELAY, "{:?}", late - early);
+            task.abort();
+        }
+        tokio::join!(check(control_loop), check(looking_loop));
+    }
 }
