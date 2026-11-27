@@ -546,6 +546,82 @@ fn a_killed_speaker_leaves_no_voice_behind() {
     }
 }
 
+/// `twr speech silence` (no hub): with `spd`, `spd-say -C` is run and waited for, however
+/// long it takes within 3 s, exit 0 once it is done; one that fails or does not finish in
+/// time is a non-zero exit saying why. Another engine plays nothing outside a speaker: done
+/// at once.
+#[test]
+fn speech_silence_waits_for_speech_dispatcher_to_stop() {
+    let bin = tempfile::tempdir().unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let spd = |body: &str| {
+        script(bin.path(), "spd-say", body);
+    };
+    let silence = |home: &Path, args: &[&str]| {
+        let begun = Instant::now();
+        let out = command(home, &[&["speech", "silence"], args].concat())
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        (out, begun.elapsed())
+    };
+    let home = home_with("[speech]\nengine = \"spd\"\n");
+    let log = bin.path().join("calls");
+    spd(&format!("sleep 0.6\necho \"$@\" >> {}\n", log.display()));
+    let (out, took) = silence(home.path(), &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(took >= Duration::from_millis(600), "{took:?}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "-C\n");
+
+    spd("echo 'cannot connect to speech-dispatcher' >&2\nexit 1\n");
+    let (out, _) = silence(home.path(), &[]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot connect to speech-dispatcher"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    spd("exec sleep 30\n");
+    let (out, took) = silence(home.path(), &[]);
+    assert!(!out.status.success());
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("did not finish"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // `say` (or a command): its groups die with the speaker; nothing is run.
+    std::fs::remove_file(&log).unwrap();
+    spd(&format!("echo \"$@\" >> {}\n", log.display()));
+    let other = home_with("[speech]\nengine = \"command\"\ncommand = [\"/bin/cat\"]\n");
+    let (out, took) = silence(other.path(), &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(!log.exists());
+    // The speaker's `--engine`, over `[speech]`.
+    let (out, _) = silence(other.path(), &["--engine", "spd"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "-C\n");
+}
+
 /// `twr speak --control stdio` says it reports disconnects (`features` of its first line),
 /// and once its hub is gone, says that workspace is detached on stdout, the line a driver
 /// drops that workspace's registration and state on.

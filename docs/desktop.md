@@ -728,6 +728,17 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   subscribes again), or `{…,"ended":"error","error":"…"}` when its hub connection failed,
   then `{"type":"transcript-error","thread","subscription","error"}` for older clients.
   Neither has an `event`.
+  Each connection the companion makes to the hub for the control stream is a generation,
+  counted up from 1: `{"type":"connection","connected":true,"generation":N}` once connection
+  N is up, `{"type":"state","generation":N,"state":…}` for each state projected from it (the
+  first is its snapshot), and `{"type":"connection","connected":false,"generation":N,
+  "error":…}` once it is lost (N: the last connection up, 0 if none was; also after an attempt
+  that failed before connecting). A `state` line is written only while its connection is up:
+  never after a later connection's `connected: true` (an update still pending as the link
+  dropped, when `desktop.ensure_hub` brings an immediate reconnect, is dropped, not passed off
+  as the new connection's first state), nor after its own `connected: false`. A client that
+  waits for a connection's first state takes the first `state` whose `generation` is that of
+  the `connected: true` it saw last; an older companion sends no `generation`.
 - `twr-core::slash`, `routine`, `card_order`, `config_edit`, `blob::hydrate_item` and `paths::project_param`:
   behavior shared by TUI and graphical clients. Rendering is separate from reducers.
 - `clients/desktop`: window lifecycle, isolated and validated IPC, terminal processes,

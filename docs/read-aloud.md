@@ -342,9 +342,25 @@ command = []             # engine = "command": a program and its arguments, no s
 `sh` watchdog in that group: if the speaker ends while one speaks, however it ends (even
 killed with SIGKILL, which skips its own cleanup), the watchdog kills the whole group at once,
 after `spd-say -C` for `spd` (speech-dispatcher, not `spd-say`, plays the text). No voice
-outlives its speaker. They get neither the speaker's stdout nor its stderr, so a program that
+outlives its speaker. Each sentence's group is also killed whole once its program ends, said
+to its end or not: a `command` that starts a player in the background and exits doesn't
+leave it playing. They get neither the speaker's stdout nor its stderr, so a program that
 reads those sees them end with the speaker. `avspeech` and twr's own voices play inside the
 speaker and stop with it.
+
+#### Silence
+
+With `spd`, the watchdog's `spd-say -C` can take a moment (up to 2 seconds) after a speaker
+is killed, and speech-dispatcher keeps speaking until it is done. A program that needs to know
+the machine is quiet before it listens (the desktop app's voice mode, once its speaker ended
+after SIGTERM or SIGKILL, or by itself) runs `twr speech silence` on the speaker's machine:
+it stops what the engine of `[speech]` (or `--engine`, the speaker's) may still be playing
+outside a speaker, and exits 0 once that is done. For `spd` (and `auto` that is `spd`), that
+is `spd-say -C`, waited for; `say`, `command`, `avspeech` and twr's own voices have nothing
+left once the speaker is gone (their groups are killed at once, or they played inside it),
+and neither has an engine this machine doesn't have. It takes at most 3 seconds, and exits
+non-zero with why when it can't confirm it (`spd-say -C` failed, or didn't finish). It needs
+no hub.
 
 ### macOS's voices
 

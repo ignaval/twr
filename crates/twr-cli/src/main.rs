@@ -1217,6 +1217,15 @@ enum SpeechCmd {
         #[arg(long)]
         all_workspaces: bool,
     },
+    /// Stop what this machine's `[speech]` engine may still be playing outside a speaker, for
+    /// a program whose `twr speak` was killed: with speech-dispatcher (`spd`), `spd-say -C`,
+    /// waited for. Within 3 seconds; exits 0 once silent, non-zero with why when it could
+    /// not be confirmed (docs/read-aloud.md#silence).
+    Silence {
+        /// The engine the speaker ran with (its `--engine`), over `[speech] engine`.
+        #[arg(long, value_name = "ENGINE", value_parser = ["say", "avspeech", "spd", "command"])]
+        engine: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2233,6 +2242,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             } else {
                 ExitCode::SUCCESS
             });
+        }
+        // The root's `[speech]`, as a speaker's: no hub.
+        Some(Cmd::Speech {
+            cmd: SpeechCmd::Silence { engine },
+        }) => {
+            speech::silence(engine.as_deref(), &paths).await?;
+            return Ok(ExitCode::SUCCESS);
         }
         // Workspaces are the root's: these work from any workspace, existing or not.
         Some(Cmd::Ws { cmd }) => {

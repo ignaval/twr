@@ -111,6 +111,11 @@ export interface DesktopEvent {
   state?: ViewState;
   event?: HubEvent;
   connected?: boolean;
+  /**
+   * `connection` and `state` of the companion: the hub connection they are of, counted up
+   * from 1 by each one it makes (docs/desktop.md#architecture-and-extension-points).
+   */
+  generation?: number;
   error?: string;
   thread?: string;
   /** `menu-attention`: the workspace to open it in, when it is not the one shown. */
@@ -140,6 +145,11 @@ export interface DesktopEvent {
     reading?: { workspace: string; thread: string; seq: number };
     /** Each registration says it is request-only (desktop/voice.ts). */
     requestOnly?: boolean;
+    /**
+     * It ended without quitting cleanly and `twr speech silence` ran before `running: false`:
+     * whether it confirmed this computer is silent (desktop/voice.ts).
+     */
+    silenced?: boolean;
     error?: string;
   };
 }

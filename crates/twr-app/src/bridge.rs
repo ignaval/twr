@@ -65,13 +65,53 @@ async fn retry_pause(hub_ready: &mut watch::Receiver<()>) {
     }
 }
 
+/// The projected state of the hub connection it is of, by that connection's generation
+/// ([`control`]).
+type View = (u64, Value);
+
+/// The generation of the hub connection that is up now (none: between two), shared by
+/// [`control`] and [`pump_state`]. Each holds it while it writes: a `state` line goes out only
+/// while its connection is the one up, so no line of an older connection comes after a later
+/// connection's `connected: true`, nor after its own `connected: false`.
+type Live = Arc<tokio::sync::Mutex<Option<u64>>>;
+
+/// How long the state pump gathers changes before it writes the latest.
+const STATE_PUMP_DELAY: Duration = Duration::from_millis(40);
+
+/// Writes the latest state (`{"type":"state","generation":N,"state":…}`) at most every
+/// [`STATE_PUMP_DELAY`], while its connection is the one up ([`Live`]): one of a connection
+/// gone, or replaced meanwhile, is dropped (the new connection sends its own snapshot).
+async fn pump_state(mut views: watch::Receiver<View>, live: Live, out: mpsc::Sender<Value>) {
+    while views.changed().await.is_ok() {
+        tokio::time::sleep(STATE_PUMP_DELAY).await;
+        let (generation, view) = views.borrow_and_update().clone();
+        let live = live.lock().await;
+        if *live != Some(generation) {
+            continue;
+        }
+        if out
+            .send(json!({"type":"state","generation":generation,"state":view}))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+/// The control subscription, kept: each connection to the hub is a new generation, counted up
+/// from 1, which its `connection` lines and the states projected from it ([`View`]) carry.
+/// `connected: false` carries the generation of the connection that was lost (the last one up,
+/// 0 before the first).
 async fn control(
     socket: PathBuf,
     tx: mpsc::Sender<Value>,
-    state: watch::Sender<Value>,
+    state: watch::Sender<View>,
     presentation: Arc<std::sync::Mutex<crate::Presentation>>,
     mut hub_ready: watch::Receiver<()>,
+    live: Live,
 ) {
+    let mut generation = 0u64;
     loop {
         hub_ready.borrow_and_update();
         let result: Result<()> = async {
@@ -94,8 +134,13 @@ async fn control(
                         .await?;
                 }
             }
-            tx.send(json!({"type":"connection","connected":true}))
-                .await?;
+            generation += 1;
+            {
+                let mut up = live.lock().await;
+                *up = Some(generation);
+                tx.send(json!({"type":"connection","connected":true,"generation":generation}))
+                    .await?;
+            }
             presentation.lock().unwrap().retry_requests.extend(fold.capped.keys().cloned());
             // Which remote boxes are online now; their runners' events keep it after.
             if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -106,7 +151,7 @@ async fn control(
                 presentation.lock().unwrap().take_boxes(&info);
             }
             let mut displayed = presentation.lock().unwrap().project(&fold);
-            state.send_replace(displayed.clone());
+            state.send_replace((generation, displayed.clone()));
             let mut hydrate = client(&socket).await?;
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             loop {
@@ -122,7 +167,7 @@ async fn control(
                         }
                     }
                     let next = presentation.lock().unwrap().project(&fold);
-                    if next != displayed { displayed = next; state.send_replace(displayed.clone()); }
+                    if next != displayed { displayed = next; state.send_replace((generation, displayed.clone())); }
                     continue;
                 }};
                 let Some(mut item) = item else { break; };
@@ -144,7 +189,7 @@ async fn control(
                 fold.apply(&item.event, item.gseq);
                 presentation.lock().unwrap().runner_event(&item.event);
                 displayed = presentation.lock().unwrap().project(&fold);
-                state.send_replace(displayed.clone());
+                state.send_replace((generation, displayed.clone()));
                 tx.send(json!({"type":"control","event":item.event,"gseq":item.gseq}))
                     .await?;
             }
@@ -153,8 +198,10 @@ async fn control(
         .await;
         if let Err(e) = result {
             rpc_clients().lock().await.clear();
+            let mut up = live.lock().await;
+            *up = None;
             if tx
-                .send(json!({"type":"connection","connected":false,"error":e.to_string()}))
+                .send(json!({"type":"connection","connected":false,"generation":generation,"error":e.to_string()}))
                 .await
                 .is_err()
             {
@@ -544,7 +591,8 @@ pub async fn run(workspace: String) -> Result<()> {
         .map(|c| c.socket_path(&paths))
         .unwrap_or_else(|_| paths.socket.clone());
     let (tx, mut rx) = mpsc::channel::<Value>(256);
-    let (state_tx, mut state_rx) = watch::channel(Value::Null);
+    let (state_tx, state_rx) = watch::channel((0, Value::Null));
+    let live: Live = Default::default();
     let writer = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
         while let Some(value) = rx.recv().await {
@@ -562,21 +610,8 @@ pub async fn run(workspace: String) -> Result<()> {
     }
     let read_only = std::env::var_os("TWR_BRIDGE_READ_ONLY").is_some();
     let state_out = tx.clone();
-    let state_pump = (!read_only).then(|| {
-        tokio::spawn(async move {
-            while state_rx.changed().await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                let view = state_rx.borrow_and_update().clone();
-                if state_out
-                    .send(json!({"type":"state","state":view}))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-    });
+    let state_pump =
+        (!read_only).then(|| tokio::spawn(pump_state(state_rx, live.clone(), state_out)));
     let presentation = Arc::new(std::sync::Mutex::new(crate::Presentation::default()));
     // Each successful `desktop.ensure_hub` sends on it ([`retry_pause`]).
     let (hub_ready, _) = watch::channel(());
@@ -587,6 +622,7 @@ pub async fn run(workspace: String) -> Result<()> {
             state_tx,
             presentation.clone(),
             hub_ready.subscribe(),
+            live,
         ))
     });
     let streams = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
@@ -834,8 +870,15 @@ mod tests {
     fn control_loop(socket: PathBuf, hub_ready: watch::Receiver<()>) -> JoinHandle<()> {
         let (tx, mut rx) = mpsc::channel(256);
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        let (state, _) = watch::channel(Value::Null);
-        tokio::spawn(control(socket, tx, state, Default::default(), hub_ready))
+        let (state, _) = watch::channel((0, Value::Null));
+        tokio::spawn(control(
+            socket,
+            tx,
+            state,
+            Default::default(),
+            hub_ready,
+            Default::default(),
+        ))
     }
 
     fn looking_loop(socket: PathBuf, hub_ready: watch::Receiver<()>) -> JoinHandle<()> {
@@ -884,7 +927,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("hub.sock");
         let (tx, mut rx) = mpsc::channel(256);
-        let (state, mut first_state) = watch::channel(Value::Null);
+        let (state, mut first_state) = watch::channel((0, Value::Null));
         let (ready, _) = watch::channel(());
         let task = tokio::spawn(control(
             socket.clone(),
@@ -892,6 +935,7 @@ mod tests {
             state,
             Default::default(),
             ready.subscribe(),
+            Default::default(),
         ));
         let failed = rx.recv().await.unwrap();
         assert_eq!(failed["connected"], false, "{failed}");
@@ -912,6 +956,124 @@ mod tests {
         }
         assert_eq!(subscriptions, 1);
         assert!(rx.try_recv().is_err(), "the connection was not disturbed");
+        task.abort();
+    }
+
+    /// An update pending in the state pump as the link drops is never written: not before the
+    /// next connection's `connected: true` (the hub reconnected at once), nor after it, where
+    /// it would pass for that connection's first state; nor one of a connection that is down.
+    /// Each state written carries its connection's generation.
+    #[tokio::test(start_paused = true)]
+    async fn a_state_of_a_connection_gone_is_never_written() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let (views, pending) = watch::channel((0, Value::Null));
+        let live: Live = Default::default();
+        let pump = tokio::spawn(pump_state(pending, live.clone(), tx));
+        *live.lock().await = Some(1);
+        views.send_replace((1, json!("first")));
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            json!({"type":"state","generation":1,"state":"first"})
+        );
+        views.send_replace((1, json!("stale")));
+        *live.lock().await = None;
+        *live.lock().await = Some(2);
+        tokio::time::sleep(STATE_PUMP_DELAY * 3).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "a state of connection 1 was written"
+        );
+        views.send_replace((2, json!("snapshot")));
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            json!({"type":"state","generation":2,"state":"snapshot"})
+        );
+        views.send_replace((2, json!("late")));
+        *live.lock().await = None;
+        tokio::time::sleep(STATE_PUMP_DELAY * 3).await;
+        assert!(rx.try_recv().is_err(), "a state was written while down");
+        pump.abort();
+    }
+
+    /// A hub on `listener` that answers every request as the user's and closes each
+    /// `control.subscribe` connection when `drop` is notified.
+    fn dropping_hub(listener: UnixListener, drop: Arc<tokio::sync::Notify>) {
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let drop = drop.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut read = tokio::io::BufReader::new(read);
+                    while let Ok(Some(request)) = read_frame::<_, Request>(&mut read).await {
+                        let subscribe = request.method == "control.subscribe";
+                        let answer = Response::ok(request.id, json!({"identity": "user:test"}));
+                        if write_frame(&mut write, &answer).await.is_err() {
+                            break;
+                        }
+                        if subscribe {
+                            drop.notified().await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// Each hub connection is a generation, counted up from 1: its `connected: true`, the
+    /// states projected from it, and the `connected: false` of its loss carry it.
+    #[tokio::test]
+    async fn each_hub_connection_is_a_new_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let drop = Arc::new(tokio::sync::Notify::new());
+        dropping_hub(UnixListener::bind(&socket).unwrap(), drop.clone());
+        let (tx, mut rx) = mpsc::channel(256);
+        let (state, mut views) = watch::channel((0, Value::Null));
+        let (ready, _) = watch::channel(());
+        let live: Live = Default::default();
+        let task = tokio::spawn(control(
+            socket,
+            tx,
+            state,
+            Default::default(),
+            ready.subscribe(),
+            live.clone(),
+        ));
+        let within = Duration::from_secs(5);
+        async fn next(rx: &mut mpsc::Receiver<Value>) -> Value {
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+        let up = next(&mut rx).await;
+        assert_eq!(
+            (up["connected"].clone(), up["generation"].clone()),
+            (json!(true), json!(1))
+        );
+        tokio::time::timeout(within, views.wait_for(|v| v.0 == 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*live.lock().await, Some(1));
+        drop.notify_waiters();
+        let down = next(&mut rx).await;
+        assert_eq!(
+            (down["connected"].clone(), down["generation"].clone()),
+            (json!(false), json!(1))
+        );
+        ready.send_replace(());
+        let up = next(&mut rx).await;
+        assert_eq!(
+            (up["connected"].clone(), up["generation"].clone()),
+            (json!(true), json!(2))
+        );
+        tokio::time::timeout(within, views.wait_for(|v| v.0 == 2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*live.lock().await, Some(2));
         task.abort();
     }
 

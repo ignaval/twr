@@ -524,6 +524,29 @@ describe("desktop voice host", async () => {
     expect(run.code).toBe(0);
     expect(run.stdout.trim()).toBe("1234");
   });
+  it("reads a character split between two reads whole, on stdout and stderr", async () => {
+    // `ñ` is two bytes: the first ends one write, the second starts the next.
+    const script = `
+const split = (stream, s) => new Promise((done) => {
+  const b = Buffer.from(s);
+  const i = b.indexOf(Buffer.from("ñ")) + 1;
+  stream.write(b.subarray(0, i), () => setTimeout(() => stream.write(b.subarray(i), done), 60));
+});
+split(process.stdout, JSON.stringify({ text: "hasta mañana" }) + "\\n")
+  .then(() => split(process.stderr, "twr: mañana no\\n"))
+  .then(() => process.exit(1));
+`;
+    const run = await runWithInput(
+      process.execPath,
+      ["-e", script],
+      undefined,
+      process.env,
+      5000,
+    );
+    expect(JSON.parse(run.stdout).text).toBe("hasta mañana");
+    expect(run.stderr).toBe("twr: mañana no\n");
+    expect(run.stdout + run.stderr).not.toContain("\uFFFD");
+  });
   it("downloads the speech model once with `twr voice setup`, then reports it ready", async () => {
     const { DesktopVoice } = await import("../desktop/voice");
     const { mkdtempSync, writeFileSync, chmodSync, readFileSync, rmSync } =
@@ -629,7 +652,7 @@ else echo '{"available":false,"local":false,"problem":"no speech model yet","set
 });
 
 describe("desktop voice: the recognizer kept warm and the speaker", async () => {
-  const { DesktopVoice } = await import("../desktop/voice");
+  const { DesktopVoice, speakerName } = await import("../desktop/voice");
   const {
     mkdtempSync,
     writeFileSync,
@@ -645,7 +668,7 @@ describe("desktop voice: the recognizer kept warm and the speaker", async () => 
    * on the first request, `old`: an older twr without it), `voice transcribe` answers "from
    * cli", `speak` says it is attached. Every run and request is logged.
    */
-  const fake = (mode: string, options = {}) => {
+  const fake = (mode: string, options = {}, silence = "ok") => {
     const dir = mkdtempSync(join(tmpdir(), "twr-voice-serve-"));
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
     const log = join(dir, "log");
@@ -657,8 +680,21 @@ const fs = require("fs");
 const log = (s) => fs.appendFileSync(${JSON.stringify(log)}, s + "\\n");
 const [cmd, sub] = process.argv.slice(2);
 const mode = ${JSON.stringify(mode)};
+const silence = ${JSON.stringify(silence)};
 log(process.argv.slice(2).join(" "));
-if (cmd === "voice" && sub === "serve") {
+// Writes \`s\` in two, \`ñ\`'s two bytes on either side.
+const split = (stream, s) => new Promise((done) => {
+  const b = Buffer.from(s);
+  const i = b.indexOf(Buffer.from("ñ")) + 1;
+  stream.write(b.subarray(0, i), () => setTimeout(() => stream.write(b.subarray(i), done), 60));
+});
+if (cmd === "speech" && sub === "silence") {
+  // As \`spd-say -C\`, waited for: it takes a while.
+  if (silence === "slow") setTimeout(() => { log("silence done"); process.exit(0); }, 400);
+  else if (silence === "fail") { process.stderr.write("twr: spd-say -C failed\\n"); process.exit(1); }
+  else if (silence === "hang") setInterval(() => {}, 1000);
+  else { log("silence done"); process.exit(0); }
+} else if (cmd === "voice" && sub === "serve") {
   if (mode === "old" || mode === "command-old") { process.stderr.write("error: unrecognized subcommand 'serve'\\n"); process.exit(2); }
   process.stdout.write(JSON.stringify(mode === "unfeatured" ? { type: "ready", protocol: 1 } : { type: "ready", protocol: 1, features: ["local_only"] }) + "\\n");
   let buf = "";
@@ -674,8 +710,10 @@ if (cmd === "voice" && sub === "serve") {
       const answer = req.op === "warm" ? { id: req.id, warm: true }
         : mode === "error" ? { id: req.id, error: "whisper-cli: no text after 60 seconds" }
         : mode === "command" && req.local_only ? { id: req.id, error: "the recognizer is not local" }
+        : mode === "split" ? { id: req.id, text: "hasta mañana", via: "whisper-server" }
         : { id: req.id, text: "from serve", via: "whisper-server" };
-      process.stdout.write(JSON.stringify(answer) + "\\n");
+      if (mode === "split") split(process.stdout, JSON.stringify(answer) + "\\n");
+      else process.stdout.write(JSON.stringify(answer) + "\\n");
     }
   });
   process.stdin.on("end", () => { log("eof"); process.exit(0); });
@@ -708,6 +746,11 @@ if (cmd === "voice" && sub === "serve") {
   at(350, () => state("default", false));
   at(400, () => log("speak done"));
   process.stdin.on("data", (d) => { if (String(d).includes("quit")) process.exit(0); });
+} else if (cmd === "speak" && mode === "split-speak") {
+  console.log(JSON.stringify({ type: "speaker", device: "dev-1", name: "x" }));
+  split(process.stdout, JSON.stringify({ type: "state", workspace: "default", playing: false, paused: false, queued: 0, live: true, following: false, error: "mañana falló" }) + "\\n")
+    .then(() => split(process.stderr, "twr speak: mañana no habla\\n"))
+    .then(() => process.exit(1));
 } else if (cmd === "speak") {
   if (mode === "stale-error") { process.stderr.write("error: speech engine: say not found on PATH\\n2026-11-27 10:00:00 twr speak: default: connected; live reading on\\ntwr speak: the state file is unreadable\\n"); process.exit(1); }
   if (mode === "unknown-flag") { process.stderr.write("error: unexpected argument '--request-only' found\\n\\n  tip: to pass '--request-only' as a value, use '-- --request-only'\\n\\nUsage: twr speak --control <MODE>\\n\\nFor more information, try '--help'.\\n"); process.exit(2); }
@@ -1105,6 +1148,101 @@ if (cmd === "voice" && sub === "serve") {
     expect((f.events.at(-1)!.speaker as { error?: string }).error).toBe(
       "the state file is unreadable",
     );
+  });
+  it("decodes a character split between reads of serve and of the speaker", async () => {
+    const f = fake("split");
+    const { text } = await f.voice.transcribe(wav, []);
+    expect(text).toBe("hasta mañana");
+    const s = fake("split-speak");
+    await s.voice.speakerControl("start");
+    await until(() =>
+      s.events.some(
+        (e) => (e.speaker as { error?: string }).error === "mañana falló",
+      ),
+    );
+    await until(() => s.events.at(-1)?.speaker.running === false);
+    expect((s.events.at(-1)!.speaker as { error?: string }).error).toBe(
+      "mañana no habla",
+    );
+  });
+  it("silences a speaker's engine before saying a killed speaker ended", async () => {
+    const grace = { speakerQuitGrace: 100, speakerTermGrace: 150 };
+    // Ignores quit and SIGTERM: killed. Its end is said only once the silence is over.
+    const f = fake("stubborn-speak", grace, "slow");
+    const seen: string[][] = [];
+    const voice = f.voice as unknown as { emit: (e: unknown) => void };
+    const emit = voice.emit;
+    voice.emit = (e) => {
+      if ((e as { speaker?: { running?: boolean } }).speaker?.running === false)
+        seen.push(f.runs());
+      emit(e);
+    };
+    await f.voice.speakerControl("start");
+    await until(() => f.events.some((e) => e.speaker.attached));
+    await f.voice.speakerControl("stop");
+    await until(() => f.runs().includes("speech silence"));
+    // A start meanwhile waits for it: the new speaker can't be cut by it.
+    const started = f.voice.speakerControl("start");
+    await until(
+      () => f.events.at(-1)?.speaker.running === false || seen.length > 0,
+    );
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toContain("silence done");
+    const end = f.events.find((e) => e.speaker.running === false)!.speaker;
+    expect((end as { silenced?: boolean }).silenced).toBe(true);
+    await started;
+    const speak = "speak --control stdio --announce --name " + speakerName();
+    await until(() => f.runs().filter((r) => r === speak).length === 2);
+    const runs = f.runs();
+    expect(runs.lastIndexOf(speak)).toBeGreaterThan(
+      runs.indexOf("silence done"),
+    );
+    await until(() => f.events.at(-1)?.speaker.running === true);
+    expect((f.events.at(-1)!.speaker as { silenced?: boolean }).silenced).toBe(
+      undefined,
+    );
+    await f.voice.speakerControl("stop");
+    await until(() => f.events.at(-1)?.speaker.running === false);
+  });
+  it("says a silence that failed or did not finish, and runs none after a clean quit", async () => {
+    const grace = {
+      speakerQuitGrace: 100,
+      speakerTermGrace: 150,
+      speakerSilenceTimeout: 300,
+    };
+    const silenced = (f: ReturnType<typeof fake>) =>
+      (f.events.at(-1)!.speaker as { silenced?: boolean }).silenced;
+    // SIGTERM ends it, after it was escalated to.
+    const failing = fake("deaf-speak", grace, "fail");
+    await failing.voice.speakerControl("start");
+    await until(() => failing.events.some((e) => e.speaker.attached));
+    await failing.voice.speakerControl("stop");
+    await until(() => failing.events.at(-1)?.speaker.running === false);
+    expect(failing.runs()).toContain("speech silence");
+    expect(silenced(failing)).toBe(false);
+
+    const hung = fake("deaf-speak", grace, "hang");
+    await hung.voice.speakerControl("start");
+    await until(() => hung.events.some((e) => e.speaker.attached));
+    await hung.voice.speakerControl("stop");
+    await until(() => hung.events.at(-1)?.speaker.running === false);
+    expect(silenced(hung)).toBe(false);
+
+    // Ended by itself (an error): silenced too.
+    const crashed = fake("stale-error");
+    await crashed.voice.speakerControl("start");
+    await until(() => crashed.events.at(-1)?.speaker.running === false);
+    expect(crashed.runs()).toContain("speech silence");
+    expect(silenced(crashed)).toBe(true);
+
+    // Quit when told: nothing is run.
+    const clean = fake("ok");
+    await clean.voice.speakerControl("start");
+    await clean.voice.speakerControl("stop");
+    await until(() => clean.events.at(-1)?.speaker.running === false);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(clean.runs()).not.toContain("speech silence");
+    expect(silenced(clean)).toBe(undefined);
   });
   it("with an older twr, whose attached line names no workspace, says only attached", async () => {
     const f = fake("old-speak");

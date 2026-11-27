@@ -884,6 +884,15 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
     twr_speech::run_with(opts, link, engine, keys, shutdown, hooks).await
 }
 
+/// `twr speech silence`: what the root's `[speech]` engine (`engine` over it) may still play
+/// outside a speaker is stopped ([`twr_speech::engine::silence`]).
+pub async fn silence(engine: Option<&str>, paths: &Paths) -> anyhow::Result<()> {
+    let engine = engine.map(parse_engine).transpose()?;
+    let config = Config::load_from(&paths.root())?;
+    twr_speech::engine::silence(&config.speech, engine).await?;
+    Ok(())
+}
+
 /// `--control stdio`'s line once a workspace's hub has registered the speaker (once per
 /// workspace, again after each reconnect):
 /// `{"type":"attached","device":"<device id>","workspace":"<workspace id>","attachment":"<attachment id>"}`,

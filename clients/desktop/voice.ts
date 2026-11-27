@@ -24,6 +24,11 @@ const STOP_GRACE = 5_000;
  */
 export const SPEAKER_QUIT_GRACE = 1_500;
 export const SPEAKER_TERM_GRACE = 3_000;
+/**
+ * How long `twr speech silence` may take once a speaker ended without quitting cleanly (it
+ * bounds itself to 3 seconds; this bounds a `twr` that stopped answering).
+ */
+export const SPEAKER_SILENCE_TIMEOUT = 5_000;
 /** How long `twr voice serve` may take to say it is ready before the CLI is used instead. */
 const SERVE_READY_TIMEOUT = 10_000;
 /** `twr voice setup` downloads 148 MB: generous for a slow connection. */
@@ -74,22 +79,29 @@ interface Run {
   code: number | null;
 }
 
-/** Runs `program` with `args` (no shell), `input` on its stdin, until it ends or `timeout`. */
+/**
+ * Runs `program` with `args` (no shell), `input` on its stdin, until it ends or `timeout`
+ * (then it fails with `late`). Its output is read as UTF-8, decoded across reads.
+ */
 export function runWithInput(
   program: string,
   args: string[],
   input: Uint8Array | undefined,
   env: NodeJS.ProcessEnv,
   timeout: number,
+  late = "Speech recognition took too long",
 ): Promise<Run> {
   return new Promise((resolve, reject) => {
     const child = spawn(program, args, { env, stdio: "pipe" });
+    // Decoded as a stream: a character split between two reads stays whole.
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => {
       child.kill("SIGTERM");
       setTimeout(() => child.kill("SIGKILL"), STOP_GRACE).unref();
-      reject(new Error("Speech recognition took too long"));
+      reject(new Error(late));
     }, timeout);
     child.stdout.on("data", (d) => {
       if (stdout.length < 256 * 1024) stdout += d;
@@ -217,6 +229,18 @@ export interface SpeakerEvent {
    * `twr`. Ids only, never text.
    */
   reading?: { workspace: string; thread: string; seq: number };
+  /**
+   * Set as it ends (`running: false`) when it did not quit cleanly: it was asked to stop
+   * (SIGTERM) or killed (SIGKILL) after it did not quit in time, or it ended by itself (a
+   * crash, a signal from elsewhere, an exit it was not told to make). What its engine may
+   * still play outside it (speech-dispatcher's queue, which a killed speaker's `spd-say -C`
+   * stops only a moment later) was stopped with `twr speech silence` before `running: false`
+   * was published: true once that said the machine is silent, false when it failed, did not
+   * finish within {@link SPEAKER_SILENCE_TIMEOUT}, or the `twr` has no such command (an older
+   * one). Absent after a clean quit (nothing is run: it silenced itself), while it runs, and
+   * when it could not be started at all.
+   */
+  silenced?: boolean;
   error?: string;
 }
 
@@ -258,6 +282,8 @@ export interface DesktopVoiceOptions {
   speakerQuitGrace?: number;
   /** For it to end after SIGTERM ({@link SPEAKER_TERM_GRACE} by default). */
   speakerTermGrace?: number;
+  /** For `twr speech silence` ({@link SPEAKER_SILENCE_TIMEOUT} by default). */
+  speakerSilenceTimeout?: number;
   /**
    * Start the speaker request-only (`twr speak --request-only`, without `--announce`): it
    * says only what a request or follow naming it sends, never the live feed, a catch-up or
@@ -293,6 +319,15 @@ export class DesktopVoice {
   private attachmentOf = new Map<string, string>();
   /** The workspaces whose registration said `request_only` (`requestOnly`). */
   private requestOnlyOf = new Set<string>();
+  /** Speakers told to quit ({@link stopSpeaker}). */
+  private quitAsked = new WeakSet<ChildProcessWithoutNullStreams>();
+  /** Speakers asked to stop (SIGTERM) or killed after they did not quit in time. */
+  private forced = new WeakSet<ChildProcessWithoutNullStreams>();
+  /**
+   * The silence under way after a speaker that did not quit cleanly ended, until its end was
+   * published: a new speaker starts only once it is over (it could cut what the new one says).
+   */
+  private silencing?: Promise<void>;
   private state: SpeakerEvent = {
     running: false,
     active: false,
@@ -465,8 +500,12 @@ export class DesktopVoice {
       },
     };
     this.serve = serve;
+    // Decoded as a stream, before lines are cut: a character split between two reads (`ñ`
+    // of a transcript) stays whole.
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     let out = "";
-    child.stdout.on("data", (chunk) => {
+    child.stdout.on("data", (chunk: string) => {
       out += chunk;
       let end;
       while ((end = out.indexOf("\n")) >= 0) {
@@ -492,7 +531,7 @@ export class DesktopVoice {
         }
       }
     });
-    child.stderr.on("data", (chunk) => {
+    child.stderr.on("data", (chunk: string) => {
       serve.stderr = (serve.stderr + chunk).slice(-4096);
     });
     child.stdin.on("error", () => {});
@@ -657,9 +696,11 @@ export class DesktopVoice {
     const child = this.speaker;
     if (!child) return;
     this.write("quit");
+    this.quitAsked.add(child);
     const running = () => child.exitCode === null && child.signalCode === null;
     setTimeout(() => {
       if (!running()) return;
+      this.forced.add(child);
       child.kill("SIGTERM");
       setTimeout(() => {
         if (running()) child.kill("SIGKILL");
@@ -667,13 +708,35 @@ export class DesktopVoice {
     }, this.options.speakerQuitGrace ?? SPEAKER_QUIT_GRACE).unref();
   }
 
+  /**
+   * `twr speech silence`: whether it said this computer is silent within
+   * {@link SPEAKER_SILENCE_TIMEOUT}.
+   */
+  private async silence() {
+    try {
+      const run = await runWithInput(
+        this.twr(),
+        ["speech", "silence"],
+        undefined,
+        this.env(),
+        this.options.speakerSilenceTimeout ?? SPEAKER_SILENCE_TIMEOUT,
+        "twr speech silence took too long",
+      );
+      return run.code === 0;
+    } catch {
+      return false;
+    }
+  }
+
   private write(line: string) {
     if (this.speaker && this.speaker.stdin.writable)
       this.speaker.stdin.write(line + "\n");
   }
 
-  private startSpeaker() {
-    if (this.speaker) return this.state;
+  private async startSpeaker() {
+    // A speaker that ended uncleanly is silenced first, and its end published.
+    while (this.silencing) await this.silencing;
+    if (this.speaker || this.disposed) return this.state;
     const child = spawn(
       this.twr(),
       [
@@ -701,10 +764,15 @@ export class DesktopVoice {
       running: true,
       active: false,
       ...this.detachedPatch(),
+      silenced: undefined,
       error: undefined,
     });
+    // Decoded as a stream, before lines are cut: a character split between two reads stays
+    // whole.
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     let out = "";
-    child.stdout.on("data", (chunk) => {
+    child.stdout.on("data", (chunk: string) => {
       out += chunk;
       let end;
       while ((end = out.indexOf("\n")) >= 0) {
@@ -766,7 +834,7 @@ export class DesktopVoice {
     });
     let err = "";
     let errLine = "";
-    child.stderr.on("data", (chunk) => {
+    child.stderr.on("data", (chunk: string) => {
       err = (err + chunk).slice(-4096);
       errLine = (errLine + chunk).slice(-4096);
       let end;
@@ -815,23 +883,43 @@ export class DesktopVoice {
     child.on("error", (error) => {
       if (child.pid === undefined) spawnError = error.message;
     });
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       if (this.speaker === child) this.speaker = undefined;
       else if (this.speaker) return;
-      this.workspaces.clear();
-      this.gone.clear();
       const last = stderrError(err, /^.*twr speak:\s*/, code);
-      this.publish({
-        running: false,
-        active: false,
-        ...this.detachedPatch(),
-        playing: false,
-        paused: false,
-        queued: 0,
-        following: false,
-        reading: undefined,
-        error: spawnError ?? (code ? last : undefined),
+      const ended = (silenced?: boolean) => {
+        this.workspaces.clear();
+        this.gone.clear();
+        this.publish({
+          running: false,
+          active: false,
+          ...this.detachedPatch(),
+          playing: false,
+          paused: false,
+          queued: 0,
+          following: false,
+          reading: undefined,
+          silenced,
+          error: spawnError ?? (code ? last : undefined),
+        });
+      };
+      // Quit when told, in time, and exited 0: it silenced its engine itself. Else (escalated,
+      // or ended by itself) what its engine may still play outside it is stopped before its
+      // end is said: whoever listens next (voice mode's microphone) waits for that.
+      const clean =
+        this.quitAsked.has(child) &&
+        !this.forced.has(child) &&
+        code === 0 &&
+        signal === null;
+      if (clean || spawnError !== undefined) {
+        ended();
+        return;
+      }
+      const silencing = this.silence().then((silenced) => {
+        if (this.silencing === silencing) this.silencing = undefined;
+        ended(silenced);
       });
+      this.silencing = silencing;
     });
     return this.state;
   }

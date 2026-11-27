@@ -10,7 +10,7 @@
 //! The programs (`say`, `spd-say`, `[speech] command`) are run without a shell, with fixed
 //! arguments: the text goes to their stdin, never into an argument, so a message can't name an
 //! option or a file. Each runs in a process group of its own, killed whole when the chunk is
-//! stopped, beside a watchdog that kills that group if this process ends first, even killed
+//! stopped and once the program ended (what it left running in the background too), beside a watchdog that kills that group if this process ends first, even killed
 //! (SIGKILL): no voice outlives its speaker. They never get this process's stdout or stderr.
 //! (AVSpeech and twr's own voices play in this process, and stop with it.)
 
@@ -282,7 +282,8 @@ const SILENCE_TIMEOUT: Duration = Duration::from_secs(2);
 /// arguments after it, never through the shell's parsing). It leads the program's process
 /// group and holds the read end of a pipe whose write end only this process has:
 ///
-/// - a line on it (this process reaped the program) lets it go: it exits;
+/// - a line on it lets it go: it exits (this process, once it reaped the program, kills the
+///   group whole instead: [`Watched::release`]);
 /// - the pipe's end without a line (this process ended before the program did, however it
 ///   ended, SIGKILL included, which skips every cleanup of ours) kills the whole group at
 ///   once, the program and whatever it started, after the cancel program ran (`spd-say -C`:
@@ -313,8 +314,8 @@ struct Watched {
     group: Group,
     child: tokio::process::Child,
     watchdog: tokio::process::Child,
-    /// The watchdog's pipe: a line on it lets the watchdog go ([`Watched::release`]); its end
-    /// without one kills the group.
+    /// The watchdog's pipe: its end without a line on it (this process gone) kills the
+    /// group; [`Watched::release`] kills the group itself first.
     pipe: Option<tokio::process::ChildStdin>,
 }
 
@@ -368,14 +369,21 @@ impl Watched {
         })
     }
 
-    /// Once the program was reaped: lets the watchdog go (a line on its pipe) and reaps it,
-    /// then the group is no longer signalled. One that does not end in a moment is left to
-    /// the group's kill (on drop).
+    /// Once the program was reaped, however it ended (said to its end too): kills its group
+    /// whole, the watchdog and whatever the program left in it (a wrapper that started a
+    /// player in the background and exited: no sound of an utterance outlives it), without
+    /// the cancel program, then reaps the watchdog, and the group is no longer signalled. The
+    /// group is killed while its leader is not reaped yet, so its id still names it. One that
+    /// does not end in a moment is left to the group's kill (on drop).
     async fn release(&mut self) {
-        if let Some(mut pipe) = self.pipe.take() {
-            // An error: it is gone already (killed by someone else), reaped below.
-            let _ = pipe.write_all(b"\n").await;
+        if let Some(pgid) = self.group.0 {
+            // SAFETY: a negative pid signals that process group, whose leader (the watchdog)
+            // is ours and not reaped yet.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
         }
+        drop(self.pipe.take());
         if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), self.watchdog.wait()).await
         {
             self.group.0 = None;
@@ -615,6 +623,42 @@ impl Engine for SpdEngine {
                 Err(_) => tracing::debug!("spd-say -C did not finish"),
             }
         })
+    }
+}
+
+/// Most [`silence`] takes.
+pub const SILENCE_MAX: Duration = Duration::from_secs(3);
+
+/// Stops what the engine of `[speech]` (`engine` overrides `cfg.engine`) may still be playing
+/// on this machine outside a speaker process (`twr speech silence`), for a driver whose
+/// speaker ended without stopping cleanly (killed): `spd` (and `auto` that is `spd`) has
+/// speech-dispatcher, which plays the text and outlives `spd-say`, cancel what it has
+/// (`spd-say -C`), and waits for that. The others play in a speaker's process groups, which
+/// their watchdogs kill the moment the speaker is gone ([`WATCHDOG`]), or in the speaker's
+/// own process (AVSpeech, twr's voices): nothing to do. An engine this machine doesn't have
+/// played nothing: nothing to do either. Within [`SILENCE_MAX`]; an error when it could not
+/// be confirmed (`spd-say -C` failed or did not finish). `Ok(true)`: something was told to
+/// stop.
+pub async fn silence(cfg: &SpeechConfig, engine: Option<SpeechEngine>) -> anyhow::Result<bool> {
+    let path = std::env::var_os("PATH");
+    let engine = engine.unwrap_or(cfg.engine);
+    let Ok(Kind::Spd(program)) =
+        resolve(engine, &cfg.command, std::env::consts::OS, path.as_deref())
+    else {
+        return Ok(false);
+    };
+    silence_spd(&program, SILENCE_MAX).await?;
+    Ok(true)
+}
+
+/// `program -C` (`spd-say -C`), waited for at most `limit`.
+async fn silence_spd(program: &Path, limit: Duration) -> anyhow::Result<()> {
+    let args = ["-C".to_string()];
+    match tokio::time::timeout(limit, run_program("spd-say -C", program, &args, "", &[])).await {
+        Ok(r) => r,
+        Err(_) => bail!(
+            "spd-say -C did not finish within {limit:?}: speech-dispatcher may still be speaking"
+        ),
     }
 }
 
@@ -1205,6 +1249,116 @@ mod tests {
             .unwrap_err();
         assert!(e.to_string().contains("no voice"), "{e}");
         assert!(e.to_string().contains('3'), "{e}");
+    }
+
+    /// Whether process `pid` is still there (a zombie not yet reaped by init counts, for a
+    /// moment).
+    fn pid_alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// A wrapper that starts its player in the background and exits at once, successfully:
+    /// the player, left in its group, is killed as the utterance ends, not left playing (nor
+    /// left past a speaker killed later, whose watchdog was let go).
+    #[tokio::test]
+    async fn a_player_left_in_the_background_ends_with_its_utterance() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("wrapper");
+        let pid = dir.path().join("pid");
+        crate::test_support::install(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ntrap '' TERM\nsleep 300 </dev/null >/dev/null 2>&1 &\necho $! > {}\nexit 0\n",
+                pid.display()
+            ),
+        );
+        let mut e = CommandEngine::new(vec![wrapper.display().to_string()]).unwrap();
+        e.speak("hi", &Prefs::default()).await.unwrap();
+        let player = pid_in(&pid, Duration::from_secs(1)).await;
+        let begun = std::time::Instant::now();
+        while pid_alive(player) && begun.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !pid_alive(player),
+            "the background player outlived its utterance"
+        );
+        // A failing one's leftovers go too.
+        let failing = dir.path().join("failing");
+        let pid2 = dir.path().join("pid2");
+        crate::test_support::install(
+            &failing,
+            format!(
+                "#!/bin/sh\nsleep 300 </dev/null >/dev/null 2>&1 &\necho $! > {}\nexit 4\n",
+                pid2.display()
+            ),
+        );
+        let mut e = CommandEngine::new(vec![failing.display().to_string()]).unwrap();
+        assert!(e.speak("hi", &Prefs::default()).await.is_err());
+        let player = pid_in(&pid2, Duration::from_secs(1)).await;
+        let begun = std::time::Instant::now();
+        while pid_alive(player) && begun.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !pid_alive(player),
+            "the failing wrapper's player outlived it"
+        );
+    }
+
+    /// `spd-say -C` is waited for, however long it takes within the limit; one that takes
+    /// longer, or fails, is an error, and is not left running.
+    #[tokio::test]
+    async fn silencing_waits_for_spd_say_and_says_when_it_could_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = dir.path().join("spd-say");
+        crate::test_support::install(
+            &slow,
+            "#!/bin/sh\nsleep 0.4\nprintf '%s\\n' \"$@\" >> \"$0.args\"\n",
+        );
+        let begun = std::time::Instant::now();
+        silence_spd(&slow, Duration::from_secs(3)).await.unwrap();
+        assert!(begun.elapsed() >= Duration::from_millis(400));
+        assert_eq!(read(&slow, "args"), "-C\n");
+
+        let hung = dir.path().join("hung");
+        let pid = dir.path().join("pid");
+        crate::test_support::install(
+            &hung,
+            format!("#!/bin/sh\necho $$ > {}\nexec sleep 300\n", pid.display()),
+        );
+        let begun = std::time::Instant::now();
+        let e = silence_spd(&hung, Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert!(
+            begun.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            begun.elapsed()
+        );
+        assert!(e.to_string().contains("did not finish"), "{e}");
+        let hung_pid = pid_in(&pid, Duration::from_secs(1)).await;
+        let begun = std::time::Instant::now();
+        while pid_alive(hung_pid) && begun.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!pid_alive(hung_pid));
+
+        let failing = dir.path().join("failing");
+        crate::test_support::install(&failing, "#!/bin/sh\necho 'no daemon' >&2\nexit 1\n");
+        let e = silence_spd(&failing, Duration::from_secs(3))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("no daemon"), "{e}");
+
+        // An engine that plays nothing outside a speaker: nothing to do.
+        let cfg = SpeechConfig {
+            engine: SpeechEngine::Command,
+            command: vec![slow.display().to_string()],
+            ..SpeechConfig::default()
+        };
+        assert!(!silence(&cfg, None).await.unwrap());
     }
 
     #[test]
