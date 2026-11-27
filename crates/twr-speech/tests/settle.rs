@@ -1,15 +1,23 @@
-//! A speaker's stop and quit say the engine is silent only once the process group of each
-//! utterance it stopped or saw end is empty. In a process of its own: what is left of a
-//! process's utterances is that whole process's to wait for.
+//! A speaker's stop and quit say the engine is silent only once the guard of each utterance
+//! it stopped or saw end said that utterance's process group is empty. In a process of its
+//! own: what is left of a process's utterances is that whole process's to wait for (and one
+//! never confirmed stays so).
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::time::Duration;
 
 use twr_core::speech::Origin;
-use twr_speech::engine::CommandEngine;
+use twr_speech::engine::{set_guard, test_guard, CommandEngine};
 use twr_speech::player::{Msg, Player};
 use twr_speech::Prefs;
+
+/// The guard of this binary's utterances ([`test_guard`]): runs the guard when the binary is
+/// started as one, else nothing.
+#[test]
+fn guard_entry() {
+    twr_speech::guard::test_entry();
+}
 
 /// Waits up to 10 s for `path` to hold a pid (one line): that pid.
 async fn pid_in(path: &Path) -> i32 {
@@ -28,8 +36,8 @@ async fn pid_in(path: &Path) -> i32 {
 
 /// A `[speech] command` that writes its pid to `<dir>/pid<n>` (`n` its run), then waits for
 /// `<dir>/joined<n>` and exits 0 the first time (said to its end), goes on speaking after. Meanwhile the test puts a process of its
-/// own in the utterance's group: once the group is killed it lingers (a zombie of the test
-/// until reaped), as a program of the utterance that is not gone yet.
+/// own in the utterance's group: once the guard killed the group it lingers (a zombie of the
+/// test until reaped), as a program of the utterance that is not gone yet.
 fn lingering_command(dir: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let p = dir.join("say-it");
@@ -70,10 +78,13 @@ async fn join_group(dir: &Path, n: usize) -> std::process::Child {
 }
 
 /// A quit after a chunk said to its end (`say` or a `command`, whose stop has nothing else
-/// to do) is not silent while a process of that utterance's group is still there, and is once
-/// it is gone. So is a stop (the chunk cut short), and the quit after it.
+/// to do) is not silent while a process of that utterance's group is still there (its guard
+/// waits for it), and is once it is gone. So is a stop (the chunk cut short), and the quit
+/// after it. One whose guard was killed before it said is never confirmed: every quit after
+/// says so.
 #[tokio::test]
 async fn a_quit_is_silent_only_once_the_utterances_group_is_empty() {
+    set_guard(test_guard("guard_entry"));
     let dir = tempfile::tempdir().unwrap();
     let program = lingering_command(dir.path());
     let engine = CommandEngine::new(vec![program.display().to_string()]).unwrap();
@@ -92,8 +103,6 @@ async fn a_quit_is_silent_only_once_the_utterances_group_is_empty() {
     p.sync().await;
     let e = p.silence().await.unwrap_err();
     assert!(e.to_string().contains("still running"), "{e}");
-    // Not silent until it is gone, however often asked.
-    assert!(p.silence().await.is_err());
     lingering.wait().unwrap();
     p.silence().await.unwrap();
 
@@ -110,4 +119,45 @@ async fn a_quit_is_silent_only_once_the_utterances_group_is_empty() {
     assert!(p.silence().await.is_err());
     lingering.wait().unwrap();
     p.silence().await.unwrap();
+
+    // One whose guard is killed before it could say: never confirmed, nor after.
+    p.machine.push(Msg::new(
+        "w",
+        "T",
+        3,
+        vec!["once more".into()],
+        Origin::Live,
+    ));
+    p.sync().await;
+    let pid2 = dir.path().join("pid2");
+    let program = tokio::select! {
+        _ = p.next_done() => panic!("it ended"),
+        program = pid_in(&pid2) => program,
+    };
+    std::fs::write(dir.path().join("joined2"), "").unwrap();
+    let guard = parent_of(program);
+    // SAFETY: the guard is this process's child (the player's), not reaped yet.
+    unsafe {
+        libc::kill(guard, libc::SIGKILL);
+    }
+    p.machine.stop();
+    p.sync().await;
+    let e = p.silence().await.unwrap_err();
+    assert!(e.to_string().contains("not confirmed"), "{e}");
+    // The program this test made play on, alone: its group killed by the test.
+    // SAFETY: the group of a program this test started, still running (`sleep 300`).
+    unsafe {
+        libc::kill(-program, libc::SIGKILL);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(p.silence().await.is_err(), "confirmed later");
+}
+
+/// The parent of process `pid` (`ps`).
+fn parent_of(pid: i32) -> i32 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
 }

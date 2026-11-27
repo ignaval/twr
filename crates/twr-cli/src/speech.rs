@@ -899,9 +899,9 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
 /// `twr speech silence`: what the engine a speaker played with (`engine`, as its first
 /// `--control stdio` line names it: [`twr_speech::engine::silence_engine_of`]), else the
 /// root's `[speech]` engine ([`twr_speech::engine::silence_of`]), may still play outside a
-/// speaker is stopped; with `speaker` (`instance` of that line), only once every program of
-/// that speaker's utterances is gone (killed if need be); an error when that can't be
-/// confirmed.
+/// speaker is stopped; with `speaker` (`instance` of that line), only once the guard of every
+/// utterance of that speaker confirmed its program gone (nothing is signalled); an error when
+/// that can't be confirmed.
 pub async fn silence(
     engine: Option<&str>,
     speaker: Option<&str>,

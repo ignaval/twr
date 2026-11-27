@@ -10,25 +10,31 @@
 //!
 //! The programs (`say`, `spd-say`, `[speech] command`) are run without a shell, with fixed
 //! arguments: the text goes to their stdin, never into an argument, so a message can't name an
-//! option or a file. Each runs in a process group of its own, killed whole when the chunk is
-//! stopped and once the program ended (what it left running in the background too), and
-//! waited for until that group is empty before a stop or quit says the engine is silent. A
-//! watchdog leads the group and kills it if this process ends first, even killed (SIGKILL): no
-//! voice outlives its speaker. They never get this process's stdout or stderr. (AVSpeech and
-//! twr's own voices play in this process, and stop with it.)
+//! option or a file. Each is started by a guard of its own (`twr speech guard`,
+//! [`crate::guard`]), its parent, in a process group of the program's own, which the guard
+//! kills whole when the chunk is stopped and once the program ended (what it left running in
+//! the background too), and waits for until it is empty; a stop or quit says the engine is
+//! silent only once every guard said so. The guard does the same if this process ends first,
+//! even killed (SIGKILL): no voice outlives its speaker. Nothing else signals a process: a
+//! speaker tells its guards to stop. They never get this process's stdout or stderr. (AVSpeech
+//! and twr's own voices play in this process, and stop with it.)
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::future::Future;
+use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use twr_core::config::{SpeechConfig, SpeechEngine};
+
+use crate::guard;
 
 /// The future of one utterance ([`Engine::speak`]): `Ok` once it was said.
 pub type SpeakFuture = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
@@ -107,11 +113,12 @@ pub trait Engine: Send {
         self.settled()
     }
 
-    /// Waits (a moment at most) until the programs of every utterance this process ended or
-    /// stopped are gone, their process groups empty: an error when one is still there (it
-    /// may still be speaking). Awaited as a speaker quits, also when its last chunk was said
-    /// to its end (its group was killed then, and may not be empty yet). Nothing to wait for
-    /// with an engine that plays in this process.
+    /// Waits (a moment at most) until the guard of every utterance this process ended or
+    /// stopped said whether its program is gone, its process group empty: an error when one
+    /// has not said yet, or one ever said it is not (it may still be speaking). Awaited as a
+    /// speaker quits, also when its last chunk was said to its end (its group was killed
+    /// then, and may not be empty yet). Nothing to wait for with an engine that plays in this
+    /// process.
     fn settled(&mut self) -> StopFuture {
         Box::pin(settle(SETTLE_TIMEOUT))
     }
@@ -286,13 +293,21 @@ pub fn which(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------------------------
 
 /// The directory of a speaker's tracked utterances, `<data dir>/speech-live/<instance>`
-/// ([`track`]): one `<random>.lock` file per utterance, holding the id of its process group
-/// (the group of its watchdog, which leads it: [`WATCHDOG`]). Only that watchdog holds the
-/// file locked (`flock`), for as long as it lives: the program and whatever it starts never
-/// get the lock, so a daemon one of them starts (speech-dispatcher's) can't keep it. While
-/// the file is held, its id names that group and no other (a group's id is not reused while
-/// its leader is there); once it is free, the group is only checked (empty: over), never
-/// signalled. An entry that is free and over is removed by whoever finds it so.
+/// ([`track`]): one `<random>.lock` file per utterance. Only the utterance's guard
+/// ([`crate::guard`], the parent of its program) holds the file locked (`flock`, exclusive),
+/// for as long as it lives: the program and whatever it starts never get the lock, so a daemon
+/// one of them starts (speech-dispatcher's) can't keep it. The guard writes in it what came of
+/// the utterance: `started` as it starts the program, then, as it ends, `confirmed` (the
+/// program's process group was seen empty) or `unconfirmed`. Whoever looks at a file
+/// ([`look`]) takes a shared lock, so two of them never take each other for its guard, and
+/// only reads it; nothing here signals a process:
+///
+/// - held (its guard lives): not over yet;
+/// - free and empty: its guard never started the program (nothing was played): removed;
+/// - free and `confirmed`: over: removed;
+/// - free and anything else (`unconfirmed`, or `started` from a guard that died before it
+///   could say): not confirmed, however old, and kept (at most [`MAX_UNCONFIRMED`] of them,
+///   the oldest dropped beyond: [`cap_dir`]).
 pub fn live_dir(data_dir: &Path, instance: &str) -> PathBuf {
     data_dir.join("speech-live").join(instance)
 }
@@ -310,33 +325,36 @@ static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// The tracking directory of this process's utterances, once [`track`] set it.
 static TRACKED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// The programs this process started that ended, or were stopped (their group killed),
-/// whose group may not be empty yet: waited for by [`settle`], checked again by each start.
+/// The guards of the programs this process stopped (or saw end) whose outcome is not known
+/// yet: waited for by [`settle`], checked again by each start.
 static DYING: Mutex<Vec<Dying>> = Mutex::new(Vec::new());
 
-/// How old a free entry may be before whoever finds it removes it although its group is not
-/// empty: an utterance takes seconds, so a group with its id an hour after its watchdog is
-/// gone is another one, which took the id over. (It keeps the disk bounded.)
-const STALE_ENTRY: Duration = Duration::from_secs(3600);
+/// How many utterances of this process were not confirmed gone (their guard said
+/// `unconfirmed`, or ended without saying). Nothing can confirm them later (their group's id
+/// may be another's by then): every [`settle`] from then on says so.
+static UNCONFIRMED: AtomicUsize = AtomicUsize::new(0);
+
+/// Most unconfirmed entries kept in a speaker's directory ([`cap_dir`]): beyond, the oldest
+/// are dropped. (A run that drops one still reports it; a later one does not see it.)
+const MAX_UNCONFIRMED: usize = 16;
+
+/// Most directories of other speakers with entries left that a speaker's start keeps
+/// ([`track`]): beyond, the oldest ones' free entries are dropped, and so are they.
+const MAX_SPEAKERS: usize = 32;
 
 /// From now on, tracks the programs of every utterance this process runs (`say`, `spd-say`,
 /// `[speech] command`) in [`live_dir`] of `data_dir`, and returns this process's instance id
 /// (random, the same on every call). A speaker calls it as it starts and names the id (`twr
 /// speak --control stdio`'s first line), so that once it is gone `twr speech silence
 /// --speaker <id>` can make sure none of them is left before it cancels the engine. An
-/// utterance that can't be tracked there is not played (its error says why). What other
-/// speakers left there that is over (killed, and nobody silenced them) is removed.
+/// utterance that can't be tracked there is not played (its error says why). Of what other
+/// speakers left there, what is over is removed, and what is not confirmed is kept, within
+/// [`MAX_UNCONFIRMED`] per speaker and [`MAX_SPEAKERS`] speakers.
 pub fn track(data_dir: &Path) -> &'static str {
     let id = INSTANCE.get_or_init(|| uuid::Uuid::new_v4().simple().to_string());
     let dir = live_dir(data_dir, id);
-    if let Some(all) = dir.parent().and_then(|p| std::fs::read_dir(p).ok()) {
-        for other in all.flatten().map(|e| e.path()).filter(|p| *p != dir) {
-            for entry in std::fs::read_dir(&other).into_iter().flatten().flatten() {
-                check_entry(&entry.path());
-            }
-            // Only once empty: a speaker's directory with an utterance under way stays.
-            let _ = std::fs::remove_dir(&other);
-        }
+    if let Some(parent) = dir.parent() {
+        sweep(parent, &dir);
     }
     *TRACKED.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
     id
@@ -346,8 +364,111 @@ fn tracked() -> Option<PathBuf> {
     TRACKED.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+/// [`track`]'s cleanup of the speakers' directories in `parent` but `own`.
+fn sweep(parent: &Path, own: &Path) {
+    let Ok(all) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut kept = Vec::new();
+    for other in all.flatten().map(|e| e.path()).filter(|p| p != own) {
+        for entry in entries(&other) {
+            look(&entry);
+        }
+        cap_dir(&other);
+        // Only once empty: a speaker's directory with an utterance under way, or one not
+        // confirmed, stays.
+        if std::fs::remove_dir(&other).is_err() {
+            if let Ok(t) = std::fs::metadata(&other).and_then(|m| m.modified()) {
+                kept.push((t, other));
+            }
+        }
+    }
+    if kept.len() > MAX_SPEAKERS {
+        kept.sort();
+        for (_, other) in &kept[..kept.len() - MAX_SPEAKERS] {
+            for entry in entries(other) {
+                if look(&entry) == Look::Unconfirmed {
+                    let _ = std::fs::remove_file(&entry);
+                }
+            }
+            let _ = std::fs::remove_dir(other);
+        }
+    }
+}
+
+/// The entries (`*.lock`) of a speaker's directory.
+fn entries(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension() == Some(OsStr::new("lock")))
+        .collect()
+}
+
+/// What an entry says of its utterance ([`look`], [`live_dir`]).
+#[derive(Debug, PartialEq)]
+enum Look {
+    /// Its guard holds it: not over yet.
+    Held,
+    /// Over (confirmed, or never started), or not there: removed.
+    Over,
+    /// Its guard is gone without confirming it: it may still be speaking.
+    Unconfirmed,
+}
+
+/// Looks at the entry at `path` under a shared lock, only reading it, and removes it when it
+/// is over.
+fn look(path: &Path) -> Look {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Look::Over,
+        Err(_) => return Look::Unconfirmed,
+    };
+    // SAFETY: an open descriptor of ours.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EWOULDBLOCK) => Look::Held,
+            _ => Look::Unconfirmed,
+        };
+    }
+    let mut said = String::new();
+    if file.read_to_string(&mut said).is_err() {
+        return Look::Unconfirmed;
+    }
+    if said.is_empty() || said == guard::CONFIRMED {
+        // Removed under the lock: a speaker that made this file and had not locked it yet
+        // finds it gone once it does, and makes another ([`Live::create`]).
+        let _ = std::fs::remove_file(path);
+        return Look::Over;
+    }
+    Look::Unconfirmed
+}
+
+/// Keeps at most [`MAX_UNCONFIRMED`] unconfirmed entries in `dir`, dropping the oldest.
+fn cap_dir(dir: &Path) {
+    let mut unconfirmed: Vec<(std::time::SystemTime, PathBuf)> = entries(dir)
+        .into_iter()
+        .filter(|p| look(p) == Look::Unconfirmed)
+        .map(|p| {
+            let t = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (t, p)
+        })
+        .collect();
+    if unconfirmed.len() <= MAX_UNCONFIRMED {
+        return;
+    }
+    unconfirmed.sort();
+    for (_, p) in &unconfirmed[..unconfirmed.len() - MAX_UNCONFIRMED] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// An utterance's entry in its speaker's tracking directory, locked by this process until
-/// its watchdog took the lock over ([`Live::set_group`]).
+/// its guard holds the lock in its place ([`Watched::spawn`]).
 struct Live {
     path: PathBuf,
     file: std::fs::File,
@@ -355,8 +476,9 @@ struct Live {
 
 impl Live {
     /// A new entry in `dir` (made, private, if missing), locked by this process. Locked
-    /// before anyone could take it for over: one found free between its creation and its
-    /// lock (and removed) is made again, and so is the directory, removed as it was empty.
+    /// before anyone could take it for over: one found free (and empty) between its creation
+    /// and its lock, and removed, is made again, and so is the directory, removed as it was
+    /// empty.
     fn create(dir: &Path) -> std::io::Result<Live> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
         for _ in 0..4 {
@@ -389,50 +511,19 @@ impl Live {
         Err(std::io::Error::other("its entry was taken as it was made"))
     }
 
-    /// Writes the group's id (one line), for [`quiet_dir`]; this process's descriptor then
-    /// closes, and the watchdog (which has its own) is the only one holding the lock.
-    fn set_group(mut self, pgid: i32) -> std::io::Result<()> {
-        use std::io::Write;
-        self.file.write_all(format!("{pgid}\n").as_bytes())
-    }
-
     /// The entry of an utterance that never started: removed.
     fn discard(self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-/// The descriptor the watchdog holds its entry's lock with ([`hold_lock`]).
-const LOCK_FD: i32 = 9;
-
-/// Lets the watchdog `cmd` starts hold the lock of `fd` (an entry's, [`Live`]) as its
-/// descriptor [`LOCK_FD`], which it closes for every program it starts in turn ([`WATCHDOG`]).
-/// `fd` is a copy above the standard ones (`dup_lock`), which the child sets up before this
-/// runs; it stays close-on-exec here, so no other program this process starts gets it.
-fn hold_lock(cmd: &mut tokio::process::Command, fd: std::os::fd::RawFd) {
-    // SAFETY: `dup2` and `fcntl` are async-signal-safe and touch only the child's descriptor
-    // table.
-    unsafe {
-        cmd.pre_exec(move || {
-            let r = if fd == LOCK_FD {
-                libc::fcntl(fd, libc::F_SETFD, 0)
-            } else {
-                libc::dup2(fd, LOCK_FD)
-            };
-            if r == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-/// A close-on-exec copy of `file`'s descriptor numbered 10 or more: out of the way of the
-/// standard descriptors and of [`LOCK_FD`], whatever this process has open.
-fn dup_lock(file: &std::fs::File) -> std::io::Result<std::os::fd::OwnedFd> {
+/// A close-on-exec copy of descriptor `fd` numbered 10 or more: out of the way of the
+/// standard descriptors and of the guard's ([`guard::CONTROL_FD`], [`guard::ENTRY_FD`]),
+/// whatever this process has open.
+fn dup_high(fd: std::os::fd::RawFd) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
     // SAFETY: an open descriptor of ours; the copy is owned by the result alone.
-    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+    let fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) };
     if fd == -1 {
         return Err(std::io::Error::last_os_error());
     }
@@ -440,145 +531,248 @@ fn dup_lock(file: &std::fs::File) -> std::io::Result<std::os::fd::OwnedFd> {
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
-/// Whether process group `pgid` is empty: `kill(-pgid, 0)` finds none (ESRCH). A member this
-/// process can't signal, or a zombie not reaped yet, counts as there.
-fn group_empty(pgid: i32) -> bool {
-    // SAFETY: signal 0 only checks; a negative pid names the group.
-    let found = unsafe { libc::kill(-pgid, 0) } == 0;
-    !found && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+/// How this process runs an utterance's guard ([`crate::guard`]): `program`, `args`, then the
+/// guard's own arguments, with `env` added to its environment.
+#[derive(Debug, Clone)]
+pub struct GuardCommand {
+    pub program: PathBuf,
+    pub args: Vec<std::ffi::OsString>,
+    pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
-/// The group id an entry holds: one line, written whole ([`Live::set_group`]).
-fn entry_group(path: &Path) -> Option<i32> {
-    std::fs::read_to_string(path)
-        .ok()?
-        .strip_suffix('\n')?
-        .parse::<i32>()
-        .ok()
-        .filter(|&g| g > 1)
+/// The guard command, once chosen ([`set_guard`], else [`guard_command`]'s default).
+static GUARD: std::sync::OnceLock<GuardCommand> = std::sync::OnceLock::new();
+
+/// Makes `cmd` this process's guard command, unless one was already chosen (by an earlier
+/// call, or by an utterance that ran with the default). For a program other than `twr` that
+/// plays utterances (tests: [`test_guard`]).
+pub fn set_guard(cmd: GuardCommand) {
+    let _ = GUARD.set(cmd);
 }
 
-/// What an entry of a tracking directory says of its utterance ([`check_entry`]).
-#[derive(Debug, PartialEq)]
-enum EntryState {
-    /// Over: its watchdog gone and its group empty (or never started); the entry is removed.
-    Gone,
-    /// Its watchdog holds it: the group of this id (when written yet) is its utterance's,
-    /// and may be signalled.
-    Held(Option<i32>),
-    /// Its watchdog is gone but its group is not empty: still playing (its watchdog was
-    /// killed alone), or another group that took its id over. Never signalled.
-    Unconfirmed,
+/// The guard command: by default this very executable as `twr speech guard` (on Linux
+/// `/proc/self/exe`, which still names it once an upgrade replaced its file); this crate's
+/// unit tests run their own binary ([`test_guard`]).
+fn guard_command() -> &'static GuardCommand {
+    GUARD.get_or_init(|| {
+        if cfg!(test) {
+            return test_guard("engine::tests::guard_entry");
+        }
+        let proc_exe = Path::new("/proc/self/exe");
+        let program = if proc_exe.exists() {
+            proc_exe.to_path_buf()
+        } else {
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("twr"))
+        };
+        GuardCommand {
+            program,
+            args: vec!["speech".into(), "guard".into()],
+            env: Vec::new(),
+        }
+    })
 }
 
-/// Looks at the entry at `path`: removed when it is over ([`EntryState::Gone`]), also when it
-/// is free and older than [`STALE_ENTRY`].
-fn check_entry(path: &Path) -> EntryState {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return EntryState::Gone,
-        Err(_) => return EntryState::Unconfirmed,
-    };
-    // SAFETY: an open descriptor of ours.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return EntryState::Held(entry_group(path));
+/// A test binary as the guard command: it runs only its test named `test` (whose body calls
+/// [`guard::test_entry`] first), which then runs the guard with the arguments after `--`.
+#[doc(hidden)]
+pub fn test_guard(test: &str) -> GuardCommand {
+    GuardCommand {
+        program: std::env::current_exe().expect("the test binary"),
+        args: [
+            test,
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+            "-q",
+            "--",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect(),
+        env: vec![(guard::TEST_ENV.into(), "1".into())],
     }
-    // Free: its watchdog is gone (and this process holds the lock until `file` closes).
-    let over = match entry_group(path) {
-        // Its watchdog went before the group was written: nothing was started.
-        None => true,
-        Some(g) => group_empty(g),
-    };
-    let stale = || {
-        file.metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > STALE_ENTRY)
-    };
-    if over || stale() {
-        let _ = std::fs::remove_file(path);
-        return EntryState::Gone;
-    }
-    EntryState::Unconfirmed
 }
 
-/// The processes of a program that ended or was stopped ([`DYING`]), until its group is empty.
+/// What a guard said on its control socket ([`crate::guard`]), as far as it was read.
+#[derive(Debug, Default)]
+struct Said {
+    /// `failed <errno>`: the program could not be started.
+    failed: Option<i32>,
+    /// `exited <wait status>`: the program ended (and was reaped).
+    exited: Option<i32>,
+    /// `confirmed` (true) or `unconfirmed`.
+    outcome: Option<bool>,
+    /// The socket's end: the guard is gone.
+    eof: bool,
+    /// A line not ended yet.
+    partial: Vec<u8>,
+}
+
+/// This process's end of a guard's control socket.
+struct Control {
+    sock: std::os::unix::net::UnixStream,
+    said: Said,
+}
+
+impl Control {
+    /// Reads what the guard said so far, without waiting.
+    fn pump(&mut self) {
+        let mut buf = [0u8; 256];
+        while !self.said.eof {
+            match (&self.sock).read(&mut buf) {
+                Ok(0) => self.said.eof = true,
+                Ok(n) => self.said.partial.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => self.said.eof = true,
+            }
+        }
+        while let Some(i) = self.said.partial.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.said.partial.drain(..=i).collect();
+            let line = String::from_utf8_lossy(&line);
+            let mut words = line.split_whitespace();
+            let number = |w: Option<&str>| w.and_then(|n| n.parse::<i32>().ok());
+            match words.next() {
+                Some("failed") => self.said.failed = number(words.next()).or(Some(0)),
+                Some("exited") => self.said.exited = number(words.next()),
+                Some("confirmed") => self.said.outcome = Some(true),
+                Some("unconfirmed") => self.said.outcome = Some(false),
+                _ => {}
+            }
+        }
+    }
+
+    /// The guard's outcome once known: what it said; once it is gone without saying (killed,
+    /// or misused), what its `entry` says once free ([`look`]: never started is confirmed),
+    /// else `false`.
+    fn outcome(&mut self, entry: Option<&Path>) -> Option<bool> {
+        self.pump();
+        if self.said.outcome.is_some() || !self.said.eof {
+            return self.said.outcome;
+        }
+        match entry.map(look) {
+            // Its lock is released as it exits, a moment after its socket's end.
+            Some(Look::Held) => None,
+            Some(Look::Over) => Some(true),
+            Some(Look::Unconfirmed) | None => Some(false),
+        }
+    }
+
+    /// Tells the guard to stop the program (nothing when it is gone already).
+    fn stop(&self) {
+        let _ = (&self.sock).write(b"stop\n");
+    }
+
+    /// Waits (at most `limit`, none: as long as it takes) until `done` holds of what the guard
+    /// said, or the guard is gone; whether `done` holds.
+    async fn wait(&mut self, limit: Option<Duration>, done: impl Fn(&Said) -> bool) -> bool {
+        let until = limit.map(|l| tokio::time::Instant::now() + l);
+        let ready = dup_high(self.sock.as_raw_fd()).and_then(|fd| {
+            // SAFETY: an `OwnedFd` names the same open descriptor until it is dropped, with
+            // the `AsyncFd` that owns it.
+            unsafe {
+                tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)
+            }
+            .map_err(std::io::Error::from)
+        });
+        loop {
+            self.pump();
+            if done(&self.said) {
+                return true;
+            }
+            if self.said.eof || until.is_some_and(|u| tokio::time::Instant::now() >= u) {
+                return false;
+            }
+            let readable = async {
+                match &ready {
+                    Ok(fd) => {
+                        if let Ok(mut g) = fd.readable().await {
+                            g.clear_ready();
+                        }
+                    }
+                    // Not watched: looked at again in a moment.
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            };
+            match until {
+                Some(u) => {
+                    let _ = tokio::time::timeout_at(u, readable).await;
+                }
+                None => readable.await,
+            }
+        }
+    }
+}
+
+/// Settles what came of an utterance with entry `entry` once its guard said its outcome
+/// (`confirmed`): confirmed, its entry is removed; not, this process remembers it
+/// ([`UNCONFIRMED`]), and the entry stays (its directory capped: [`cap_dir`]).
+fn conclude(entry: Option<PathBuf>, confirmed: bool) {
+    if confirmed {
+        if let Some(e) = entry {
+            let _ = std::fs::remove_file(e);
+        }
+        return;
+    }
+    UNCONFIRMED.fetch_add(1, Ordering::SeqCst);
+    if let Some(dir) = entry.as_deref().and_then(Path::parent) {
+        cap_dir(dir);
+    }
+}
+
+/// A program stopped, or ended, whose guard has not said its outcome yet ([`DYING`]).
 struct Dying {
-    /// The group, its watchdog's.
-    pgid: i32,
-    /// The watchdog, until reaped: while it is not, `pgid` still names its group.
-    watchdog: Option<tokio::process::Child>,
-    /// The program, until reaped.
-    program: Option<tokio::process::Child>,
-    /// Its entry in the speaker's tracking directory, removed once the group is empty.
+    control: Control,
     entry: Option<PathBuf>,
+    /// The guard, until reaped.
+    guard: Option<tokio::process::Child>,
 }
 
 impl Dying {
-    /// Kills the group whole (SIGKILL), and the program on its own (one that left the group):
-    /// only while the watchdog leading it is not reaped, so the id still names it.
-    fn kill(&mut self) {
-        if self.watchdog.is_some() {
-            // SAFETY: a negative pid signals that process group, whose leader is ours and not
-            // reaped yet.
-            unsafe {
-                libc::kill(-self.pgid, libc::SIGKILL);
+    /// Whether its outcome is known (and settled: [`conclude`]).
+    fn done(&mut self) -> bool {
+        if let Some(g) = &mut self.guard {
+            if !matches!(g.try_wait(), Ok(None)) {
+                self.guard = None;
             }
         }
-        if let Some(p) = &mut self.program {
-            // Our child, not reaped yet: its id is still its own.
-            let _ = p.start_kill();
-        }
-    }
-
-    /// Reaps what of it ended (and kills the rest again); whether its group is empty. Its
-    /// entry is removed then.
-    fn gone(&mut self) -> bool {
-        let reap = |c: &mut Option<tokio::process::Child>| {
-            if c.as_mut()
-                .is_some_and(|c| !matches!(c.try_wait(), Ok(None)))
-            {
-                *c = None;
+        match self.control.outcome(self.entry.as_deref()) {
+            Some(confirmed) => {
+                conclude(self.entry.take(), confirmed);
+                true
             }
-        };
-        reap(&mut self.program);
-        reap(&mut self.watchdog);
-        if self.watchdog.is_some() || self.program.is_some() {
-            self.kill();
-            return false;
+            None => false,
         }
-        // The watchdog reaped: the group's id is only checked from now on, never signalled.
-        if !group_empty(self.pgid) {
-            return false;
-        }
-        if let Some(entry) = self.entry.take() {
-            let _ = std::fs::remove_file(entry);
-        }
-        true
     }
 }
 
-/// Checks the programs of [`DYING`] without waiting, forgetting those whose group is empty;
+/// Checks the guards of [`DYING`] without waiting, forgetting those whose outcome is known;
 /// how many are left.
 fn prune_dying() -> usize {
     let mut dying = DYING.lock().unwrap_or_else(|p| p.into_inner());
-    dying.retain_mut(|d| !d.gone());
+    dying.retain_mut(|d| !d.done());
     dying.len()
 }
 
-/// How long a stop waits for the programs it killed ([`settle`]) before it cancels.
-const SETTLE_TIMEOUT: Duration = Duration::from_millis(750);
+/// How long a stop or quit waits for the outcome of the programs it stopped ([`settle`]):
+/// each one's guard kills it, waits for its group, and runs its cancel (`spd-say -C`).
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Waits, at most `limit`, until every program this process stopped or saw end is gone: its
-/// process group empty (the program, its watchdog and whatever it started in their group;
-/// what left the group, a daemon, is not waited for). An error when one is still there.
+/// How long an utterance said to its end waits for its guard's outcome before the next one
+/// starts (what it left in its group is killed at once: this is for it to be gone); the
+/// rest is left to [`settle`].
+const END_WAIT: Duration = Duration::from_millis(250);
+
+/// Waits, at most `limit`, until the guard of every program this process stopped or saw end
+/// said its outcome: its process group empty (the program and whatever it started in its
+/// group; what left the group, a daemon, is not waited for). An error when one has not said
+/// yet, or when one of this process's utterances was ever not confirmed ([`UNCONFIRMED`]).
 pub(crate) async fn settle(limit: Duration) -> anyhow::Result<()> {
     let until = tokio::time::Instant::now() + limit;
     loop {
         let left = prune_dying();
         if left == 0 {
-            return Ok(());
+            break;
         }
         if tokio::time::Instant::now() >= until {
             bail!(
@@ -586,56 +780,60 @@ pub(crate) async fn settle(limit: Duration) -> anyhow::Result<()> {
                  still be speaking"
             );
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let unconfirmed = UNCONFIRMED.load(Ordering::SeqCst);
+    if unconfirmed > 0 {
+        bail!(
+            "{unconfirmed} utterance(s) not confirmed gone (something stayed in its process \
+             group, or its guard was killed): it may still be speaking"
+        );
+    }
+    Ok(())
 }
 
 /// Makes sure no program of the utterances tracked in `dir` (a speaker's [`live_dir`]) is
-/// left, within `limit`: each entry its watchdog still holds has that group killed (SIGKILL,
-/// the watchdog's group: safe while it holds the entry), then every entry is waited for until
-/// its watchdog is gone and its group empty; it is removed then, and the directory once
-/// empty. A free entry's group is never signalled: its id may be another group's by then. `Ok`
-/// once none is left (no directory: nothing was played, an utterance that can't be tracked is
-/// not played); an error when one still is after `limit`.
+/// left, within `limit`, without signalling anything: each entry is waited for until its
+/// guard is gone (its lock free), then read ([`look`]): `confirmed` (or never started), it is
+/// removed; anything else is not confirmed (kept: nothing can confirm it later). The directory
+/// is removed once empty. `Ok` once every entry is over (no directory: nothing was played, an
+/// utterance that can't be tracked is not played); an error when one is not confirmed, or its
+/// guard still runs after `limit`. Entries beyond [`MAX_UNCONFIRMED`] are dropped, the oldest
+/// first, after counting.
 pub async fn quiet_dir(dir: &Path, limit: Duration) -> anyhow::Result<()> {
     let until = tokio::time::Instant::now() + limit;
+    let mut waiting = match std::fs::read_dir(dir) {
+        Ok(_) => entries(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => bail!("reading {}: {e}", dir.display()),
+    };
+    let mut unconfirmed = 0;
     loop {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => bail!("reading {}: {e}", dir.display()),
-        };
-        let mut left = 0;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension() != Some(OsStr::new("lock")) {
-                continue;
+        waiting.retain(|path| match look(path) {
+            Look::Held => true,
+            Look::Over => false,
+            Look::Unconfirmed => {
+                unconfirmed += 1;
+                false
             }
-            match check_entry(&path) {
-                EntryState::Gone => continue,
-                EntryState::Held(Some(g)) => {
-                    // SAFETY: a negative pid signals that group, whose leader (the watchdog)
-                    // holds the entry, so the id is still its own.
-                    unsafe {
-                        libc::kill(-g, libc::SIGKILL);
-                    }
-                }
-                EntryState::Held(None) | EntryState::Unconfirmed => {}
-            }
-            left += 1;
-        }
-        if left == 0 {
-            let _ = std::fs::remove_dir(dir);
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= until {
-            bail!(
-                "{left} of the speaker's utterances not confirmed gone after {limit:?}: it may \
-                 still be speaking"
-            );
+        });
+        if waiting.is_empty() || tokio::time::Instant::now() >= until {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    cap_dir(dir);
+    let left = waiting.len() + unconfirmed;
+    if left == 0 {
+        let _ = std::fs::remove_dir(dir);
+        return Ok(());
+    }
+    bail!(
+        "{left} of the speaker's utterances not confirmed gone after {limit:?} ({} still \
+         running, {unconfirmed} that something stayed in the process group of, or whose guard \
+         was killed): it may still be speaking",
+        waiting.len()
+    )
 }
 
 /// Most bytes kept of what a program wrote to stderr (for its error).
@@ -644,78 +842,40 @@ const STDERR_MAX: usize = 4096;
 /// How long `spd-say -C` may take.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The watchdog every engine's program runs beside (`sh -c`, the cancel program and its
-/// arguments after it, never through the shell's parsing). It leads the program's process
-/// group, holds the read end of a pipe whose write end only this process has, and for an
-/// utterance its entry's lock ([`LOCK_FD`], closed for every program it starts itself). The
-/// first line on the pipe is the program's pid, written the moment it was started (before its
-/// text is); then:
-///
-/// - a line on it lets it go: it exits (this process, once it reaped the program, kills the
-///   group whole instead: [`Watched::release`]);
-/// - the pipe's end without a line (this process ended before the program did, however it
-///   ended, SIGKILL included, which skips every cleanup of ours): the program is killed
-///   first, and waited for until it is gone (at most 2 s), so it can't hand anything on after
-///   the cancel; then the cancel program runs (`spd-say -C`: speech-dispatcher, not
-///   `spd-say`, plays the text; it gets at most 2 s); then the whole group is killed, the
-///   watchdog and whatever the program started;
-/// - the pipe's end before the pid (this process ended as it started the program, before its
-///   text was written: nothing was said): the group is killed at once.
-///
-/// Its waits are in steps of 0.05 s where `sleep` takes fractions (GNU, BSD, macOS, busybox),
-/// else of whole seconds (POSIX's): never a spin.
-///
-/// It ignores SIGTERM, so a group asked to stop stays watched until it is gone.
-///
-/// (Linux's `PR_SET_PDEATHSIG` is not used: it fires when the *thread* that forked the
-/// program ends, and tokio's threads come and go, which would cut an utterance short. The
-/// watchdog covers SIGKILL on every system.)
-const WATCHDOG: &str = r#"trap '' TERM
-read -r p || kill -KILL 0
-case "$p" in ''|*[!0-9]*) kill -KILL 0;; esac
-if read -r _; then exit 0; fi
-kill -KILL "$p" 2>/dev/null
-if sleep 0.01 9>&- 2>/dev/null; then d=0.05 n=40; else d=1 n=2; fi
-i=0
-while kill -0 "$p" 2>/dev/null && [ "$i" -lt "$n" ]; do sleep "$d" 9>&-; i=$((i+1)); done
-if [ "$#" -gt 0 ]; then
-"$@" </dev/null >/dev/null 2>&1 9>&- &
-c=$!
-{ sleep 2; kill -KILL 0; } 9>&- &
-wait "$c"
-fi
-kill -KILL 0"#;
+/// How an utterance's program ended, as its guard said ([`Watched::ended`]).
+enum Ended {
+    /// Its wait status.
+    Exited(i32),
+    /// It could not be started: the error number.
+    Failed(i32),
+    /// The guard ended without saying: how it ended.
+    Gone(Option<std::process::ExitStatus>),
+}
 
-/// The shell the watchdog runs in.
-const WATCHDOG_SHELL: &str = "/bin/sh";
-
-/// A program started under its watchdog ([`WATCHDOG`]), in the watchdog's process group.
-/// Dropped (stopped, or once over), its group is killed whole and left to [`settle`]
-/// ([`DYING`]) until it is empty.
+/// A program started under its guard ([`crate::guard`]), the guard's child, the program the
+/// guard's. Nothing of this process signals either: dropped before the program ended (a
+/// stop), the guard is told to stop it, and its outcome left to [`settle`] ([`DYING`]).
 struct Watched {
-    /// Their group: the watchdog's id.
-    pgid: i32,
-    /// The program, until reaped (`None` before it started).
-    program: Option<tokio::process::Child>,
-    /// The watchdog, until reaped: while it is not, `pgid` names their group.
-    watchdog: Option<tokio::process::Child>,
-    /// The watchdog's pipe: its end without a line on it (this process gone) kills the
-    /// group; [`Watched::release`] kills the group itself first.
-    pipe: Option<tokio::process::ChildStdin>,
-    /// Its entry in the speaker's tracking directory ([`track`]), which the watchdog holds.
+    /// The guard, until reaped.
+    guard: Option<tokio::process::Child>,
+    control: Control,
+    /// Its entry in the speaker's tracking directory ([`track`]), which the guard holds.
     entry: Option<PathBuf>,
-    /// An utterance's: dropped, it is left to [`settle`] until its group is empty. (Another
-    /// program's, `spd-say -C`, has its group killed, and its processes are reaped by tokio.)
+    /// An utterance's: its outcome counts ([`settle`]). (Another program's, `spd-say -C`, is
+    /// left to its guard.)
     utterance: bool,
+    /// Its outcome was settled ([`Watched::finish`]).
+    done: bool,
 }
 
 impl Watched {
-    /// Starts `program` with `args`, its stdin and stderr piped, stdout discarded, under a
-    /// watchdog that runs `cancel` (a program and its arguments; none: nothing) if this
-    /// process ends first. Neither inherits this process's stdout or stderr: whoever reads
-    /// those (the desktop app) sees them end with this process. With `entry` (an
-    /// utterance's in its speaker's tracking directory, [`track`]), the watchdog holds it until
-    /// it is gone. An `utterance` is waited for by [`settle`] once over.
+    /// Starts `program` with `args` under a guard that runs `cancel` (a program and its
+    /// arguments; none: nothing) once it stopped it. The program's stdin and stderr are piped
+    /// to this process (as the guard's: [`Watched::guard`]), its stdout discarded: neither
+    /// gets this process's stdout or stderr, so whoever reads those (the desktop app) sees
+    /// them end with this process. With `entry` (an utterance's in its speaker's tracking
+    /// directory, [`track`]), the guard holds it until it is gone. An `utterance`'s outcome
+    /// is waited for by [`settle`].
     async fn spawn(
         program: &Path,
         args: &[String],
@@ -724,140 +884,163 @@ impl Watched {
         utterance: bool,
     ) -> std::io::Result<Watched> {
         prune_dying();
-        let lock = match entry.as_ref().map(|l| dup_lock(&l.file)).transpose() {
-            Ok(l) => l,
-            Err(e) => {
-                if let Some(l) = entry {
-                    l.discard();
-                }
-                return Err(e);
-            }
-        };
-        let mut watchdog = tokio::process::Command::new(WATCHDOG_SHELL);
-        watchdog
-            .arg("-c")
-            .arg(WATCHDOG)
-            .arg("twr-speech-watchdog")
-            .args(cancel)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .process_group(0);
-        if let Some(fd) = &lock {
-            hold_lock(&mut watchdog, fd.as_raw_fd());
-        }
-        let spawned = watchdog.spawn();
-        drop(lock);
-        let mut watchdog = match spawned {
-            Ok(w) => w,
-            Err(e) => {
-                if let Some(l) = entry {
-                    l.discard();
-                }
-                return Err(e);
-            }
-        };
-        let Some(pgid) = watchdog.id().and_then(|p| i32::try_from(p).ok()) else {
-            let _ = watchdog.start_kill();
+        let fail = |entry: Option<Live>, e: std::io::Error| {
             if let Some(l) = entry {
                 l.discard();
             }
-            return Err(std::io::Error::other("the watchdog has no process id"));
+            Err(e)
         };
-        // From now on the group is killed whatever happens (dropped: its group killed).
-        let mut run = Watched {
-            pgid,
-            program: None,
-            pipe: watchdog.stdin.take(),
-            watchdog: Some(watchdog),
-            entry: entry.as_ref().map(|l| l.path.clone()),
-            utterance,
+        let (ours, theirs) = match std::os::unix::net::UnixStream::pair()
+            .and_then(|(ours, theirs)| ours.set_nonblocking(true).map(|()| (ours, theirs)))
+        {
+            Ok(p) => p,
+            Err(e) => return fail(entry, e),
         };
-        if let Some(l) = entry {
-            l.set_group(pgid)?;
+        let fds = dup_high(theirs.as_raw_fd()).and_then(|c| {
+            let lock = entry
+                .as_ref()
+                .map(|l| dup_high(l.file.as_raw_fd()))
+                .transpose()?;
+            Ok((c, lock))
+        });
+        let (control_fd, lock_fd) = match fds {
+            Ok(f) => f,
+            Err(e) => return fail(entry, e),
+        };
+        drop(theirs);
+        let g = guard_command();
+        let mut cmd = tokio::process::Command::new(&g.program);
+        cmd.args(&g.args);
+        if entry.is_some() {
+            cmd.arg("--entry");
         }
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args)
+        for c in cancel {
+            cmd.arg("--cancel").arg(c);
+        }
+        cmd.arg("--")
+            .arg(program)
+            .args(args)
+            .envs(g.env.iter().cloned())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .process_group(pgid);
-        // "Text file busy" (ETXTBSY): a program written just now (a script) whose write
-        // descriptor a process forked meanwhile still holds until its own exec. It passes in
-        // a moment: tried again a few times.
-        let mut tries = 0;
-        let child = loop {
-            match cmd.spawn() {
-                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
-                    tries += 1;
-                    tokio::time::sleep(Duration::from_millis(20 * tries)).await;
+            .process_group(0);
+        let (c, l) = (
+            control_fd.as_raw_fd(),
+            lock_fd.as_ref().map(|f| f.as_raw_fd()),
+        );
+        // SAFETY: `dup2` is async-signal-safe and touches only the child's descriptor table;
+        // `c` and `l` are 10 or more, so neither is a descriptor it makes.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::dup2(c, guard::CONTROL_FD) == -1 {
+                    return Err(std::io::Error::last_os_error());
                 }
-                r => break r?,
-            }
+                if let Some(l) = l {
+                    if libc::dup2(l, guard::ENTRY_FD) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let spawned = cmd.spawn();
+        drop((control_fd, lock_fd));
+        let guard = match spawned {
+            Ok(g) => g,
+            Err(e) => return fail(entry, e),
         };
-        // The program's pid, before its text: the watchdog kills it first if this process
-        // goes (a watchdog already gone fails this: its group is killed anyway).
-        if let (Some(w), Some(pid)) = (&mut run.pipe, child.id()) {
-            let _ = w.write_all(format!("{pid}\n").as_bytes()).await;
-        }
-        run.program = Some(child);
-        Ok(run)
+        // The guard holds the entry's lock now, and alone once this copy closes.
+        let entry = entry.map(|l| l.path);
+        Ok(Watched {
+            guard: Some(guard),
+            control: Control {
+                sock: ours,
+                said: Said::default(),
+            },
+            entry,
+            utterance,
+            done: false,
+        })
     }
 
-    /// The program.
-    fn program(&mut self) -> &mut tokio::process::Child {
-        self.program.as_mut().expect("a started program")
+    /// The guard (its stdin and stderr are the program's).
+    fn guard(&mut self) -> &mut tokio::process::Child {
+        self.guard.as_mut().expect("a started guard")
     }
 
-    /// Once the program was reaped, however it ended (said to its end too): kills its group
-    /// whole, the watchdog and whatever the program left in it (a wrapper that started a
-    /// player in the background and exited: no sound of an utterance outlives it), without
-    /// the cancel program, then reaps the watchdog. The group is killed while its leader is not
-    /// reaped yet, so its id still names it. What is not gone in a moment is left to
-    /// [`settle`].
-    async fn release(&mut self) {
-        if self.watchdog.is_some() {
-            // SAFETY: a negative pid signals that process group, whose leader (the watchdog)
-            // is ours and not reaped yet.
-            unsafe {
-                libc::kill(-self.pgid, libc::SIGKILL);
-            }
+    /// Waits until the program ended, as its guard says (or the guard is gone).
+    async fn ended(&mut self) -> Ended {
+        let said = self
+            .control
+            .wait(None, |s| s.exited.is_some() || s.failed.is_some())
+            .await;
+        if said {
+            return match (self.control.said.failed, self.control.said.exited) {
+                (Some(errno), _) => Ended::Failed(errno),
+                (None, raw) => Ended::Exited(raw.unwrap_or_default()),
+            };
         }
-        drop(self.pipe.take());
-        if let Some(w) = &mut self.watchdog {
-            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), w.wait()).await {
-                self.watchdog = None;
+        let status = self.guard().wait().await.ok();
+        self.guard = None;
+        // What it said before it went.
+        self.control.pump();
+        match (self.control.said.failed, self.control.said.exited) {
+            (Some(errno), _) => Ended::Failed(errno),
+            (None, Some(raw)) => Ended::Exited(raw),
+            (None, None) => Ended::Gone(status),
+        }
+    }
+
+    /// Once the program ended: waits at most `limit` for the guard's outcome, and settles it
+    /// when it came ([`conclude`]; else it is left to [`settle`]).
+    async fn finish(&mut self, limit: Duration) {
+        self.control
+            .wait(Some(limit), |s| s.outcome.is_some())
+            .await;
+        if let Some(confirmed) = self.control.outcome(self.entry.as_deref()) {
+            if self.utterance {
+                conclude(self.entry.take(), confirmed);
             }
+            self.done = true;
         }
     }
 }
 
 impl Drop for Watched {
     fn drop(&mut self) {
-        let mut dying = Dying {
-            pgid: self.pgid,
-            watchdog: self.watchdog.take(),
-            program: self.program.take(),
-            entry: self.entry.take(),
-        };
-        // Killed before the pipe closes: a watchdog that saw the pipe end first would run
-        // its cancel (`spd-say -C`) for a stop that is ours to finish.
-        dying.kill();
-        drop(self.pipe.take());
+        if self.done {
+            return;
+        }
+        if self.control.said.exited.is_none() && self.control.said.failed.is_none() {
+            // A stop: the guard kills the program, waits for its group, runs its cancel.
+            self.control.stop();
+        }
         if self.utterance {
+            let sock = match self.control.sock.try_clone() {
+                Ok(s) => s,
+                // Not watched further: not confirmed.
+                Err(_) => return conclude(self.entry.take(), false),
+            };
+            let dying = Dying {
+                control: Control {
+                    sock,
+                    said: std::mem::take(&mut self.control.said),
+                },
+                entry: self.entry.take(),
+                guard: self.guard.take(),
+            };
             DYING.lock().unwrap_or_else(|p| p.into_inner()).push(dying);
         }
     }
 }
 
 /// Runs `program` with `args` (no shell, stdout discarded) with `text` and a newline on its
-/// stdin, until it ends. `label` names it in errors. It runs in a process group of its own,
-/// under a watchdog ([`WATCHDOG`]) that kills that group if this process ends first, after
-/// running `cancel` (none: nothing). Dropping the future kills the group (left to [`settle`]).
-/// An utterance (`utterance`) is tracked in the speaker's directory ([`track`]), a cancel is
-/// not.
+/// stdin, until it ends. `label` names it in errors. It runs under its guard
+/// ([`crate::guard`]), in a process group of its own, which the guard kills as it ends (what
+/// it left there too) or once stopped (this future dropped, or this process gone, however it
+/// ended), then running `cancel` (none: nothing). An utterance (`utterance`) is tracked in the
+/// speaker's directory ([`track`]), and its outcome waited for ([`settle`]); a cancel is not.
 pub(crate) async fn run_program(
     label: &str,
     program: &Path,
@@ -902,11 +1085,13 @@ async fn run_program_in(
     };
     let mut run = Watched::spawn(program, args, cancel, entry, utterance)
         .await
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => anyhow!("{label}: {} not found", program.display()),
-            _ => anyhow!("{label}: running {}: {e}", program.display()),
+        .map_err(|e| {
+            anyhow!(
+                "{label}: starting its guard ({}): {e}",
+                guard_command().program.display()
+            )
         })?;
-    let mut stdin = run.program().stdin.take();
+    let mut stdin = run.guard().stdin.take();
     // One line: an utterance holds no line break (`clean` makes them spaces), but a line
     // reader (`spd-say -e`) needs the newline.
     let line = format!("{}\n", text.replace(['\n', '\r'], " "));
@@ -923,7 +1108,7 @@ async fn run_program_in(
     // Stderr is read meanwhile (so a chatty program never blocks on it), keeping the start.
     let kept = Arc::new(Mutex::new(Vec::new()));
     // Aborted when this future is dropped (stop, skip, quit), not left reading on its own.
-    let reader = run.program().stderr.take().map(|mut err| {
+    let reader = run.guard().stderr.take().map(|mut err| {
         let kept = kept.clone();
         crate::link::AbortOnDrop(tokio::spawn(async move {
             let mut buf = [0u8; 1024];
@@ -937,13 +1122,12 @@ async fn run_program_in(
             }
         }))
     });
-    let (written, status) = tokio::join!(write, run.program().wait());
-    // Reaped: nothing is left to cancel, and its watchdog goes.
-    run.release().await;
+    let (written, ended) = tokio::join!(write, run.ended());
     if let Some(mut r) = reader {
-        // A program that left a process holding its stderr would keep the reader: it ends
-        // here either way. One that exits closes its stderr at once; the 2 s only matter for
-        // the first kind (a loaded machine needs more than a moment for the rest).
+        // A program that left a process holding its stderr (out of its group) would keep the
+        // reader: it ends here either way. One that exits closes its stderr at once; the 2 s
+        // only matter for the first kind (a loaded machine needs more than a moment for the
+        // rest).
         if tokio::time::timeout(Duration::from_secs(2), &mut r.0)
             .await
             .is_err()
@@ -952,24 +1136,43 @@ async fn run_program_in(
             let _ = (&mut r.0).await;
         }
     }
-    // Over: what is left of its group is waited out now, while its id can't be another's
-    // yet (a stop or quit later says whether it is gone: [`settle`]).
+    // Over: its guard empties its group (a stop or quit later says whether it did: [`settle`]).
+    run.finish(END_WAIT).await;
     drop(run);
-    if utterance {
-        let _ = settle(SETTLE_TIMEOUT).await;
-    }
-    let status = status.map_err(|e| anyhow!("{label}: waiting for it: {e}"))?;
+    let said = || {
+        String::from_utf8_lossy(&kept.lock().unwrap_or_else(|p| p.into_inner()))
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| format!(": {}", twr_core::speech::clean(l)))
+            .unwrap_or_default()
+    };
+    let status = match ended {
+        Ended::Exited(raw) => {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(raw)
+        }
+        Ended::Failed(errno) => {
+            let e = std::io::Error::from_raw_os_error(errno);
+            return Err(match e.kind() {
+                std::io::ErrorKind::NotFound => anyhow!("{label}: {} not found", program.display()),
+                _ => anyhow!("{label}: running {}: {e}", program.display()),
+            });
+        }
+        Ended::Gone(status) => {
+            let how = status.map(|s| format!(" ({s})")).unwrap_or_default();
+            bail!(
+                "{label}: its guard ended{how} without saying how {} did{}",
+                program.display(),
+                said()
+            )
+        }
+    };
     if status.success() {
         written.map_err(|e| anyhow!("{label}: writing its text: {e}"))?;
         return Ok(());
     }
-    let said = String::from_utf8_lossy(&kept.lock().unwrap_or_else(|p| p.into_inner()))
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(|l| format!(": {}", twr_core::speech::clean(l)))
-        .unwrap_or_default();
-    bail!("{label} failed ({status}){said}")
+    bail!("{label} failed ({status}){}", said())
 }
 
 /// macOS's `say`: `say [-v VOICE] [-r WPM]`, the text on its stdin.
@@ -1119,8 +1322,10 @@ impl Engine for SpdEngine {
     fn after_stop(&mut self) -> StopFuture {
         let program = self.program.clone();
         Box::pin(async move {
-            // The stopped utterance's `spd-say` gone first: one still alive could hand
-            // speech-dispatcher its text after the cancel. Cancelled either way.
+            // The stopped utterance's `spd-say` gone first (its guard kills it, waits for its
+            // group and runs a cancel of its own): one still alive could hand
+            // speech-dispatcher its text after the cancel. Cancelled either way, also what a
+            // chunk that failed may have left (its guard cancels nothing).
             let settled = settle(SETTLE_TIMEOUT).await;
             silence_spd(&program, SILENCE_TIMEOUT).await?;
             settled
@@ -1141,7 +1346,7 @@ pub const ENGINE_NAMES: [&str; 5] = ["say", "avspeech", "spd", "command", "neura
 /// `spd` has speech-dispatcher, which plays the text and outlives `spd-say`, cancel what it
 /// has (`spd-say -C` of `PATH`), and waits for that; one that is missing, fails or does not
 /// finish within [`SILENCE_MAX`] is an error (not confirmed). The others play in a speaker's
-/// process groups, which their watchdogs kill the moment the speaker is gone ([`WATCHDOG`]),
+/// process groups, which their guards kill the moment the speaker is gone ([`crate::guard`]),
 /// or in the speaker's own process (AVSpeech, twr's voices): nothing to do. `Ok(true)`:
 /// something was told to stop.
 pub async fn silence_engine(name: &str) -> anyhow::Result<bool> {
@@ -1149,12 +1354,13 @@ pub async fn silence_engine(name: &str) -> anyhow::Result<bool> {
 }
 
 /// [`silence_engine`] for the speaker whose tracking directory is `live` ([`live_dir`] of
-/// its `instance`; `twr speech silence --speaker`): first every program of its utterances
-/// still there is killed (its process group, while its watchdog holds the entry) and waited
-/// for until its group is empty, watchdog included ([`quiet_dir`]), then the engine's cancel
-/// runs. So a `spd-say` that outlived the speaker can't hand speech-dispatcher its text after
-/// the cancel. An error, after the cancel, when one is not confirmed gone after a third of
-/// [`SILENCE_MAX`].
+/// its `instance`; `twr speech silence --speaker`): first the guard of every utterance of it
+/// is waited for until it is gone and said its program's group is empty ([`quiet_dir`]: it
+/// signals nothing; each guard kills its own program the moment the speaker is gone), then
+/// the engine's cancel runs. So a `spd-say` that outlived the speaker can't hand
+/// speech-dispatcher its text after the cancel. An error, after the cancel, when one is not
+/// confirmed gone (by two thirds of [`SILENCE_MAX`], or ever: its guard said it is not, or was
+/// killed before it could say).
 pub async fn silence_engine_of(name: &str, live: Option<&Path>) -> anyhow::Result<bool> {
     silence_engine_in(name, live, std::env::var_os("PATH").as_deref(), SILENCE_MAX).await
 }
@@ -1171,7 +1377,7 @@ async fn silence_engine_in(
     }
     let begun = tokio::time::Instant::now();
     let quiet = match live {
-        Some(dir) => quiet_dir(dir, limit / 3).await,
+        Some(dir) => quiet_dir(dir, limit * 2 / 3).await,
         None => Ok(()),
     };
     let cancelled = match name {
@@ -1712,6 +1918,13 @@ mod tests {
         assert!(e.to_string().contains("not found"), "{e}");
     }
 
+    /// The guard of this test binary's utterances ([`test_guard`], [`guard_command`]): runs
+    /// the guard when the binary is started as one, else nothing.
+    #[test]
+    fn guard_entry() {
+        crate::guard::test_entry();
+    }
+
     #[tokio::test]
     async fn dropping_the_future_kills_the_program_and_its_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -1740,18 +1953,9 @@ mod tests {
         assert_eq!(ids.len(), 2, "{ids:?}");
         task.abort();
         let _ = task.await;
-        // Both gone (the child may linger as a zombie of init for a moment).
-        let alive = |pid: i32| {
-            std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .is_ok_and(|s| !s.split_whitespace().nth(2).is_some_and(|st| st == "Z"))
-        };
-        for _ in 0..200 {
-            if !ids.iter().any(|&p| alive(p)) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!ids.iter().any(|&p| alive(p)), "still running: {ids:?}");
+        // The stop settles once its guard said the group is gone.
+        e.settled().await.unwrap();
+        assert!(!group_alive(ids[0]), "still running: {ids:?}");
     }
 
     /// Whether a process of group `pgid` is still there (a zombie counts until reaped).
@@ -1776,11 +1980,34 @@ mod tests {
         }
     }
 
-    /// This process gone mid-utterance (its end of the watchdog's pipe closed without the
-    /// line that lets the watchdog go, as a SIGKILL closes it): the program, which ignores
-    /// SIGTERM, and everything of its group are killed at once, after the cancel program ran.
+    /// As a SIGKILL of this process would leave `run`: its end of the guard's socket closed
+    /// without a stop, and the program's stdin and stderr with it; nothing else done. The
+    /// guard, to wait for.
+    fn vanish(mut run: Watched) -> tokio::process::Child {
+        let mut guard = run.guard.take().unwrap();
+        drop(guard.stdin.take());
+        drop(guard.stderr.take());
+        run.done = true;
+        drop(run);
+        guard
+    }
+
+    /// The parent of process `pid` (`ps`).
+    fn parent_of(pid: i32) -> i32 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "ppid=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    }
+
+    /// The speaker gone mid-utterance (its end of the guard's socket closed, as a SIGKILL
+    /// closes it): the guard, the program's parent and outside its group, kills that group
+    /// (the program, which ignores SIGTERM, and its own child), and only it: another group of
+    /// this process's is untouched. Then the cancel runs, and the entry says `confirmed`.
     #[tokio::test]
-    async fn the_watchdog_kills_the_group_once_this_process_is_gone() {
+    async fn the_guard_kills_its_programs_group_once_the_speaker_is_gone() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
         let dir = tempfile::tempdir().unwrap();
         let synth = dir.path().join("synth");
         let pid = dir.path().join("pid");
@@ -1792,48 +2019,65 @@ mod tests {
             ),
         );
         let cancel = recorder(dir.path(), "cancel");
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let live = dir.path().join("live");
+        let entry = Live::create(&live).unwrap();
+        let path = entry.path.clone();
         let mut run = Watched::spawn(
             &synth,
             &[],
             &[cancel.as_os_str(), OsStr::new("-C")],
-            None,
+            Some(entry),
             false,
         )
         .await
         .unwrap();
         let synth_pid = pid_in(&pid, Duration::from_secs(10)).await;
-        let pgid = run.pgid;
+        let guard_pid = run.guard().id().unwrap() as i32;
+        assert_eq!(parent_of(synth_pid), guard_pid, "the guard's child");
         // SAFETY: getpgid only reads.
-        assert_eq!(
-            unsafe { libc::getpgid(synth_pid) },
-            pgid,
-            "in the watchdog's group"
-        );
-        assert_ne!(
-            pgid,
-            unsafe { libc::getpgrp() },
-            "not in this process's group"
-        );
-        // As a SIGKILL of this process would leave it: nothing of ours kills the group (`run`
-        // is not dropped), only the pipe ends.
-        let begun = std::time::Instant::now();
-        drop(run.pipe.take());
-        let status = tokio::time::timeout(Duration::from_secs(5), run.program().wait())
-            .await
-            .expect("the program was killed")
-            .unwrap();
-        assert!(!status.success());
-        let _ = run.watchdog.as_mut().unwrap().wait().await;
-        while group_alive(pgid) && begun.elapsed() < Duration::from_secs(5) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        unsafe {
+            assert_eq!(libc::getpgid(synth_pid), synth_pid, "its own group");
+            assert_ne!(
+                libc::getpgid(guard_pid),
+                synth_pid,
+                "the guard is out of it"
+            );
+            assert_ne!(
+                libc::getpgid(synth_pid),
+                libc::getpgrp(),
+                "not this process's"
+            );
         }
-        assert!(!group_alive(pgid), "the group's own child is gone too");
+        assert_eq!(look(&path), Look::Held, "only the guard holds it");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), guard::STARTED);
+        let begun = std::time::Instant::now();
+        let mut g = vanish(run);
+        let status = tokio::time::timeout(Duration::from_secs(5), g.wait())
+            .await
+            .expect("the guard ended")
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "as its program ended");
+        assert!(!group_alive(synth_pid), "the group's own child is gone too");
         assert!(
-            begun.elapsed() < Duration::from_millis(500),
+            begun.elapsed() < Duration::from_secs(1),
             "{:?}",
             begun.elapsed()
         );
         assert_eq!(read(&cancel, "args"), "-C\n--\n", "the cancel ran");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), guard::CONFIRMED);
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "another group signalled"
+        );
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!(look(&path), Look::Over);
+        assert!(!path.exists());
     }
 
     /// A fake `spd-say` that hands its text on late: an utterance (`-w -e`) reads its line,
@@ -1863,34 +2107,24 @@ mod tests {
         panic!("{line:?} never logged: {:?}", read(p, "log"));
     }
 
-    /// This process gone mid-utterance: the watchdog kills the utterance's `spd-say` and
-    /// waits for it to be gone before its `spd-say -C`, so nothing it would hand on comes
-    /// after the cancel (cancelling first, it would hand its text on as the cancel runs).
+    /// The speaker gone mid-utterance: the guard kills the utterance's `spd-say` and waits
+    /// for it to be gone before its `spd-say -C`, so nothing it would hand on comes after the
+    /// cancel (cancelling first, it would hand its text on as the cancel runs).
     #[tokio::test]
-    async fn the_watchdog_kills_the_utterance_before_it_cancels() {
+    async fn the_guard_kills_the_utterance_before_it_cancels() {
         let dir = tempfile::tempdir().unwrap();
-        let spd = late_spd(dir.path(), "0.5");
+        let spd = late_spd(dir.path(), "0.3");
         let mut run = Watched::spawn(&spd, &[], &[spd.as_os_str(), OsStr::new("-C")], None, false)
             .await
             .unwrap();
-        let mut stdin = run.program().stdin.take().unwrap();
+        let mut stdin = run.guard().stdin.take().unwrap();
         stdin.write_all(b" hello\n").await.unwrap();
         logged(&spd, "start").await;
-        // As a SIGKILL of this process would leave it: nothing of ours kills the group (`run`
-        // is not dropped), and the program is reaped as init would.
-        drop(run.pipe.take());
-        let status = tokio::time::timeout(Duration::from_secs(5), run.program().wait())
+        let mut g = vanish(run);
+        tokio::time::timeout(Duration::from_secs(5), g.wait())
             .await
-            .expect("the utterance was killed")
+            .expect("the guard ended")
             .unwrap();
-        assert!(!status.success());
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            run.watchdog.as_mut().unwrap().wait(),
-        )
-        .await
-        .expect("the watchdog ended")
-        .unwrap();
         // Time for an utterance still alive to hand its text on.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
@@ -1900,17 +2134,19 @@ mod tests {
         );
     }
 
-    /// Whether `perl` is there (it starts a process in a group of its own, as a daemon does).
+    /// Whether `perl` is there (it starts a process in a session of its own, as a daemon
+    /// does).
     fn has_perl() -> bool {
         which("perl", std::env::var_os("PATH").as_deref()).is_some()
     }
 
-    /// Shell lines that start, in the background, a daemon-like process: in a process group
-    /// of its own (out of the utterance's), keeping every descriptor it inherited but the
-    /// standard ones, for 5 s; its pid goes to `<pids>`. They go on once it left the group.
+    /// Shell lines that start, in the background, a daemon-like process: in a session (and
+    /// process group) of its own (`setsid`, out of the utterance's), keeping every descriptor
+    /// it inherited but the standard ones, for 5 s; its pid goes to `<pids>`. They go on once
+    /// it left the group.
     fn daemon_line(pids: &Path) -> String {
         format!(
-            "perl -e 'setpgrp(0, 0); open(my $f, \">>\", $ARGV[0]); print $f \"$$\\n\"; close $f; open(my $m, \">\", $ARGV[1]); close $m; sleep 5' {pids} \"$0.m.$$\" </dev/null >/dev/null 2>&1 &\nwhile [ ! -f \"$0.m.$$\" ]; do sleep 0.01; done\n",
+            "perl -MPOSIX -e 'POSIX::setsid() or die; open(my $f, \">>\", $ARGV[0]); print $f \"$$\\n\"; close $f; open(my $m, \">\", $ARGV[1]); close $m; sleep 5' {pids} \"$0.m.$$\" </dev/null >/dev/null 2>&1 &\nwhile [ ! -f \"$0.m.$$\" ]; do sleep 0.01; done\n",
             pids = pids.display()
         )
     }
@@ -1930,11 +2166,11 @@ mod tests {
         }
     }
 
-    /// A stop (the utterance's future dropped) waits until the utterance's group is empty
-    /// before its `spd-say -C`: here a process its `spd-say` left in the group hands its text
-    /// on late (once the cancel ran), and must be gone first. A daemon it started out of the
-    /// group (speech-dispatcher, autospawned) is not waited for: the cancel is what silences
-    /// it.
+    /// A stop (the utterance's future dropped) tells the guard, which kills the utterance's
+    /// group and waits until it is empty before its `spd-say -C`: here a process its
+    /// `spd-say` left in the group hands its text on late (once the cancel ran), and must be
+    /// gone first. A daemon it started out of the group (speech-dispatcher, autospawned) is
+    /// not waited for: the cancel is what silences it. The stop's own cancel comes after.
     #[tokio::test]
     async fn a_stop_cancels_once_the_group_is_empty_not_waiting_for_a_daemon() {
         if !has_perl() {
@@ -1966,19 +2202,19 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             read(&spd, "log"),
-            "start\ncancel\n",
-            "nothing after the cancel"
+            "start\ncancel\ncancel\n",
+            "the guard's cancel, then the stop's; nothing after"
         );
         let daemon = pid_in(&pids, Duration::from_secs(1)).await;
         assert!(pid_alive(daemon), "the daemon lives on");
         kill_all(&pids);
     }
 
-    /// Neither an utterance's program nor a daemon it starts holds its entry's lock, nor does
-    /// one the watchdog's own cancel starts (speech-dispatcher autospawned by `spd-say -C`):
-    /// once the utterance ended, and once its watchdog finished after this process went, the
-    /// entry is free and over, and a silence of the speaker is done at once although both
-    /// daemons still run.
+    /// Neither an utterance's program nor a daemon it starts (`setsid`) holds its entry's
+    /// lock, nor does one the guard's own cancel starts (speech-dispatcher autospawned by
+    /// `spd-say -C`): once the utterance ended, and once its guard finished after the speaker
+    /// went, the entry is free and confirmed, and a silence of the speaker is done at once
+    /// although every daemon still runs.
     #[tokio::test]
     async fn a_daemon_never_holds_an_utterances_entry() {
         if !has_perl() {
@@ -1991,7 +2227,7 @@ mod tests {
         crate::test_support::install(
             &spd,
             format!(
-                "#!/bin/sh\n{}if [ \"$1\" = -C ]; then echo cancel >> \"$0.log\"; exit 0; fi\nread -r line\necho start >> \"$0.log\"\n",
+                "#!/bin/sh\n{}if [ \"$1\" = -C ]; then echo cancel >> \"$0.log\"; exit 0; fi\nread -r line\necho start >> \"$0.log\"\n[ \"$1\" = hold ] && exec sleep 300\nexit 0\n",
                 daemon_line(&pids)
             ),
         );
@@ -2001,27 +2237,23 @@ mod tests {
             .await
             .unwrap();
         quiet_dir(&live, Duration::from_millis(500)).await.unwrap();
-        // This process gone mid-utterance: the watchdog runs `spd-say -C`, which starts one.
+        // The speaker gone mid-utterance: the guard runs `spd-say -C`, which starts one.
         let entry = Live::create(&live).unwrap();
-        let path = entry.path.clone();
         let cancel = [spd.as_os_str(), OsStr::new("-C")];
-        let mut run = Watched::spawn(&spd, &[], &cancel, Some(entry), true)
+        let mut run = Watched::spawn(&spd, &["hold".into()], &cancel, Some(entry), false)
             .await
             .unwrap();
-        let mut stdin = run.program().stdin.take().unwrap();
+        let mut stdin = run.guard().stdin.take().unwrap();
         stdin.write_all(b" hello\n").await.unwrap();
         drop(stdin);
-        run.program().wait().await.unwrap();
-        assert!(matches!(check_entry(&path), EntryState::Held(Some(_))));
-        // As a SIGKILL of this process would leave it: only the pipe ends.
-        drop(run.pipe.take());
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            run.watchdog.as_mut().unwrap().wait(),
-        )
-        .await
-        .expect("the watchdog ended")
-        .unwrap();
+        while read(&spd, "log").lines().filter(|l| *l == "start").count() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut g = vanish(run);
+        tokio::time::timeout(Duration::from_secs(5), g.wait())
+            .await
+            .expect("the guard ended")
+            .unwrap();
         logged(&spd, "cancel").await;
         let begun = std::time::Instant::now();
         let path_env = Some(bin.path().as_os_str());
@@ -2041,19 +2273,18 @@ mod tests {
             .collect();
         assert_eq!(daemons.len(), 3, "{daemons:?}");
         assert!(daemons.iter().all(|&d| pid_alive(d)), "the daemons live on");
-        drop(run);
         kill_all(&pids);
     }
 
-    /// `twr speech silence --speaker`: the programs of a speaker gone whose watchdogs have not
-    /// acted yet (or never will) are killed (the group of each entry still held), and waited
-    /// for until their group is empty, before `spd-say -C`; their entries and the directory
-    /// go; nothing they would hand on comes after the cancel.
+    /// `twr speech silence --speaker` of a speaker gone mid-utterance: it signals nothing,
+    /// waits for the guard (which kills the utterance, then runs its slow cancel) until it is
+    /// gone and said `confirmed`, and only then runs its own `spd-say -C`; nothing the
+    /// utterance would hand on comes after either. The entry and directory go.
     #[tokio::test]
-    async fn silencing_a_speaker_kills_what_is_left_of_it_before_the_cancel() {
+    async fn silencing_a_speaker_waits_for_its_guards_before_the_cancel() {
         let dir = tempfile::tempdir().unwrap();
         let bin = tempfile::tempdir().unwrap();
-        let spd = late_spd(bin.path(), "0");
+        let spd = late_spd(bin.path(), "0.3");
         let live = dir.path().join("live");
         let entry = Live::create(&live).unwrap();
         let mut run = Watched::spawn(
@@ -2061,28 +2292,14 @@ mod tests {
             &[],
             &[spd.as_os_str(), OsStr::new("-C")],
             Some(entry),
-            true,
+            false,
         )
         .await
         .unwrap();
-        let mut stdin = run.program().stdin.take().unwrap();
+        let mut stdin = run.guard().stdin.take().unwrap();
         stdin.write_all(b" hello\n").await.unwrap();
         logged(&spd, "start").await;
-        let program = run.program().id().unwrap() as i32;
-        let watchdog = run.watchdog.as_ref().unwrap().id().unwrap() as i32;
-        // The speaker gone, its watchdog waiting still (its pipe kept open): nothing of ours
-        // kills them, and they are reaped as init would reap them.
-        std::mem::forget(run);
-        let reaper = std::thread::spawn(move || {
-            for pid in [program, watchdog] {
-                // SAFETY: reaps our own children, whose handles were forgotten.
-                unsafe {
-                    libc::waitpid(pid, std::ptr::null_mut(), 0);
-                }
-            }
-        });
-        let entries = || std::fs::read_dir(&live).map(|d| d.count()).unwrap_or(0);
-        assert_eq!(entries(), 1);
+        let mut g = vanish(run);
         let path = Some(bin.path().as_os_str());
         let begun = std::time::Instant::now();
         assert!(
@@ -2091,50 +2308,123 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            begun.elapsed() < Duration::from_secs(1),
+            begun.elapsed() >= Duration::from_millis(300),
+            "the guard's cancel was not waited for: {:?}",
+            begun.elapsed()
+        );
+        assert!(
+            begun.elapsed() < Duration::from_secs(2),
             "{:?}",
             begun.elapsed()
         );
+        assert!(matches!(g.try_wait(), Ok(Some(_))), "the guard is gone");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             read(&spd, "log"),
-            "start\ncancel\n",
-            "nothing after the cancel"
+            "start\ncancel\ncancel\n",
+            "nothing after the cancels"
         );
         assert!(!live.exists(), "its entries and directory are gone");
-        reaper.join().unwrap();
         // Nothing tracked: done at once.
         assert!(quiet_dir(&live, Duration::from_millis(10)).await.is_ok());
     }
 
-    /// An entry whose watchdog is gone (free) is never signalled: its group's id may be
-    /// another group's by then. One whose id names a group still there is not confirmed (an
-    /// error, that group untouched); one older than an hour is removed all the same; one whose
-    /// group is empty, or that names none, is over and removed.
+    /// Two silences at once (or a speaker's start, [`sweep`]) never take each other for a
+    /// guard, and signal nothing: an entry held (its guard alive) is waited for, and not
+    /// confirmed when it still is after the limit; one whose guard died without an outcome
+    /// (`started`) is not confirmed, however old, and kept; `confirmed` or empty (never
+    /// started) is over, also while another looks at it.
     #[tokio::test]
-    async fn a_free_entry_is_never_signalled() {
+    async fn silences_at_once_never_signal_and_trust_only_an_outcome() {
+        use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("live");
-        // Another program's group, which took the id over.
-        use std::os::unix::process::CommandExt;
         let mut other = std::process::Command::new("sleep")
             .arg("30")
             .process_group(0)
             .spawn()
             .unwrap();
-        let entry = Live::create(&live).unwrap();
+        // Held, as its guard holds it.
+        let mut entry = Live::create(&live).unwrap();
         let path = entry.path.clone();
-        entry.set_group(other.id() as i32).unwrap();
-        let e = quiet_dir(&live, Duration::from_millis(200))
+        entry.file.write_all(guard::STARTED.as_bytes()).unwrap();
+        let (a, b) = tokio::join!(
+            quiet_dir(&live, Duration::from_millis(200)),
+            quiet_dir(&live, Duration::from_millis(200))
+        );
+        for e in [a.unwrap_err(), b.unwrap_err()] {
+            assert!(e.to_string().contains("not confirmed"), "{e}");
+            assert!(e.to_string().contains("1 still running"), "{e}");
+        }
+        // Its guard gone without saying (killed).
+        drop(entry);
+        let (a, b) = tokio::join!(
+            quiet_dir(&live, Duration::from_millis(200)),
+            quiet_dir(&live, Duration::from_millis(200))
+        );
+        assert!(a.is_err() && b.is_err());
+        // However old.
+        let old = std::time::SystemTime::now() - Duration::from_secs(24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let e = quiet_dir(&live, Duration::from_millis(50))
             .await
             .unwrap_err();
-        assert!(e.to_string().contains("not confirmed"), "{e}");
-        assert!(
-            other.try_wait().unwrap().is_none(),
-            "the other group was signalled"
+        assert!(e.to_string().contains("1 that something stayed"), "{e}");
+        sweep(dir.path(), &dir.path().join("me"));
+        assert!(path.exists(), "kept");
+        assert!(other.try_wait().unwrap().is_none(), "a group was signalled");
+        // Confirmed: over, also while another silence looks at it (a shared lock).
+        std::fs::write(&path, guard::CONFIRMED).unwrap();
+        let looking = std::fs::File::open(&path).unwrap();
+        // SAFETY: an open descriptor of ours.
+        assert_eq!(
+            unsafe { libc::flock(looking.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+            0
         );
-        assert_eq!(check_entry(&path), EntryState::Unconfirmed);
-        // An hour old: removed (and the other group still untouched).
+        quiet_dir(&live, Duration::from_millis(200)).await.unwrap();
+        assert!(!live.exists());
+        drop(looking);
+        // Never started (its guard never wrote): over.
+        drop(Live::create(&live).unwrap());
+        quiet_dir(&live, Duration::from_millis(50)).await.unwrap();
+        assert!(!live.exists());
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    /// A guard killed (alone) while its program plays: it said no outcome, and nothing can
+    /// confirm the program gone (its group's id may be another's by then): its entry stays
+    /// `started`, not confirmed, an hour later too.
+    #[tokio::test]
+    async fn an_entry_whose_guard_died_without_an_outcome_is_never_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let synth = dir.path().join("synth");
+        let pid = dir.path().join("pid");
+        crate::test_support::install(
+            &synth,
+            format!("#!/bin/sh\necho $$ > {}\nexec sleep 300\n", pid.display()),
+        );
+        let live = dir.path().join("live");
+        let entry = Live::create(&live).unwrap();
+        let path = entry.path.clone();
+        let mut run = Watched::spawn(&synth, &[], &[], Some(entry), false)
+            .await
+            .unwrap();
+        let synth_pid = pid_in(&pid, Duration::from_secs(10)).await;
+        let mut g = run.guard.take().unwrap();
+        run.done = true;
+        // The test's own child, not reaped yet.
+        g.start_kill().unwrap();
+        g.wait().await.unwrap();
+        drop(run);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), guard::STARTED);
+        assert!(pid_alive(synth_pid), "the program plays on");
+        assert!(quiet_dir(&live, Duration::from_millis(100)).await.is_err());
         let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
         std::fs::File::options()
             .write(true)
@@ -2142,27 +2432,97 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        quiet_dir(&live, Duration::from_millis(200)).await.unwrap();
+        assert!(quiet_dir(&live, Duration::from_millis(100)).await.is_err());
+        assert!(path.exists());
+        // The program this test started, still running (init's child now).
+        // SAFETY: signals the group of a process this test started, still there.
+        unsafe {
+            libc::kill(-synth_pid, libc::SIGKILL);
+        }
+    }
+
+    /// A guard gone without saying its outcome (its socket ended): its entry decides once
+    /// free: held still, not yet; empty (it never started the program), confirmed; `started`,
+    /// not. Without an entry, not confirmed.
+    #[test]
+    fn a_guard_gone_without_an_outcome_is_judged_by_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = || {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            ours.set_nonblocking(true).unwrap();
+            drop(theirs);
+            Control {
+                sock: ours,
+                said: Said::default(),
+            }
+        };
+        // Once free: a process another test forks holds a copy of the lock until it execs
+        // (a binary just built can take a second to exec).
+        let free = |path: &Path| {
+            for _ in 0..500 {
+                if let Some(o) = gone().outcome(Some(path)) {
+                    return Some(o);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            None
+        };
+        let held = Live::create(dir.path()).unwrap();
+        assert_eq!(gone().outcome(Some(&held.path)), None);
+        let path = held.path.clone();
+        drop(held);
+        assert_eq!(free(&path), Some(true));
         assert!(!path.exists());
+        let started = Live::create(dir.path()).unwrap();
+        let path = started.path.clone();
+        drop(started);
+        std::fs::write(&path, guard::STARTED).unwrap();
+        assert_eq!(free(&path), Some(false));
+        assert_eq!(gone().outcome(None), Some(false));
+    }
+
+    /// At most [`MAX_UNCONFIRMED`] unconfirmed entries stay in a speaker's directory: a
+    /// silence counts them all, then the oldest beyond go. A speaker's start keeps other
+    /// speakers' unconfirmed entries (within that) and removes what is over.
+    #[tokio::test]
+    async fn unconfirmed_entries_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let now = std::time::SystemTime::now();
+        let mut made = Vec::new();
+        for i in 0..MAX_UNCONFIRMED + 4 {
+            let entry = Live::create(&live).unwrap();
+            let path = entry.path.clone();
+            drop(entry);
+            std::fs::write(&path, guard::UNCONFIRMED).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(100 - i as u64))
+                .unwrap();
+            made.push(path);
+        }
+        let e = quiet_dir(&live, Duration::from_millis(50))
+            .await
+            .unwrap_err();
         assert!(
-            other.try_wait().unwrap().is_none(),
-            "the other group was signalled"
+            e.to_string()
+                .contains(&format!("{} of the speaker's", MAX_UNCONFIRMED + 4)),
+            "{e}"
         );
-        // Its group gone: over.
-        let entry = Live::create(&live).unwrap();
-        let path = entry.path.clone();
-        entry.set_group(other.id() as i32).unwrap();
-        other.kill().unwrap();
-        other.wait().unwrap();
-        assert_eq!(check_entry(&path), EntryState::Gone);
-        assert!(!path.exists());
-        // No group written (its watchdog went before): over.
-        let entry = Live::create(&live).unwrap();
-        let path = entry.path.clone();
-        drop(entry);
-        assert_eq!(check_entry(&path), EntryState::Gone);
-        quiet_dir(&live, Duration::from_millis(10)).await.unwrap();
-        assert!(!live.exists());
+        assert!(made[..4].iter().all(|p| !p.exists()), "the oldest went");
+        assert!(made[4..].iter().all(|p| p.exists()));
+        // Another speaker's start: what is over goes, the rest stays.
+        let over = Live::create(&live).unwrap();
+        let over_path = over.path.clone();
+        drop(over);
+        std::fs::write(&over_path, guard::CONFIRMED).unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        sweep(dir.path(), &dir.path().join("me"));
+        assert!(!over_path.exists() && !empty.exists());
+        assert_eq!(entries(&live).len(), MAX_UNCONFIRMED);
     }
 
     /// An utterance whose entry can't be made in its speaker's tracking directory is not
@@ -2181,60 +2541,42 @@ mod tests {
         assert_eq!(read(&p, "args"), "", "the program ran");
     }
 
-    /// The watchdog's waits with a `sleep` that takes whole seconds only (POSIX's): in
-    /// seconds, not a spin. A program that is still there (a zombie here) is waited for about
-    /// 2 s before the cancel.
+    /// The guard says how its program ended, and ends so itself: its exit code, or the
+    /// signal that killed it; an utterance said to its end is confirmed at once, its entry
+    /// removed.
     #[tokio::test]
-    async fn the_watchdog_waits_with_a_sleep_of_whole_seconds() {
+    async fn the_guard_ends_as_its_program_did() {
+        use std::os::unix::process::ExitStatusExt;
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        crate::test_support::install(
-            &bin.join("sleep"),
-            "#!/bin/sh\ncase \"$1\" in *.*) echo \"sleep: invalid time interval\" >&2; exit 1;; esac\nexec /bin/sleep \"$1\"\n",
-        );
-        let cancel = recorder(dir.path(), "cancel");
-        // Not reaped until the end: `kill -0` finds it.
-        let mut zombie = std::process::Command::new("true").spawn().unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let path = format!(
-            "{}:{}",
-            bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let mut watchdog = tokio::process::Command::new(WATCHDOG_SHELL)
-            .arg("-c")
-            .arg(WATCHDOG)
-            .arg("twr-speech-watchdog")
-            .arg(&cancel)
-            .env("PATH", path)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let mut pipe = watchdog.stdin.take().unwrap();
-        pipe.write_all(format!("{}\n", zombie.id()).as_bytes())
+        let seven = dir.path().join("seven");
+        crate::test_support::install(&seven, "#!/bin/sh\nexit 7\n");
+        let killed = dir.path().join("killed");
+        crate::test_support::install(&killed, "#!/bin/sh\nkill -USR1 $$\nsleep 5\n");
+        for (p, code, signal) in [
+            (&seven, Some(7), None),
+            (&killed, None, Some(libc::SIGUSR1)),
+        ] {
+            let mut run = Watched::spawn(p, &[], &[], None, false).await.unwrap();
+            let Ended::Exited(raw) = run.ended().await else {
+                panic!("not said");
+            };
+            let said = std::process::ExitStatus::from_raw(raw);
+            assert_eq!((said.code(), said.signal()), (code, signal));
+            let own = run.guard().wait().await.unwrap();
+            assert_eq!((own.code(), own.signal()), (code, signal));
+            run.finish(Duration::from_secs(1)).await;
+            assert!(run.done);
+        }
+        let live = dir.path().join("live");
+        let e = run_program_in("seven", &seven, &[], "hi", &[], true, Some(&live))
             .await
-            .unwrap();
-        let begun = std::time::Instant::now();
-        drop(pipe);
-        tokio::time::timeout(Duration::from_secs(10), watchdog.wait())
-            .await
-            .expect("the watchdog ended")
-            .unwrap();
-        // No arguments: printf prints one empty line.
-        assert_eq!(read(&cancel, "args"), "\n--\n", "the cancel ran");
-        assert!(
-            begun.elapsed() >= Duration::from_millis(1500),
-            "it did not wait: {:?}",
-            begun.elapsed()
-        );
-        zombie.wait().unwrap();
+            .unwrap_err();
+        assert!(e.to_string().contains("exit status: 7"), "{e}");
+        assert!(entries(&live).is_empty(), "confirmed: removed");
     }
 
-    /// An utterance said to its end lets the watchdog go: nothing is cancelled, and nothing
-    /// of it is left.
+    /// An utterance said to its end has its guard cancel nothing, and nothing of it is
+    /// left.
     #[tokio::test]
     async fn an_utterance_said_to_its_end_cancels_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -2265,7 +2607,7 @@ mod tests {
 
     /// A wrapper that starts its player in the background and exits at once, successfully:
     /// the player, left in its group, is killed as the utterance ends, not left playing (nor
-    /// left past a speaker killed later, whose watchdog was let go).
+    /// left past a speaker killed later, whose guard was done).
     #[tokio::test]
     async fn a_player_left_in_the_background_ends_with_its_utterance() {
         let dir = tempfile::tempdir().unwrap();

@@ -244,8 +244,8 @@ export interface SpeakerEvent {
    * failed or did not finish. Without that line, and when it did not quit cleanly (asked to
    * stop with SIGTERM, killed with SIGKILL, or ended by itself), `twr speech silence --engine
    * <engine> --speaker <instance>` (the engine and instance its first line named; without an
-   * instance, from an older `twr`, `--engine` alone) first kills and waits out every program
-   * of that speaker's utterances still there, then stops what that engine may still play
+   * instance, from an older `twr`, `--engine` alone) first waits until the guard of every
+   * utterance of that speaker confirmed its program gone, then stops what that engine may still play
    * outside it (speech-dispatcher's queue): true once that said the machine is silent, false when it
    * failed, did not finish within {@link SPEAKER_SILENCE_TIMEOUT}, or the engine is unknown
    * (nothing is run then). Absent while it runs, when it could not be started, and when no

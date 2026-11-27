@@ -1218,10 +1218,11 @@ enum SpeechCmd {
         all_workspaces: bool,
     },
     /// Stop what the engine a speaker played with may still be playing outside it, for a
-    /// program whose `twr speak` was killed: with `--speaker`, first every program of that
-    /// speaker's utterances still there is killed and waited for until gone; then, with
-    /// speech-dispatcher (`spd`), `spd-say -C`, waited for. Within 3 seconds; exits 0 once
-    /// silent, non-zero with why when it could not be confirmed (docs/read-aloud.md#silence).
+    /// program whose `twr speak` was killed: with `--speaker`, first it waits until the guard
+    /// of every utterance of that speaker confirmed its program gone (it signals nothing);
+    /// then, with speech-dispatcher (`spd`), `spd-say -C`, waited for. Within 3 seconds;
+    /// exits 0 once silent, non-zero with why when it could not be confirmed
+    /// (docs/read-aloud.md#silence).
     Silence {
         /// The engine the speaker played with (`engine` of its `--control stdio` first
         /// line); without it, `[speech] engine`'s.
@@ -1560,6 +1561,17 @@ fn main() -> ExitCode {
     // nothing of twr's (arguments, logging, a runtime) touches the job's process.
     if std::env::args_os().nth(1).as_deref() == Some(twr_hub::job_gate::GATE_ARG.as_ref()) {
         twr_hub::job_gate_main(std::env::args_os().skip(1).collect());
+    }
+    // An utterance's guard (`twr speech guard`, hidden: a speaker runs it as the parent of
+    // each of its programs, `twr_speech::guard`): before anything else, so nothing of twr's
+    // (arguments, logging, a runtime) touches the program it starts.
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new("speech"))
+            && args.next().as_deref() == Some(std::ffi::OsStr::new("guard"))
+        {
+            twr_speech::guard::main(args.collect());
+        }
     }
     // The bundled desktop validates form arguments with this exact clap grammar before
     // opening a terminal. No configuration, hub, runtime or user operation is started.
