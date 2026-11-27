@@ -728,6 +728,19 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   otherwise the usual error, which says the request may have been done. An answer of the hub's
   (`rpc_error`) is passed on as for any request. Without `once` (or with `false`), a request
   behaves as before; an older companion ignores the field.
+  A request may also name the hub it is for, `"hub":"<session>"` at that same top level (the
+  `hub` of the `connection` and `state` lines the client acted on, below). Each hub process
+  has its own session, random at its start (`hello`'s and `hub.info`'s `hub_session`), and a
+  connection reaches one hub process for as long as it lasts: the companion writes such a
+  request only over a connection whose own `hello` named that session (an idle one of another
+  hub is skipped). When the hub answering the socket now is another (the one the client saw
+  exited, and a new one took its socket), nothing is written to it and the reply is
+  `{"id":N,"error":"not sent: hub changed (…)"}`, so a voice command cancelled meanwhile never
+  reaches a hub the client did not see. A request without `hub` goes to whichever hub answers,
+  as before; an older companion ignores the field (and an older hub names no session, so a
+  request naming one is not sent to it). The companion's idle hub connections are dropped
+  each time its control connection comes up or is lost, and one whose hydration failed is
+  not reused.
   Its transcript stream, `desktop.subscribe {thread, since?, subscription}` (the desktop and
   mobile apps', one at a time): `{"type":"thread","thread","subscription","event"}` per event
   after `since`. The ack is `{"ok":true,"head":N}`, `head` the thread's last seq as the hub's
@@ -740,9 +753,10 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   then `{"type":"transcript-error","thread","subscription","error"}` for older clients.
   Neither has an `event`.
   Each connection the companion makes to the hub for the control stream is a generation,
-  counted up from 1: `{"type":"connection","connected":true,"generation":N}` once connection
-  N is up, `{"type":"state","generation":N,"state":…}` for each state projected from it (the
-  first is its snapshot), and `{"type":"connection","connected":false,"generation":N,
+  counted up from 1: `{"type":"connection","connected":true,"generation":N,"hub":"<session>"}`
+  once connection N is up, `{"type":"state","generation":N,"hub":"<session>","state":…}` for
+  each state projected from it (the first is its snapshot; `hub`: the session of the hub that
+  connection reached, absent for an older hub), and `{"type":"connection","connected":false,"generation":N,
   "error":…}` once it is lost (N: the last connection up, 0 if none was; also after an attempt
   that failed before connecting). A `state` line is written only while its connection is up:
   never after a later connection's `connected: true` (an update still pending as the link

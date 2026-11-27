@@ -26,17 +26,101 @@ struct Call {
     /// most, never again ([`deliver`]).
     #[serde(default)]
     once: bool,
+    /// `"hub":"<hub session>"` beside `id`, `method` and `params`: sent only over a connection
+    /// to that very hub process ([`acquire`], [`same_hub`]), the one whose `connection` and
+    /// `state` lines carried it; to no other, never.
+    #[serde(default)]
+    hub: Option<String>,
 }
+
+/// An authenticated RPC connection to a hub: the hub session its `hello` named (none: a hub
+/// from before `hub_session`), and the control epoch it was made in ([`Pool`]).
+struct Rpc {
+    c: Client,
+    hub: Option<String>,
+    epoch: u64,
+}
+
+impl Rpc {
+    /// A new connection to the hub at `socket`, stamped with `epoch`.
+    async fn open(socket: &std::path::Path, epoch: u64) -> Result<Rpc> {
+        let (c, hello) = connect(socket).await?;
+        Ok(Rpc {
+            c,
+            hub: hub_session(&hello),
+            epoch,
+        })
+    }
+}
+
+/// The hub session a `hello` (or `hub.info`) names: the identity of that one hub process.
+fn hub_session(answer: &Value) -> Option<String> {
+    answer["hub_session"].as_str().map(str::to_owned)
+}
+
 // Each bridge serves one workspace. Reuse authenticated RPC connections; keep
 // streams on their own sockets and permit concurrent long operations.
-static RPC_CLIENTS: std::sync::OnceLock<tokio::sync::Mutex<Vec<Client>>> =
-    std::sync::OnceLock::new();
-fn rpc_clients() -> &'static tokio::sync::Mutex<Vec<Client>> {
-    RPC_CLIENTS.get_or_init(|| tokio::sync::Mutex::new(Vec::new()))
+/// Idle RPC connections to reuse, at most [`Pool::MAX`]. Each is stamped with the control
+/// epoch it was made in, which [`control`] renews ([`Pool::renew`]) each time its connection
+/// comes up or is lost: one of an older epoch (made before the hub was lost or replaced, and
+/// in use meanwhile) is dropped, never put back nor handed out again.
+struct Pool {
+    idle: std::sync::Mutex<Vec<Rpc>>,
+    epoch: std::sync::atomic::AtomicU64,
 }
+
+impl Pool {
+    const MAX: usize = 8;
+
+    const fn new() -> Pool {
+        Pool {
+            idle: std::sync::Mutex::new(Vec::new()),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The epoch a connection made now is stamped with.
+    fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A new epoch: every connection idle or in use now is of an older one.
+    fn renew(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.idle.lock().unwrap().clear();
+    }
+
+    /// An idle connection of this epoch, if one is.
+    fn take(&self) -> Option<Rpc> {
+        let mut idle = self.idle.lock().unwrap();
+        let epoch = self.epoch();
+        while let Some(rpc) = idle.pop() {
+            if rpc.epoch == epoch {
+                return Some(rpc);
+            }
+        }
+        None
+    }
+
+    /// `rpc`, done with and fit for another request, kept while it is of this epoch and
+    /// there is room; else dropped.
+    fn put(&self, rpc: Rpc) {
+        let mut idle = self.idle.lock().unwrap();
+        if rpc.epoch == self.epoch() && idle.len() < Pool::MAX {
+            idle.push(rpc);
+        }
+    }
+}
+
+static RPC_POOL: Pool = Pool::new();
 static DEVICE_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 async fn client(socket: &std::path::Path) -> Result<Client> {
+    Ok(connect(socket).await?.0)
+}
+
+/// A new authenticated connection to the hub at `socket`, and its `hello` answer.
+async fn connect(socket: &std::path::Path) -> Result<(Client, Value)> {
     let mut c = Client::connect(socket).await?;
     let name = std::env::var("TWR_CLIENT_NAME")
         .ok()
@@ -49,7 +133,7 @@ async fn client(socket: &std::path::Path) -> Result<Client> {
     let hello = c.hello(params).await?;
     // Never disguise an agent-launched process as a user. The hub remains authoritative.
     crate::runtime::ensure_user(&hello)?;
-    Ok(c)
+    Ok((c, hello))
 }
 
 /// How long a connection loop waits after a failed attempt before its next one.
@@ -69,9 +153,26 @@ async fn retry_pause(hub_ready: &mut watch::Receiver<()>) {
     }
 }
 
-/// The projected state of the hub connection it is of, by that connection's generation
-/// ([`control`]).
-type View = (u64, Value);
+/// The projected state of the hub connection it is of, by that connection's generation and
+/// the hub session it reached ([`control`]).
+#[derive(Clone, Default)]
+struct View {
+    generation: u64,
+    hub: Option<String>,
+    state: Value,
+}
+
+impl View {
+    /// A `type` line (`connection`, `state`) of this view's connection, `hub` with it when its
+    /// hub named its session.
+    fn line(&self, mut line: Value) -> Value {
+        line["generation"] = json!(self.generation);
+        if let Some(hub) = &self.hub {
+            line["hub"] = json!(hub);
+        }
+        line
+    }
+}
 
 /// The generation of the hub connection that is up now (none: between two), shared by
 /// [`control`] and [`pump_state`]. Each holds it while it writes: a `state` line goes out only
@@ -82,19 +183,19 @@ type Live = Arc<tokio::sync::Mutex<Option<u64>>>;
 /// How long the state pump gathers changes before it writes the latest.
 const STATE_PUMP_DELAY: Duration = Duration::from_millis(40);
 
-/// Writes the latest state (`{"type":"state","generation":N,"state":…}`) at most every
+/// Writes the latest state (`{"type":"state","generation":N,"hub":…,"state":…}`) at most every
 /// [`STATE_PUMP_DELAY`], while its connection is the one up ([`Live`]): one of a connection
 /// gone, or replaced meanwhile, is dropped (the new connection sends its own snapshot).
 async fn pump_state(mut views: watch::Receiver<View>, live: Live, out: mpsc::Sender<Value>) {
     while views.changed().await.is_ok() {
         tokio::time::sleep(STATE_PUMP_DELAY).await;
-        let (generation, view) = views.borrow_and_update().clone();
+        let view = views.borrow_and_update().clone();
         let live = live.lock().await;
-        if *live != Some(generation) {
+        if *live != Some(view.generation) {
             continue;
         }
         if out
-            .send(json!({"type":"state","generation":generation,"state":view}))
+            .send(view.line(json!({"type":"state","state":view.state})))
             .await
             .is_err()
         {
@@ -106,7 +207,8 @@ async fn pump_state(mut views: watch::Receiver<View>, live: Live, out: mpsc::Sen
 /// The control subscription, kept: each connection to the hub is a new generation, counted up
 /// from 1, which its `connection` lines and the states projected from it ([`View`]) carry.
 /// `connected: false` carries the generation of the connection that was lost (the last one up,
-/// 0 before the first).
+/// 0 before the first). `connected: true` and its states carry its hub's session (`hub`), as
+/// that connection's `hello` named it. Each change renews the RPC pool's epoch ([`Pool`]).
 async fn control(
     socket: PathBuf,
     tx: mpsc::Sender<Value>,
@@ -119,7 +221,8 @@ async fn control(
     loop {
         hub_ready.borrow_and_update();
         let result: Result<()> = async {
-            let mut c = client(&socket).await?;
+            let (mut c, hello) = connect(&socket).await?;
+            let mut hub = hub_session(&hello);
             let mut sub = c
                 .subscribe(
                     "control.subscribe",
@@ -132,19 +235,24 @@ async fn control(
                     fold =
                         serde_json::from_value(snapshot.clone()).context("Reading hub snapshot")?;
                 } else {
-                    c = client(&socket).await?;
+                    let (again, hello) = connect(&socket).await?;
+                    c = again;
+                    hub = hub_session(&hello);
                     sub = c
                         .subscribe("control.subscribe", json!({"since":0,"compact":true}))
                         .await?;
                 }
             }
             generation += 1;
+            let view = View { generation, hub, state: Value::Null };
             {
                 let mut up = live.lock().await;
+                RPC_POOL.renew();
                 *up = Some(generation);
-                tx.send(json!({"type":"connection","connected":true,"generation":generation}))
+                tx.send(view.line(json!({"type":"connection","connected":true})))
                     .await?;
             }
+            let shown = |state: &Value| View { state: state.clone(), ..view.clone() };
             presentation.lock().unwrap().retry_requests.extend(fold.capped.keys().cloned());
             // Which remote boxes are online now; their runners' events keep it after.
             if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -155,7 +263,7 @@ async fn control(
                 presentation.lock().unwrap().take_boxes(&info);
             }
             let mut displayed = presentation.lock().unwrap().project(&fold);
-            state.send_replace((generation, displayed.clone()));
+            state.send_replace(shown(&displayed));
             let mut hydrate = client(&socket).await?;
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             loop {
@@ -171,7 +279,7 @@ async fn control(
                         }
                     }
                     let next = presentation.lock().unwrap().project(&fold);
-                    if next != displayed { displayed = next; state.send_replace((generation, displayed.clone())); }
+                    if next != displayed { displayed = next; state.send_replace(shown(&displayed)); }
                     continue;
                 }};
                 let Some(mut item) = item else { break; };
@@ -193,7 +301,7 @@ async fn control(
                 fold.apply(&item.event, item.gseq);
                 presentation.lock().unwrap().runner_event(&item.event);
                 displayed = presentation.lock().unwrap().project(&fold);
-                state.send_replace((generation, displayed.clone()));
+                state.send_replace(shown(&displayed));
                 tx.send(json!({"type":"control","event":item.event,"gseq":item.gseq}))
                     .await?;
             }
@@ -201,8 +309,8 @@ async fn control(
         }
         .await;
         if let Err(e) = result {
-            rpc_clients().lock().await.clear();
             let mut up = live.lock().await;
+            RPC_POOL.renew();
             *up = None;
             if tx
                 .send(json!({"type":"connection","connected":false,"generation":generation,"error":e.to_string()}))
@@ -487,14 +595,10 @@ async fn run_call(
             let id = call.params["attn_id"].as_str().context("Request ID required")?;
             anyhow::ensure!(!presentation.lock().unwrap().incomplete.contains(id), "Load and review the full request before answering it.");
         }
-        let cached = rpc_clients().lock().await.pop();
-        let mut c = match cached {
-            Some(c) => c,
-            None => client(&socket).await.map_err(|e| unsent(e, call.once))?,
-        };
+        let mut c = acquire(&RPC_POOL, &socket, call.hub.as_deref(), call.once).await?;
         let mut params = call.params;
         if call.method == "memory.save" && params["rev"].as_str().is_none() {
-            match c.call("memory.read", json!({"name":params["name"]})).await {
+            match c.c.call("memory.read", json!({"name":params["name"]})).await {
                 Ok(_) => anyhow::bail!("This note already exists. Open it with Read / edit so its current revision is preserved."),
                 Err(error) if error.downcast_ref::<twr_core::proto::RpcError>().is_some_and(|e| e.code == twr_core::proto::codes::NOT_FOUND) => {},
                 Err(error) => return Err(error),
@@ -515,7 +619,9 @@ async fn run_call(
                 params["since"] = json!(twr_core::usage::parse_since(since, std::time::SystemTime::now().into())?.to_rfc3339());
             }
         }
-        let mut result = deliver(&mut c, &socket, &call.method, params, call.once).await?;
+        let mut result = deliver(&mut c, &socket, &call.method, params, call.once, call.hub.as_deref()).await?;
+        // A hydration that failed or timed out may leave a reply unread on `c`: not reused.
+        let mut reusable = true;
         // Hydrate historical transcript/event payloads as well as live subscriptions.
         if matches!(call.method.as_str(), "thread.events" | "thread.transcript") {
             if let Some(events) = result["events"].as_array_mut() {
@@ -523,8 +629,9 @@ async fn run_call(
                 let total=original.len();
                 let mut bytes=0;
                 for mut ev in original {
-                    if twr_core::blob::has_capped(&ev["data"]) {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), twr_core::blob::hydrate_deep(&mut ev["data"], &mut c)).await;
+                    if reusable && twr_core::blob::has_capped(&ev["data"]) {
+                        let hydrated = tokio::time::timeout(Duration::from_secs(5), twr_core::blob::hydrate_deep(&mut ev["data"], &mut c.c)).await;
+                        reusable = matches!(hydrated, Ok(Ok(_)));
                     }
                     crate::present_event(&mut ev);
                     let size=serde_json::to_vec(&ev)?.len();
@@ -540,8 +647,7 @@ async fn run_call(
                 }
             }
         }
-        let mut idle = rpc_clients().lock().await;
-        if idle.len() < 8 { idle.push(c); }
+        if reusable { RPC_POOL.put(c); }
         Ok(result)
     }.await;
     let response = match result {
@@ -559,15 +665,17 @@ async fn run_call(
 /// again on a new connection (then `c`); an uncertain mutation never is. A `once` request is
 /// never sent again, whatever happened: when the first attempt fails and the hub is known not
 /// to have executed it, the error says `not sent` ([`unsent`]); else it is the usual one (it
-/// may have been done).
+/// may have been done). With `hub`, a new connection is used only when it reached that hub
+/// ([`same_hub`]).
 async fn deliver(
-    c: &mut Client,
+    c: &mut Rpc,
     socket: &std::path::Path,
     method: &str,
     params: Value,
     once: bool,
+    hub: Option<&str>,
 ) -> Result<Value> {
-    let error = match c.call(method, params.clone()).await {
+    let error = match c.c.call(method, params.clone()).await {
         Ok(value) => return Ok(value),
         Err(error) => error,
     };
@@ -585,8 +693,47 @@ async fn deliver(
     if !resend {
         return Err(error);
     }
-    *c = client(socket).await?;
-    c.call(method, params).await
+    *c = Rpc::open(socket, c.epoch).await?;
+    same_hub(c, hub)?;
+    c.c.call(method, params).await
+}
+
+/// A connection for a request, `hub` its hub session if it names one: an idle one of this
+/// epoch to that hub ([`Pool::take`]; another hub's is dropped), else a new one, checked on
+/// its own `hello` before anything is sent over it ([`same_hub`]). No connection: the error
+/// says `not sent` when the request is `once` ([`unsent`]).
+async fn acquire(
+    pool: &Pool,
+    socket: &std::path::Path,
+    hub: Option<&str>,
+    once: bool,
+) -> Result<Rpc> {
+    while let Some(rpc) = pool.take() {
+        if same_hub(&rpc, hub).is_ok() {
+            return Ok(rpc);
+        }
+    }
+    let rpc = Rpc::open(socket, pool.epoch())
+        .await
+        .map_err(|e| unsent(e, once))?;
+    if let Err(e) = same_hub(&rpc, hub) {
+        pool.put(rpc);
+        return Err(e);
+    }
+    Ok(rpc)
+}
+
+/// Whether `rpc` is a connection to the hub session `hub` (none: to any hub). A request bound
+/// to a hub that is not this connection's is never written to it: the error says `not sent`
+/// and `hub changed`, so its sender knows no other hub got it.
+fn same_hub(rpc: &Rpc, hub: Option<&str>) -> Result<()> {
+    match hub {
+        Some(want) if rpc.hub.as_deref() != Some(want) => anyhow::bail!(
+            "not sent: hub changed (the request was for hub {want}; the hub answering now is {})",
+            rpc.hub.as_deref().unwrap_or("one that names no session")
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// `error`, for a request the hub did not get (or did not execute), marked as not sent when
@@ -632,7 +779,7 @@ pub async fn run(workspace: String) -> Result<()> {
         .map(|c| c.socket_path(&paths))
         .unwrap_or_else(|_| paths.socket.clone());
     let (tx, mut rx) = mpsc::channel::<Value>(256);
-    let (state_tx, state_rx) = watch::channel((0, Value::Null));
+    let (state_tx, state_rx) = watch::channel(View::default());
     let live: Live = Default::default();
     let writer = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
@@ -846,8 +993,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("hub.sock");
             let got = stopping_hub(UnixListener::bind(&socket).unwrap());
-            let mut c = client(&socket).await.unwrap();
-            let result = deliver(&mut c, &socket, "say", json!({"text": "hi"}), once).await;
+            let mut c = Rpc::open(&socket, 0).await.unwrap();
+            let result = deliver(&mut c, &socket, "say", json!({"text": "hi"}), once, None).await;
             tokio::time::sleep(Duration::from_millis(100)).await;
             let got = got.lock().unwrap().clone();
             if once {
@@ -895,8 +1042,8 @@ mod tests {
                 });
             }
         });
-        let mut c = client(&socket).await.unwrap();
-        let e = deliver(&mut c, &socket, "say", json!({}), true)
+        let mut c = Rpc::open(&socket, 0).await.unwrap();
+        let e = deliver(&mut c, &socket, "say", json!({}), true, None)
             .await
             .unwrap_err();
         let e = format!("{e:#}");
@@ -915,6 +1062,163 @@ mod tests {
         let call: Call =
             serde_json::from_str(r#"{"id":1,"method":"m","params":{"once":true}}"#).unwrap();
         assert!(!call.once, "only at the top");
+        assert_eq!(call.hub, None);
+        let call: Call =
+            serde_json::from_str(r#"{"id":1,"method":"m","params":{},"hub":"h1"}"#).unwrap();
+        assert_eq!(call.hub.as_deref(), Some("h1"));
+    }
+
+    /// A hub on `socket` whose `hello` names `session`, answering every request as the user's
+    /// and logging each method; its listener stops (the hub is gone) once `gone` is notified.
+    fn session_hub(
+        socket: &std::path::Path,
+        session: &'static str,
+        gone: Arc<tokio::sync::Notify>,
+    ) -> mpsc::UnboundedReceiver<String> {
+        let listener = UnixListener::bind(socket).unwrap();
+        let (log, methods) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let stream = tokio::select! {
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => stream,
+                        Err(_) => return,
+                    },
+                    _ = gone.notified() => return,
+                };
+                let log = log.clone();
+                let gone = gone.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut read = tokio::io::BufReader::new(read);
+                    loop {
+                        let request = tokio::select! {
+                            request = read_frame::<_, Request>(&mut read) => match request {
+                                Ok(Some(request)) => request,
+                                _ => return,
+                            },
+                            _ = gone.notified() => return,
+                        };
+                        let _ = log.send(request.method);
+                        let answer = Response::ok(
+                            request.id,
+                            json!({"identity": "user:test", "hub_session": session}),
+                        );
+                        if write_frame(&mut write, &answer).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        methods
+    }
+
+    fn drain(methods: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        std::iter::from_fn(|| methods.try_recv().ok()).collect()
+    }
+
+    /// A request for hub A, after A was replaced by hub B on the same socket (between the
+    /// client's check and its send): never written to B, and the error says `not sent` and
+    /// `hub changed`; the same request for B, or with no `hub`, is sent. A pooled connection
+    /// to A, alive or not, is never used for B.
+    #[tokio::test]
+    async fn a_request_bound_to_a_replaced_hub_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let pool = Pool::new();
+        let gone_a = Arc::new(tokio::sync::Notify::new());
+        let mut a = session_hub(&socket, "A", gone_a.clone());
+        // Same hub: sent; its connection is pooled.
+        let mut c = acquire(&pool, &socket, Some("A"), true).await.unwrap();
+        deliver(&mut c, &socket, "say", json!({}), true, Some("A"))
+            .await
+            .unwrap();
+        pool.put(c);
+        assert_eq!(drain(&mut a), ["hello", "say"]);
+        // A exits; B takes the socket.
+        gone_a.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::remove_file(&socket).unwrap();
+        let mut b = session_hub(&socket, "B", Arc::new(tokio::sync::Notify::new()));
+        // A's pooled connection (the control loop had not seen A go yet): the request goes
+        // over it, to A, which is gone, and fails; never to B.
+        let mut c = acquire(&pool, &socket, Some("A"), true).await.unwrap();
+        assert_eq!(c.hub.as_deref(), Some("A"));
+        deliver(&mut c, &socket, "say", json!({}), true, Some("A"))
+            .await
+            .unwrap_err();
+        // A new connection reaches B: nothing is written to it.
+        let e = format!(
+            "{:#}",
+            acquire(&pool, &socket, Some("A"), true)
+                .await
+                .err()
+                .expect("not sent")
+        );
+        assert!(e.contains("not sent") && e.contains("hub changed"), "{e}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(drain(&mut b), ["hello"], "B never got the request");
+        assert!(drain(&mut a).is_empty());
+        // For B (or for any hub): sent to B, never over A's pooled connection.
+        for hub in [Some("B"), None] {
+            let mut c = acquire(&pool, &socket, hub, true).await.unwrap();
+            assert_eq!(c.hub.as_deref(), Some("B"));
+            deliver(&mut c, &socket, "say", json!({}), true, hub)
+                .await
+                .unwrap();
+            pool.put(c);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(drain(&mut b), ["say", "say"], "on B's pooled connection");
+        assert!(drain(&mut a).is_empty());
+    }
+
+    /// A resend (a read whose reply was lost) on a new connection is also bound to the hub:
+    /// a new connection to another hub is not used.
+    #[tokio::test]
+    async fn a_resend_is_bound_to_the_hub_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let gone_a = Arc::new(tokio::sync::Notify::new());
+        let mut a = session_hub(&socket, "A", gone_a.clone());
+        let mut c = Rpc::open(&socket, 0).await.unwrap();
+        gone_a.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::remove_file(&socket).unwrap();
+        let mut b = session_hub(&socket, "B", Arc::new(tokio::sync::Notify::new()));
+        let e = deliver(&mut c, &socket, "thread.list", json!({}), false, Some("A"))
+            .await
+            .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("not sent") && e.contains("hub changed"), "{e}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(drain(&mut a), ["hello"]);
+        assert_eq!(drain(&mut b), ["hello"]);
+    }
+
+    /// A pooled connection of an older control epoch (made before the control connection was
+    /// lost or came up again, in use meanwhile) is dropped, neither put back nor handed out.
+    #[tokio::test]
+    async fn a_pooled_connection_of_an_older_epoch_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let _hub = session_hub(&socket, "A", Arc::new(tokio::sync::Notify::new()));
+        let pool = Pool::new();
+        let idle = Rpc::open(&socket, pool.epoch()).await.unwrap();
+        let in_use = Rpc::open(&socket, pool.epoch()).await.unwrap();
+        pool.put(idle);
+        pool.renew();
+        assert!(pool.take().is_none(), "the idle one was dropped");
+        pool.put(in_use);
+        assert!(pool.take().is_none(), "the one in use is not put back");
+        let fresh = Rpc::open(&socket, pool.epoch()).await.unwrap();
+        pool.put(fresh);
+        assert!(pool.take().is_some(), "one of this epoch is kept");
+        for _ in 0..Pool::MAX + 1 {
+            pool.put(Rpc::open(&socket, pool.epoch()).await.unwrap());
+        }
+        assert_eq!(pool.idle.lock().unwrap().len(), Pool::MAX);
     }
 
     async fn message(rx: &mut mpsc::Receiver<Value>) -> Value {
@@ -1031,7 +1335,7 @@ mod tests {
     fn control_loop(socket: PathBuf, hub_ready: watch::Receiver<()>) -> JoinHandle<()> {
         let (tx, mut rx) = mpsc::channel(256);
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        let (state, _) = watch::channel((0, Value::Null));
+        let (state, _) = watch::channel(View::default());
         tokio::spawn(control(
             socket,
             tx,
@@ -1088,7 +1392,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("hub.sock");
         let (tx, mut rx) = mpsc::channel(256);
-        let (state, mut first_state) = watch::channel((0, Value::Null));
+        let (state, mut first_state) = watch::channel(View::default());
         let (ready, _) = watch::channel(());
         let task = tokio::spawn(control(
             socket.clone(),
@@ -1123,20 +1427,27 @@ mod tests {
     /// An update pending in the state pump as the link drops is never written: not before the
     /// next connection's `connected: true` (the hub reconnected at once), nor after it, where
     /// it would pass for that connection's first state; nor one of a connection that is down.
-    /// Each state written carries its connection's generation.
+    /// Each state written carries its connection's generation and hub session.
     #[tokio::test(start_paused = true)]
     async fn a_state_of_a_connection_gone_is_never_written() {
+        fn view(generation: u64, state: &str) -> View {
+            View {
+                generation,
+                hub: Some(format!("hub-{generation}")),
+                state: json!(state),
+            }
+        }
         let (tx, mut rx) = mpsc::channel(16);
-        let (views, pending) = watch::channel((0, Value::Null));
+        let (views, pending) = watch::channel(View::default());
         let live: Live = Default::default();
         let pump = tokio::spawn(pump_state(pending, live.clone(), tx));
         *live.lock().await = Some(1);
-        views.send_replace((1, json!("first")));
+        views.send_replace(view(1, "first"));
         assert_eq!(
             rx.recv().await.unwrap(),
-            json!({"type":"state","generation":1,"state":"first"})
+            json!({"type":"state","generation":1,"hub":"hub-1","state":"first"})
         );
-        views.send_replace((1, json!("stale")));
+        views.send_replace(view(1, "stale"));
         *live.lock().await = None;
         *live.lock().await = Some(2);
         tokio::time::sleep(STATE_PUMP_DELAY * 3).await;
@@ -1144,12 +1455,12 @@ mod tests {
             rx.try_recv().is_err(),
             "a state of connection 1 was written"
         );
-        views.send_replace((2, json!("snapshot")));
+        views.send_replace(view(2, "snapshot"));
         assert_eq!(
             rx.recv().await.unwrap(),
-            json!({"type":"state","generation":2,"state":"snapshot"})
+            json!({"type":"state","generation":2,"hub":"hub-2","state":"snapshot"})
         );
-        views.send_replace((2, json!("late")));
+        views.send_replace(view(2, "late"));
         *live.lock().await = None;
         tokio::time::sleep(STATE_PUMP_DELAY * 3).await;
         assert!(rx.try_recv().is_err(), "a state was written while down");
@@ -1167,7 +1478,10 @@ mod tests {
                     let mut read = tokio::io::BufReader::new(read);
                     while let Ok(Some(request)) = read_frame::<_, Request>(&mut read).await {
                         let subscribe = request.method == "control.subscribe";
-                        let answer = Response::ok(request.id, json!({"identity": "user:test"}));
+                        let answer = Response::ok(
+                            request.id,
+                            json!({"identity": "user:test", "hub_session": "hub-a"}),
+                        );
                         if write_frame(&mut write, &answer).await.is_err() {
                             break;
                         }
@@ -1182,7 +1496,8 @@ mod tests {
     }
 
     /// Each hub connection is a generation, counted up from 1: its `connected: true`, the
-    /// states projected from it, and the `connected: false` of its loss carry it.
+    /// states projected from it, and the `connected: false` of its loss carry it; the first
+    /// two, the session of the hub that connection reached (`hub`).
     #[tokio::test]
     async fn each_hub_connection_is_a_new_generation() {
         let dir = tempfile::tempdir().unwrap();
@@ -1190,7 +1505,7 @@ mod tests {
         let drop = Arc::new(tokio::sync::Notify::new());
         dropping_hub(UnixListener::bind(&socket).unwrap(), drop.clone());
         let (tx, mut rx) = mpsc::channel(256);
-        let (state, mut views) = watch::channel((0, Value::Null));
+        let (state, mut views) = watch::channel(View::default());
         let (ready, _) = watch::channel(());
         let live: Live = Default::default();
         let task = tokio::spawn(control(
@@ -1210,13 +1525,20 @@ mod tests {
         }
         let up = next(&mut rx).await;
         assert_eq!(
-            (up["connected"].clone(), up["generation"].clone()),
-            (json!(true), json!(1))
+            (
+                up["connected"].clone(),
+                up["generation"].clone(),
+                up["hub"].clone()
+            ),
+            (json!(true), json!(1), json!("hub-a"))
         );
-        tokio::time::timeout(within, views.wait_for(|v| v.0 == 1))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(
+            within,
+            views.wait_for(|v| v.generation == 1 && v.hub.as_deref() == Some("hub-a")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(*live.lock().await, Some(1));
         drop.notify_waiters();
         let down = next(&mut rx).await;
@@ -1227,13 +1549,20 @@ mod tests {
         ready.send_replace(());
         let up = next(&mut rx).await;
         assert_eq!(
-            (up["connected"].clone(), up["generation"].clone()),
-            (json!(true), json!(2))
+            (
+                up["connected"].clone(),
+                up["generation"].clone(),
+                up["hub"].clone()
+            ),
+            (json!(true), json!(2), json!("hub-a"))
         );
-        tokio::time::timeout(within, views.wait_for(|v| v.0 == 2))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(
+            within,
+            views.wait_for(|v| v.generation == 2 && v.hub.as_deref() == Some("hub-a")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(*live.lock().await, Some(2));
         task.abort();
     }

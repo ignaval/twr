@@ -332,7 +332,10 @@ server that ignores SIGTERM is killed two seconds later (the watchdog outlives i
 process group is still there to kill). `twr` signals that group only while the watchdog, its
 child, is not reaped yet, and reaps it only where it signals (one owner, one lock): it sees the
 watchdog exit without reaping it, so a signal can't reach a group whose id was freed and taken
-by another process.
+by another process. So that the system never reaps the watchdog in its place, `twr voice serve`
+sets SIGCHLD back to its default as it starts when it inherited it ignored, and checks the
+watchdog is still its own unreaped child before each signal. The watchdog itself, once the pipe
+closes, signals only its own process group (never the server's pid, which it may have reaped).
 While it runs, the model stays in memory (148 MB for `base`, 488 MB for `small`).
 
 It listens only on 127.0.0.1, on a free port, and answers only under a random 128-bit path

@@ -918,6 +918,8 @@ struct Inner {
     /// [`HubOptions::ack_batch_delay`].
     ack_batch_delay: Duration,
     started_at: DateTime<Utc>,
+    /// This hub process's own identity, random at its start ([`Hub::session`]).
+    session: String,
     /// What is wrong with the configuration but does not stop the hub (`hub.info`'s
     /// `warnings`; logged): [`Config::warnings`] at start, and the warnings of the boxes added
     /// since (`Inner::warn`).
@@ -3037,6 +3039,13 @@ impl Hub {
         view
     }
 
+    /// This hub process's identity: random, made as it starts, never another hub's (`hello`'s
+    /// and `hub.info`'s `hub_session`). A client that must reach the very hub it saw (the
+    /// desktop bridge's `hub` check) compares it on the connection it sends over.
+    pub fn session(&self) -> &str {
+        &self.inner.session
+    }
+
     /// The id of the workspace this hub serves ([`HubOptions::workspace`]; `default` for
     /// none).
     pub fn workspace(&self) -> &str {
@@ -3197,6 +3206,7 @@ impl Hub {
             "workspace": self.workspace(),
             "workspace_name": workspace_name,
             "started_at": self.inner.started_at,
+            "hub_session": self.inner.session,
             "threads": core.registry.len(),
             "control_head": core.gseq,
             "open_attention": core.attention.len(),

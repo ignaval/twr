@@ -157,10 +157,12 @@ pub const MAX_IN_FLIGHT: usize = 4;
 const MAX_ANSWERS: usize = MAX_IN_FLIGHT + 4;
 
 /// The watchdog `whisper-server` runs under (`sh -c`, the program and its arguments after
-/// it, never through the shell's parsing): it holds the read end of a pipe whose write end
-/// only this process has, and stops the server when that pipe ends (this process ended,
-/// even killed: SIGTERM, then the whole group killed two seconds later), or ends itself when
-/// the server does.
+/// it, never through the shell's parsing), the leader of a process group of its own (as
+/// [`Server`]s are started): it holds the read end of a pipe whose write end only this process
+/// has, and stops the server when that pipe ends (this process ended, even killed: SIGTERM,
+/// then SIGKILL two seconds later, each to its own group, whose id can't be another's while
+/// the one sending is in it; never to the server's pid, which the shell may have reaped by
+/// then, and which another process may have taken), or ends itself when the server does.
 ///
 /// It outlives the server: SIGTERM to the group ([`Server::stop`]) only stops the server, the
 /// watchdog waiting on (its pipe reader ignores it), so the watchdog is reaped only once the
@@ -168,7 +170,7 @@ const MAX_ANSWERS: usize = MAX_IN_FLIGHT + 4;
 const WATCHDOG: &str = r#"exec 3<&0 0</dev/null
 "$@" 3<&- &
 p=$!
-{ trap '' TERM; read -r _ <&3; kill "$p" 2>/dev/null; sleep 2; kill -KILL 0; } &
+{ trap '' TERM; read -r _ <&3; kill -TERM 0 2>/dev/null; sleep 2; kill -KILL 0; } &
 w=$!
 t=
 trap 't=1' TERM
@@ -281,6 +283,8 @@ where
     F: Fn() -> anyhow::Result<Setup> + Send + Sync + 'static,
     S: std::future::Future<Output = ()>,
 {
+    // Before any watchdog is spawned: the system must not reap one ([`Leader::signal`]).
+    keep_zombies();
     let warm = Arc::new(Warm::new(options));
     // Stops the server however this ends: answered, failed, or dropped (SIGTERM).
     let _stop = StopOnDrop(warm.clone());
@@ -568,16 +572,74 @@ impl Leader {
     }
 
     /// Sends `sig` to its group, while the watchdog is not reaped (under the lock that
-    /// reaping takes): whether it was sent.
+    /// reaping takes) and is still this process's child, alive or a zombie (the system did
+    /// not reap it: [`keep_zombies`]): whether it was sent.
     fn signal(&self, sig: i32) -> bool {
         let child = self.child.lock().unwrap_or_else(|p| p.into_inner());
-        if child.is_none() {
+        if child.is_none() || !unreaped_child(self.pgid) {
             return false;
         }
         // SAFETY: a negative pid signals the process group led by our child, which is not
-        // reaped (it is in the slot, and only taken out of it, under this lock, to be reaped),
-        // so the id still names it.
+        // reaped (it is in the slot, and only taken out of it, under this lock, to be reaped;
+        // and the system keeps it as a zombie until then: just checked), so the id still
+        // names it.
         unsafe { libc::kill(-self.pgid, sig) == 0 }
+    }
+}
+
+/// Whether `pid` is a child of this process not reaped yet (alive, or a zombie whose pid, and
+/// group id, nothing else can take): looked at without waiting or reaping (`waitid` with
+/// `WNOHANG | WNOWAIT`). Not: reaped (by the system, SIGCHLD ignored) or never ours.
+fn unreaped_child(pid: i32) -> bool {
+    let Ok(id) = libc::id_t::try_from(pid) else {
+        return false;
+    };
+    loop {
+        // SAFETY: a zeroed siginfo_t is a valid out-parameter; `WNOWAIT` leaves the child as
+        // it is, `WNOHANG` returns at once.
+        let r = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if r == 0 {
+            return true;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+/// Makes sure the system keeps each child of this process that exits a zombie until it is
+/// reaped: SIGCHLD ignored, or `SA_NOCLDWAIT` (both inheritable, and kept by Tokio's pidfd
+/// spawns on Linux, which install no handler), would have it reaped as it exits, its pid and
+/// group id free for another process while a [`Leader`] still takes them as its watchdog's.
+/// Ignored, SIGCHLD is set to its default (which ignores it as well, keeping zombies); a
+/// handler is kept, without `SA_NOCLDWAIT`. `twr voice serve` does it as it starts
+/// ([`run_until`]) and before each watchdog is spawned.
+pub fn keep_zombies() {
+    // SAFETY: reads, then sets, this process's disposition of SIGCHLD; a zeroed sigaction is
+    // a valid out-parameter.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) != 0 {
+            return;
+        }
+        let ignored = old.sa_sigaction == libc::SIG_IGN;
+        if !ignored && old.sa_flags & libc::SA_NOCLDWAIT == 0 {
+            return;
+        }
+        let mut new = old;
+        if ignored {
+            new.sa_sigaction = libc::SIG_DFL;
+        }
+        new.sa_flags &= !libc::SA_NOCLDWAIT;
+        libc::sigaction(libc::SIGCHLD, &new, std::ptr::null_mut());
     }
 }
 
@@ -952,6 +1014,7 @@ impl Warm {
         if let Some(n) = engine::threads() {
             args.extend(["-t".into(), n.to_string().into()]);
         }
+        keep_zombies();
         let mut child = tokio::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(WATCHDOG)
@@ -3488,6 +3551,134 @@ mod tests {
         assert!(!leader.signal(0), "nothing is signalled once it was reaped");
     }
 
+    /// A group whose id is not that of a child of this process (here this process's own) is
+    /// never signalled, whatever is in the slot: [`unreaped_child`] holds only of a child not
+    /// reaped yet, alive or a zombie.
+    #[tokio::test]
+    async fn only_a_group_led_by_an_unreaped_child_is_signalled() {
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        assert!(unreaped_child(pid), "alive");
+        // SAFETY: no arguments.
+        let own = unsafe { libc::getpgrp() };
+        assert!(!unreaped_child(own), "not a child of this process");
+        let leader = Leader {
+            pgid: own,
+            child: Mutex::new(Some(child)),
+            exited: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(!leader.signal(0), "a group not led by a child of ours");
+        let mut child = leader.child.lock().unwrap().take().unwrap();
+        child.start_kill().unwrap();
+        // Exited, not reaped: a zombie, still ours.
+        // SAFETY: a zeroed siginfo_t is a valid out-parameter; `WNOWAIT` leaves it a zombie.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            assert_eq!(
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT
+                ),
+                0
+            );
+        }
+        assert!(unreaped_child(pid), "a zombie");
+        child.wait().await.unwrap();
+        assert!(!unreaped_child(pid), "reaped");
+    }
+
+    /// The environment variable that makes [`sigchld_ignored_helper`] run.
+    const SIGCHLD_HELPER: &str = "TWR_TEST_SIGCHLD_IGNORED";
+
+    /// Run by [`an_inherited_ignored_sigchld_is_made_safe`] alone, in its own process (it
+    /// changes SIGCHLD's disposition): says `zombie` when a child of it that exited after
+    /// [`keep_zombies`] was kept a zombie, `reaped` when not.
+    #[test]
+    fn sigchld_ignored_helper() {
+        if std::env::var_os(SIGCHLD_HELPER).is_none() {
+            return;
+        }
+        let disposition = || {
+            // SAFETY: reads this process's disposition; a zeroed sigaction is a valid
+            // out-parameter.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old);
+                old.sa_sigaction
+            }
+        };
+        if std::env::var_os("TWR_TEST_SIGCHLD_KEEP").is_some() {
+            keep_zombies();
+            assert_eq!(disposition(), libc::SIG_DFL);
+        } else {
+            assert_eq!(disposition(), libc::SIG_IGN, "inherited ignored");
+        }
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        std::thread::sleep(Duration::from_millis(300));
+        println!(
+            "SIGCHLD {}",
+            if unreaped_child(pid) {
+                "zombie"
+            } else {
+                "reaped"
+            }
+        );
+        std::mem::forget(child);
+    }
+
+    /// `twr voice serve` started with SIGCHLD ignored (inherited, as through Tokio's pidfd
+    /// spawns on Linux): [`keep_zombies`] sets it to its default, so a watchdog that exits
+    /// stays a zombie until its [`Leader`] reaps it; without it, the system (Linux's) would
+    /// reap it.
+    #[test]
+    fn an_inherited_ignored_sigchld_is_made_safe() {
+        use std::os::unix::process::CommandExt;
+        for keep in [false, true] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "serve::tests::sigchld_ignored_helper",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env(SIGCHLD_HELPER, "1");
+            if keep {
+                cmd.env("TWR_TEST_SIGCHLD_KEEP", "1");
+            }
+            // SAFETY: only `signal`, async-signal-safe, in the child before its exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
+            let out = cmd.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{said}");
+            let line = said
+                .lines()
+                .find(|l| l.starts_with("SIGCHLD "))
+                .unwrap_or_else(|| panic!("no outcome: {said}"));
+            if keep {
+                assert_eq!(line, "SIGCHLD zombie");
+            } else if cfg!(target_os = "linux") {
+                // (macOS keeps zombies with SIGCHLD ignored too.)
+                assert_eq!(line, "SIGCHLD reaped", "the case it guards against");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_server_ends_with_this_process_even_killed() {
         // The watchdog alone: its pipe's other end closes, and the server is stopped.
@@ -3498,6 +3689,8 @@ mod tests {
             .arg("twr-whisper-server")
             .arg(rig.bin.join("whisper-server"))
             .stdin(std::process::Stdio::piped())
+            // Its own group, as a server's: it signals that group.
+            .process_group(0)
             .spawn()
             .unwrap();
         let pipe = child.stdin.take().unwrap();

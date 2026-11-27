@@ -4,8 +4,8 @@
 //!
 //! | method              | params                                              | result |
 //! |---------------------|-----------------------------------------------------|--------|
-//! | `hello`             | `{client, token?, protocol?}`                       | `{client, identity, workspace, why?}` (`why`: for an agent's connection, why it counts as one, [`Conn::why`]) |
-//! | `hub.info`          | -                                                   | `{version, build, checkpoint_build, runner_protocol, drainable_protocols, listening, pid, db, started_at, threads, control_head, open_attention, orchestrator, boxes: [{name, transport, state, online, version, refused, last_error, notes, os, arch, build, running_build, switch_pending, restart_pending, epoch, launch, drain, agents}], agents, accounts, client, identity, why?, warnings}` (`why`: as `hello`'s; `accounts`: every runtime's, without directories, `hub::accounts`; the orchestrator and agents get each box's `name, state, online, version, agents` only, and of each agent `runtime, found, login`: `hub::box_agents`) |
+//! | `hello`             | `{client, token?, protocol?}`                       | `{client, identity, workspace, workspace_name, hub_session, why?}` (`why`: for an agent's connection, why it counts as one, [`Conn::why`]; `hub_session`: this hub process's random identity, `Hub::session`) |
+//! | `hub.info`          | -                                                   | `{version, build, checkpoint_build, runner_protocol, drainable_protocols, listening, pid, db, started_at, hub_session, threads, control_head, open_attention, orchestrator, boxes: [{name, transport, state, online, version, refused, last_error, notes, os, arch, build, running_build, switch_pending, restart_pending, epoch, launch, drain, agents}], agents, accounts, client, identity, why?, warnings}` (`why`: as `hello`'s; `accounts`: every runtime's, without directories, `hub::accounts`; the orchestrator and agents get each box's `name, state, online, version, agents` only, and of each agent `runtime, found, login`: `hub::box_agents`) |
 //! | `hub.glance`        | -                                                   | `{workspace, threads, running, permissions, questions, active, orchestrator: {id, name, status, preview, preview_seq} \| null}`: the hub's counts in one call, for the TUI's workspace sidebar (`hub::glance`) |
 //! | `box.add`           | `{name}` (users only)                               | `{box, transport, listening}`: box `name` of `config.toml` / `boxes.toml`, read again, added to the running hub (`hub::boxes`) |
 //! | `box.install`       | `{name}` (users only)                               | `{box}`: SSH box `name`'s supervisor tries again now (`crate::ssh_box`) |
@@ -2738,7 +2738,7 @@ async fn hello(hub: &Hub, conn: &mut Conn, p: Value) -> Result<Value, RpcError> 
         conn.client = format!("device:{}", device.id);
         conn.device = Some(device);
         return Ok(
-            json!({"client":conn.client,"identity":format!("user:{}",conn.client),"workspace":hub.workspace(),"workspace_name":hub.workspace_name()}),
+            json!({"client":conn.client,"identity":format!("user:{}",conn.client),"workspace":hub.workspace(),"workspace_name":hub.workspace_name(),"hub_session":hub.session()}),
         );
     }
     if conn.device.is_some() {
@@ -2803,7 +2803,7 @@ async fn hello(hub: &Hub, conn: &mut Conn, p: Value) -> Result<Value, RpcError> 
             conn.client = p.client;
             conn.token = Some(token);
             Ok(
-                json!({ "client": conn.client, "identity": "orchestrator", "workspace": hub.workspace(), "workspace_name": hub.workspace_name() }),
+                json!({ "client": conn.client, "identity": "orchestrator", "workspace": hub.workspace(), "workspace_name": hub.workspace_name(), "hub_session": hub.session() }),
             )
         }
         // Once a connection presented a token it stays the orchestrator's (or nobody's, when
@@ -2832,6 +2832,7 @@ async fn hello(hub: &Hub, conn: &mut Conn, p: Value) -> Result<Value, RpcError> 
                 "identity": identity,
                 "workspace": hub.workspace(),
                 "workspace_name": hub.workspace_name(),
+                "hub_session": hub.session(),
             });
             if let Some(why) = conn.why() {
                 out["why"] = json!(why);
@@ -3906,8 +3907,13 @@ mod tests {
             format!("device:{}", device.id),
             "{r}"
         );
+        // This hub process's session, the same in `hello` and `hub.info`.
+        let session = r["result"]["hub_session"].clone();
+        assert_eq!(session.as_str().map(str::len), Some(26), "{r}");
+        assert_eq!(session, hub.session());
         let r = call(2, "hub.info", Value::Null).await.unwrap();
         assert!(r["result"].is_object(), "{r}");
+        assert_eq!(r["result"]["hub_session"], session, "{r}");
         std::fs::write(&records, b"{\"devices\": [").unwrap();
         let r = call(3, "hub.info", Value::Null).await.unwrap();
         assert_eq!(r["error"]["code"], codes::INTERNAL, "{r}");

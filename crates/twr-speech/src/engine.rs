@@ -372,16 +372,19 @@ fn tracked() -> Option<PathBuf> {
     TRACKED.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-/// [`track`]'s cleanup of the speakers' directories in `parent` but `own`.
+/// [`track`]'s cleanup of the speakers' directories in `parent` but `own`. What can't be read
+/// is left as it is: nothing is removed for a scan that failed.
 fn sweep(parent: &Path, own: &Path) {
-    let Ok(all) = std::fs::read_dir(parent) else {
+    let Ok(all) = read_names(parent) else {
         return;
     };
     let mut kept = Vec::new();
-    for other in all.flatten().map(|e| e.path()).filter(|p| p != own) {
-        remove_strays(&other);
-        for entry in entries(&other) {
-            look(&entry);
+    for other in all.into_iter().filter(|p| p != own) {
+        if let Ok(names) = read_names(&other) {
+            remove_strays(&names);
+            for entry in entries(&names) {
+                look(&entry);
+            }
         }
         cap_dir(&other);
         // Only once empty: a speaker's directory with an utterance under way, or one not
@@ -395,7 +398,10 @@ fn sweep(parent: &Path, own: &Path) {
     if kept.len() > MAX_SPEAKERS {
         kept.sort();
         for (_, other) in &kept[..kept.len() - MAX_SPEAKERS] {
-            for entry in entries(other) {
+            let Ok(names) = read_names(other) else {
+                continue;
+            };
+            for entry in entries(&names) {
                 if look(&entry) == Look::Unconfirmed {
                     let _ = std::fs::remove_file(&entry);
                 }
@@ -405,35 +411,39 @@ fn sweep(parent: &Path, own: &Path) {
     }
 }
 
-/// The entries (`*.lock`) of a speaker's directory.
-fn entries(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension() == Some(OsStr::new("lock")))
+/// The paths in `dir`, read whole with one open of it: an error when it can't be opened or
+/// read to its end (never a list cut short, which would pass for "nothing there").
+fn read_names(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    std::fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.path()))
         .collect()
 }
 
-/// Removes the entries of `dir` left half made (`*.new`, [`Live::create`]) that are free: their
-/// speaker died before it could hand them to a guard, so nothing was played for them.
-fn remove_strays(dir: &Path) {
-    let strays = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
+/// The entries (`*.lock`) of a speaker's directory, of its `names` ([`read_names`]).
+fn entries(names: &[PathBuf]) -> Vec<PathBuf> {
+    names
+        .iter()
+        .filter(|p| p.extension() == Some(OsStr::new("lock")))
+        .cloned()
+        .collect()
+}
+
+/// Removes the entries of a directory of `names` ([`read_names`]) left half made (`*.new`,
+/// [`Live::create`]) that are free: their speaker died before it could hand them to a guard,
+/// so nothing was played for them. One that can't be looked at is left.
+fn remove_strays(names: &[PathBuf]) {
+    let strays = names
+        .iter()
         .filter(|p| p.extension() == Some(OsStr::new("new")));
     for stray in strays {
-        let Ok(file) = std::fs::File::open(&stray) else {
+        let Ok(file) = std::fs::File::open(stray) else {
             continue;
         };
         // SAFETY: an open descriptor of ours.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
             // Under the lock: a speaker that made it and had not locked it yet fails to, or
             // finds it gone as it renames it, and makes another.
-            let _ = std::fs::remove_file(&stray);
+            let _ = std::fs::remove_file(stray);
         }
     }
 }
@@ -479,18 +489,26 @@ fn look(path: &Path) -> Look {
     }
 }
 
-/// Keeps at most [`MAX_UNCONFIRMED`] unconfirmed entries in `dir`, dropping the oldest.
+/// Keeps at most [`MAX_UNCONFIRMED`] unconfirmed entries in `dir`, dropping the oldest. When
+/// the directory, or the age of one of them, can't be read, none is dropped (which are the
+/// oldest is not known): the next one caps it.
 fn cap_dir(dir: &Path) {
-    let mut unconfirmed: Vec<(std::time::SystemTime, PathBuf)> = entries(dir)
+    let Ok(names) = read_names(dir) else {
+        return;
+    };
+    let dated: std::io::Result<Vec<(std::time::SystemTime, PathBuf)>> = entries(&names)
         .into_iter()
         .filter(|p| look(p) == Look::Unconfirmed)
-        .map(|p| {
-            let t = std::fs::metadata(&p)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            (t, p)
+        .filter_map(|p| match std::fs::metadata(&p).and_then(|m| m.modified()) {
+            Ok(t) => Some(Ok((t, p))),
+            // Removed meanwhile (over, or capped by another): not one to count.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(Err(e)),
         })
         .collect();
+    let Ok(mut unconfirmed) = dated else {
+        return;
+    };
     if unconfirmed.len() <= MAX_UNCONFIRMED {
         return;
     }
@@ -891,17 +909,23 @@ pub(crate) async fn settle(limit: Duration) -> anyhow::Result<()> {
 /// removed; anything else is not confirmed (kept: nothing can confirm it later). The directory
 /// is removed once empty. `Ok` once every entry is over (no directory: nothing was played, an
 /// utterance that can't be tracked is not played); an error when one is not confirmed, or its
-/// guard still runs after `limit`. Entries beyond [`MAX_UNCONFIRMED`] are dropped, the oldest
-/// first, after counting.
+/// guard still runs after `limit`, or when the directory can't be read whole (with one open:
+/// [`read_names`]; out of descriptors, say), since what it holds is not known then. Entries
+/// beyond [`MAX_UNCONFIRMED`] are dropped, the oldest first, after counting.
 pub async fn quiet_dir(dir: &Path, limit: Duration) -> anyhow::Result<()> {
     let until = tokio::time::Instant::now() + limit;
-    let mut waiting = match std::fs::read_dir(dir) {
-        Ok(_) => entries(dir),
+    let names = match read_names(dir) {
+        Ok(names) => names,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => bail!("reading {}: {e}", dir.display()),
+        Err(e) => bail!(
+            "reading {}: {e}: the speaker's utterances are not confirmed gone, it may still be \
+             speaking",
+            dir.display()
+        ),
     };
+    let mut waiting = entries(&names);
     let mut unconfirmed = 0;
-    remove_strays(dir);
+    remove_strays(&names);
     loop {
         waiting.retain(|path| match look(path) {
             Look::Held => true,
@@ -2482,6 +2506,129 @@ mod tests {
         other.wait().unwrap();
     }
 
+    /// The environment variable that makes [`quiet_dir_out_of_descriptors_helper`] run: the
+    /// tracking directory it looks at.
+    const FD_LIMIT_DIR: &str = "TWR_TEST_QUIET_DIR_FD_LIMIT";
+
+    /// Run by [`a_scan_that_fails_never_confirms_silence`] alone, in its own process: with
+    /// room for one more descriptor only (the tracking directory's, once: a second open of it,
+    /// or any other, fails with `EMFILE`), says `ok` or `err: …` of `quiet_dir`.
+    #[test]
+    fn quiet_dir_out_of_descriptors_helper() {
+        let Some(live) = std::env::var_os(FD_LIMIT_DIR) else {
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        // SAFETY: the lowest free descriptor, closed again at once.
+        let free = unsafe { libc::fcntl(0, libc::F_DUPFD, 0) };
+        assert!(free >= 0);
+        // SAFETY: `free` was just made by this thread.
+        unsafe { libc::close(free) };
+        let limit = libc::rlimit {
+            rlim_cur: (free + 1) as libc::rlim_t,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: sets this process's own limit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let result = runtime.block_on(quiet_dir(Path::new(&live), Duration::from_millis(200)));
+        let limit = libc::rlimit {
+            rlim_cur: 1024,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: sets this process's own limit (back, to print).
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+        match result {
+            Ok(()) => println!("QUIET ok"),
+            Err(e) => println!("QUIET err: {e}"),
+        }
+    }
+
+    /// A tracking directory that can't be read whole is never taken for an empty one: out of
+    /// descriptors as it scans (room for one open of it only), with an utterance whose guard
+    /// still holds its entry, `quiet_dir` does not confirm silence; nor when the directory
+    /// can't be read at all (not a directory). Only a missing one means nothing was played.
+    #[tokio::test]
+    async fn a_scan_that_fails_never_confirms_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        // Held, as its guard holds it.
+        let mut entry = Live::create(&live).unwrap();
+        entry.file.write_all(guard::STARTED.as_bytes()).unwrap();
+        let out = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "engine::tests::quiet_dir_out_of_descriptors_helper",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env(FD_LIMIT_DIR, &live)
+            .output()
+            .await
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let line = said
+            .lines()
+            .find(|l| l.starts_with("QUIET "))
+            .unwrap_or_else(|| panic!("no outcome: {said}"));
+        assert!(line.starts_with("QUIET err:"), "{line}");
+        assert!(entry.path.exists(), "kept");
+        drop(entry);
+        // Not a directory: unreadable, not empty.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let e = quiet_dir(&file, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("not confirmed gone"), "{e}");
+        assert!(read_names(&file).is_err());
+        // Missing: nothing was played.
+        quiet_dir(&dir.path().join("missing"), Duration::from_millis(50))
+            .await
+            .unwrap();
+    }
+
+    /// A directory that can't be read is never cleaned as if empty: [`cap_dir`] and
+    /// [`sweep`] drop nothing of it.
+    #[test]
+    fn a_directory_that_cannot_be_read_is_left_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("other");
+        for _ in 0..MAX_UNCONFIRMED + 2 {
+            let mut e = Live::create(&live).unwrap();
+            e.file.write_all(guard::STARTED.as_bytes()).unwrap();
+        }
+        // Readable to its owner? Not when it is root, who reads anything.
+        // SAFETY: no arguments.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o300)).unwrap();
+        assert!(read_names(&live).is_err());
+        cap_dir(&live);
+        sweep(dir.path(), &dir.path().join("me"));
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            entries(&read_names(&live).unwrap()).len(),
+            MAX_UNCONFIRMED + 2,
+            "nothing dropped"
+        );
+        // Once readable, capped; once free: a process another test forks holds a copy of a
+        // lock until it execs.
+        for _ in 0..500 {
+            cap_dir(&live);
+            if entries(&read_names(&live).unwrap()).len() == MAX_UNCONFIRMED {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("not capped");
+    }
+
     /// A guard killed (alone) while its program plays: it said no outcome, and nothing can
     /// confirm the program gone (its group's id may be another's by then): its entry stays
     /// `started`, not confirmed, an hour later too.
@@ -2713,7 +2860,10 @@ touch {}
         assert_eq!(entry.path.extension(), Some(OsStr::new("lock")));
         assert_eq!(std::fs::read_to_string(&entry.path).unwrap(), guard::NEW);
         assert_eq!(look(&entry.path), Look::Held);
-        assert_eq!(entries(&live), std::slice::from_ref(&entry.path));
+        assert_eq!(
+            entries(&read_names(&live).unwrap()),
+            std::slice::from_ref(&entry.path)
+        );
         entry.discard();
         let stray = live.join("0123.new");
         std::fs::write(&stray, "").unwrap();
@@ -2800,7 +2950,7 @@ touch {}
         std::fs::create_dir(&empty).unwrap();
         sweep(dir.path(), &dir.path().join("me"));
         assert!(!over_path.exists() && !empty.exists());
-        assert_eq!(entries(&live).len(), MAX_UNCONFIRMED);
+        assert_eq!(entries(&read_names(&live).unwrap()).len(), MAX_UNCONFIRMED);
     }
 
     /// An utterance whose entry can't be made in its speaker's tracking directory is not
@@ -2850,7 +3000,10 @@ touch {}
             .await
             .unwrap_err();
         assert!(e.to_string().contains("exit status: 7"), "{e}");
-        assert!(entries(&live).is_empty(), "confirmed: removed");
+        assert!(
+            entries(&read_names(&live).unwrap()).is_empty(),
+            "confirmed: removed"
+        );
     }
 
     /// An utterance said to its end has its guard cancel nothing, and nothing of it is
