@@ -1243,6 +1243,10 @@ pub struct Player {
     active: Option<Active>,
     /// The chunk the engine was told of last ([`Engine::prepare`]): `(play, chunk)`.
     prepared: Option<(u64, usize)>,
+    /// The engine is known to be silent: nothing was said yet, or the last chunk was said to
+    /// its end, or the last stop ([`Engine::after_stop`]) confirmed it. False while a chunk is
+    /// said, after one failed, and after a stop that could not confirm it.
+    quiet: bool,
 }
 
 impl std::fmt::Debug for Player {
@@ -1256,11 +1260,18 @@ impl std::fmt::Debug for Player {
 
 impl Player {
     /// Ends what is being said, as quitting does: the chunk's future dropped, then whatever
-    /// the engine still has silenced ([`Engine::after_stop`]: `spd-say -C`).
-    pub async fn silence(&mut self) {
-        if self.active.take().is_some() {
-            self.engine.after_stop().await;
+    /// the engine still has silenced ([`Engine::after_stop`]: `spd-say -C`), also what an
+    /// earlier stop could not confirm, or a chunk that failed may have left. `Ok` once the
+    /// engine is known to be silent (with nothing said since it last was, nothing is run); an
+    /// error when that could not be confirmed.
+    pub async fn silence(&mut self) -> anyhow::Result<()> {
+        self.active = None;
+        if self.quiet {
+            return Ok(());
         }
+        let r = self.engine.after_stop().await;
+        self.quiet = r.is_ok();
+        r
     }
 
     /// A player of `engine` speaking with `prefs`.
@@ -1270,6 +1281,7 @@ impl Player {
             engine,
             active: None,
             prepared: None,
+            quiet: true,
         }
     }
 
@@ -1298,12 +1310,17 @@ impl Player {
             };
             if !keep {
                 self.active = None;
-                self.engine.after_stop().await;
+                let r = self.engine.after_stop().await;
+                if let Err(e) = &r {
+                    tracing::debug!("{e:#}");
+                }
+                self.quiet = r.is_ok();
             }
         }
         if self.active.is_none() && !paused {
             if let Some((key, text)) = self.machine.current() {
                 let future = self.engine.speak(text, &self.machine.current_prefs());
+                self.quiet = false;
                 self.active = Some(Active {
                     key,
                     future,
@@ -1333,6 +1350,9 @@ impl Player {
         let result = (&mut a.future).await;
         let key = a.key;
         self.active = None;
+        // Said to its end: nothing of it is left. One that failed (`spd-say` killed by someone
+        // else) may have left speech-dispatcher speaking: a quit silences it.
+        self.quiet = result.is_ok();
         self.machine
             .chunk_done(key, result.map_err(|e| format!("{e:#}")));
     }

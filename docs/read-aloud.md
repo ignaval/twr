@@ -225,9 +225,12 @@ not held up: the TUI's own speaker on your laptop and `twr speak --ssh myserver`
 what it plays on stdout, one line each. The desktop app's voice mode runs one
 ([voice.md](voice.md#where-it-plays)). Its stdout lines:
 
-- `{"type":"speaker","device":"…","name":"…","features":["detached"]}` first, as it starts
-  (`features`: what it says beyond these lines; `detached`, the line below. An older `twr`
-  has none);
+- `{"type":"speaker","device":"…","name":"…","engine":"…","features":["detached"]}` first,
+  as it starts. `engine` is the engine it actually plays with: `say`, `avspeech`, `spd`,
+  `command` or `neural` (`auto` is the system's engine it found, `neural` without one); a
+  driver passes it to [`twr speech silence --engine`](#silence) once the speaker is gone.
+  `features`: what it says beyond these lines; `detached`, the line below. An older `twr`
+  has neither;
 - `{"type":"attached","device":"<device id>","workspace":"<workspace id>","attachment":"<attachment id>"}`
   (keys in this order) once a workspace's hub has registered the speaker, once per
   workspace, and again after each reconnect: from then on a request through that hub may
@@ -256,7 +259,14 @@ what it plays on stdout, one line each. The desktop app's voice mode runs one
   `"reading":{"thread":"<thread id>","seq":<n>}`, the message of that workspace being said
   (or paused in; a followed answer's message by the seq its latest piece came with), absent
   when none is (idle, between two messages, an announcement being said), ids only; and
-  `"request_only":true` with `--request-only` (below). An older `twr` has neither.
+  `"request_only":true` with `--request-only` (below). An older `twr` has neither;
+- `{"type":"stopped","silenced":true}` last, as it quits (`quit`, the end of its input,
+  SIGTERM, SIGINT, SIGHUP; also while it stands by), once it ran its engine's stop for what
+  it may still play (`spd-say -C` for `spd`, also after an earlier stop or a sentence that
+  failed). `"silenced":false` when that stop failed, its program was missing, or it did not
+  finish within 3 seconds: speech-dispatcher may still be speaking, though the speaker exits
+  0. A program that listens next waits for `true` (or runs `twr speech silence`). An older
+  `twr` has no such line.
 
 #### Request-only
 
@@ -351,16 +361,32 @@ speaker and stop with it.
 #### Silence
 
 With `spd`, the watchdog's `spd-say -C` can take a moment (up to 2 seconds) after a speaker
-is killed, and speech-dispatcher keeps speaking until it is done. A program that needs to know
-the machine is quiet before it listens (the desktop app's voice mode, once its speaker ended
-after SIGTERM or SIGKILL, or by itself) runs `twr speech silence` on the speaker's machine:
-it stops what the engine of `[speech]` (or `--engine`, the speaker's) may still be playing
-outside a speaker, and exits 0 once that is done. For `spd` (and `auto` that is `spd`), that
-is `spd-say -C`, waited for; `say`, `command`, `avspeech` and twr's own voices have nothing
-left once the speaker is gone (their groups are killed at once, or they played inside it),
-and neither has an engine this machine doesn't have. It takes at most 3 seconds, and exits
-non-zero with why when it can't confirm it (`spd-say -C` failed, or didn't finish). It needs
-no hub.
+is killed, and speech-dispatcher keeps speaking until it is done; it does nothing when
+`spd-say` is gone by then. A program that needs to know the machine is quiet before it
+listens runs `twr speech silence --engine <engine>` on the speaker's machine, with the
+`engine` the speaker's first `--control stdio` line named: it stops what that engine may
+still be playing outside a speaker, and exits 0 once that is done. For `spd`, that is
+`spd-say -C` (from `PATH`), waited for; `say`, `command`, `avspeech` and `neural` have
+nothing left once the speaker is gone (their groups are killed at once, or they played inside
+it): exit 0, nothing run. It takes at most 3 seconds, and exits non-zero with why when it
+can't confirm it: `spd-say` missing, failing, or not finishing. Without `--engine`, it takes
+the engine `[speech]` names (`spd`, or `auto` on Linux with `spd-say` installed, is `spd`'s;
+`spd` without `spd-say` is not confirmed). It needs no hub. `spd-say -C` cancels every
+program's speech on the machine (another speaker's, a screen reader's), so a driver runs it
+only for a speaker that may have played something.
+
+The desktop app's voice mode (`DesktopVoice`) decides `silenced` before it says its speaker
+ended (`running: false`), and listens only once that is true:
+
+- a speaker no hub ever attached (it ended by itself before, or stood by for another speaker
+  of the machine) played nothing: its end is said at once, without `silenced`, and nothing is
+  run;
+- a clean quit (told to, in time, exit 0): `silenced` is its `stopped` line's. Without that
+  line, `twr speech silence --engine <engine>` runs, and without an engine named either,
+  `silenced` is false;
+- any other end (SIGTERM or SIGKILL after it did not quit in time, a crash, an exit it was not
+  told to make): `twr speech silence --engine <engine>` runs (false when it fails, takes more
+  than 5 seconds, or no engine was named).
 
 ### macOS's voices
 

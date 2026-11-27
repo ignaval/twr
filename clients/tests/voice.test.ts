@@ -666,9 +666,16 @@ describe("desktop voice: the recognizer kept warm and the speaker", async () => 
   /**
    * A stand-in `twr` (Node): `voice serve --stdio` answers per `MODE` (`ok`, `error`, `crash`
    * on the first request, `old`: an older twr without it), `voice transcribe` answers "from
-   * cli", `speak` says it is attached. Every run and request is logged.
+   * cli", `speak` says it is attached. Every run and request is logged. `speak.engine`: the
+   * engine its first line names (`spd`; empty: none); `speak.stopped`: its last line as it
+   * quits (`true`, `false`, or `none`: no such line).
    */
-  const fake = (mode: string, options = {}, silence = "ok") => {
+  const fake = (
+    mode: string,
+    options = {},
+    silence = "ok",
+    speak: { engine?: string; stopped?: "true" | "false" | "none" } = {},
+  ) => {
     const dir = mkdtempSync(join(tmpdir(), "twr-voice-serve-"));
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
     const log = join(dir, "log");
@@ -681,6 +688,12 @@ const log = (s) => fs.appendFileSync(${JSON.stringify(log)}, s + "\\n");
 const [cmd, sub] = process.argv.slice(2);
 const mode = ${JSON.stringify(mode)};
 const silence = ${JSON.stringify(silence)};
+const engine = ${JSON.stringify(speak.engine ?? "spd")};
+const stoppedLine = ${JSON.stringify(speak.stopped ?? "true")};
+const speakerLine = (extra) => JSON.stringify({ type: "speaker", device: "dev-1", name: "x", ...(engine ? { engine } : {}), ...extra });
+// As \`twr speak\` quits: its last line, then its exit.
+const quit = () => stoppedLine === "none" ? process.exit(0)
+  : process.stdout.write(JSON.stringify({ type: "stopped", silenced: stoppedLine === "true" }) + "\\n", () => process.exit(0));
 log(process.argv.slice(2).join(" "));
 // Writes \`s\` in two, \`ñ\`'s two bytes on either side.
 const split = (stream, s) => new Promise((done) => {
@@ -727,7 +740,7 @@ if (cmd === "speech" && sub === "silence") {
   const say = (v) => console.log(JSON.stringify(v));
   const state = (ws, playing, reading) => say({ type: "state", workspace: ws, playing, paused: false, queued: 0, live: true, following: false, error: null, ...(reading ? { reading } : {}) });
   const note = (s) => setTimeout(() => process.stderr.write(s + "\\n"), 0);
-  say({ type: "speaker", device: "dev-1", name: "x", ...(mode === "detach" ? { features: ["detached"] } : {}) });
+  process.stdout.write(speakerLine(mode === "detach" ? { features: ["detached"] } : {}) + "\\n");
   const at = (ms, f) => setTimeout(f, ms);
   at(50, () => { say({ type: "attached", device: "dev-1", workspace: "default", attachment: "att-1" }); say({ type: "attached", device: "dev-1", workspace: "ws-2", attachment: "att-2" }); });
   // ws-2's reply is read (every workspace's line says the speaker speaks).
@@ -745,7 +758,7 @@ if (cmd === "speech" && sub === "silence") {
   // Another workspace's idle update: the speaker is quiet now.
   at(350, () => state("default", false));
   at(400, () => log("speak done"));
-  process.stdin.on("data", (d) => { if (String(d).includes("quit")) process.exit(0); });
+  process.stdin.on("data", (d) => { if (String(d).includes("quit")) quit(); });
 } else if (cmd === "speak" && mode === "split-speak") {
   console.log(JSON.stringify({ type: "speaker", device: "dev-1", name: "x" }));
   split(process.stdout, JSON.stringify({ type: "state", workspace: "default", playing: false, paused: false, queued: 0, live: true, following: false, error: "mañana falló" }) + "\\n")
@@ -753,8 +766,15 @@ if (cmd === "speech" && sub === "silence") {
     .then(() => process.exit(1));
 } else if (cmd === "speak") {
   if (mode === "stale-error") { process.stderr.write("error: speech engine: say not found on PATH\\n2026-11-27 10:00:00 twr speak: default: connected; live reading on\\ntwr speak: the state file is unreadable\\n"); process.exit(1); }
+  if (mode === "early-exit") { console.log(speakerLine({})); setTimeout(() => { process.stderr.write("twr speak: the state file is unreadable\\n"); process.exit(1); }, 20); return; }
+  if (mode === "standby") {
+    console.log(speakerLine({}));
+    setTimeout(() => process.stderr.write("twr speak: standing by: another speaker of this machine speaks for these hubs\\n"), 20);
+    process.stdin.on("data", (d) => { if (String(d).includes("quit")) quit(); });
+    return;
+  }
   if (mode === "unknown-flag") { process.stderr.write("error: unexpected argument '--request-only' found\\n\\n  tip: to pass '--request-only' as a value, use '-- --request-only'\\n\\nUsage: twr speak --control <MODE>\\n\\nFor more information, try '--help'.\\n"); process.exit(2); }
-  console.log(JSON.stringify({ type: "speaker", device: "dev-1", name: "x" }));
+  console.log(speakerLine({}));
   let n = 0;
   const attached = (ws) => console.log(JSON.stringify(mode === "old-speak" ? { type: "attached", device: "dev-1" } : { type: "attached", device: "dev-1", workspace: ws, attachment: "att-" + ++n, ...(process.argv.includes("--request-only") ? { request_only: true } : {}) }));
   setTimeout(() => attached("default"), 50);
@@ -778,7 +798,7 @@ if (cmd === "speech" && sub === "silence") {
     process.stdin.on("data", () => {});
     process.on("SIGTERM", () => { log("speak term"); if (mode === "deaf-speak") process.exit(0); });
     setInterval(() => {}, 1000);
-  } else process.stdin.on("data", (d) => { if (String(d).includes("quit")) process.exit(0); });
+  } else process.stdin.on("data", (d) => { if (String(d).includes("quit")) quit(); });
 }
 `,
     );
@@ -1180,7 +1200,8 @@ if (cmd === "speech" && sub === "silence") {
     await f.voice.speakerControl("start");
     await until(() => f.events.some((e) => e.speaker.attached));
     await f.voice.speakerControl("stop");
-    await until(() => f.runs().includes("speech silence"));
+    // The engine it named on its first line.
+    await until(() => f.runs().includes("speech silence --engine spd"));
     // A start meanwhile waits for it: the new speaker can't be cut by it.
     const started = f.voice.speakerControl("start");
     await until(
@@ -1190,6 +1211,8 @@ if (cmd === "speech" && sub === "silence") {
     expect(seen[0]).toContain("silence done");
     const end = f.events.find((e) => e.speaker.running === false)!.speaker;
     expect((end as { silenced?: boolean }).silenced).toBe(true);
+    // The engine it named stays on its end, for a host's own silence.
+    expect((end as { engine?: string }).engine).toBe("spd");
     await started;
     const speak = "speak --control stdio --announce --name " + speakerName();
     await until(() => f.runs().filter((r) => r === speak).length === 2);
@@ -1204,7 +1227,7 @@ if (cmd === "speech" && sub === "silence") {
     await f.voice.speakerControl("stop");
     await until(() => f.events.at(-1)?.speaker.running === false);
   });
-  it("says a silence that failed or did not finish, and runs none after a clean quit", async () => {
+  it("says a silence that failed or did not finish", async () => {
     const grace = {
       speakerQuitGrace: 100,
       speakerTermGrace: 150,
@@ -1212,13 +1235,14 @@ if (cmd === "speech" && sub === "silence") {
     };
     const silenced = (f: ReturnType<typeof fake>) =>
       (f.events.at(-1)!.speaker as { silenced?: boolean }).silenced;
-    // SIGTERM ends it, after it was escalated to.
+    // SIGTERM ends it, after it was escalated to; `twr speech silence --engine spd` fails
+    // (`spd-say` gone since): not silenced, though its exit was 0.
     const failing = fake("deaf-speak", grace, "fail");
     await failing.voice.speakerControl("start");
     await until(() => failing.events.some((e) => e.speaker.attached));
     await failing.voice.speakerControl("stop");
     await until(() => failing.events.at(-1)?.speaker.running === false);
-    expect(failing.runs()).toContain("speech silence");
+    expect(failing.runs()).toContain("speech silence --engine spd");
     expect(silenced(failing)).toBe(false);
 
     const hung = fake("deaf-speak", grace, "hang");
@@ -1228,21 +1252,106 @@ if (cmd === "speech" && sub === "silence") {
     await until(() => hung.events.at(-1)?.speaker.running === false);
     expect(silenced(hung)).toBe(false);
 
-    // Ended by itself (an error): silenced too.
+    // Killed, its first line naming no engine: nothing to aim a silence at, not silenced.
+    const nameless = fake("stubborn-speak", grace, "ok", { engine: "" });
+    await nameless.voice.speakerControl("start");
+    await until(() => nameless.events.some((e) => e.speaker.attached));
+    await nameless.voice.speakerControl("stop");
+    await until(() => nameless.events.at(-1)?.speaker.running === false);
+    expect(nameless.runs().some((r) => r.startsWith("speech silence"))).toBe(
+      false,
+    );
+    expect(silenced(nameless)).toBe(false);
+  });
+  it("takes a clean quit's word on its engine from its last line", async () => {
+    const silenced = (f: ReturnType<typeof fake>) =>
+      (f.events.at(-1)!.speaker as { silenced?: boolean }).silenced;
+    const quit = async (f: ReturnType<typeof fake>) => {
+      await f.voice.speakerControl("start");
+      await until(() => f.events.some((e) => e.speaker.attached));
+      await f.voice.speakerControl("stop");
+      await until(() => f.events.at(-1)?.speaker.running === false);
+    };
+    // Its own stop worked: silenced, nothing run.
+    const clean = fake("ok");
+    await quit(clean);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(clean.runs().some((r) => r.startsWith("speech silence"))).toBe(
+      false,
+    );
+    expect(silenced(clean)).toBe(true);
+
+    // Its `spd-say -C` failed, though it exited 0: not silenced, the mic must not open.
+    const failed = fake("ok", {}, "ok", { stopped: "false" });
+    await quit(failed);
+    expect(failed.runs().some((r) => r.startsWith("speech silence"))).toBe(
+      false,
+    );
+    expect(silenced(failed)).toBe(false);
+
+    // No last line: the engine it named is silenced before its end is said.
+    const unsaid = fake("ok", {}, "slow", { stopped: "none" });
+    const seen: string[][] = [];
+    const voice = unsaid.voice as unknown as { emit: (e: unknown) => void };
+    const emit = voice.emit;
+    voice.emit = (e) => {
+      if ((e as { speaker?: { running?: boolean } }).speaker?.running === false)
+        seen.push(unsaid.runs());
+      emit(e);
+    };
+    await quit(unsaid);
+    expect(seen[0]).toContain("speech silence --engine spd");
+    expect(seen[0]).toContain("silence done");
+    expect(silenced(unsaid)).toBe(true);
+
+    // Neither a last line nor an engine: not silenced, nothing run.
+    const blank = fake("ok", {}, "ok", { engine: "", stopped: "none" });
+    await quit(blank);
+    expect(blank.runs().some((r) => r.startsWith("speech silence"))).toBe(
+      false,
+    );
+    expect(silenced(blank)).toBe(false);
+  });
+  it("silences nothing for a speaker no hub attached", async () => {
+    const grace = { speakerQuitGrace: 100, speakerTermGrace: 150 };
+    const silenced = (f: ReturnType<typeof fake>) =>
+      (f.events.at(-1)!.speaker as { silenced?: boolean }).silenced;
+    const nothingRun = (f: ReturnType<typeof fake>) =>
+      expect(f.runs().some((r) => r.startsWith("speech silence"))).toBe(false);
+    // Ended by itself (an error) before it attached: its end said at once.
     const crashed = fake("stale-error");
     await crashed.voice.speakerControl("start");
     await until(() => crashed.events.at(-1)?.speaker.running === false);
-    expect(crashed.runs()).toContain("speech silence");
-    expect(silenced(crashed)).toBe(true);
+    nothingRun(crashed);
+    expect(silenced(crashed)).toBe(undefined);
+    const early = fake("early-exit");
+    await early.voice.speakerControl("start");
+    await until(() => early.events.at(-1)?.speaker.running === false);
+    nothingRun(early);
+    expect(silenced(early)).toBe(undefined);
+    expect((early.events.at(-1)!.speaker as { error?: string }).error).toBe(
+      "the state file is unreadable",
+    );
 
-    // Quit when told: nothing is run.
-    const clean = fake("ok");
-    await clean.voice.speakerControl("start");
-    await clean.voice.speakerControl("stop");
-    await until(() => clean.events.at(-1)?.speaker.running === false);
-    await new Promise((r) => setTimeout(r, 300));
-    expect(clean.runs()).not.toContain("speech silence");
-    expect(silenced(clean)).toBe(undefined);
+    // Standing by for another speaker, then quit (it played nothing).
+    const standing = fake("standby", grace, "ok", { stopped: "none" });
+    await standing.voice.speakerControl("start");
+    await until(() => standing.runs().some((r) => r.startsWith("speak ")));
+    await new Promise((r) => setTimeout(r, 100));
+    await standing.voice.speakerControl("stop");
+    await until(() => standing.events.at(-1)?.speaker.running === false);
+    await new Promise((r) => setTimeout(r, 200));
+    nothingRun(standing);
+    expect(silenced(standing)).toBe(undefined);
+
+    // Quit before any hub attached it.
+    const soon = fake("ok", {}, "ok", { stopped: "none" });
+    await soon.voice.speakerControl("start");
+    await soon.voice.speakerControl("stop");
+    await until(() => soon.events.at(-1)?.speaker.running === false);
+    await new Promise((r) => setTimeout(r, 200));
+    nothingRun(soon);
+    expect(silenced(soon)).toBe(undefined);
   });
   it("with an older twr, whose attached line names no workspace, says only attached", async () => {
     const f = fake("old-speak");

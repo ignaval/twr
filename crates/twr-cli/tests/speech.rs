@@ -620,6 +620,126 @@ fn speech_silence_waits_for_speech_dispatcher_to_stop() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "-C\n");
+    // The engines with nothing outside a speaker: done, nothing run, whatever `[speech]` says.
+    for engine in ["say", "avspeech", "command", "neural"] {
+        let (out, _) = silence(home.path(), &["--engine", engine]);
+        assert!(
+            out.status.success(),
+            "{engine}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "-C\n");
+    let (out, _) = silence(home.path(), &["--engine", "auto"]);
+    assert!(!out.status.success(), "a name no speaker reports");
+
+    // `spd` without `spd-say` (gone since the speaker ran): not confirmed, named or by
+    // `[speech]`.
+    std::fs::remove_file(bin.path().join("spd-say")).unwrap();
+    let bare = |home: &Path, args: &[&str]| {
+        command(home, &[&["speech", "silence"], args].concat())
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap()
+    };
+    for (home, args) in [
+        (other.path(), &["--engine", "spd"][..]),
+        (home.path(), &[][..]),
+    ] {
+        let out = bare(home, args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("spd-say not found"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// `twr speak --control stdio` with `spd` (a fake `spd-say` that speaks until it is killed):
+/// its first line names the engine it plays with, and a quit mid-utterance runs `spd-say -C`
+/// before its last line says whether the machine is silent: `false` when that cancel fails,
+/// `true` once it works.
+#[test]
+fn a_quit_says_whether_speech_dispatcher_was_silenced() {
+    let bin = tempfile::tempdir().unwrap();
+    let (calls, started, cancel_ok) = (
+        bin.path().join("calls"),
+        bin.path().join("started"),
+        bin.path().join("cancel-ok"),
+    );
+    script(
+        bin.path(),
+        "spd-say",
+        &format!(
+            "if [ \"$1\" = -C ]; then\n  echo cancel >> {calls}\n  [ -f {ok} ] && exit 0\n  echo 'cannot connect to speech-dispatcher' >&2\n  exit 1\nfi\ncat > /dev/null\necho x >> {started}\nexec sleep 300\n",
+            calls = calls.display(),
+            ok = cancel_ok.display(),
+            started = started.display(),
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let home = home_with("[speech]\nengine = \"spd\"\n");
+    let home = home.path();
+    twr_speech::StateStore::in_data_dir(&Paths::with_home(home).root().data_dir)
+        .update(|s| {
+            s.live
+                .insert(twr_speech::state::live_key("local", "default"), true);
+        })
+        .unwrap();
+    let _hub = start_hub(home);
+    let count = |p: &Path| {
+        std::fs::read_to_string(p)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    for (n, ok_cancel) in [(1, false), (2, true)] {
+        if ok_cancel {
+            std::fs::write(&cancel_ok, "").unwrap();
+        }
+        let mut speak = Proc(
+            command(
+                home,
+                &["speak", "--name", "spd speaker", "--control", "stdio"],
+            )
+            .env("PATH", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+        );
+        let out = lines(speak.0.stdout.take().unwrap());
+        let first: Value = serde_json::from_str(&next_line(&out, "the speaker line")).unwrap();
+        assert_eq!(first["type"], "speaker", "{first}");
+        assert_eq!(first["engine"], "spd", "{first}");
+        line_with(&out, "\"type\":\"attached\"");
+        let said = format!("Read this aloud, number {n}.");
+        ok(home, &["say", &said]);
+        poll("spd-say speaking", || (count(&started) >= n).then_some(()));
+        let cancels = count(&calls);
+        let mut stdin = speak.0.stdin.take().unwrap();
+        stdin.write_all(b"quit\n").unwrap();
+        let stopped: Value =
+            serde_json::from_str(&line_with(&out, "\"type\":\"stopped\"")).unwrap();
+        assert_eq!(
+            stopped,
+            json!({"type": "stopped", "silenced": ok_cancel}),
+            "cancel {ok_cancel}"
+        );
+        assert!(count(&calls) > cancels, "spd-say -C ran");
+        // Its last line.
+        assert!(
+            out.recv_timeout(WAIT).is_err(),
+            "nothing after the stopped line"
+        );
+        let status = poll("the speaker to quit", || speak.0.try_wait().unwrap());
+        assert!(status.success(), "{status}");
+    }
 }
 
 /// `twr speak --control stdio` says it reports disconnects (`features` of its first line),

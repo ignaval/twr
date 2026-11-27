@@ -3,7 +3,7 @@
 //! Every engine says one utterance (a chunk of at most `twr_core::speech::CHUNK_MAX`
 //! characters) at a time: [`Engine::speak`] returns a future that ends when it was said.
 //! Dropping that future stops the voice at once; [`Engine::after_stop`] then silences anything
-//! the engine keeps on its own (speech-dispatcher's queue). An engine that can pause in place
+//! the engine keeps on its own (speech-dispatcher's queue), and says whether it could. An engine that can pause in place
 //! says so from [`Engine::pause`]; for the others the player stops the chunk and says it again
 //! on resume.
 //!
@@ -29,8 +29,9 @@ use twr_core::config::{SpeechConfig, SpeechEngine};
 /// The future of one utterance ([`Engine::speak`]): `Ok` once it was said.
 pub type SpeakFuture = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
 
-/// A future with nothing to tell ([`Engine::after_stop`]).
-pub type QuietFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// The future of a stop ([`Engine::after_stop`]): `Ok` once the engine is silent, an error
+/// when that could not be confirmed (`spd-say -C` missing, failed or too slow).
+pub type StopFuture = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
 
 /// How the voice speaks.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,10 +95,11 @@ pub trait Engine: Send {
         false
     }
 
-    /// After a [`Engine::speak`] future was dropped before it ended: silences what the engine
-    /// keeps speaking by itself. Awaited before the next chunk starts.
-    fn after_stop(&mut self) -> QuietFuture {
-        Box::pin(async {})
+    /// After a [`Engine::speak`] future was dropped before it ended (or failed): silences
+    /// what the engine keeps speaking by itself; an error when it could not confirm that.
+    /// Awaited before the next chunk starts, and as a speaker quits.
+    fn after_stop(&mut self) -> StopFuture {
+        Box::pin(async { Ok(()) })
     }
 
     /// The chunk the player says after the one being said, with its prefs: an engine that
@@ -612,43 +614,68 @@ impl Engine for SpdEngine {
         })
     }
 
-    fn after_stop(&mut self) -> QuietFuture {
+    fn after_stop(&mut self) -> StopFuture {
         let program = self.program.clone();
-        Box::pin(async move {
-            let args = ["-C".to_string()];
-            let cancel = run_program("spd-say -C", &program, &args, "", &[]);
-            match tokio::time::timeout(SILENCE_TIMEOUT, cancel).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::debug!("{e}"),
-                Err(_) => tracing::debug!("spd-say -C did not finish"),
-            }
-        })
+        Box::pin(async move { silence_spd(&program, SILENCE_TIMEOUT).await })
     }
 }
 
 /// Most [`silence`] takes.
 pub const SILENCE_MAX: Duration = Duration::from_secs(3);
 
-/// Stops what the engine of `[speech]` (`engine` overrides `cfg.engine`) may still be playing
-/// on this machine outside a speaker process (`twr speech silence`), for a driver whose
-/// speaker ended without stopping cleanly (killed): `spd` (and `auto` that is `spd`) has
-/// speech-dispatcher, which plays the text and outlives `spd-say`, cancel what it has
-/// (`spd-say -C`), and waits for that. The others play in a speaker's process groups, which
-/// their watchdogs kill the moment the speaker is gone ([`WATCHDOG`]), or in the speaker's
-/// own process (AVSpeech, twr's voices): nothing to do. An engine this machine doesn't have
-/// played nothing: nothing to do either. Within [`SILENCE_MAX`]; an error when it could not
-/// be confirmed (`spd-say -C` failed or did not finish). `Ok(true)`: something was told to
-/// stop.
-pub async fn silence(cfg: &SpeechConfig, engine: Option<SpeechEngine>) -> anyhow::Result<bool> {
+/// The engines a speaker reports it plays with ([`Engine::name`], the `engine` of `twr speak
+/// --control stdio`'s first line), as [`silence_engine`] takes them.
+pub const ENGINE_NAMES: [&str; 5] = ["say", "avspeech", "spd", "command", "neural"];
+
+/// Stops what the engine named `name` (one of [`ENGINE_NAMES`]: the one a speaker said it
+/// played with) may still be playing on this machine outside a speaker process (`twr speech
+/// silence --engine`), for a driver whose speaker ended without stopping cleanly (killed):
+/// `spd` has speech-dispatcher, which plays the text and outlives `spd-say`, cancel what it
+/// has (`spd-say -C` of `PATH`), and waits for that; one that is missing, fails or does not
+/// finish within [`SILENCE_MAX`] is an error (not confirmed). The others play in a speaker's
+/// process groups, which their watchdogs kill the moment the speaker is gone ([`WATCHDOG`]),
+/// or in the speaker's own process (AVSpeech, twr's voices): nothing to do. `Ok(true)`:
+/// something was told to stop.
+pub async fn silence_engine(name: &str) -> anyhow::Result<bool> {
+    silence_engine_in(name, std::env::var_os("PATH").as_deref(), SILENCE_MAX).await
+}
+
+/// [`silence_engine`] with `path` as `$PATH`, within `limit`.
+async fn silence_engine_in(
+    name: &str,
+    path: Option<&OsStr>,
+    limit: Duration,
+) -> anyhow::Result<bool> {
+    match name {
+        "spd" => {
+            let Some(program) = which("spd-say", path) else {
+                bail!("spd-say not found on PATH: speech-dispatcher may still be speaking");
+            };
+            silence_spd(&program, limit).await?;
+            Ok(true)
+        }
+        "say" | "avspeech" | "command" | "neural" => Ok(false),
+        _ => bail!("speech engine {name:?}: one of {}", ENGINE_NAMES.join(", ")),
+    }
+}
+
+/// [`silence_engine`] for the engine `[speech]` names (`twr speech silence` without
+/// `--engine`): `spd` is `spd`'s, and so is `auto` on Linux when `spd-say` is installed (it
+/// plays the system's voices with it); any other engine has nothing to do.
+pub async fn silence(cfg: &SpeechConfig) -> anyhow::Result<bool> {
     let path = std::env::var_os("PATH");
-    let engine = engine.unwrap_or(cfg.engine);
-    let Ok(Kind::Spd(program)) =
-        resolve(engine, &cfg.command, std::env::consts::OS, path.as_deref())
-    else {
-        return Ok(false);
+    let spd = match cfg.engine {
+        SpeechEngine::Spd => true,
+        SpeechEngine::Auto => {
+            std::env::consts::OS == "linux" && which("spd-say", path.as_deref()).is_some()
+        }
+        _ => false,
     };
-    silence_spd(&program, SILENCE_MAX).await?;
-    Ok(true)
+    if spd {
+        silence_engine("spd").await
+    } else {
+        Ok(false)
+    }
 }
 
 /// `program -C` (`spd-say -C`), waited for at most `limit`.
@@ -790,6 +817,8 @@ pub struct FakeEngine {
     native_pause: bool,
     /// How long [`Engine::after_stop`] takes (`spd-say -C`'s wait).
     slow_stop: Option<Duration>,
+    /// [`Engine::after_stop`] fails with this (`spd-say -C` failed).
+    fail_stop: Option<String>,
     paused: tokio::sync::watch::Sender<bool>,
     finish: Arc<tokio::sync::Notify>,
 }
@@ -825,6 +854,13 @@ impl FakeEngine {
         self
     }
 
+    /// Fails to silence itself after a chunk was stopped ([`Engine::after_stop`]), as a
+    /// `spd-say -C` that fails.
+    pub fn with_failing_stop(mut self, error: &str) -> FakeEngine {
+        self.fail_stop = Some(error.to_string());
+        self
+    }
+
     fn make(per_chunk: Option<Duration>) -> (FakeEngine, FakeHandle) {
         let shared = Arc::new(Mutex::new(FakeShared {
             events: Vec::new(),
@@ -839,6 +875,7 @@ impl FakeEngine {
                 per_chunk,
                 native_pause: false,
                 slow_stop: None,
+                fail_stop: None,
                 paused,
                 finish: finish.clone(),
             },
@@ -988,11 +1025,15 @@ impl Engine for FakeEngine {
         true
     }
 
-    fn after_stop(&mut self) -> QuietFuture {
-        let wait = self.slow_stop;
+    fn after_stop(&mut self) -> StopFuture {
+        let (wait, fail) = (self.slow_stop, self.fail_stop.clone());
         Box::pin(async move {
             if let Some(w) = wait {
                 tokio::time::sleep(w).await;
+            }
+            match fail {
+                Some(e) => bail!("{e}"),
+                None => Ok(()),
             }
         })
     }
@@ -1062,7 +1103,7 @@ mod tests {
         assert!(read(&p, "stdin").ends_with("\n !-!CANCEL ALL\n"));
         assert_eq!(spd_text("!-!x"), " !-!x");
         assert_eq!(apple_text("a [[volm 0]] b [[[x"), "a [ [volm 0]] b [ [ [x");
-        e.after_stop().await;
+        e.after_stop().await.unwrap();
         assert!(read(&p, "args").ends_with("--\n-C\n--\n"));
         assert_eq!(
             (spd_rate(80), spd_rate(175), spd_rate(9999)),
@@ -1358,7 +1399,95 @@ mod tests {
             command: vec![slow.display().to_string()],
             ..SpeechConfig::default()
         };
-        assert!(!silence(&cfg, None).await.unwrap());
+        assert!(!silence(&cfg).await.unwrap());
+    }
+
+    /// `silence_engine` targets the engine named: `spd`'s `spd-say -C` of `PATH`, an error
+    /// when it is missing, fails or is slow; nothing for the others, an unknown name an error.
+    #[tokio::test]
+    async fn silencing_a_named_engine_confirms_or_says_why_not() {
+        let ok = tempfile::tempdir().unwrap();
+        let p = recorder(ok.path(), "spd-say");
+        let path = Some(ok.path().as_os_str());
+        let limit = Duration::from_secs(3);
+        assert!(silence_engine_in("spd", path, limit).await.unwrap());
+        assert_eq!(read(&p, "args"), "-C\n--\n");
+        for other in ["say", "avspeech", "command", "neural"] {
+            assert!(!silence_engine_in(other, path, limit).await.unwrap());
+        }
+        assert_eq!(read(&p, "args"), "-C\n--\n", "only spd runs it");
+        assert!(silence_engine_in("auto", path, limit).await.is_err());
+
+        let empty = tempfile::tempdir().unwrap();
+        let e = silence_engine_in("spd", Some(empty.path().as_os_str()), limit)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("not found"), "{e}");
+        // Nothing outside a speaker to stop for the others, missing programs or not.
+        assert!(
+            !silence_engine_in("say", Some(empty.path().as_os_str()), limit)
+                .await
+                .unwrap()
+        );
+
+        let failing = tempfile::tempdir().unwrap();
+        crate::test_support::install(
+            &failing.path().join("spd-say"),
+            "#!/bin/sh\necho 'no daemon' >&2\nexit 1\n",
+        );
+        let e = silence_engine_in("spd", Some(failing.path().as_os_str()), limit)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("no daemon"), "{e}");
+
+        let slow = tempfile::tempdir().unwrap();
+        crate::test_support::install(&slow.path().join("spd-say"), "#!/bin/sh\nexec sleep 30\n");
+        let begun = std::time::Instant::now();
+        let e = silence_engine_in(
+            "spd",
+            Some(slow.path().as_os_str()),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("did not finish"), "{e}");
+        assert!(
+            begun.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            begun.elapsed()
+        );
+    }
+
+    /// `spd`'s stop fails when `spd-say -C` fails, is missing or does not finish: a speaker
+    /// that quits says it may still be speaking.
+    #[tokio::test]
+    async fn an_spd_stop_that_fails_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing = dir.path().join("failing");
+        crate::test_support::install(&failing, "#!/bin/sh\necho 'no daemon' >&2\nexit 1\n");
+        let e = SpdEngine::with_program(&failing)
+            .after_stop()
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("no daemon"), "{e}");
+        let e = SpdEngine::with_program(dir.path().join("missing"))
+            .after_stop()
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("not found"), "{e}");
+        let slow = dir.path().join("slow");
+        crate::test_support::install(&slow, "#!/bin/sh\nexec sleep 30\n");
+        let begun = std::time::Instant::now();
+        let e = SpdEngine::with_program(&slow)
+            .after_stop()
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("did not finish"), "{e}");
+        assert!(
+            begun.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            begun.elapsed()
+        );
     }
 
     #[test]

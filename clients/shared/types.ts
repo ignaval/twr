@@ -146,10 +146,13 @@ export interface DesktopEvent {
     /** Each registration says it is request-only (desktop/voice.ts). */
     requestOnly?: boolean;
     /**
-     * It ended without quitting cleanly and `twr speech silence` ran before `running: false`:
-     * whether it confirmed this computer is silent (desktop/voice.ts).
+     * Set as it ends, once a hub had attached it: whether its engine is known to be silent
+     * (its `stopped` line after a clean quit, else `twr speech silence --engine`), decided
+     * before `running: false` (desktop/voice.ts).
      */
     silenced?: boolean;
+    /** The engine the speaker plays with, from its first line (desktop/voice.ts). */
+    engine?: string;
     error?: string;
   };
 }

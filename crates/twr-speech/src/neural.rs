@@ -18,7 +18,7 @@ use anyhow::anyhow;
 use twr_neural::audio::Output;
 use twr_neural::synth::{Say, Speech, Synth};
 
-use crate::engine::{Engine, Prefs, QuietFuture, SpeakFuture};
+use crate::engine::{Engine, Prefs, SpeakFuture, StopFuture};
 
 /// Why twr's voices can't play on a machine without an output device.
 pub const NO_OUTPUT: &str = "no audio output device for twr's voices";
@@ -103,10 +103,10 @@ impl Engine for NeuralEngine {
         true
     }
 
-    fn after_stop(&mut self) -> QuietFuture {
+    fn after_stop(&mut self) -> StopFuture {
         self.output.pause(false);
         self.output.clear();
-        Box::pin(async {})
+        Box::pin(async { Ok(()) })
     }
 
     fn prepare(&mut self, next: &str, prefs: &Prefs) {
@@ -245,10 +245,10 @@ impl Engine for AutoEngine {
         }
     }
 
-    fn after_stop(&mut self) -> QuietFuture {
+    fn after_stop(&mut self) -> StopFuture {
         match self.active.and_then(|side| self.engine(side)) {
             Some(e) => e.after_stop(),
-            None => Box::pin(async {}),
+            None => Box::pin(async { Ok(()) }),
         }
     }
 }

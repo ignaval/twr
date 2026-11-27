@@ -223,6 +223,12 @@ pub type AttachedHook = Arc<dyn Fn(&str, &str, Option<&str>) + Send + Sync>;
 /// ([`SpeakerOpts::observe`]) until it is over, its last state the idle one.
 pub type DetachedHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Told once as [`run_with`] ends after it started (a quit, a shutdown, also while it stood
+/// by), last: whether its engine is known to be silent. It ran the engine's stop
+/// ([`crate::player::Player::silence`]: `spd-say -C` for `spd`) for what it may still play;
+/// false when that failed, or did not finish in 3 s.
+pub type StoppedHook = Arc<dyn Fn(bool) + Send + Sync>;
+
 /// What [`run_with`] tells beyond [`SpeakerOpts`].
 #[derive(Clone, Default)]
 pub struct Hooks {
@@ -230,6 +236,8 @@ pub struct Hooks {
     pub attached: Option<AttachedHook>,
     /// [`DetachedHook`]; `None`: nobody.
     pub detached: Option<DetachedHook>,
+    /// [`StoppedHook`]; `None`: nobody.
+    pub stopped: Option<StoppedHook>,
 }
 
 impl std::fmt::Debug for Hooks {
@@ -237,6 +245,7 @@ impl std::fmt::Debug for Hooks {
         f.debug_struct("Hooks")
             .field("attached", &self.attached.is_some())
             .field("detached", &self.detached.is_some())
+            .field("stopped", &self.stopped.is_some())
             .finish()
     }
 }
@@ -388,14 +397,25 @@ pub async fn run_with(
                 }
                 // Its controls are read while it stands by: a quit (`q`, `quit`, the end of
                 // `--control stdio`'s input) ends it now. The others have nothing to act on
-                // yet (nothing is queued or playing): dropped.
+                // yet (nothing is queued or playing): dropped. It said nothing: silent.
                 let retry = tokio::time::sleep(OWNER_RETRY);
                 tokio::pin!(retry);
+                let stopped = || {
+                    if let Some(stopped) = &hooks.stopped {
+                        stopped(true);
+                    }
+                };
                 loop {
                     tokio::select! {
-                        _ = &mut shutdown => return Ok(()),
+                        _ = &mut shutdown => {
+                            stopped();
+                            return Ok(());
+                        }
                         key = next_key(&mut keys) => match key {
-                            Some(Key::Quit) => return Ok(()),
+                            Some(Key::Quit) => {
+                                stopped();
+                                return Ok(());
+                            }
                             Some(_) => {}
                             // The key reader ended (the terminal went away).
                             None => keys = None,
@@ -630,9 +650,24 @@ pub async fn run_with(
             state.playing.is_some() || state.queued > 0 || state.following
         });
     }
-    // Quitting stops the voice, also what speech-dispatcher still has of the chunk.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), player.silence()).await;
+    // Quitting stops the voice, also what speech-dispatcher still has of the chunk (or of
+    // one an earlier stop could not confirm silent): told to `hooks.stopped`.
+    let silent =
+        match tokio::time::timeout(std::time::Duration::from_secs(3), player.silence()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                report(&format!("speaker: the voice may still be speaking: {e:#}"));
+                false
+            }
+            Err(_) => {
+                report("speaker: the voice may still be speaking: its stop did not finish in 3 s");
+                false
+            }
+        };
     drop(key_guard);
+    if let Some(stopped) = &hooks.stopped {
+        stopped(silent);
+    }
     Ok(())
 }
 
@@ -1016,6 +1051,8 @@ mod tests {
         attached: Arc<Mutex<Vec<Told>>>,
         /// What the detached hook was told.
         detached: Arc<Mutex<Vec<String>>>,
+        /// What the stopped hook was told.
+        stopped: Arc<Mutex<Vec<bool>>>,
     }
 
     fn opts(store: &StateStore, notes: &Arc<Mutex<Vec<String>>>) -> SpeakerOpts {
@@ -1056,7 +1093,12 @@ mod tests {
         let told = attached.clone();
         let detached = Arc::new(Mutex::new(Vec::new()));
         let gone = detached.clone();
+        let stopped_told = Arc::new(Mutex::new(Vec::new()));
+        let silent = stopped_told.clone();
         let hooks = Hooks {
+            stopped: Some(Arc::new(move |quiet: bool| {
+                silent.lock().unwrap().push(quiet)
+            })),
             attached: Some(Arc::new(
                 move |ws: &str, device: &str, attachment: Option<&str>| {
                     told.lock().unwrap().push((
@@ -1090,6 +1132,7 @@ mod tests {
             notes,
             attached,
             detached,
+            stopped: stopped_told,
         }
     }
 
@@ -1699,6 +1742,8 @@ mod tests {
             .expect("it quit while standing by")
             .unwrap()
             .unwrap();
+        // It said nothing: silent.
+        assert_eq!(*r.stopped.lock().unwrap(), vec![true]);
 
         // Other controls leave it standing by; it speaks once the other one is gone.
         let mut r = start(&store, FakeEngine::manual());
@@ -2239,5 +2284,84 @@ mod tests {
             .unwrap()
             .iter()
             .any(|n| n.contains("connected")));
+    }
+
+    /// A quit runs the engine's stop for what it may still play, and tells the stopped hook
+    /// whether it is silent: false when the stop failed (`spd-say -C` failed), true after a
+    /// stop that worked, or with nothing said since the engine was last known silent.
+    #[tokio::test(start_paused = true)]
+    async fn a_quit_tells_whether_its_engine_is_silent() {
+        let (_d, store) = store();
+        live_on(&store, "default");
+        // Quit mid-chunk, its stop failing.
+        let (engine, fake) = FakeEngine::manual();
+        let mut r = start(
+            &store,
+            (engine.with_failing_stop("spd-say -C failed"), fake),
+        );
+        r.connect("default", None, 0).await;
+        r.item("default", msg(1, "One.", Origin::Live));
+        until("speaking", || r.fake.speaking()).await;
+        r.keys.send(Key::Quit).await.unwrap();
+        let (stopped, notes) = (r.stopped.clone(), r.notes.clone());
+        r.task.await.unwrap().unwrap();
+        assert_eq!(*stopped.lock().unwrap(), vec![false]);
+        assert!(notes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("may still be speaking") && n.contains("spd-say -C failed")));
+
+        // A stop that failed earlier (`s`) is tried again at the quit, nothing playing then.
+        let (engine, fake) = FakeEngine::manual();
+        let mut r = start(
+            &store,
+            (engine.with_failing_stop("spd-say -C failed"), fake),
+        );
+        r.connect("default", None, 0).await;
+        r.item("default", msg(2, "Two.", Origin::Live));
+        until("speaking", || r.fake.speaking()).await;
+        r.keys.send(Key::Stop).await.unwrap();
+        until("stopped", || !r.fake.speaking()).await;
+        let stopped = r.stopped.clone();
+        r.shut().await;
+        assert_eq!(*stopped.lock().unwrap(), vec![false]);
+
+        // Its stop works: silent.
+        let mut r = start(&store, FakeEngine::manual());
+        r.connect("default", None, 0).await;
+        r.item("default", msg(3, "Three.", Origin::Live));
+        until("speaking", || r.fake.speaking()).await;
+        let stopped = r.stopped.clone();
+        r.shut().await;
+        assert_eq!(*stopped.lock().unwrap(), vec![true]);
+
+        // Said to its end, then quit: nothing to stop, silent (a failing stop is not run).
+        let (engine, fake) = FakeEngine::manual();
+        let mut r = start(
+            &store,
+            (engine.with_failing_stop("spd-say -C failed"), fake),
+        );
+        r.connect("default", None, 0).await;
+        r.item("default", msg(4, "Four.", Origin::Live));
+        until("speaking", || r.fake.speaking()).await;
+        r.fake.finish();
+        until("finished", || r.fake.finished().len() == 1).await;
+        let stopped = r.stopped.clone();
+        r.shut().await;
+        assert_eq!(*stopped.lock().unwrap(), vec![true]);
+
+        // A stop that does not finish in time: not silent.
+        let (engine, fake) = FakeEngine::manual();
+        let mut r = start(
+            &store,
+            (engine.with_slow_stop(Duration::from_secs(10)), fake),
+        );
+        r.connect("default", None, 0).await;
+        r.item("default", msg(5, "Five.", Origin::Live));
+        until("speaking", || r.fake.speaking()).await;
+        let stopped = r.stopped.clone();
+        r.shut().await;
+        assert_eq!(*stopped.lock().unwrap(), vec![false]);
     }
 }

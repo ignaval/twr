@@ -846,17 +846,14 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
         request_only: args.request_only,
     };
     // The device id this speaker speaks as, shared by every speaker of this machine (the
-    // TUI's own too): a driver aims `speech.control` at it when this one stands by. Its
+    // TUI's own too): a driver aims `speech.control` at it when this one stands by. The
+    // engine it plays with (`twr speech silence --engine` targets it once it is gone). Its
     // `features`: `detached`, it says each disconnect ([`detached_line`]) and the states of
     // what it still says of that workspace until it is over.
     if args.control_stdio {
         let device = opts.state.load()?.device;
         let mut out = std::io::stdout().lock();
-        writeln!(
-            out,
-            "{}",
-            json!({"type": "speaker", "device": device, "name": opts.name, "features": ["detached"]})
-        )?;
+        writeln!(out, "{}", speaker_line(&device, &opts.name, engine.name()))?;
         out.flush()?;
     }
     let keys = args.control_stdio.then(stdio_keys);
@@ -879,18 +876,54 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
                 let _ = out.flush();
             }) as twr_speech::DetachedHook
         }),
+        // Its last line, once it stopped its engine as it quit: whether that is silent.
+        stopped: args.control_stdio.then(|| {
+            Arc::new(move |silenced: bool| {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{}", stopped_line(silenced));
+                let _ = out.flush();
+            }) as twr_speech::speaker::StoppedHook
+        }),
     };
     // `run` restores the terminal before it returns, so an error prints on a normal one.
     twr_speech::run_with(opts, link, engine, keys, shutdown, hooks).await
 }
 
-/// `twr speech silence`: what the root's `[speech]` engine (`engine` over it) may still play
-/// outside a speaker is stopped ([`twr_speech::engine::silence`]).
+/// `twr speech silence`: what the engine a speaker played with (`engine`, as its first
+/// `--control stdio` line names it: [`twr_speech::engine::silence_engine`]), else the root's
+/// `[speech]` engine ([`twr_speech::engine::silence`]), may still play outside a speaker is
+/// stopped; an error when that can't be confirmed.
 pub async fn silence(engine: Option<&str>, paths: &Paths) -> anyhow::Result<()> {
-    let engine = engine.map(parse_engine).transpose()?;
-    let config = Config::load_from(&paths.root())?;
-    twr_speech::engine::silence(&config.speech, engine).await?;
+    match engine {
+        Some(name) => twr_speech::engine::silence_engine(name).await?,
+        None => {
+            let config = Config::load_from(&paths.root())?;
+            twr_speech::engine::silence(&config.speech).await?
+        }
+    };
     Ok(())
+}
+
+/// `--control stdio`'s first line:
+/// `{"type":"speaker","device":"<device id>","name":"<name>","engine":"<engine>","features":["detached"]}`,
+/// `engine` the one it plays with ([`twr_speech::Engine::name`]: `say`, `avspeech`, `spd`,
+/// `command` or `neural`).
+fn speaker_line(device: &str, name: &str, engine: &str) -> String {
+    json!({
+        "type": "speaker",
+        "device": device,
+        "name": name,
+        "engine": engine,
+        "features": ["detached"],
+    })
+    .to_string()
+}
+
+/// `--control stdio`'s last line, as it quits (a quit, the end of its input, a signal) once
+/// it stopped its engine: `{"type":"stopped","silenced":true}`, or `false` when that stop
+/// failed or did not finish (speech-dispatcher may still be speaking).
+fn stopped_line(silenced: bool) -> String {
+    json!({"type": "stopped", "silenced": silenced}).to_string()
 }
 
 /// `--control stdio`'s line once a workspace's hub has registered the speaker (once per

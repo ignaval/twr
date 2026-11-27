@@ -25,10 +25,17 @@ const STOP_GRACE = 5_000;
 export const SPEAKER_QUIT_GRACE = 1_500;
 export const SPEAKER_TERM_GRACE = 3_000;
 /**
- * How long `twr speech silence` may take once a speaker ended without quitting cleanly (it
- * bounds itself to 3 seconds; this bounds a `twr` that stopped answering).
+ * How long `twr speech silence --engine` may take once a speaker ended without quitting
+ * cleanly, or without saying whether it silenced its engine (it bounds itself to 3 seconds;
+ * this bounds a `twr` that stopped answering).
  */
 export const SPEAKER_SILENCE_TIMEOUT = 5_000;
+/**
+ * This client sets `silenced` on every end of a speaker a hub attached (see
+ * {@link SpeakerEvent.silenced}): a host may wait for it before opening a microphone. An
+ * older client has no such export.
+ */
+export const SPEAKER_REPORTS_SILENCE = true;
 /** How long `twr voice serve` may take to say it is ready before the CLI is used instead. */
 const SERVE_READY_TIMEOUT = 10_000;
 /** `twr voice setup` downloads 148 MB: generous for a slow connection. */
@@ -230,17 +237,26 @@ export interface SpeakerEvent {
    */
   reading?: { workspace: string; thread: string; seq: number };
   /**
-   * Set as it ends (`running: false`) when it did not quit cleanly: it was asked to stop
-   * (SIGTERM) or killed (SIGKILL) after it did not quit in time, or it ended by itself (a
-   * crash, a signal from elsewhere, an exit it was not told to make). What its engine may
-   * still play outside it (speech-dispatcher's queue, which a killed speaker's `spd-say -C`
-   * stops only a moment later) was stopped with `twr speech silence` before `running: false`
-   * was published: true once that said the machine is silent, false when it failed, did not
-   * finish within {@link SPEAKER_SILENCE_TIMEOUT}, or the `twr` has no such command (an older
-   * one). Absent after a clean quit (nothing is run: it silenced itself), while it runs, and
-   * when it could not be started at all.
+   * Set as it ends (`running: false`), once a hub had attached it at least once: whether its
+   * engine is known to be silent, decided before `running: false` is published (wait for it
+   * before listening). After a clean quit (told to, in time, exit 0), its last line
+   * (`{"type":"stopped","silenced":…}`) says it: false when its own stop (`spd-say -C`)
+   * failed or did not finish. Without that line, and when it did not quit cleanly (asked to
+   * stop with SIGTERM, killed with SIGKILL, or ended by itself), `twr speech silence --engine
+   * <engine>` (the engine its first line named) stops what that engine may still play outside
+   * it (speech-dispatcher's queue): true once that said the machine is silent, false when it
+   * failed, did not finish within {@link SPEAKER_SILENCE_TIMEOUT}, or the engine is unknown
+   * (nothing is run then). Absent while it runs, when it could not be started, and when no
+   * hub attached it (it played nothing: nothing is run, which would cut other programs'
+   * speech).
    */
   silenced?: boolean;
+  /**
+   * The engine the running speaker plays with (`engine` of its first line: say, avspeech,
+   * spd, command, neural), kept on its `running: false`; absent before that line and from an
+   * older `twr`.
+   */
+  engine?: string;
   error?: string;
 }
 
@@ -709,14 +725,15 @@ export class DesktopVoice {
   }
 
   /**
-   * `twr speech silence`: whether it said this computer is silent within
+   * `twr speech silence --engine <engine>`: whether it said what `engine` (the one a speaker
+   * played with) may still play outside it is stopped, within
    * {@link SPEAKER_SILENCE_TIMEOUT}.
    */
-  private async silence() {
+  private async silence(engine: string) {
     try {
       const run = await runWithInput(
         this.twr(),
-        ["speech", "silence"],
+        ["speech", "silence", "--engine", engine],
         undefined,
         this.env(),
         this.options.speakerSilenceTimeout ?? SPEAKER_SILENCE_TIMEOUT,
@@ -760,11 +777,18 @@ export class DesktopVoice {
     let saysDetached = false;
     /** Why it could not be started (`error` before it ran), said once it closed. */
     let spawnError: string | undefined;
+    /** The engine it plays with (`engine` of its first line). */
+    let engine: string | undefined;
+    /** A hub attached it at least once: it may have played something. */
+    let everAttached = false;
+    /** Its last line's word on its engine, as it quit (`stopped`). */
+    let stopped: boolean | undefined;
     this.publish({
       running: true,
       active: false,
       ...this.detachedPatch(),
       silenced: undefined,
+      engine: undefined,
       error: undefined,
     });
     // Decoded as a stream, before lines are cut: a character split between two reads stays
@@ -783,13 +807,20 @@ export class DesktopVoice {
           if (v.type === "speaker") {
             saysDetached =
               Array.isArray(v.features) && v.features.includes("detached");
-            if (typeof v.device === "string")
-              this.publish({ device: v.device });
+            if (typeof v.engine === "string" && v.engine) engine = v.engine;
+            if (typeof v.device === "string" || engine !== undefined)
+              this.publish({
+                ...(typeof v.device === "string" ? { device: v.device } : {}),
+                ...(engine !== undefined ? { engine } : {}),
+              });
           }
           // A workspace's hub registered it (once connected, and again after each
           // reconnect).
           if (v.type === "attached" && typeof v.workspace === "string")
             this.gone.delete(v.workspace);
+          if (v.type === "stopped" && typeof v.silenced === "boolean")
+            stopped = v.silenced;
+          if (v.type === "attached") everAttached = true;
           if (v.type === "attached")
             this.publish({
               ...(typeof v.workspace === "string"
@@ -903,19 +934,32 @@ export class DesktopVoice {
           error: spawnError ?? (code ? last : undefined),
         });
       };
-      // Quit when told, in time, and exited 0: it silenced its engine itself. Else (escalated,
-      // or ended by itself) what its engine may still play outside it is stopped before its
-      // end is said: whoever listens next (voice mode's microphone) waits for that.
+      // Never started, or never attached (it played nothing): its end is said at once, and
+      // nothing is silenced (`spd-say -C` would cut every program's speech, another
+      // speaker's or a screen reader's).
+      if (spawnError !== undefined || !everAttached) {
+        ended();
+        return;
+      }
+      // Quit when told, in time, and exited 0: its last line says whether it silenced its
+      // engine itself. Else (escalated, ended by itself, or no such line) what the engine it
+      // played with may still play outside it is stopped before its end is said: whoever
+      // listens next (voice mode's microphone) waits for that. An engine it never named
+      // can't be: not silenced.
       const clean =
         this.quitAsked.has(child) &&
         !this.forced.has(child) &&
         code === 0 &&
         signal === null;
-      if (clean || spawnError !== undefined) {
-        ended();
+      if (clean && stopped !== undefined) {
+        ended(stopped);
         return;
       }
-      const silencing = this.silence().then((silenced) => {
+      if (engine === undefined) {
+        ended(false);
+        return;
+      }
+      const silencing = this.silence(engine).then((silenced) => {
         if (this.silencing === silencing) this.silencing = undefined;
         ended(silenced);
       });

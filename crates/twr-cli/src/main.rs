@@ -1217,13 +1217,14 @@ enum SpeechCmd {
         #[arg(long)]
         all_workspaces: bool,
     },
-    /// Stop what this machine's `[speech]` engine may still be playing outside a speaker, for
-    /// a program whose `twr speak` was killed: with speech-dispatcher (`spd`), `spd-say -C`,
+    /// Stop what the engine a speaker played with may still be playing outside it, for a
+    /// program whose `twr speak` was killed: with speech-dispatcher (`spd`), `spd-say -C`,
     /// waited for. Within 3 seconds; exits 0 once silent, non-zero with why when it could
     /// not be confirmed (docs/read-aloud.md#silence).
     Silence {
-        /// The engine the speaker ran with (its `--engine`), over `[speech] engine`.
-        #[arg(long, value_name = "ENGINE", value_parser = ["say", "avspeech", "spd", "command"])]
+        /// The engine the speaker played with (`engine` of its `--control stdio` first
+        /// line); without it, `[speech] engine`'s.
+        #[arg(long, value_name = "ENGINE", value_parser = ["say", "avspeech", "spd", "command", "neural"])]
         engine: Option<String>,
     },
 }
