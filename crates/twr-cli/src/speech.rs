@@ -649,7 +649,9 @@ async fn text_workspace(
                     }
                 }
                 SpeechItem::Follow { .. } => follow_started = false,
-                SpeechItem::Ctl { .. } | SpeechItem::Retract { .. } => {}
+                SpeechItem::Ctl { .. }
+                | SpeechItem::Retract { .. }
+                | SpeechItem::FollowEnd { .. } => {}
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -915,9 +917,12 @@ fn stdio_key(line: &str) -> Option<twr_speech::Key> {
 }
 
 /// `--control stdio`'s output: what the speaker plays for each workspace, one JSON line when
-/// it changes (`{"workspace", "playing", "paused", "queued", "live", "error"}`). `playing`
-/// counts a sentence of the speaker's own (an announcement) as well as a message: a program
-/// that pauses the voice when the user talks pauses that too.
+/// it changes (`{"workspace", "playing", "paused", "queued", "live", "following", "error"}`).
+/// `playing` counts a sentence of the speaker's own (an announcement) as well as a message: a
+/// program that pauses the voice when the user talks pauses that too. `following`: a follow of
+/// that workspace's hub is under way, from the speaker getting it until it is over and said
+/// (`twr_speech::Machine::following`), also between two of its messages while `playing` is
+/// false: a program waits for it to go false, not `playing`, to know the answer was read.
 fn stdio_observer() -> twr_speech::StateObserver {
     let last = std::sync::Mutex::new(std::collections::HashMap::<String, String>::new());
     Arc::new(
@@ -949,6 +954,7 @@ fn stdio_state_line(
         "paused": state.paused,
         "queued": state.queued,
         "live": state.live,
+        "following": state.following,
         "error": state.error,
     })
     .to_string()
@@ -1452,7 +1458,17 @@ mod tests {
         assert_eq!(
             v,
             json!({"type": "state", "workspace": "work", "playing": false, "paused": true,
-                   "queued": 2, "live": true, "error": null})
+                   "queued": 2, "live": true, "following": false, "error": null})
+        );
+        // Between two messages of a follow: nothing plays, the follow goes on.
+        let between = twr_core::speech::SpeechStateParams {
+            following: true,
+            ..Default::default()
+        };
+        let v: Value = serde_json::from_str(&stdio_state_line("work", &between, false)).unwrap();
+        assert_eq!(
+            (v["playing"].clone(), v["following"].clone()),
+            (json!(false), json!(true))
         );
     }
 

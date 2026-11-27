@@ -134,6 +134,8 @@ export interface DesktopEvent {
     playing: boolean;
     paused: boolean;
     queued: number;
+    /** A followed answer is being read, also between its messages (desktop/voice.ts). */
+    following?: boolean;
     error?: string;
   };
 }

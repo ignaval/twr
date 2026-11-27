@@ -121,13 +121,16 @@ How early depends on the runtime:
 | Runtime | Followed |
 |---|---|
 | Codex | Codex says when it starts a text whether it is commentary or the final answer (`phase`), and twr carries that onto each streamed piece: the final answer is read from its first sentence on; commentary never. A final answer whose pieces carry no phase (an older twr adapter on a runner) is read whole once stored |
-| Claude Code, ACP agents, Grok Build, others | which text is the reply is known only at the turn's end (the last one; the ones before are commentary): it is read whole then, as before |
+| Claude Code, ACP agents, Grok Build, others | which text is the reply is known only at the turn's end (the last one; the ones before are commentary): it is read whole then, as before, and only when the turn completed. A turn interrupted, failed or cut off (its thread stopped) may have stopped at a text written before a tool, which is no answer: nothing of it is read, as followed or asked for once it ended |
 
 Everything else stays as it is: stop, pause, skip and live mode act on a followed answer as on
 any message (stopped, nothing more of that turn is read; skipped, the rest of that message is
 dropped); handoffs, compactions and turns taken back are never read (taken back while it is
 read, what was not said yet is dropped); a request with `speaker` reads on that speaker only.
-A later request, or `/read stop`, ends the follow on the speakers it reaches.
+A later request, or `/read stop`, ends the follow on the speakers it reaches. With live mode
+on, the turn's reply is read once: the speaker learns of the follow as the hub takes the
+request, and the live copy of the turn that comes after is the follow's to read (one already
+being read when the follow came is stopped there, and the follow reads it).
 
 ## Live mode and on-demand reading
 
@@ -226,9 +229,14 @@ what it plays on stdout, one line each. The desktop app's voice mode runs one
   The workspace id is the one that hub's `speech.status` gives as `workspace` (`default` for
   the root's), so a program speaking through one hub waits for the line naming its
   workspace; its `: disconnected (…)` note on stderr says when that workspace is gone;
-- `{"type":"state","workspace":…,"playing":…,"paused":…,"queued":…,"live":…,"error":…}`
+- `{"type":"state","workspace":…,"playing":…,"paused":…,"queued":…,"live":…,"following":…,"error":…}`
   when what it plays changes. A followed answer stays `playing` while the speaker waits for
-  its next sentence.
+  its next sentence. `following` is true while a follow of that workspace's hub is under way:
+  from the speaker getting it until the hub says it is over (its `follow_end`, or a stop,
+  another request, the hub gone) and what came of it was said, also before its first words and
+  between two of its messages (a Codex answer written in several, a tool call between them),
+  when `playing` is false. A program waits for `following` to go false, not `playing`, to know
+  the answer was read. An older `twr` has no `following`.
 
 To keep a speaker running whenever you're logged in, `twr speak --ssh myserver --print-service`
 prints a LaunchAgent (macOS) or a systemd user unit (Linux) to install yourself. twr installs
@@ -425,9 +433,14 @@ field (`unknown field`), and the program then asks for the stored answer by `seq
 Requests without `follow` are answered as before.
 
 The speaker gets a follow as items of its stream: `{"item":"follow","thread","turn","batch"}`
-(stop, empty the queue, read this next), then `{"item":"part","batch","n","seq","text","end"}`
-for each piece of message `n` of the turn's answer (`end` with its last; `truncated` when it is
-cut short, `drop` when the user took the turn back). A speaker older than follows skips them.
+as the hub takes the request, before anything else the hub sends that speaker after it (stop,
+empty the queue, read this next; a live message of the turn coming later is not read), then
+`{"item":"part","batch","n","seq","text","end"}` for each piece of message `n` of the turn's
+answer (`end` with its last; `truncated` when it is cut short, `drop` when the user took the
+turn back), then `{"item":"follow_end","batch"}` once the follow is over (the turn ended, was
+taken back or is not read, its thread stopped, or two minutes passed without it starting, an
+hour of following at most); none comes after a stop or another request ended it. Its speaker
+reports `following` in `speech.state` until then. A speaker older than follows skips them.
 
 ## Who can make it speak
 

@@ -194,15 +194,139 @@ async fn looking_link(
     }
 }
 
+/// A transcript stream of `desktop.subscribe`, as the bridge keeps it ([`subscribe`]).
+struct Stream {
+    task: tokio::task::JoinHandle<()>,
+    /// Ends it as replaced: the stream sends its own terminal message then, as it does when
+    /// it fails, so exactly one is sent, and last.
+    replace: tokio::sync::oneshot::Sender<()>,
+}
+
+/// The transcript streams by subscription id: one at a time.
+type Streams = Arc<tokio::sync::Mutex<std::collections::HashMap<String, Stream>>>;
+
+/// A stream's terminal message: `{"type":"thread","thread","subscription","ended"}` (`ended`:
+/// `replaced` or `error`, with `error` then), the last message of that subscription.
+fn stream_ended(thread: &str, subscription: &str, why: &str, error: Option<&str>) -> Value {
+    let mut v = json!({"type":"thread","thread":thread,"subscription":subscription,"ended":why});
+    if let Some(e) = error {
+        v["error"] = json!(e);
+    }
+    v
+}
+
+/// `desktop.subscribe {thread, since?, subscription}`: one visible transcript at a time.
+///
+/// - **Its stream.** `{"type":"thread","thread","subscription","event"}` per event of the
+///   thread after `since` (hydrated, presented), the stored ones first, then each as it is
+///   logged.
+/// - **The ack:** `{"ok":true,"head":N}`, `head` the thread's last seq as the hub's
+///   subscription opened, in the same operation that opened it: the stream replays the events
+///   after `since` up to `head`, everything after `head` is live. (A hub too old to say has
+///   no `head`, nor then has the ack.)
+/// - **Its end.** Exactly one terminal message ends each subscription, nothing of it after:
+///   `{"type":"thread","thread","subscription","ended":"replaced"}` once another
+///   `desktop.subscribe` replaced it (whichever reached the bridge last wins, so a client that
+///   switched A then B and sees B's `replaced` subscribes to B again), or
+///   `{"type":"thread","thread","subscription","ended":"error","error":"…"}` when its hub
+///   connection failed, followed for older clients by
+///   `{"type":"transcript-error","thread","subscription","error"}` as before. (These have no
+///   `event`: an older client that reads only `event`s passes over them.)
+async fn subscribe(
+    params: &Value,
+    socket: &std::path::Path,
+    tx: &mpsc::Sender<Value>,
+    streams: &Streams,
+) -> Result<Value> {
+    let thread = params["thread"]
+        .as_str()
+        .context("Thread required")?
+        .to_string();
+    let since = params["since"].as_u64().unwrap_or(0);
+    let subscription = params["subscription"]
+        .as_str()
+        .context("Subscription ID required")?
+        .to_string();
+    let mut map = streams.lock().await;
+    // Replacing a subscription closes its socket.
+    let mut sub = client(socket)
+        .await?
+        .subscribe(
+            "thread.subscribe",
+            json!({"thread":thread,"since_seq":since}),
+        )
+        .await?;
+    let head = sub.ack().get("head").and_then(Value::as_u64);
+    let stream_tx = tx.clone();
+    let mut hydrate = client(socket).await?;
+    let stream_socket = socket.to_path_buf();
+    let (replace, replaced) = tokio::sync::oneshot::channel::<()>();
+    let stream_subscription = subscription.clone();
+    let task = tokio::spawn(async move {
+        let subscription = stream_subscription;
+        let events = async {
+            while let Some(mut item) = sub.next().await? {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    twr_core::blob::hydrate_item(&item, &mut hydrate),
+                )
+                .await
+                {
+                    Ok(Ok(Some(full))) => item = full,
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        if let Ok(c) = client(&stream_socket).await {
+                            hydrate = c;
+                        }
+                    }
+                }
+                let mut event = serde_json::to_value(&item.event)?;
+                crate::present_event(&mut event);
+                stream_tx.send(json!({"type":"thread","thread":thread,"subscription":subscription,"event":event})).await?;
+            }
+            anyhow::bail!("Transcript connection closed")
+        };
+        // Replaced: what it was sending is dropped, and its end is the last of it.
+        let result: Result<()> = tokio::select! {
+            biased;
+            Ok(()) = replaced => Ok(()),
+            result = events => result,
+        };
+        match result {
+            Ok(()) => {
+                let _ = stream_tx
+                    .send(stream_ended(&thread, &subscription, "replaced", None))
+                    .await;
+            }
+            Err(e) => {
+                let error = e.to_string();
+                let _ = stream_tx
+                    .send(stream_ended(&thread, &subscription, "error", Some(&error)))
+                    .await;
+                let _ = stream_tx.send(json!({"type":"transcript-error","thread":thread,"subscription":subscription,"error":error})).await;
+            }
+        }
+    });
+    for (_, old) in map.drain() {
+        // One that failed already said so: it takes no replace.
+        let _ = old.replace.send(());
+        let _ = old.task.await;
+    }
+    map.insert(subscription, Stream { task, replace });
+    let mut ack = json!({"ok":true});
+    if let Some(head) = head {
+        ack["head"] = json!(head);
+    }
+    Ok(ack)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_call(
     call: Call,
     socket: PathBuf,
     paths: Arc<Paths>,
     tx: mpsc::Sender<Value>,
-    streams: Arc<
-        tokio::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>,
-    >,
+    streams: Streams,
     presentation: Arc<std::sync::Mutex<crate::Presentation>>,
     looking: watch::Sender<bool>,
     hub_ready: watch::Sender<()>,
@@ -305,35 +429,7 @@ async fn run_call(
             return Ok(json!({"ok":true}));
         }
         if call.method == "desktop.subscribe" {
-            let thread = call.params["thread"].as_str().context("Thread required")?.to_string();
-            let since = call.params["since"].as_u64().unwrap_or(0);
-            let subscription = call.params["subscription"].as_str().context("Subscription ID required")?.to_string();
-            let mut map = streams.lock().await;
-            // One visible transcript at a time. Replacing a subscription closes its socket.
-            let mut sub = client(&socket).await?.subscribe("thread.subscribe", json!({"thread":thread,"since_seq":since})).await?;
-            let stream_tx = tx.clone();
-            let mut hydrate = client(&socket).await?;
-            let stream_thread = thread.clone();
-            let stream_socket = socket.clone();
-            let handle = tokio::spawn(async move {
-                let result: Result<()> = async {
-                    while let Some(mut item) = sub.next().await? {
-                        match tokio::time::timeout(Duration::from_secs(5), twr_core::blob::hydrate_item(&item, &mut hydrate)).await {
-                            Ok(Ok(Some(full))) => item = full,
-                            Ok(Ok(None)) => {},
-                            _ => { if let Ok(c) = client(&stream_socket).await { hydrate = c; } }
-                        }
-                        let mut event=serde_json::to_value(&item.event)?;
-                        crate::present_event(&mut event);
-                        stream_tx.send(json!({"type":"thread","thread":stream_thread,"subscription":subscription,"event":event})).await?;
-                    }
-                    anyhow::bail!("Transcript connection closed")
-                }.await;
-                if let Err(e) = result { let _ = stream_tx.send(json!({"type":"transcript-error","thread":stream_thread,"subscription":subscription,"error":e.to_string()})).await; }
-            });
-            for (_, handle) in map.drain() { handle.abort(); }
-            map.insert(thread, handle);
-            return Ok(json!({"ok":true}));
+            return subscribe(&call.params, &socket, &tx, &streams).await;
         }
         crate::validate_call(&call.method, &call.params)?;
         if matches!(call.method.as_str(), "attention.respond" | "attention.dismiss") {
@@ -548,8 +644,8 @@ pub async fn run(workspace: String) -> Result<()> {
         task.abort();
     }
     calls.abort_all();
-    for (_, task) in streams.lock().await.drain() {
-        task.abort();
+    for (_, stream) in streams.lock().await.drain() {
+        stream.task.abort();
     }
     drop(tx);
     writer.abort();
@@ -583,6 +679,144 @@ mod tests {
             }
         });
         methods
+    }
+
+    /// A hub on `listener` that answers `thread.subscribe` with `head` in its ack (none: an
+    /// older hub's ack) and keeps the stream open, or closes it once acked for a thread named
+    /// `broken`; every other request as the user's.
+    fn subscribing_hub(listener: UnixListener, head: Option<u64>) {
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut read = tokio::io::BufReader::new(read);
+                    while let Ok(Some(request)) = read_frame::<_, Request>(&mut read).await {
+                        let answer = if request.method == "thread.subscribe" {
+                            let thread = request.params["thread"].clone();
+                            let mut ack = json!({"thread": thread, "since_seq": 0});
+                            if let Some(h) = head {
+                                ack["head"] = json!(h);
+                            }
+                            ack
+                        } else {
+                            json!({"identity": "user:test"})
+                        };
+                        let broken = request.params["thread"] == "broken";
+                        if write_frame(&mut write, &Response::ok(request.id, answer))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if broken {
+                            return;
+                        }
+                    }
+                    // Kept open until the bridge closes it.
+                    let mut rest = Vec::new();
+                    let _ = tokio::io::AsyncReadExt::read_to_end(&mut read, &mut rest).await;
+                });
+            }
+        });
+    }
+
+    async fn message(rx: &mut mpsc::Receiver<Value>) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a message")
+            .unwrap()
+    }
+
+    /// The client switched A then B, and A's subscribe reached the bridge last: B's stream is
+    /// replaced, and says so (`ended: replaced`) as its last message, so the client subscribes
+    /// to B again. The ack carries the replay boundary (`head`) of the subscription it opened.
+    #[tokio::test]
+    async fn a_replaced_subscription_says_it_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        subscribing_hub(UnixListener::bind(&socket).unwrap(), Some(7));
+        let (tx, mut rx) = mpsc::channel(256);
+        let streams: Streams = Default::default();
+        let b = subscribe(
+            &json!({"thread": "B", "subscription": "2"}),
+            &socket,
+            &tx,
+            &streams,
+        )
+        .await
+        .unwrap();
+        assert_eq!(b, json!({"ok": true, "head": 7}));
+        let a = subscribe(
+            &json!({"thread": "A", "subscription": "1"}),
+            &socket,
+            &tx,
+            &streams,
+        )
+        .await
+        .unwrap();
+        assert_eq!(a["head"], 7);
+        assert_eq!(
+            message(&mut rx).await,
+            json!({"type": "thread", "thread": "B", "subscription": "2", "ended": "replaced"})
+        );
+        // B again: A's ends the same way, once.
+        subscribe(
+            &json!({"thread": "B", "subscription": "3"}),
+            &socket,
+            &tx,
+            &streams,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            message(&mut rx).await,
+            json!({"type": "thread", "thread": "A", "subscription": "1", "ended": "replaced"})
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err(), "nothing more");
+        assert_eq!(streams.lock().await.len(), 1);
+    }
+
+    /// A stream whose hub connection fails ends with `ended: error` (and the older
+    /// `transcript-error`); replacing it later sends no second end. An older hub's ack has no
+    /// `head`, nor then has the bridge's.
+    #[tokio::test]
+    async fn a_failed_subscription_ends_once_and_an_older_hub_has_no_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        subscribing_hub(UnixListener::bind(&socket).unwrap(), None);
+        let (tx, mut rx) = mpsc::channel(256);
+        let streams: Streams = Default::default();
+        let ack = subscribe(
+            &json!({"thread": "broken", "subscription": "1"}),
+            &socket,
+            &tx,
+            &streams,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, json!({"ok": true}));
+        let end = message(&mut rx).await;
+        assert_eq!(
+            (
+                end["type"].clone(),
+                end["subscription"].clone(),
+                end["ended"].clone()
+            ),
+            (json!("thread"), json!("1"), json!("error"))
+        );
+        assert!(end["error"].is_string(), "{end}");
+        assert_eq!(message(&mut rx).await["type"], "transcript-error");
+        subscribe(
+            &json!({"thread": "A", "subscription": "2"}),
+            &socket,
+            &tx,
+            &streams,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err(), "one end only");
     }
 
     /// A hub on `listener` that closes each connection it accepts: when each came.

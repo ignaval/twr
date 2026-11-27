@@ -628,6 +628,12 @@ if (cmd === "voice" && sub === "serve") {
   setTimeout(() => process.stderr.write("2026-11-27 10:00:00 twr speak: ws-2: disconnected (the hub stopped)\\n"), 150);
   setTimeout(() => process.stderr.write("twr speak: standing by: another speaker of this machine speaks for these hubs\\n"), 200);
   setTimeout(() => attached("default"), 300);
+  if (mode === "follow") {
+    const state = (playing, following) => console.log(JSON.stringify({ type: "state", workspace: "default", playing, paused: false, queued: 0, live: false, following, error: null }));
+    setTimeout(() => state(true, true), 350);
+    setTimeout(() => state(false, true), 400);
+    setTimeout(() => state(false, false), 450);
+  }
   process.stdin.on("data", (d) => { if (String(d).includes("quit")) process.exit(0); });
 }
 `,
@@ -635,6 +641,8 @@ if (cmd === "voice" && sub === "serve") {
     chmodSync(twr, 0o755);
     const events: {
       speaker: {
+        playing?: boolean;
+        following?: boolean;
         attached?: boolean;
         attachedWorkspaces?: string[];
         device?: string;
@@ -699,6 +707,22 @@ if (cmd === "voice" && sub === "serve") {
     const runs = f.runs();
     expect(runs.filter((r) => r === "voice serve --stdio")).toHaveLength(1);
     expect(runs).toContain("voice transcribe --json --expect api");
+  });
+  it("publishes a follow under way between its messages, while nothing plays", async () => {
+    const f = fake("follow");
+    await f.voice.speakerControl("start");
+    const seen = () =>
+      f.events.map((e) => [e.speaker.playing, e.speaker.following]);
+    await until(() =>
+      seen().some(([playing, following]) => !playing && following === false),
+    );
+    const states = seen().filter(([, following]) => following !== undefined);
+    expect(states).toEqual([
+      [true, true],
+      [false, true],
+      [false, false],
+    ]);
+    await f.voice.speakerControl("stop");
   });
   it("publishes attached once the hub registered the speaker, and not while it stands by", async () => {
     const f = fake("ok");

@@ -48,6 +48,13 @@
 //! user's program on the port gets only that request, and recognition goes to the CLI. (A
 //! program of this user is not kept out: it could read the file, as it could debug us.)
 //!
+//! The proof holds for one connection: what is sent under the secret (the health check, a
+//! recording) goes on the very TCP connection that served it, kept alive ([`Conn`]; whisper.cpp
+//! 1.9.5's server keeps one open between requests), never on a new one, which whoever holds
+//! the port by then would answer (the server gone, another program bound in its place). A
+//! server that closes that connection after the proof gets nothing under the secret: the
+//! recording goes to the CLI.
+//!
 //! It is used only where `twr voice transcribe` shows whisper its whole 30-second window:
 //! with `[voice] language = "auto"` (and never asked for a smaller one). With a language
 //! named, the CLI and its window fitted to each recording (`-ac`, [`engine::audio_context`])
@@ -347,19 +354,21 @@ impl Server {
         true
     }
 
-    /// Whether what answers on its port is the server we started: it serves the proof, a
-    /// file only a process of this user can read (its private `--public` directory), under a
-    /// name nobody else was told. Asked without the secret path: another program that took
-    /// the port first learns nothing from the request. `Err`: nothing answered (yet), or not
-    /// with a status; `Ok(false)`: something else answers there.
-    async fn proven(&self, deadline: Instant) -> anyhow::Result<bool> {
+    /// A connection to its port on which what answers proved to be the server we started:
+    /// it serves the proof, a file only a process of this user can read (its private
+    /// `--public` directory), under a name nobody else was told. Asked without the secret
+    /// path: another program that took the port first learns nothing from the request.
+    /// What goes under the secret then goes on this connection ([`Conn`]). `Err`: nothing
+    /// answered (yet), or not with a status; `Ok(None)`: something else answers there.
+    async fn proven(&self, deadline: Instant) -> anyhow::Result<Option<Conn>> {
         let (name, content) = &self.proof;
-        let (status, body) = http(self.port, "GET", name, None, deadline).await?;
+        let mut conn = Conn::open(self.port, deadline).await?;
+        let (status, body) = conn.request("GET", name, None, true, deadline).await?;
         if status == 503 {
             // whisper.cpp's server while it loads its model, in some versions.
             bail!("it is loading");
         }
-        Ok(status == 200 && body == content.as_bytes())
+        Ok((status == 200 && body == content.as_bytes()).then_some(conn))
     }
 
     fn why(&self) -> String {
@@ -657,26 +666,25 @@ impl Warm {
     async fn until_ready(self: Arc<Self>, server: Arc<Server>) {
         let until = Instant::now() + self.options.startup;
         let mut exits = server.phase.subscribe();
-        let mut proven = false;
         let mut impostor = false;
         loop {
             if server.exited.load(Ordering::SeqCst) {
                 break;
             }
             let step = Instant::now() + Duration::from_secs(2);
-            if !proven {
-                match server.proven(step).await {
-                    Ok(true) => proven = true,
-                    Ok(false) => {
-                        impostor = true;
-                        break;
-                    }
-                    Err(_) => {}
+            // Proved, then asked its health on the same connection (the secret goes nowhere
+            // else).
+            let proven = match server.proven(step).await {
+                Ok(Some(conn)) => Some(conn),
+                Ok(None) => {
+                    impostor = true;
+                    break;
                 }
-            }
-            if proven {
+                Err(_) => None,
+            };
+            if let Some(mut conn) = proven {
                 let health = format!("{}/health", server.prefix);
-                if let Ok((200, _)) = http(server.port, "GET", &health, None, step).await {
+                if let Ok((200, _)) = conn.request("GET", &health, None, false, step).await {
                     if server.exited.load(Ordering::SeqCst) {
                         break;
                     }
@@ -873,12 +881,15 @@ impl Warm {
                     ("audio_ctx", "0".to_string()),
                     ("no_timestamps", "true".to_string()),
                 ];
-                // The port is still the server's: what holds it now proves it is, before
-                // the recording goes (one that died since and another program in its
-                // place would not).
+                // The port is still the server's: what holds it now proves it is, and the
+                // recording goes on that same connection (one that died since and another
+                // program in its place would not prove it; nor can another program answer
+                // on a connection the server accepted).
                 let result = match server.proven(deadline).await {
-                    Ok(true) => infer(&server, &fields, recording, deadline).await,
-                    Ok(false) => Err(anyhow!(
+                    Ok(Some(mut conn)) => {
+                        infer(&server, &mut conn, &fields, recording, deadline).await
+                    }
+                    Ok(None) => Err(anyhow!(
                         "another program answers on its port ({})",
                         server.port
                     )),
@@ -939,9 +950,10 @@ fn secret() -> anyhow::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// One recognition by `server`: its reply's `text`.
+/// One recognition by `server`, on `conn` (where it proved itself): its reply's `text`.
 async fn infer(
     server: &Server,
+    conn: &mut Conn,
     fields: &[(&str, String)],
     recording: &[u8],
     deadline: Instant,
@@ -967,14 +979,9 @@ async fn infer(
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let path = format!("{}/inference", server.prefix);
     let content_type = format!("multipart/form-data; boundary={boundary}");
-    let (status, reply) = http(
-        server.port,
-        "POST",
-        &path,
-        Some((&content_type, &body)),
-        deadline,
-    )
-    .await?;
+    let (status, reply) = conn
+        .request("POST", &path, Some((&content_type, &body)), false, deadline)
+        .await?;
     let reply: Value =
         serde_json::from_slice(&reply).map_err(|_| anyhow!("its reply ({status}) is not JSON"))?;
     if let Some(e) = reply.get("error").and_then(Value::as_str) {
@@ -990,64 +997,140 @@ async fn infer(
         .context("its reply has no text")
 }
 
-/// One HTTP/1.1 request to 127.0.0.1:`port` (`Connection: close`), until `deadline`: the
-/// reply's status and body.
-async fn http(
+/// The longest head of a reply read.
+const MAX_HEAD: usize = 64 * 1024;
+
+/// An HTTP/1.1 connection to 127.0.0.1, kept alive between requests: whoever answered one
+/// request on it answers the next ones (an established connection is the process's that
+/// accepted it, whoever binds the port later). Replies are read by their `Content-Length`;
+/// one without, or one that says `Connection: close`, leaves it closed, and a request on a
+/// closed connection is never sent.
+struct Conn {
+    io: BufReader<TcpStream>,
     port: u16,
-    method: &str,
-    path: &str,
-    body: Option<(&str, &[u8])>,
-    deadline: Instant,
-) -> anyhow::Result<(u16, Vec<u8>)> {
-    let work = async {
-        let mut conn = TcpStream::connect(("127.0.0.1", port))
+    /// Another request may go on it.
+    open: bool,
+}
+
+impl Conn {
+    /// Connects to 127.0.0.1:`port` by `deadline`.
+    async fn open(port: u16, deadline: Instant) -> anyhow::Result<Conn> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let stream = tokio::time::timeout(left, TcpStream::connect(("127.0.0.1", port)))
             .await
+            .map_err(|_| anyhow!("no reply in time"))?
             .context("connecting")?;
-        let mut head =
-            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
-        if let Some((content_type, bytes)) = body {
-            head.push_str(&format!(
-                "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
-                bytes.len()
-            ));
+        Ok(Conn {
+            io: BufReader::new(stream),
+            port,
+            open: true,
+        })
+    }
+
+    /// One request on it, until `deadline`: the reply's status and body. With `keep`, the
+    /// connection is asked to stay open for another (`Connection: keep-alive`), else to close.
+    /// `Err` when it is closed (by either side) before its reply was read whole.
+    async fn request(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<(&str, &[u8])>,
+        keep: bool,
+        deadline: Instant,
+    ) -> anyhow::Result<(u16, Vec<u8>)> {
+        if !self.open {
+            bail!("the connection it proved itself on was closed");
         }
-        head.push_str("\r\n");
-        conn.write_all(head.as_bytes()).await.context("sending")?;
-        if let Some((_, bytes)) = body {
-            conn.write_all(bytes).await.context("sending")?;
-        }
-        let mut reply = Vec::new();
-        (&mut conn)
-            .take(MAX_REPLY)
-            .read_to_end(&mut reply)
+        // Whatever happens, it is used again only once the reply was read whole.
+        self.open = false;
+        let port = self.port;
+        let work = async {
+            let connection = if keep { "keep-alive" } else { "close" };
+            let mut head = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: {connection}\r\n"
+            );
+            if let Some((content_type, bytes)) = body {
+                head.push_str(&format!(
+                    "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+                    bytes.len()
+                ));
+            }
+            head.push_str("\r\n");
+            let conn = self.io.get_mut();
+            conn.write_all(head.as_bytes()).await.context("sending")?;
+            if let Some((_, bytes)) = body {
+                conn.write_all(bytes).await.context("sending")?;
+            }
+            conn.flush().await.context("sending")?;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let n = (&mut self.io)
+                    .take((MAX_HEAD - head.len()) as u64)
+                    .read_until(b'\n', &mut head)
+                    .await
+                    .context("reading its reply")?;
+                if n == 0 {
+                    bail!(if head.len() >= MAX_HEAD {
+                        "its reply's head is too long"
+                    } else {
+                        "it closed the connection"
+                    });
+                }
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let status: u16 = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .context("its reply has no status")?;
+            let header = |name: &str| {
+                head.lines().skip(1).find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case(name)
+                        .then(|| v.trim().to_ascii_lowercase())
+                })
+            };
+            let closes = header("connection").is_some_and(|v| v.contains("close"));
+            if header("transfer-encoding").is_some_and(|v| v != "identity") {
+                bail!("its reply is chunked");
+            }
+            let mut body = Vec::new();
+            let reusable = match header("content-length") {
+                Some(n) => {
+                    let n: u64 = n.parse().context("its reply's length")?;
+                    if n > MAX_REPLY {
+                        bail!("its reply is too long ({n} bytes)");
+                    }
+                    (&mut self.io)
+                        .take(n)
+                        .read_to_end(&mut body)
+                        .await
+                        .context("reading its reply")?;
+                    if body.len() as u64 != n {
+                        bail!("it closed the connection");
+                    }
+                    !closes
+                }
+                // Until it closes.
+                None => {
+                    (&mut self.io)
+                        .take(MAX_REPLY)
+                        .read_to_end(&mut body)
+                        .await
+                        .context("reading its reply")?;
+                    false
+                }
+            };
+            anyhow::Ok((status, body, reusable))
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (status, body, reusable) = tokio::time::timeout(left, work)
             .await
-            .context("reading its reply")?;
-        let end = reply
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .context("its reply has no header")?;
-        let head = String::from_utf8_lossy(&reply[..end]).into_owned();
-        let status: u16 = head
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .context("its reply has no status")?;
-        let mut body = reply[end + 4..].to_vec();
-        let length = head.lines().find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse::<usize>().ok())?
-        });
-        if let Some(n) = length {
-            body.truncate(n);
-        }
-        anyhow::Ok((status, body))
-    };
-    let left = deadline.saturating_duration_since(Instant::now());
-    tokio::time::timeout(left, work)
-        .await
-        .map_err(|_| anyhow!("no reply in time"))?
+            .map_err(|_| anyhow!("no reply in time"))??;
+        self.open = keep && reusable;
+        Ok((status, body))
+    }
 }
 
 /// Standard base64 (padding optional, whitespace ignored).
@@ -1242,11 +1325,23 @@ mod tests {
         args: &[String],
         reply: impl Fn(&Got) -> (u16, String) + Send + Sync + 'static,
     ) -> mpsc::UnboundedReceiver<Got> {
+        fake_server_on(args, true, |_, _| {}, reply).await
+    }
+
+    /// [`fake_server`] that keeps its connections open between requests (`keep`) or closes
+    /// each after one reply, and tells `seen` each request's connection (from 0) and path.
+    async fn fake_server_on(
+        args: &[String],
+        keep: bool,
+        seen: impl Fn(usize, &str) + Send + Sync + 'static,
+        reply: impl Fn(&Got) -> (u16, String) + Send + Sync + 'static,
+    ) -> mpsc::UnboundedReceiver<Got> {
         let port: u16 = arg(args, "--port").parse().unwrap();
         let prefix = arg(args, "--request-path");
         let public = PathBuf::from(arg(args, "--public"));
         let (tx, rx) = mpsc::unbounded_channel();
-        listen(port, move |head, path, body| {
+        listen_on(port, keep, move |conn, head, path, body| {
+            seen(conn, path);
             let file = path
                 .strip_prefix('/')
                 .filter(|f| !f.is_empty() && !f.contains('/'))
@@ -1271,46 +1366,74 @@ mod tests {
         rx
     }
 
-    /// Answers HTTP/1.1 requests on 127.0.0.1:`port` with `reply` (its head, path, body).
+    /// Answers HTTP/1.1 requests on 127.0.0.1:`port` with `reply` (its head, path, body),
+    /// keeping each connection open between requests, as whisper-server does.
     async fn listen(
         port: u16,
         reply: impl Fn(&str, &str, &[u8]) -> (u16, String) + Send + Sync + 'static,
     ) {
+        listen_on(port, true, move |_, head, path, body| {
+            reply(head, path, body)
+        })
+        .await
+    }
+
+    /// [`listen`], each connection kept open between requests (`keep`, until the client asks
+    /// to close) or closed after one reply; `reply` is told which connection (from 0).
+    async fn listen_on(
+        port: u16,
+        keep: bool,
+        reply: impl Fn(usize, &str, &str, &[u8]) -> (u16, String) + Send + Sync + 'static,
+    ) {
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let reply = Arc::new(reply);
         tokio::spawn(async move {
-            loop {
+            for id in 0.. {
                 let Ok((conn, _)) = listener.accept().await else {
                     break;
                 };
                 let reply = reply.clone();
                 tokio::spawn(async move {
                     let mut conn = TokioBufReader::new(conn);
-                    let mut head = String::new();
-                    let mut length = 0usize;
                     loop {
-                        let mut line = String::new();
-                        if conn.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        let mut head = String::new();
+                        let mut length = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if conn.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                length = v.trim().parse().unwrap();
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                            head.push_str(&line);
+                        }
+                        let mut body = vec![0; length];
+                        if conn.read_exact(&mut body).await.is_err() {
                             return;
                         }
-                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                            length = v.trim().parse().unwrap();
+                        let path = head.split_whitespace().nth(1).unwrap().to_string();
+                        let (status, text) = reply(id, &head, &path, &body);
+                        let more = keep && !head.to_ascii_lowercase().contains("connection: close");
+                        let connection = if more {
+                            "Keep-Alive: timeout=5, max=100"
+                        } else {
+                            "Connection: close"
+                        };
+                        let out = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{connection}\r\n\r\n{text}",
+                            text.len()
+                        );
+                        if conn.get_mut().write_all(out.as_bytes()).await.is_err() || !more {
+                            let _ = conn.get_mut().shutdown().await;
+                            return;
                         }
-                        if line == "\r\n" {
-                            break;
-                        }
-                        head.push_str(&line);
                     }
-                    let mut body = vec![0; length];
-                    conn.read_exact(&mut body).await.unwrap();
-                    let path = head.split_whitespace().nth(1).unwrap().to_string();
-                    let (status, text) = reply(&head, &path, &body);
-                    let out = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                        text.len()
-                    );
-                    let _ = conn.get_mut().write_all(out.as_bytes()).await;
-                    let _ = conn.get_mut().shutdown().await;
                 });
             }
         });
@@ -1762,6 +1885,150 @@ mod tests {
         assert_eq!(a["via"], "whisper-cli", "{a}");
         drop(c.tx);
         c.done.await.unwrap().unwrap();
+    }
+
+    /// What goes under the secret (its health, a recording) goes on the connection the proof
+    /// was served on, never a new one: whoever holds the port by then would answer that.
+    #[tokio::test]
+    async fn the_recording_goes_on_the_connection_that_proved_the_server() {
+        let rig = Arc::new(Rig::new(true));
+        let r = rig.clone();
+        let mut c = Client::start(move || r.setup(), Options::default());
+        c.next().await;
+        c.send(json!({"id": "w", "op": "warm"})).await;
+        let args = rig.wait_server_args().await;
+        let prefix = arg(&args, "--request-path");
+        let log = Arc::new(Mutex::new(Vec::<(usize, String)>::new()));
+        let seen = log.clone();
+        let _got = fake_server_on(
+            &args,
+            true,
+            move |conn, path| seen.lock().unwrap().push((conn, path.to_string())),
+            |_| (200, "{\"text\":\" Ship it.\"}".into()),
+        )
+        .await;
+        assert_eq!(c.next().await["warm"], true);
+        let a = c.transcribe(1, &speech(), json!([])).await;
+        assert_eq!(
+            a,
+            json!({"id": 1, "text": "Ship it.", "via": "whisper-server"})
+        );
+        let log = log.lock().unwrap().clone();
+        for secret in [format!("{prefix}/health"), format!("{prefix}/inference")] {
+            let at = log.iter().position(|(_, p)| *p == secret).unwrap();
+            let conn = log[at].0;
+            assert!(
+                at > 0 && log[at - 1].0 == conn && !log[at - 1].1.contains(&prefix[1..]),
+                "{secret} right after the proof, on its connection: {log:?}"
+            );
+        }
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    /// A server that closes the connection once it served the proof is sent nothing under
+    /// the secret: not ready, and no recording; the CLI recognizes.
+    #[tokio::test]
+    async fn a_server_that_closes_after_the_proof_gets_no_recording() {
+        let rig = Arc::new(Rig::new(true));
+        let r = rig.clone();
+        let options = Options {
+            startup: Duration::from_millis(600),
+            ..Options::default()
+        };
+        let mut c = Client::start(move || r.setup(), options);
+        c.next().await;
+        c.send(json!({"id": "w", "op": "warm"})).await;
+        let args = rig.wait_server_args().await;
+        let prefix = arg(&args, "--request-path");
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = log.clone();
+        let mut got = fake_server_on(
+            &args,
+            false,
+            move |_, path| seen.lock().unwrap().push(path.to_string()),
+            |_| (200, "{\"text\":\"warm\"}".into()),
+        )
+        .await;
+        let w = c.next().await;
+        assert_eq!(w["warm"], false, "{w}");
+        let a = c.transcribe(1, &speech(), json!([])).await;
+        assert_eq!(a["via"], "whisper-cli", "{a}");
+        let log = log.lock().unwrap().clone();
+        assert!(!log.is_empty());
+        assert!(
+            log.iter().all(|p| !p.contains(&prefix[1..])),
+            "nothing under the secret: {log:?}"
+        );
+        assert!(got.try_recv().is_err(), "no recording");
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    /// The real whisper-server on `PATH` (whisper.cpp 1.9.5's, with a model of twr's) keeps
+    /// the proof's connection open, and recognizes there what the CLI recognizes. Skipped
+    /// where either is missing.
+    #[tokio::test]
+    async fn the_real_server_keeps_the_proofs_connection_and_answers_as_the_cli() {
+        let Some(bin) = std::env::var_os("PATH").and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("whisper-cli"))
+                .find(|c| is_executable(c) && server_program(c).is_some())
+        }) else {
+            eprintln!("no whisper-cli with a whisper-server beside it: skipped");
+            return;
+        };
+        let Some(model) = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".local/share/twr/voice/ggml-base.en.bin"))
+            .filter(|m| m.is_file())
+        else {
+            eprintln!("no model: skipped");
+            return;
+        };
+        let warm = Arc::new(Warm::new(Options::default()));
+        let _stop = StopOnDrop(warm.clone());
+        let voice = VoiceConfig {
+            whisper: bin.to_string_lossy().into_owned(),
+            model: model.to_string_lossy().into_owned(),
+            language: "auto".into(),
+            timeout_secs: 60,
+            ..VoiceConfig::default()
+        };
+        let setup = Setup {
+            voice,
+            data_dir: std::env::temp_dir(),
+            path: std::env::var_os("PATH"),
+        };
+        warm.warm(&setup).await.unwrap();
+        let recording = speech();
+        let (served, via) = warm.transcribe(&setup, &recording, &[]).await.unwrap();
+        assert_eq!(via, "whisper-server");
+        // The connection a proof was served on is still open for the next request.
+        let server = warm.state.lock().unwrap().server.clone().unwrap();
+        let mut conn = server
+            .proven(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap()
+            .expect("our server");
+        assert!(conn.open, "kept alive");
+        let health = format!("{}/health", server.prefix);
+        let (status, _) = conn
+            .request(
+                "GET",
+                &health,
+                None,
+                false,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        let kind = engine::resolve(&setup.voice, &setup.data_dir, setup.path.as_deref()).unwrap();
+        let cli = engine::transcribe(&kind, &recording, Duration::from_secs(60), &[])
+            .await
+            .unwrap();
+        assert_eq!(served, cli, "the CLI's words");
+        warm.stop_server().await;
     }
 
     /// A server that ignores SIGTERM is killed: its watchdog outlives it, so the group is

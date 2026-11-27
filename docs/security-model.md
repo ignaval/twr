@@ -312,7 +312,11 @@ word and a microphone left on:
   whisper-server to bind, so another program could take it first and answer as a server would.
   `twr voice serve` therefore sends nothing under the secret path, and no recording, until
   whatever answers on the port has served the proof, which only a process running as you can
-  read; it asks again before each recording. Another user's program that took the port gets
+  read; it asks again before each recording, and sends the recording (and anything else under
+  the secret) on the same TCP connection, kept alive, that served the proof, never a new one:
+  if whisper-server exited and another program bound the port between the two, it would get a
+  new connection, never that one. A connection closed after the proof gets nothing; the CLI
+  recognizes that recording. Another user's program that took the port gets
   that one request, with no secret and no audio, and recognition goes to the CLI. While
   whisper-server holds the port, another user's program can't listen on it too.
 - **The limit.** The secret is on whisper-server's command line, which other local users can

@@ -301,7 +301,9 @@ written to disk. It serves one file: a random proof under a random name, in a di
 you can read (its `--public` directory). The port is found free and released for the server
 to bind, so another program could take it first; nothing is sent under the secret, and no
 recording, until what answers there has served that proof, which only a process running as
-you can read (asked again before each recording). Another user's program on the port gets
+you can read (asked again before each recording), and then only on the same connection, kept
+open, that served it: whoever holds the port later can't answer there, and a server that
+closes it after the proof gets nothing (the CLI recognizes). Another user's program on the port gets
 that request only, and recognition goes to the CLI. What remains: the secret is on
 whisper-server's command line, which other local users can read in the process list (`ps`),
 as can your own programs. One that reads it can have the server transcribe audio of its
@@ -339,7 +341,9 @@ reading off in the toolbar leaves hands-free listening under its usual rules.
 `twr speak --control stdio` is how any program can drive a speaker: controls on stdin, one per
 line (`pause`, `resume`, `stop`, `skip`, `quit`; anything else is ignored), and what it plays
 on stdout, one JSON object per line when it changes: `{"type": "state", "workspace", "playing",
-"paused", "queued", "live", "error"}` (`playing` counts an announcement being said too). No text of the conversation is written there. The end of
+"paused", "queued", "live", "following", "error"}` (`playing` counts an announcement being said
+too; `following`, a followed answer under way, also between its messages:
+[read-aloud.md](read-aloud.md#speakers)). No text of the conversation is written there. The end of
 stdin quits it.
 
 ## Microphone and privacy

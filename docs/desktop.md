@@ -717,6 +717,17 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   `ClientFold` snapshots and gap-free subscriptions. Snapshot fold mismatches fall back
   to replay. Missing blobs leave a visibly incomplete, non-actionable request, rather than
   repeatedly breaking the entire stream. A mutation is retried only when the hub protocol proves it was not executed; uncertain outcomes are never blindly replayed.
+  Its transcript stream, `desktop.subscribe {thread, since?, subscription}` (the desktop and
+  mobile apps', one at a time): `{"type":"thread","thread","subscription","event"}` per event
+  after `since`. The ack is `{"ok":true,"head":N}`, `head` the thread's last seq as the hub's
+  subscription opened, in the same operation (the events after `since` up to `head` are
+  replayed, the rest is live; absent from an older bridge or hub). Each subscription ends with
+  exactly one terminal message, its last: `{"type":"thread","thread","subscription",
+  "ended":"replaced"}` once a later `desktop.subscribe` reached the bridge (whichever comes
+  last wins: a client that switched threads and sees its current subscription `replaced`
+  subscribes again), or `{…,"ended":"error","error":"…"}` when its hub connection failed,
+  then `{"type":"transcript-error","thread","subscription","error"}` for older clients.
+  Neither has an `event`.
 - `twr-core::slash`, `routine`, `card_order`, `config_edit`, `blob::hydrate_item` and `paths::project_param`:
   behavior shared by TUI and graphical clients. Rendering is separate from reducers.
 - `clients/desktop`: window lifecycle, isolated and validated IPC, terminal processes,

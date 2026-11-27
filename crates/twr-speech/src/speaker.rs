@@ -663,6 +663,7 @@ fn item_to_player(
             turn,
             batch,
         } => m.follow(ws, &thread, turn, batch),
+        SpeechItem::FollowEnd { batch } => m.follow_end(ws, batch),
         SpeechItem::Part {
             batch,
             n,
@@ -1716,6 +1717,52 @@ mod tests {
             Some(0),
             "a request's: no watermark"
         );
+        r.shut().await;
+    }
+
+    /// The hub (and `--control stdio`) hears `following` from the follow's start until its
+    /// end was said, also between two of its messages while nothing plays.
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_is_reported_until_it_ends() {
+        let (_d, store) = store();
+        let mut r = start(&store, FakeEngine::timed(Duration::from_millis(100)));
+        r.connect("default", Some("T"), 0).await;
+        let latest = |r: &mut Rig| {
+            let mut last = None;
+            while let Ok((_, s)) = r.hub.states.try_recv() {
+                last = Some(s);
+            }
+            last
+        };
+        r.item(
+            "default",
+            SpeechItem::Follow {
+                thread: "T".into(),
+                turn: 1,
+                batch: 1,
+            },
+        );
+        let part = |n: u32, text: &str| SpeechItem::Part {
+            batch: 1,
+            n,
+            seq: 4 + u64::from(n),
+            text: text.into(),
+            end: true,
+            truncated: false,
+            drop: false,
+        };
+        r.item("default", part(0, "One."));
+        until("said", || r.fake.finished().len() == 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let between = latest(&mut r).expect("a state");
+        assert!(between.playing.is_none(), "{between:?}");
+        assert!(between.following, "between its messages: {between:?}");
+        r.item("default", part(1, "Two."));
+        r.item("default", SpeechItem::FollowEnd { batch: 1 });
+        until("all said", || r.fake.finished().len() == 2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after = latest(&mut r).expect("a state");
+        assert!(!after.following && after.playing.is_none(), "{after:?}");
         r.shut().await;
     }
 

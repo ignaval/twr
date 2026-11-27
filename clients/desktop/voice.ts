@@ -109,6 +109,13 @@ export interface SpeakerEvent {
   paused: boolean;
   queued: number;
   /**
+   * A followed answer is being read (`following` of `twr speak`'s state lines): from the
+   * follow's start until it is over and said, also between two of its messages while
+   * `playing` is false. Wait for it to go false, not `playing`, to know the answer was read.
+   * (An older `twr` never says: false.)
+   */
+  following?: boolean;
+  /**
    * A hub has registered this speaker (`{"type":"attached"}` from `twr speak`), again after
    * a reconnect: that workspace's speech reaches it now. True while any workspace's hub has
    * it (`attachedWorkspaces`); false until then, while it stands by, once every workspace it
@@ -157,7 +164,13 @@ export class DesktopVoice {
   /** What it plays per workspace: the state shown is all of them together. */
   private workspaces = new Map<
     string,
-    { playing: boolean; paused: boolean; queued: number; error?: string }
+    {
+      playing: boolean;
+      paused: boolean;
+      queued: number;
+      following: boolean;
+      error?: string;
+    }
   >();
   /** The workspaces whose hubs have the speaker attached (`attachedWorkspaces`). */
   private attachedTo = new Set<string>();
@@ -466,6 +479,7 @@ export class DesktopVoice {
               playing: Boolean(v.playing),
               paused: Boolean(v.paused),
               queued: Number(v.queued) || 0,
+              following: v.following === true,
               error: typeof v.error === "string" ? v.error : undefined,
             });
             const all = [...this.workspaces.values()];
@@ -474,6 +488,7 @@ export class DesktopVoice {
               playing: all.some((w) => w.playing),
               paused: all.some((w) => w.paused),
               queued: all.reduce((n, w) => n + w.queued, 0),
+              following: all.some((w) => w.following),
               error: all.find((w) => w.error)?.error,
             });
           }
@@ -522,6 +537,7 @@ export class DesktopVoice {
         playing: false,
         paused: false,
         queued: 0,
+        following: false,
         error: code ? last?.replace(/^.*twr speak:\s*/, "") : undefined,
       });
     });

@@ -1724,10 +1724,12 @@ pub enum SpeechItem {
         /// The announcement's key.
         key: String,
     },
-    /// A follow (`speech.request` with `follow`) has something to read: stop, empty the queue
-    /// and read its messages next, as their [`SpeechItem::Part`]s come (batch `batch`, as a
-    /// `replace` of it would; a speaker older than follows skips this and its parts). Sent
-    /// with the follow's first part.
+    /// A follow (`speech.request` with `follow`) begins: stop, empty the queue and read its
+    /// messages next, as their [`SpeechItem::Part`]s come (batch `batch`, as a `replace` of
+    /// it would; a speaker older than follows skips this and its parts). Sent as the hub takes
+    /// the request, before anything the feed sends after it: a live message of the turn
+    /// coming later is the follow's to read, not read again. The follow lasts until its
+    /// [`SpeechItem::FollowEnd`], a `stop`, or another request (or follow) to the speaker.
     Follow {
         /// The thread.
         thread: String,
@@ -1759,6 +1761,14 @@ pub enum SpeechItem {
         /// With `end`: what of it was not said yet is dropped (the user took the turn back).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         drop: bool,
+    },
+    /// Follow `batch` is over: nothing more of it comes (the turn ended, was taken back or
+    /// is not read, its thread stopped, or the follow timed out). Its messages that came
+    /// are still read. Not sent once a `stop` or another request replaced the follow.
+    #[serde(rename = "follow_end")]
+    FollowEnd {
+        /// The follow's batch.
+        batch: u64,
     },
 }
 
@@ -1845,6 +1855,12 @@ pub struct SpeechStateParams {
     /// What went wrong, one line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A follow of this hub is under way ([`SpeechItem::Follow`]): from the moment the speaker
+    /// got it until it is over ([`SpeechItem::FollowEnd`], a `stop`, another request) and
+    /// what came of it was said, also while nothing plays between two of its messages.
+    /// Absent when false (only a hub that follows ever makes it true).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub following: bool,
 }
 
 /// `speech.request` params: read messages now.
@@ -2657,10 +2673,31 @@ mod tests {
                 truncated: false,
                 drop: false,
             },
+            SpeechItem::FollowEnd { batch: 7 },
         ] {
             let v = serde_json::to_value(&it).unwrap();
             assert_eq!(serde_json::from_value::<SpeechItem>(v).unwrap(), it);
         }
+        assert_eq!(
+            serde_json::to_value(SpeechItem::FollowEnd { batch: 7 }).unwrap(),
+            json!({"item": "follow_end", "batch": 7})
+        );
+        // A speaker's state says `following` only while it follows: an older hub never sees it.
+        let idle = SpeechStateParams::default();
+        assert!(serde_json::to_value(&idle)
+            .unwrap()
+            .get("following")
+            .is_none());
+        let following = SpeechStateParams {
+            following: true,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&following).unwrap();
+        assert_eq!(v["following"], true);
+        assert_eq!(
+            serde_json::from_value::<SpeechStateParams>(v).unwrap(),
+            following
+        );
         assert_eq!(
             serde_json::to_value(SpeechItem::Part {
                 batch: 7,
