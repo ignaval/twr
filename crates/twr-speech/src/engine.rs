@@ -311,9 +311,10 @@ pub fn which(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
 /// - free and anything else (`unconfirmed`, `started` from a guard that died before it could
 ///   say or could not write its outcome, or what can't be read as a record at all, empty
 ///   included): not confirmed, however old, and kept (at most [`MAX_UNCONFIRMED`] of them,
-///   the oldest replaced by an overflow marker: [`cap_dir`]). [`silence_engine_of`] can
-///   recheck a recorded process group and recover the entry once it is gone and any
-///   dispatcher cancel succeeds.
+///   the oldest replaced by an overflow marker: [`cap_dir`]). Up to [`MAX_RECOVERABLE`]
+///   recovery candidates are kept separately. [`silence_engine_of`] can recheck a
+///   recorded process group and recover the entry once it is gone and any dispatcher
+///   cancel succeeds.
 ///
 /// A speaker makes an entry as `<random>.new` and renames it once it holds `new` and is
 /// locked; one left under that name (its speaker died meanwhile) never went to a guard, and is
@@ -382,8 +383,17 @@ const MAX_UNCONFIRMED: usize = 16;
 /// that their utterances are gone and never removes this marker.
 const OVERFLOW: &str = "overflow";
 
-/// Most other speakers for which startup keeps detailed unconfirmed records.
+/// Most other inactive speakers for which startup keeps directories.
 const MAX_SPEAKERS: usize = 32;
+
+/// Recovery candidates have their own quota so they survive ordinary record cleanup.
+const MAX_RECOVERABLE: usize = MAX_UNCONFIRMED;
+
+/// One bounded file for pruned directories, with one 32-byte speaker id per line.
+/// A full file means any speaker may have lost records. Neither individual losses nor
+/// that global state expires: a discarded record cannot be recovered or rechecked.
+const DISCARDED_SPEAKERS: &str = "discarded-speakers";
+const MAX_DISCARDED_BYTES: usize = 33 * 4096;
 
 /// From now on, tracks the programs of every utterance this process runs (`say`, `spd-say`,
 /// `[speech] command`) in [`live_dir`] of `data_dir`, and returns this process's instance id
@@ -392,8 +402,9 @@ const MAX_SPEAKERS: usize = 32;
 /// --speaker <id>` can make sure none of them is left before it cancels the engine. An
 /// utterance that can't be tracked there is not played (its error says why). Of what other
 /// speakers left there, what is over is removed, and what is not confirmed is kept, within
-/// [`MAX_UNCONFIRMED`] records per speaker and [`MAX_SPEAKERS`] other speakers' detailed records;
-/// a speaker whose unresolved records were discarded retains an overflow marker.
+/// [`MAX_UNCONFIRMED`] unresolved records and [`MAX_RECOVERABLE`] recovery candidates per
+/// speaker, and [`MAX_SPEAKERS`] other inactive speakers' directories. Discarded
+/// evidence is recorded in the directory or in its parent's loss file.
 pub fn track(data_dir: &Path) -> &'static str {
     let id = INSTANCE.get_or_init(|| uuid::Uuid::new_v4().simple().to_string());
     let dir = live_dir(data_dir, id);
@@ -419,23 +430,113 @@ fn sweep(parent: &Path, own: &Path) {
         let Ok(names) = read_names(&other) else {
             continue;
         };
+        // Capture the age before cleanup can change the directory mtime.
+        let age = std::fs::metadata(&other).and_then(|m| m.modified());
         remove_strays(&names);
-        let paths = entries(&names);
-        let _ = cap_entries(&other, paths.iter(), MAX_UNCONFIRMED);
-        if std::fs::remove_dir(&other).is_err() && paths.iter().any(|p| p.exists()) {
-            if let Ok(t) = std::fs::metadata(&other).and_then(|m| m.modified()) {
-                kept.push((t, other));
+        let cap = cap_entries(&other, entries(&names).iter(), true);
+        if std::fs::remove_dir(&other).is_err()
+            && speaker_id(&other).is_some()
+            && names.iter().all(|p| {
+                p.file_name() == Some(OsStr::new(OVERFLOW))
+                    || p.extension() == Some(OsStr::new("lock"))
+                    || !p.exists()
+            })
+        {
+            if let (Ok((false, recoverable)), Ok(age)) = (cap, age) {
+                kept.push((recoverable, age, other));
             }
         }
     }
-    if kept.len() > MAX_SPEAKERS {
-        kept.sort();
-        for (_, other) in &kept[..kept.len() - MAX_SPEAKERS] {
-            if let Ok(names) = read_names(other) {
-                let _ = cap_entries(other, entries(&names).iter(), 0);
-                let _ = std::fs::remove_dir(other);
+    let mut excess = kept.len().saturating_sub(MAX_SPEAKERS);
+    if excess == 0 {
+        return;
+    }
+    // Prune oldest first within each class. Keep directories containing a
+    // recovery candidate over those for which silence can never be confirmed.
+    kept.sort();
+    for (_, _, other) in kept {
+        if discard_inactive_speaker(parent, &other).is_ok() {
+            excess -= 1;
+            if excess == 0 {
+                break;
             }
         }
+    }
+}
+
+fn speaker_id(dir: &Path) -> Option<&str> {
+    dir.file_name()?.to_str().filter(|id| valid_instance(id))
+}
+
+/// A cap on inactive directories cannot remove evidence held by live guards. For a
+/// closed directory, persist the loss in the parent before deleting any local evidence.
+fn discard_inactive_speaker(parent: &Path, dir: &Path) -> std::io::Result<()> {
+    use std::io;
+    let names = read_names(dir)?;
+    let mut unresolved = Vec::new();
+    let mut overflow = None;
+    for path in names {
+        if path.file_name() == Some(OsStr::new(OVERFLOW)) {
+            overflow = Some(path);
+        } else if path.extension() == Some(OsStr::new("lock")) {
+            match look(&path) {
+                Look::Held => return Err(io::ErrorKind::WouldBlock.into()),
+                Look::Unconfirmed(_) => unresolved.push(path),
+                Look::Over => {}
+            }
+        } else {
+            // Includes an entry in the process of being created.
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+    }
+    if overflow.is_some() || !unresolved.is_empty() {
+        let id = speaker_id(dir).ok_or(io::ErrorKind::InvalidInput)?;
+        record_discarded_speaker(parent, id)?;
+        for path in unresolved.into_iter().chain(overflow) {
+            remove_if_present(&path)?;
+        }
+    }
+    std::fs::remove_dir(dir)
+}
+
+fn discarded_speakers(file: &std::fs::File) -> std::io::Result<String> {
+    use std::io;
+    let mut ids = String::new();
+    file.take((MAX_DISCARDED_BYTES + 1) as u64)
+        .read_to_string(&mut ids)?;
+    if ids.len() > MAX_DISCARDED_BYTES
+        || (!ids.is_empty() && !ids.ends_with('\n'))
+        || !ids.split_terminator('\n').all(valid_instance)
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(ids)
+}
+
+fn record_discarded_speaker(parent: &Path, id: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::File::options()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(parent.join(DISCARDED_SPEAKERS))?;
+    // SAFETY: an open descriptor of ours. Other sweeps must retry on a later startup.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let ids = discarded_speakers(&file)?;
+    if ids.len() < MAX_DISCARDED_BYTES && !ids.lines().any(|old| old == id) {
+        file.write_all(format!("{id}\n").as_bytes())?;
+    }
+    file.sync_all()?;
+    std::fs::File::open(parent)?.sync_all()
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -542,29 +643,52 @@ fn look(path: &Path) -> Look {
 }
 
 fn cap_dir(dir: &Path) {
-    let _ =
-        read_names(dir).and_then(|names| cap_entries(dir, entries(&names).iter(), MAX_UNCONFIRMED));
+    let _ = read_names(dir).and_then(|names| cap_entries(dir, entries(&names).iter(), true));
 }
 
-/// Drops the oldest unconfirmed entries beyond the cap only after recording the loss.
+/// Drops the oldest unconfirmed entries beyond each quota only after recording the loss.
 /// If an entry's age or the marker cannot be established, keep the records.
+/// Returns whether any entry is still held and whether any can be recovered.
 fn cap_entries<'a>(
     dir: &Path,
     paths: impl Iterator<Item = &'a PathBuf>,
-    limit: usize,
-) -> std::io::Result<()> {
-    let mut unconfirmed = paths
-        .filter(|p| matches!(look(p), Look::Unconfirmed(_)))
-        .filter_map(|p| match std::fs::metadata(p).and_then(|m| m.modified()) {
-            Ok(t) => Some(Ok((t, p))),
-            // Removed meanwhile (over, or capped by another): not one to count.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => Some(Err(e)),
-        })
-        .collect::<std::io::Result<Vec<_>>>()?;
-    unconfirmed.sort();
-    let excess = unconfirmed.len().saturating_sub(limit);
-    if excess > 0 {
+    separate_recovery: bool,
+) -> std::io::Result<(bool, bool)> {
+    let mut held = false;
+    let mut unresolved = Vec::new();
+    let mut recoverable = Vec::new();
+    for path in paths {
+        let pgid = match look(path) {
+            Look::Held => {
+                held = true;
+                continue;
+            }
+            Look::Over => continue,
+            Look::Unconfirmed(pgid) => pgid,
+        };
+        let age = match std::fs::metadata(path).and_then(|m| m.modified()) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        // Legacy entries can be eligible for dispatcher recovery. Scoped silence checks
+        // the remaining entries for conflicting engine evidence before recovering them.
+        let can_recover = separate_recovery
+            && pgid.is_some_and(|pgid| guard::group_gone(pgid, Duration::ZERO))
+            && entry_engine(path).is_ok_and(|engine| {
+                engine.is_none_or(|name| ENGINE_NAMES.contains(&name.as_str()))
+            });
+        if can_recover {
+            recoverable.push((age, path));
+        } else {
+            unresolved.push((age, path));
+        }
+    }
+    unresolved.sort();
+    recoverable.sort();
+    let excess = unresolved.len().saturating_sub(MAX_UNCONFIRMED);
+    let excess_recoverable = recoverable.len().saturating_sub(MAX_RECOVERABLE);
+    if excess > 0 || excess_recoverable > 0 {
         std::fs::File::options()
             .write(true)
             .create(true)
@@ -573,14 +697,13 @@ fn cap_entries<'a>(
             .sync_all()?;
         std::fs::File::open(dir)?.sync_all()?;
     }
-    for (_, p) in &unconfirmed[..excess] {
-        if let Err(e) = std::fs::remove_file(p) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(e);
-            }
-        }
+    for (_, path) in unresolved[..excess]
+        .iter()
+        .chain(&recoverable[..excess_recoverable])
+    {
+        remove_if_present(path)?;
     }
-    Ok(())
+    Ok((held, !recoverable.is_empty()))
 }
 
 /// An utterance's entry in its speaker's tracking directory, locked by this process until
@@ -956,9 +1079,9 @@ fn prune_dying() {
 /// each one's guard kills it, waits for its group, and runs its cancel (`spd-say -C`).
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How long an utterance said to its end waits for its guard's outcome before the next one
-/// starts (what it left in its group is killed at once: this is for it to be gone); the
-/// rest is left to [`settle`].
+/// How long to wait for the outcome message after a guard reports the program's exit.
+/// The guard records the outcome before reporting exit; any delayed message is left to
+/// [`settle`].
 const END_WAIT: Duration = Duration::from_millis(250);
 
 /// Waits, at most `limit`, until the guard of every program this process stopped or saw end
@@ -1016,8 +1139,8 @@ fn check_unconfirmed() -> anyhow::Result<()> {
 /// left, within `limit`, without signalling anything: each entry is waited for until its
 /// guard is gone (its lock free), then read ([`look`]): `confirmed` (or never started), it is
 /// removed; anything else is unconfirmed and kept. The directory is removed once empty.
-/// `Ok` once every entry is over (no directory: nothing was played, an
-/// utterance that can't be tracked is not played); an error when one is not confirmed, or its
+/// `Ok` once every entry is over and no loss is recorded, even if the directory
+/// is absent; an error when an utterance is not confirmed, or its
 /// guard still runs after `limit`, or when the directory can't be read whole (with one open:
 /// [`read_names`]; out of descriptors, say), since what it holds is not known then. Entries
 /// beyond [`MAX_UNCONFIRMED`] are dropped, the oldest first, after counting and recording
@@ -1035,7 +1158,7 @@ async fn scan_quiet_dir(
     let until = tokio::time::Instant::now() + limit;
     let names = match read_names(dir) {
         Ok(names) => names,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return check_overflow(dir),
         Err(e) => bail!(
             "reading {}: {e}: the speaker's utterances are not confirmed gone, it may still be \
              speaking",
@@ -1092,7 +1215,7 @@ async fn scan_quiet_dir(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     // Leave recovery candidates intact until the caller has run the dispatcher cancel.
-    let _ = cap_entries(dir, unresolved.iter().copied(), MAX_UNCONFIRMED);
+    let _ = cap_entries(dir, unresolved.iter().copied(), recover.is_none());
     let unconfirmed = unresolved.len();
     let left = waiting.len() + unconfirmed;
     if left == 0 {
@@ -1115,12 +1238,29 @@ fn check_overflow(dir: &Path) -> anyhow::Result<()> {
         Ok(_) => bail!(
             "the speaker's utterances are not confirmed gone: unresolved records were discarded"
         ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => bail!(
             "checking overflow in {}: {e}: the speaker's utterances are not confirmed gone",
             dir.display()
         ),
     }
+    // Check the parent after the directory marker. A sweep must publish the loss there
+    // before it can remove the marker or the directory.
+    if let Some((parent, id)) = dir.parent().zip(speaker_id(dir)) {
+        let file = std::fs::File::open(parent.join(DISCARDED_SPEAKERS));
+        let ids = match file.and_then(|file| discarded_speakers(&file)) {
+            Ok(ids) => ids,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => bail!(
+                "checking discarded speakers in {}: {e}: the speaker's utterances are not confirmed gone",
+                parent.display()
+            ),
+        };
+        if ids.len() == MAX_DISCARDED_BYTES || ids.lines().any(|lost| lost == id) {
+            bail!("the speaker's utterances are not confirmed gone: unresolved records were discarded");
+        }
+    }
+    Ok(())
 }
 
 /// Most bytes kept of what a program wrote to stderr (for its error).
@@ -1595,7 +1735,10 @@ impl Engine for SpdEngine {
         let (program, args, text) = (self.program.clone(), Self::args(prefs), spd_text(chunk));
         Box::pin(async move {
             // A dropped utterance can still be in its guard's dispatcher cancel.
-            wait_matching_guards(SILENCE_MAX, |d| d.dispatcher.is_some()).await?;
+            // Include the final wait for a cancel program killed after its timeout.
+            let guard_wait =
+                2 * guard::LEADER_WAIT + guard::GROUP_WAIT + guard::CANCEL_WAIT + SETTLE_TIMEOUT;
+            wait_matching_guards(guard_wait, |d| d.dispatcher.is_some()).await?;
             // This process gone mid-utterance: speech-dispatcher is told to stop too.
             let cancel = [program.as_os_str(), OsStr::new("-C")];
             run_program("spd-say", &program, &args, &text, &cancel, Some("spd")).await
@@ -2535,6 +2678,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatcher_playback_waits_past_the_scoped_silence_deadline() {
+        // Isolate the synthetic dying guard from the process-wide guard list in other tests.
+        const CHILD: &str = "TWR_TEST_DISPATCHER_GUARD_WAIT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "engine::tests::dispatcher_playback_waits_past_the_scoped_silence_deadline",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("spd-say");
+        crate::test_support::install(
+            &program,
+            r#"#!/bin/sh
+cat >/dev/null
+echo next > "$0.log"
+"#,
+        );
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        DYING.lock().unwrap().push(Dying {
+            control: Control {
+                sock: ours,
+                said: Said::default(),
+            },
+            entry: None,
+            dispatcher: Some(program.clone()),
+            guard: None,
+        });
+        tokio::time::pause();
+        let mut engine = SpdEngine::with_program(&program);
+        let next = engine.speak("next", &Prefs::default());
+        tokio::pin!(next);
+        tokio::select! {
+            result = &mut next => panic!("playback finished while a dispatcher guard was pending: {result:?}"),
+            () = tokio::time::sleep(SILENCE_MAX + Duration::from_millis(100)) => {}
+        }
+        assert!(!program.with_extension("log").exists());
+        theirs.write_all(guard::CONFIRMED.as_bytes()).unwrap();
+        next.await.unwrap();
+        assert_eq!(read(&program, "log"), "next\n");
+    }
+
+    #[tokio::test]
     async fn a_failed_dispatcher_exit_waits_for_the_guard_cancel() {
         let dir = tempfile::tempdir().unwrap();
         let spd = dir.path().join("spd-say");
@@ -2724,6 +2923,139 @@ mod tests {
         assert!(paths.iter().all(|path| !path.exists()));
         sweep(dir.path(), &dir.path().join("new-speaker"));
         assert!(quiet_dir(&live, limit).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn startup_prunes_old_overflow_directories_without_confirming_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        let speaker = |i| parent.join(format!("{i:032x}"));
+        for i in 0..=MAX_SPEAKERS {
+            let live = speaker(i);
+            std::fs::create_dir(&live).unwrap();
+            std::fs::File::create(live.join(OVERFLOW)).unwrap();
+        }
+        std::fs::File::open(speaker(0))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(30))
+            .unwrap();
+        std::fs::File::open(speaker(1))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(20))
+            .unwrap();
+        let active = Live::create(&speaker(MAX_SPEAKERS + 1), "command").unwrap();
+        let recoverable = speaker(MAX_SPEAKERS + 2);
+        std::fs::create_dir(&recoverable).unwrap();
+        std::fs::write(
+            recoverable.join("recoverable.lock"),
+            format!("engine say\nnew\nstarted\npgid {}\n", libc::pid_t::MAX),
+        )
+        .unwrap();
+        std::fs::File::open(&recoverable)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(40))
+            .unwrap();
+        let unrelated = speaker(MAX_SPEAKERS + 3);
+        sweep(parent, &unrelated);
+
+        assert!(!speaker(0).exists());
+        assert!(!speaker(1).exists());
+        for i in 2..=MAX_SPEAKERS {
+            assert!(speaker(i).join(OVERFLOW).exists());
+        }
+        assert_eq!(look(&active.path), Look::Held);
+        let limit = Duration::from_millis(50);
+        assert!(recoverable.exists());
+        assert!(!silence_engine_in("say", Some(&recoverable), None, limit)
+            .await
+            .unwrap());
+        let error = silence_engine_in("say", Some(&speaker(0)), None, limit)
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unresolved records were discarded"));
+        assert!(!silence_engine_in("say", Some(&unrelated), None, limit)
+            .await
+            .unwrap());
+
+        // Once full, the ledger records all possible IDs without growing.
+        let full: String = (0..MAX_DISCARDED_BYTES / 33)
+            .map(|i| format!("{i:032x}\n"))
+            .collect();
+        std::fs::write(parent.join(DISCARDED_SPEAKERS), full).unwrap();
+        let unseen = speaker(MAX_DISCARDED_BYTES / 33);
+        record_discarded_speaker(parent, speaker_id(&unseen).unwrap()).unwrap();
+        assert_eq!(
+            std::fs::metadata(parent.join(DISCARDED_SPEAKERS))
+                .unwrap()
+                .len(),
+            MAX_DISCARDED_BYTES as u64
+        );
+        assert!(quiet_dir(&unseen, limit).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn startup_and_per_speaker_caps_preserve_bounded_recovery_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let spd = dir.path().join("spd-say");
+        crate::test_support::install(&spd, "#!/bin/sh\nexit 0\n");
+        for sweep_first in [false, true] {
+            let live = dir.path().join("live");
+            std::fs::create_dir(&live).unwrap();
+            for i in 0..MAX_RECOVERABLE {
+                std::fs::write(
+                    live.join(format!("recoverable-{i}.lock")),
+                    format!("engine spd\nnew\nstarted\npgid {}\n", libc::pid_t::MAX),
+                )
+                .unwrap();
+            }
+            for i in 0..MAX_UNCONFIRMED {
+                std::fs::write(
+                    live.join(format!("uncertain-{i}.lock")),
+                    "engine spd\nnew\nstarted\n",
+                )
+                .unwrap();
+            }
+            let cap = || {
+                if sweep_first {
+                    sweep(dir.path(), &dir.path().join("own"));
+                } else {
+                    cap_dir(&live);
+                }
+            };
+            cap();
+            assert!(!live.join(OVERFLOW).exists());
+            assert_eq!(
+                entries(&read_names(&live).unwrap()).len(),
+                MAX_RECOVERABLE + MAX_UNCONFIRMED
+            );
+            for i in 0..MAX_UNCONFIRMED {
+                std::fs::remove_file(live.join(format!("uncertain-{i}.lock"))).unwrap();
+            }
+            assert!(silence_engine_in(
+                "spd",
+                Some(&live),
+                Some(dir.path().as_os_str()),
+                SILENCE_MAX
+            )
+            .await
+            .unwrap());
+            assert!(!live.exists());
+        }
+
+        let live = dir.path().join("live");
+        std::fs::create_dir(&live).unwrap();
+        for i in 0..=MAX_RECOVERABLE {
+            std::fs::write(
+                live.join(format!("recoverable-{i}.lock")),
+                format!("engine spd\nnew\nstarted\npgid {}\n", libc::pid_t::MAX),
+            )
+            .unwrap();
+        }
+        cap_dir(&live);
+        assert_eq!(entries(&read_names(&live).unwrap()).len(), MAX_RECOVERABLE);
+        assert!(live.join(OVERFLOW).exists());
     }
 
     #[tokio::test]

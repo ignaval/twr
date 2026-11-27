@@ -921,11 +921,18 @@ pub async fn run(workspace: String) -> Result<()> {
         .map(|c| c.socket_path(&paths))
         .unwrap_or_else(|_| paths.socket.clone());
     let (tx, mut rx) = mpsc::channel::<Value>(256);
+    // Reserve room for cancellation acknowledgments even when RPC replies and events fill up.
+    let (cancel_tx, mut cancel_rx) = mpsc::channel(MAX_CALLS);
     let (state_tx, state_rx) = watch::channel(View::default());
     let live: Live = Default::default();
     let writer = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
-        while let Some(value) = rx.recv().await {
+        loop {
+            let value = tokio::select! {
+                Some(value) = rx.recv() => value,
+                Some(value) = cancel_rx.recv() => value,
+                else => break,
+            };
             let mut line = serde_json::to_vec(&value)?;
             line.push(b'\n');
             out.write_all(&line).await?;
@@ -964,34 +971,73 @@ pub async fn run(workspace: String) -> Result<()> {
             hub_ready.subscribe(),
         ))
     });
+    let result = read_calls(
+        lines,
+        socket,
+        paths,
+        tx.clone(),
+        cancel_tx,
+        streams.clone(),
+        presentation,
+        looking_tx,
+        hub_ready,
+    )
+    .await;
+    if let Some(task) = control {
+        task.abort();
+    }
+    if let Some(task) = looking {
+        task.abort();
+    }
+    if let Some(task) = state_pump {
+        task.abort();
+    }
+    for (_, stream) in streams.lock().await.drain() {
+        stream.task.abort();
+    }
+    drop(tx);
+    writer.abort();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_calls(
+    mut lines: tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    socket: PathBuf,
+    paths: Arc<Paths>,
+    tx: mpsc::Sender<Value>,
+    cancel_tx: mpsc::Sender<Value>,
+    streams: Streams,
+    presentation: Arc<std::sync::Mutex<crate::Presentation>>,
+    looking_tx: watch::Sender<bool>,
+    hub_ready: watch::Sender<()>,
+) -> Result<()> {
     let mut calls = tokio::task::JoinSet::new();
     let pending = PendingCalls::default();
     let slots = Arc::new(Semaphore::new(MAX_CALLS));
     while let Some(line) = lines.next_line().await? {
         let received = Instant::now();
         while calls.try_join_next().is_some() {}
-        // Completed RPCs release their slots even if stdout is blocked. Bound the
-        // extra tasks that can be waiting to write replies before reading more input.
-        if calls.len() >= 2 * MAX_CALLS {
-            let _ = calls.join_next().await;
-        }
         if line.len() > 16 * 1024 * 1024 {
-            let _ = tx
-                .send(json!({"type":"error","error":"Desktop request too large"}))
-                .await;
+            let _ = tx.try_send(json!({"type":"error","error":"Desktop request too large"}));
             continue;
         }
         match serde_json::from_str::<Call>(&line) {
             Ok(call) => {
                 if call.method == "desktop.cancel" {
-                    let _ = tx.send(reply(call.id, pending.cancel(&call.params))).await;
+                    let result = pending.cancel(&call.params);
+                    let _ = cancel_tx.try_send(reply(call.id, result));
                     continue;
                 }
-                // Bound in-flight work from the host. Never retry a mutation on a lost reply.
-                let Ok(slot) = slots.clone().try_acquire_owned() else {
-                    let _ = tx
-                        .send(json!({"id":call.id,"error":"Too many pending operations"}))
-                        .await;
+                // Bound both the work in flight and completed calls waiting to reply.
+                // Neither limit can delay the next cancellation. Immediate replies are
+                // best-effort when the host stops reading and fills the output queue.
+                let slot = (calls.len() < 2 * MAX_CALLS)
+                    .then(|| slots.clone().try_acquire_owned().ok())
+                    .flatten();
+                let Some(slot) = slot else {
+                    let _ =
+                        tx.try_send(json!({"id":call.id,"error":"Too many pending operations"}));
                     continue;
                 };
                 let forwards = call.method == "desktop.subscribe"
@@ -1001,7 +1047,7 @@ pub async fn run(workspace: String) -> Result<()> {
                     match pending.register(call.id, deadline) {
                         Ok(request) => Some(request),
                         Err(e) => {
-                            let _ = tx.send(reply(call.id, Err(e))).await;
+                            let _ = tx.try_send(reply(call.id, Err(e)));
                             continue;
                         }
                     }
@@ -1023,27 +1069,12 @@ pub async fn run(workspace: String) -> Result<()> {
                 ));
             }
             Err(e) => {
-                let _ = tx
-                    .send(json!({"type":"error","error":format!("Invalid desktop request: {e}")}))
-                    .await;
+                let _ = tx.try_send(
+                    json!({"type":"error","error":format!("Invalid desktop request: {e}")}),
+                );
             }
         }
     }
-    if let Some(task) = control {
-        task.abort();
-    }
-    if let Some(task) = looking {
-        task.abort();
-    }
-    if let Some(task) = state_pump {
-        task.abort();
-    }
-    calls.abort_all();
-    for (_, stream) in streams.lock().await.drain() {
-        stream.task.abort();
-    }
-    drop(tx);
-    writer.abort();
     Ok(())
 }
 
@@ -1204,6 +1235,75 @@ mod tests {
             pending.cancel(&json!({"id": 17})).unwrap(),
             json!({"cancelled": false})
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_cancel_during_hello_bypasses_blocked_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (mut input, stdin) = tokio::io::duplex(1024);
+        let (tx, mut replies) = mpsc::channel(1);
+        let (cancel_tx, mut cancellations) = mpsc::channel(2);
+        tx.send(json!("backpressure")).await.unwrap();
+        let reader = tokio::spawn(read_calls(
+            BufReader::new(stdin).lines(),
+            socket,
+            Arc::new(Paths::with_home(dir.path())),
+            tx,
+            cancel_tx,
+            Default::default(),
+            Default::default(),
+            watch::channel(false).0,
+            watch::channel(()).0,
+        ));
+        let run = async {
+            let say = json!({
+                "id": 17, "method": "say", "once": true, "hub": "cancel-with-backpressure",
+                "params": {"text": "hi"},
+            });
+            input
+                .write_all(format!("{say}\n").as_bytes())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, _write) = stream.into_split();
+            let mut read = BufReader::new(read);
+            let hello: Request = read_frame(&mut read).await.unwrap().unwrap();
+            assert_eq!(hello.method, "hello");
+
+            // Fill both the reply task budget and the acknowledgment queue before
+            // sending the cancellation that must reach the pending say.
+            for id in 100..100 + 3 * MAX_CALLS {
+                input
+                    .write_all(format!("{{\"id\":{id},\"method\":\"desktop.paths\"}}\n").as_bytes())
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+            for (id, target) in [(18, 99), (19, 99), (20, 17)] {
+                let cancel = json!({"id":id,"method":"desktop.cancel","params":{"id":target}});
+                input
+                    .write_all(format!("{cancel}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            assert!(read_frame::<_, Request>(&mut read).await.unwrap().is_none());
+            assert_eq!(cancellations.recv().await.unwrap()["id"], 18);
+            assert_eq!(cancellations.recv().await.unwrap()["id"], 19);
+            assert_eq!(replies.recv().await, Some(json!("backpressure")));
+            loop {
+                let result = replies.recv().await.unwrap();
+                if result["id"] == 17 {
+                    assert_eq!(result["error"], "not sent: request cancelled");
+                    break;
+                }
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), run).await;
+        reader.abort();
+        let _ = reader.await;
+        result.unwrap();
     }
 
     #[tokio::test]

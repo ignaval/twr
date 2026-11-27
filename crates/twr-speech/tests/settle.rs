@@ -77,11 +77,10 @@ async fn join_group(dir: &Path, n: usize) -> std::process::Child {
     child
 }
 
-/// A quit after a chunk said to its end (`say` or a `command`, whose stop has nothing else
-/// to do) is not silent while a process of that utterance's group is still there (its guard
-/// waits for it), and is once it is gone. So is a stop (the chunk cut short), and the quit
-/// after it. One whose guard was killed before it said is never confirmed: every quit after
-/// says so.
+/// A command's chunk remains pending while its guard waits for the group, and a quit
+/// confirms silence after the group is gone. A stop (the chunk cut short) and the quit
+/// after it also wait for the group. If a guard dies before it reports the outcome, the
+/// utterance remains unconfirmed.
 #[tokio::test]
 async fn a_quit_is_silent_only_once_the_utterances_group_is_empty() {
     set_guard(test_guard("guard_entry"));
@@ -93,17 +92,21 @@ async fn a_quit_is_silent_only_once_the_utterances_group_is_empty() {
     p.machine
         .push(Msg::new("w", "T", 1, vec!["hello".into()], Origin::Live));
     p.sync().await;
-    // (The chunk's program starts as the player waits for it.)
-    let (done, mut lingering) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(10), p.next_done()),
-        join_group(dir.path(), 0)
+    let mut lingering = tokio::select! {
+        _ = p.next_done() => panic!("the chunk ended before its group was set up"),
+        l = join_group(dir.path(), 0) => l,
+    };
+    let early = tokio::time::timeout(Duration::from_millis(450), p.next_done()).await;
+    lingering.wait().unwrap();
+    assert!(
+        early.is_err(),
+        "the chunk ended while its group still existed"
     );
-    done.expect("the chunk ended");
+    tokio::time::timeout(Duration::from_secs(10), p.next_done())
+        .await
+        .expect("the chunk ended after the group emptied");
     assert_eq!(p.machine.error(), None, "said to its end");
     p.sync().await;
-    let e = p.silence().await.unwrap_err();
-    assert!(e.to_string().contains("still running"), "{e}");
-    lingering.wait().unwrap();
     p.silence().await.unwrap();
 
     // A chunk stopped: its stop waits for its group, the quit after it too.

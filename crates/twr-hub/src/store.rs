@@ -409,9 +409,34 @@ pub(crate) fn build_archive_kind_turn_index(path: &Path) -> anyhow::Result<()> {
     )
 }
 
-/// The writer lock is held for a bounded build. Keep a failed attempt's timestamp
-/// beside the database so a restart doesn't immediately repeat the same work.
+/// Retry transient SQLite contention here, where builds already run off the serving path.
 fn build_optional_index(
+    path: &Path,
+    name: &str,
+    create: &str,
+    predicate: Option<&str>,
+    budget: Duration,
+) -> anyhow::Result<()> {
+    for delay in [50, 100, 200, 400] {
+        let result = try_build_optional_index(path, name, create, predicate, budget);
+        if !matches!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<rusqlite::Error>())
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ) {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+    }
+    try_build_optional_index(path, name, create, predicate, budget)
+}
+
+/// The writer lock is held for a bounded build. Persist a backoff only when the
+/// progress handler interrupts the build for exceeding that budget.
+fn try_build_optional_index(
     path: &Path,
     name: &str,
     create: &str,
@@ -458,8 +483,10 @@ fn build_optional_index(
     })();
 
     if let Err(error) = result {
-        if let Err(marker_error) = std::fs::File::create(&marker) {
-            tracing::debug!(%marker_error, path = %marker.display(), "could not record index build backoff");
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+            if let Err(marker_error) = std::fs::File::create(&marker) {
+                tracing::debug!(%marker_error, path = %marker.display(), "could not record index build backoff");
+            }
         }
         return Err(error.into());
     }
@@ -3243,6 +3270,50 @@ mod tests {
             assert_phases();
             assert!(conn.prepare(TURN_HAS_PHASE).is_ok());
         }
+    }
+
+    #[test]
+    fn optional_index_retries_a_busy_writer_without_persistent_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let store = Store::open(&db).unwrap();
+        let conn = store.conn();
+        conn.execute_batch("DROP INDEX IF EXISTS events_kind_turn; BEGIN IMMEDIATE")
+            .unwrap();
+        let marker = dir.path().join("twr.db.events_kind_turn.retry");
+        let error = try_build_optional_index(
+            &db,
+            "events_kind_turn",
+            KIND_TURN_INDEX,
+            None,
+            INDEX_BUILD_BUDGET,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .unwrap()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(!marker.exists());
+        let result = std::thread::scope(|scope| {
+            let build = scope.spawn(|| build_archive_kind_turn_index(&db));
+            std::thread::sleep(Duration::from_millis(175));
+            conn.execute_batch("ROLLBACK").unwrap();
+            build.join().unwrap()
+        });
+        result.unwrap();
+        assert!(!marker.exists());
+        assert_eq!(
+            conn.query_row(
+                "SELECT name FROM sqlite_schema WHERE name = 'events_kind_turn'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "events_kind_turn"
+        );
     }
 
     #[test]

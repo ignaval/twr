@@ -40,10 +40,9 @@
 //!    [`LEADER_WAIT`], killing again) until the program exits.
 //! 4. Once the program exited, and before it is reaped, its group is killed whole (what it
 //!    left there: a player in the background) while its pid, a zombie's, still holds the
-//!    group's id. Then it is reaped and `exited <wait status>` said on the socket. From then
-//!    on the group is only checked (`kill` with signal 0, which delivers nothing), never
-//!    signalled: once the leader is reaped nothing proves the id is still that group's. It is
-//!    waited for (at most [`GROUP_WAIT`]) until it is empty.
+//!    group's id. Once the leader is reaped, the group is only checked (`kill` with signal 0,
+//!    which delivers nothing), since the id could then be reused. The check waits up to
+//!    [`GROUP_WAIT`] for the group to empty.
 //! 5. If the utterance stopped or did not finish cleanly, the cancel (`--cancel`: `spd-say -C`)
 //!    runs next (at most [`CANCEL_WAIT`], in a group of its own handled the same way).
 //!    Speech-dispatcher can still play text after its client fails. If the program group
@@ -51,7 +50,8 @@
 //!    cancel leaves the utterance unconfirmed.
 //! 6. The guard records `confirmed` if it saw the group empty and any cancel succeeded.
 //!    Otherwise it records `unconfirmed`. It writes the outcome to the entry and then sends
-//!    it on the socket. The guard exits with the program's status, releasing the lock.
+//!    `exited <wait status>` and outcome on the socket. The guard exits with the program's
+//!    status, releasing the lock.
 //!
 //! A process that left the program's group (`setsid`, a daemon such as speech-dispatcher) is
 //! not tracked: for a daemon, the cancel is what silences it. The guard ignores SIGTERM,
@@ -278,12 +278,7 @@ fn run(a: Args) -> ! {
             program.kill_group();
             let pgid = program.pid;
             match program.reap() {
-                Some(raw) => {
-                    if a.cancel.is_empty() {
-                        tell(ctl, &format!("exited {raw}\n"));
-                    }
-                    status = Some(raw);
-                }
+                Some(raw) => status = Some(raw),
                 // How it ended is not known: not said, and not confirmed.
                 None => confirmed = false,
             }
@@ -302,9 +297,8 @@ fn run(a: Args) -> ! {
         // Not recorded: it still says `started`, which is not confirmed either.
         let _ = record(entry, outcome);
     }
-    // For dispatcher utterances the speaker can advance as soon as it sees the exit.
-    // Publish it only once the cancel and the final record are complete.
-    if let Some(raw) = status.filter(|_| !a.cancel.is_empty()) {
+    // The speaker may advance as soon as it sees the exit.
+    if let Some(raw) = status {
         tell(ctl, &format!("exited {raw}\n"));
     }
     tell(ctl, outcome);

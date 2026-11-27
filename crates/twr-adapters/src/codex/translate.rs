@@ -166,8 +166,15 @@ const AGENT_TEXT_EVICTIONS: usize = 256;
 #[derive(Default, Debug)]
 struct StreamedText {
     turn: Option<String>,
+    generation: u64,
     text: String,
     truncated: bool,
+}
+
+#[derive(Debug)]
+struct EvictedAgentText {
+    turn: Option<String>,
+    generation: u64,
 }
 
 impl StreamedText {
@@ -474,9 +481,14 @@ pub struct Translator {
     /// Text streamed by unfinished items, keyed by item id with its Codex turn id.
     agent_text: Recent<StreamedText>,
     /// Items whose streamed prefixes were evicted, with their turn for cleanup.
-    agent_text_evicted: Recent<Option<String>>,
-    /// If eviction history fills up, only newly started turns can trust untracked items.
-    agent_text_new_turns: Option<Recent<()>>,
+    agent_text_evicted: Recent<EvictedAgentText>,
+    /// Start generation of recent turns. A tracked turn with forgotten losses has no
+    /// trusted generation. After history overflows, untracked turns are uncertain too.
+    agent_text_turns: Recent<Option<u64>>,
+    agent_text_generation: u64,
+    agent_text_history_lost: bool,
+    /// Latest generation of a forgotten item that had no turn id.
+    agent_text_unknown_loss: Option<u64>,
     pending: Vec<Pending>,
     /// The last [`ATTN_IDS_KEPT`] attention ids raised (ids still pending are never reused
     /// either, see [`Translator::attn_id`]).
@@ -537,7 +549,10 @@ impl Translator {
             phases: Recent::new(PHASES_KEPT),
             agent_text: Recent::new(AGENT_TEXT_ITEMS),
             agent_text_evicted: Recent::new(AGENT_TEXT_EVICTIONS),
-            agent_text_new_turns: None,
+            agent_text_turns: Recent::new(TURN_IDS_KEPT),
+            agent_text_generation: 0,
+            agent_text_history_lost: false,
+            agent_text_unknown_loss: None,
             pending: Vec::new(),
             used_attn_ids: Recent::new(ATTN_IDS_KEPT),
             usage: crate::usage::Reads::default(),
@@ -2287,9 +2302,9 @@ impl Translator {
         match method {
             "turn/started" => {
                 if let Some(id) = p.pointer("/turn/id").and_then(Value::as_str) {
-                    if let Some(turns) = &mut self.agent_text_new_turns {
-                        turns.insert_new(id.into(), ());
-                    }
+                    self.agent_text_generation = self.agent_text_generation.saturating_add(1);
+                    self.agent_text_turns
+                        .insert_new(id.into(), Some(self.agent_text_generation));
                     if self.ready
                         && self.current.is_none()
                         && self.queued.is_empty()
@@ -2344,18 +2359,22 @@ impl Translator {
                     // Its item's phase, as its start said (none for an item not seen start).
                     let item = str_at(p, "itemId");
                     if !item.is_empty() {
-                        if !self.agent_text_may_be_missing(item, turn_id.as_deref()) {
-                            self.start_agent_text(item, turn_id.as_deref());
-                        }
+                        self.start_agent_text(item, turn_id.as_deref());
                         if let Some(text) = self.agent_text.map.get_mut(item) {
                             if text.turn.is_none() {
                                 text.turn.clone_from(&turn_id);
                             }
                             text.append(delta);
-                        } else if !self.agent_text_evicted.contains_key(item) {
-                            // The overflow boundary prevented using this delta. Now that
-                            // text was actually discarded, remember it for completion.
-                            self.remember_lost_agent_text(item.into(), turn_id);
+                        } else if turn_id.is_none() && !self.agent_text_evicted.contains_key(item) {
+                            // A later notification may supply a turn id. Preserve the fact
+                            // that this unassociated delta was dropped in the meantime.
+                            self.remember_lost_agent_text(
+                                item.into(),
+                                EvictedAgentText {
+                                    turn: None,
+                                    generation: self.agent_text_generation,
+                                },
+                            );
                         }
                     }
                     let mut codex = Map::new();
@@ -2479,39 +2498,61 @@ impl Translator {
         }
     }
 
-    fn agent_text_may_be_missing(&self, id: &str, turn: Option<&str>) -> bool {
-        self.agent_text_evicted.contains_key(id)
-            || self
-                .agent_text_new_turns
-                .as_ref()
-                .is_some_and(|turns| turn.is_none_or(|turn| !turns.contains_key(turn)))
+    fn agent_text_may_be_missing(&self, turn: Option<&str>) -> bool {
+        self.agent_text_history_lost
+            && turn
+                .and_then(|id| self.agent_text_turns.get(id).copied().flatten())
+                .is_none_or(|generation| {
+                    self.agent_text_unknown_loss
+                        .is_some_and(|loss| generation <= loss)
+                })
     }
 
-    fn remember_lost_agent_text(&mut self, id: String, turn: Option<String>) {
+    fn remember_lost_agent_text(&mut self, id: String, text: EvictedAgentText) {
         if self.agent_text_evicted.map.len() == AGENT_TEXT_EVICTIONS {
-            // Forgotten ids can no longer be recognized individually. A later
-            // turn's start establishes a boundary beyond those evictions.
-            self.agent_text_evicted = Recent::new(AGENT_TEXT_EVICTIONS);
-            self.agent_text_new_turns = Some(Recent::new(TURN_IDS_KEPT));
+            let oldest = self.agent_text_evicted.order.front().unwrap().clone();
+            let lost = self.agent_text_evicted.remove(&oldest).unwrap();
+            self.agent_text_history_lost = true;
+            if let Some(turn) = lost.turn {
+                if let Some(generation) = self.agent_text_turns.map.get_mut(&turn) {
+                    *generation = None;
+                }
+            } else {
+                // A turn started after this item was first observed cannot own it.
+                self.agent_text_unknown_loss = Some(
+                    self.agent_text_unknown_loss
+                        .map_or(lost.generation, |old| old.max(lost.generation)),
+                );
+            }
         }
-        self.agent_text_evicted.insert_new(id, turn);
+        self.agent_text_evicted.insert_new(id, text);
     }
 
     fn start_agent_text(&mut self, id: &str, turn: Option<&str>) {
-        if self.agent_text.contains_key(id) || self.agent_text_evicted.contains_key(id) {
+        if self.agent_text.contains_key(id)
+            || self.agent_text_evicted.contains_key(id)
+            || self.agent_text_may_be_missing(turn)
+        {
             return;
         }
         if self.agent_text.map.len() == AGENT_TEXT_ITEMS {
             let old = self.agent_text.order.front().unwrap().clone();
             let evicted = self.agent_text.remove(&old).unwrap();
             if !evicted.text.is_empty() || evicted.truncated {
-                self.remember_lost_agent_text(old, evicted.turn);
+                self.remember_lost_agent_text(
+                    old,
+                    EvictedAgentText {
+                        turn: evicted.turn,
+                        generation: evicted.generation,
+                    },
+                );
             }
         }
         self.agent_text.insert_new(
             id.to_string(),
             StreamedText {
                 turn: turn.map(String::from),
+                generation: self.agent_text_generation,
                 ..Default::default()
             },
         );
@@ -2745,7 +2786,8 @@ impl Translator {
                 let id = str_at(item, "id");
                 let phase = self.final_phase(item, id);
                 let streamed = self.agent_text.remove(id);
-                let missing = self.agent_text_evicted.remove(id).is_some();
+                let missing = self.agent_text_evicted.remove(id).is_some()
+                    || self.agent_text_may_be_missing(turn_id.as_deref());
                 let (text, truncated) = if text.trim().is_empty() {
                     streamed
                         .as_ref()
@@ -2825,9 +2867,10 @@ impl Translator {
     fn on_turn_completed(&mut self, p: &Value, line: &str, out: &mut Translated) {
         let turn = p.pointer("/turn/id").and_then(Value::as_str);
         self.agent_text.retain(|s| s.turn.as_deref() != turn);
-        self.agent_text_evicted.retain(|id| id.as_deref() != turn);
-        if let (Some(turns), Some(turn)) = (&mut self.agent_text_new_turns, turn) {
-            turns.remove(turn);
+        self.agent_text_evicted
+            .retain(|text| text.turn.as_deref() != turn);
+        if let Some(turn) = turn {
+            self.agent_text_turns.remove(turn);
         }
         self.on_turn_completed_at(p, line, self.tokens, out);
     }
@@ -4213,21 +4256,42 @@ mod tests {
             json!({"turn": {"id": "before-overflow"}}),
         );
         for i in 0..AGENT_TEXT_ITEMS + AGENT_TEXT_EVICTIONS + 1 {
-            delta(&mut t, &format!("overflow-{i}"), "prefix");
+            notify(
+                &mut t,
+                "item/agentMessage/delta",
+                json!({
+                    "turnId": "before-overflow",
+                    "itemId": format!("overflow-{i}"),
+                    "delta": "prefix"
+                }),
+            );
         }
         assert!(t.agent_text_evicted.len() <= AGENT_TEXT_EVICTIONS);
-        assert!(t.agent_text_new_turns.is_some());
-        let blank = notify(
+        assert!(t.agent_text_history_lost);
+        // Check the forgotten entry before any subsequent delta, with no phase to
+        // force emission of the blank completion.
+        assert!(!t.agent_text_evicted.contains_key("overflow-0"));
+        let forgotten = notify(
             &mut t,
             "item/completed",
-            json!({"turnId": "before-overflow", "item": {"type": "agentMessage", "id": "blank", "text": ""}}),
+            json!({"turnId": "before-overflow", "item": {"type": "agentMessage", "id": "overflow-0", "text": ""}}),
         );
-        assert!(blank.events.is_empty());
-        delta(&mut t, "overflow-0", "suffix");
-        let known_lost = complete(&mut t, "overflow-0", "");
-        assert!(known_lost.text.is_empty());
-        assert_eq!(known_lost.ext.unwrap()["codex"]["truncated"], true);
+        let EventBody::AgentText(forgotten) = &forgotten.events[0].body else {
+            panic!("no record of the forgotten text")
+        };
+        assert!(forgotten.text.is_empty());
+        assert_eq!(forgotten.ext.as_ref().unwrap()["codex"]["truncated"], true);
         notify(&mut t, "turn/started", json!({"turn": {"id": "next"}}));
+        // Deltas suppressed by an existing loss must not consume eviction slots or
+        // reset the status of the newer turn.
+        for i in 0..AGENT_TEXT_EVICTIONS * 2 {
+            notify(
+                &mut t,
+                "item/agentMessage/delta",
+                json!({"turnId": "before-overflow", "itemId": format!("late-{i}"), "delta": "suffix"}),
+            );
+        }
+        assert!(!t.agent_text_evicted.contains_key("late-0"));
         notify(
             &mut t,
             "item/agentMessage/delta",
@@ -4242,6 +4306,19 @@ mod tests {
             panic!("no final text")
         };
         assert_eq!(final_text.text, "whole");
+
+        // A delta without a turn id can still be followed by a completion that has one.
+        delta(&mut t, "unassociated", "lost");
+        let result = notify(
+            &mut t,
+            "item/completed",
+            json!({"turnId": "next", "item": {"type": "agentMessage", "id": "unassociated", "text": ""}}),
+        );
+        let EventBody::AgentText(final_text) = &result.events[0].body else {
+            panic!("no record of the unassociated text")
+        };
+        assert!(final_text.text.is_empty());
+        assert_eq!(final_text.ext.as_ref().unwrap()["codex"]["truncated"], true);
     }
 
     #[test]
