@@ -1025,7 +1025,9 @@ async fn a_request_pages_past_silent_texts() {
 
 /// Requests at once never interleave on a speaker, nor with what its feed sends meanwhile:
 /// each one's `replace` is followed by its own messages only, whole and in order, also when
-/// the speaker's queue is full and they wait their turn.
+/// the speaker's queue is full and they wait their turn. They reach it in the order they were
+/// taken: one taken before another that reached the speaker first is not sent to it (it
+/// would only be dropped there), and the last one taken always is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_at_once_do_not_interleave() {
     let th = start().await;
@@ -1054,10 +1056,20 @@ async fn requests_at_once_do_not_interleave() {
         exchange(h, ORCH, n, &format!("live {n}"));
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut batches = std::collections::HashSet::new();
+    let mut batches: Vec<u64> = Vec::new();
     let mut live = 0;
-    while batches.len() < asks.len() || live < 10 {
-        match taken(&mut att).await {
+    loop {
+        // Every request answered and the live ones read: what is left comes at once.
+        let done = live >= 10 && asks.iter().all(|a| a.is_finished());
+        let item = if done {
+            match timeout(Duration::from_millis(300), att.next()).await {
+                Ok(item) => item.unwrap(),
+                Err(_) => break,
+            }
+        } else {
+            taken(&mut att).await
+        };
+        match item {
             SpeechItem::Ctl {
                 op: CtlOp::Replace,
                 value: Some(v),
@@ -1073,7 +1085,11 @@ async fn requests_at_once_do_not_interleave() {
                     assert!(seq > last, "{item:?}");
                     last = seq;
                 }
-                assert!(batches.insert(batch), "batch {batch} twice");
+                assert!(
+                    batches.last().is_none_or(|&b| b < batch),
+                    "batch {batch} after {batches:?}"
+                );
+                batches.push(batch);
             }
             SpeechItem::Msg {
                 origin: Origin::Live,
@@ -1083,9 +1099,30 @@ async fn requests_at_once_do_not_interleave() {
             item => panic!("{item:?}"),
         }
     }
+    let mut sent = 0;
     for a in asks {
         let r = timeout(WAIT, a).await.unwrap().unwrap();
-        assert_eq!(r.speakers, 1, "{r:?}");
+        sent += r.speakers as usize;
+    }
+    assert_eq!(sent, batches.len(), "each request that reached it says so");
+    // The last one taken reached it: the next request is the next batch.
+    let r = h
+        .speech_request(
+            &SpeechRequestParams {
+                last: Some(1),
+                ..Default::default()
+            },
+            &Caller::user("tui"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.speakers, 1);
+    match taken(&mut att).await {
+        SpeechItem::Ctl {
+            op: CtlOp::Replace,
+            value: Some(v),
+        } => assert_eq!(v["batch"], batches.last().unwrap() + 1, "{v}"),
+        item => panic!("{item:?}"),
     }
     drop(att);
     th.stop().await;
@@ -2789,5 +2826,227 @@ async fn a_follow_with_no_speaker_left_ends_at_once() {
     ));
     assert_eq!(th.hub.speech_followers(), 0);
     drop(link);
+    th.stop().await;
+}
+
+/// A tool of turn `n`: its call, and its result unless `call_only`.
+fn tool(hub: &Hub, thread: &str, n: u64, call_only: bool) {
+    on(
+        hub,
+        thread,
+        n,
+        EventBody::AgentToolCall(AgentToolCall {
+            call_id: format!("t{n}"),
+            tool: "Bash".into(),
+            input_summary: "cargo test".into(),
+            ..Default::default()
+        }),
+    );
+    if !call_only {
+        on(
+            hub,
+            thread,
+            n,
+            EventBody::AgentToolResult(AgentToolResult {
+                call_id: format!("t{n}"),
+                ok: true,
+                output_summary: "ok".into(),
+                ..Default::default()
+            }),
+        );
+    }
+}
+
+/// A text written before a tool ("I'll run the tests") is no reply, even of a turn that
+/// completed with nothing after the tool: followed, it is not read; asked for once the turn
+/// ended, nothing is. A text after the turn's last tool is its reply.
+#[tokio::test]
+async fn a_text_before_the_turns_last_tool_is_never_its_reply() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let follow = |turn: u64| {
+        th.call(
+            "speech.request",
+            json!({"thread": "c1", "turn": turn, "follow": true}),
+        )
+    };
+    // The tool and its result after the text, then the turn completed.
+    turn(h, "c1", 1, TurnFrom::User, None);
+    follow(1).await.unwrap();
+    next_follow(&mut link).await;
+    say(h, "c1", 1, "SILENT I'll run the tests.", None);
+    tool(h, "c1", 1, false);
+    end(h, "c1", 1);
+    follow_ended(&mut link).await;
+    let r = follow(1).await.unwrap();
+    assert_eq!(
+        (r["count"].clone(), r["following"].clone()),
+        (json!(0), json!(false)),
+        "as stored, the same"
+    );
+    replaced(&mut link, 0).await;
+    // A tool call alone after it (no result came).
+    turn(h, "c1", 2, TurnFrom::User, None);
+    follow(2).await.unwrap();
+    next_follow(&mut link).await;
+    say(h, "c1", 2, "SILENT Now the build.", None);
+    tool(h, "c1", 2, true);
+    end(h, "c1", 2);
+    follow_ended(&mut link).await;
+    assert_eq!(follow(2).await.unwrap()["count"], 0);
+    replaced(&mut link, 0).await;
+    // A text after the tool: the reply, followed and as stored.
+    turn(h, "c1", 3, TurnFrom::User, None);
+    follow(3).await.unwrap();
+    next_follow(&mut link).await;
+    say(h, "c1", 3, "SILENT Running them.", None);
+    tool(h, "c1", 3, false);
+    say(h, "c1", 3, "All green.", None);
+    end(h, "c1", 3);
+    part_said(&mut link, 0, "All green.").await;
+    follow_ended(&mut link).await;
+    assert_eq!(follow(3).await.unwrap()["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "All green.");
+    drop(link);
+    th.stop().await;
+}
+
+/// `speech.control` `op` to speaker `device` alone, in memory: to how many speakers it went.
+async fn control_to(hub: &Hub, op: CtlOp, device: &str) -> u32 {
+    hub.speech_control(
+        &SpeechControlParams {
+            op,
+            value: None,
+            speaker: Some(device.into()),
+        },
+        &Caller::user("tui"),
+    )
+    .await
+    .unwrap()
+    .speakers
+}
+
+/// A follow of every speaker waits on one whose queue is full; a newer follow of another
+/// speaker alone reaches it first. The older one reaching it after never ends the newer: that
+/// one's answer is read there whole, and it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_follow_never_strands_a_newer_one() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let user = Caller::user("tui");
+    let _full = h.speech_attach(speaker("dev1"), &user).unwrap();
+    let mut att = h.speech_attach(speaker("dev2"), &user).unwrap();
+    for _ in 0..twr_hub::hub::SPEECH_QUEUE {
+        assert_eq!(control_to(h, CtlOp::Pause, "dev1").await, 1);
+    }
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let older = {
+        let hub = h.clone();
+        tokio::spawn(async move {
+            let p = SpeechReadParams {
+                thread: Some("c1".into()),
+                follow: true,
+                ..Default::default()
+            };
+            hub.speech_read(&p, &Caller::user("tui")).await.unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let p = SpeechReadParams {
+        thread: Some("c1".into()),
+        follow: true,
+        speaker: Some("dev2".into()),
+        ..Default::default()
+    };
+    assert_eq!(h.speech_read(&p, &user).await.unwrap().speakers, 1);
+    let newer = follow_batch(&taken(&mut att).await);
+    let r = timeout(WAIT, older).await.unwrap().unwrap();
+    assert_eq!(
+        r.speakers, 0,
+        "neither the full speaker nor the newer follow's"
+    );
+    say(h, "c1", 1, "Done.", None);
+    end(h, "c1", 1);
+    let item = taken(&mut att).await;
+    assert!(
+        matches!(&item, SpeechItem::Part { batch, text, end: true, .. } if *batch == newer && text == "Done."),
+        "{item:?}"
+    );
+    assert_eq!(
+        taken(&mut att).await,
+        SpeechItem::FollowEnd { batch: newer }
+    );
+    th.stop().await;
+}
+
+/// A follow stopped on the speaker itself (`stopped_follow` in its state) sends it nothing
+/// more and ends; `speech.status` does not show it.
+#[tokio::test]
+async fn a_follow_stopped_on_the_speaker_ends_on_the_hub() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    followers(&th, 1).await;
+    link.state(&SpeechStateParams {
+        stopped_follow: Some(batch),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    followers(&th, 0).await;
+    let s = say(h, "c1", 1, "Done.", None);
+    end(h, "c1", 1);
+    nothing_more_followed(&th, &mut link, s.seq).await;
+    assert_eq!(status(&th).await.speakers[0].state.stopped_follow, None);
+    drop(link);
+    th.stop().await;
+}
+
+/// A speaker that had no room for a follow's part in time (it reads slowly) gets nothing more
+/// of it but its end, once it has room: it never waits for an end that never comes.
+#[tokio::test]
+async fn a_speaker_with_no_room_still_gets_the_follows_end() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let user = Caller::user("tui");
+    let mut att = h.speech_attach(speaker("dev1"), &user).unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let p = SpeechReadParams {
+        thread: Some("c1".into()),
+        follow: true,
+        ..Default::default()
+    };
+    assert_eq!(h.speech_read(&p, &user).await.unwrap().speakers, 1);
+    for _ in 1..twr_hub::hub::SPEECH_QUEUE {
+        assert_eq!(control_to(h, CtlOp::Pause, "dev1").await, 1);
+    }
+    say(h, "c1", 1, "Done.", None);
+    end(h, "c1", 1);
+    // The part waits for room, gives up, and the follow is over.
+    followers(&th, 1).await;
+    tokio::time::sleep(twr_hub::hub::SPEECH_SEND_WAIT + Duration::from_millis(500)).await;
+    followers(&th, 0).await;
+    let batch = follow_batch(&taken(&mut att).await);
+    for _ in 1..twr_hub::hub::SPEECH_QUEUE {
+        assert!(matches!(
+            taken(&mut att).await,
+            SpeechItem::Ctl {
+                op: CtlOp::Pause,
+                ..
+            }
+        ));
+    }
+    assert_eq!(taken(&mut att).await, SpeechItem::FollowEnd { batch });
     th.stop().await;
 }

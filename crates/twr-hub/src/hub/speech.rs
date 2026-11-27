@@ -115,7 +115,7 @@ pub(super) struct Speakers {
     next_key: u64,
     next_batch: u64,
     by_key: BTreeMap<u64, Speaker>,
-    /// Woken whenever a speaker's follows are replaced ([`Outbox::replace_follows`]: a
+    /// Woken whenever a speaker's follows are replaced ([`Outbox::supersede`]: a
     /// request, a `stop`, a new follow) or it detaches: a [`Follower`] waiting on a quiet turn
     /// checks then whether any of its speakers is left, and ends without one.
     moved: Arc<tokio::sync::Notify>,
@@ -142,32 +142,92 @@ struct Speaker {
 struct Outbox {
     turn: tokio::sync::Mutex<()>,
     tx: mpsc::WeakSender<SpeechItem>,
-    /// Bumped by every request and every `stop` sent to the speaker, before it is sent: a
-    /// follow begun under an older value sends it nothing more ([`Follower`]). A follow
-    /// checks it under [`Outbox::turn`], as it sends ([`Outbox::send_following`]): a request
-    /// or stop takes that lock after it bumped this, so nothing of a follow it ended can be
-    /// sent after it.
-    follows: std::sync::atomic::AtomicU64,
+    /// Which follow may send here ([`Follows`]). A follow checks it under [`Outbox::turn`],
+    /// as it sends ([`Outbox::send_following`]): a request or stop takes that lock after it
+    /// moved it on, so nothing of a follow it ended can be sent after it.
+    follows: std::sync::Mutex<Follows>,
     /// [`Speakers::moved`], woken each time `follows` moves.
     moved: Arc<tokio::sync::Notify>,
 }
 
+/// What may send to a speaker: what began under the current `gen`. Every request and every
+/// `stop` sent to it moves `gen` on before it is sent ([`Outbox::supersede`]), so a follow
+/// begun under an older value sends it nothing more ([`Follower`]), but only a newer one than
+/// the last that did (by batch: a hub numbers them in the order it takes them): one that
+/// waited on another speaker and reaches this one after a newer one never ends the newer.
+#[derive(Debug, Default)]
+struct Follows {
+    /// The batch of the last request or stop that moved `gen`.
+    batch: u64,
+    gen: u64,
+}
+
+/// How a send to a speaker went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Sent,
+    /// A request or a stop replaced the follow that sent it: nothing was sent.
+    Replaced,
+    /// The speaker is gone.
+    Gone,
+    /// No room in its queue in time (another sender held it, or the speaker reads slowly):
+    /// nothing was sent.
+    Full,
+}
+
+/// How long the end of a follow ([`SpeechItem::FollowEnd`]) a speaker had no room for is tried
+/// again ([`Outbox::end_follow_later`]), at most, and how often.
+const FOLLOW_END_WAIT: Duration = Duration::from_secs(FOLLOW_MAX_SECS);
+const FOLLOW_END_RETRY: Duration = Duration::from_millis(250);
+
 impl Outbox {
-    /// Ends the follows that send to this speaker (and wakes them, so one with no speaker left
-    /// ends now); the value a new one goes on under. Called before what replaces them is
-    /// sent, and as the speaker detaches.
-    fn replace_follows(&self) -> u64 {
-        let gen = self
-            .follows
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
+    fn follows(&self) -> std::sync::MutexGuard<'_, Follows> {
+        self.follows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Ends the follows that send to this speaker for request or stop `batch` (and wakes
+    /// them, so one with no speaker left ends now): the value what replaces them is sent
+    /// under. `None` when a newer request or stop did already: this one must not end what
+    /// that one began, nor reach the speaker after it. Called before what replaces them is
+    /// sent.
+    fn supersede(&self, batch: u64) -> Option<u64> {
+        let gen = {
+            let mut f = self.follows();
+            if batch <= f.batch {
+                return None;
+            }
+            f.batch = batch;
+            f.gen += 1;
+            f.gen
+        };
         self.moved.notify_waiters();
-        gen
+        Some(gen)
+    }
+
+    /// Ends the follows that send to this speaker, whatever comes next (it detaches).
+    fn end_follows(&self) {
+        self.follows().gen += 1;
+        self.moved.notify_waiters();
+    }
+
+    /// Ends follow `batch` here if it is still the last request this speaker got (the user
+    /// stopped it on the speaker itself): nothing more of it is sent here.
+    fn stop_follow(&self, batch: u64) {
+        {
+            let mut f = self.follows();
+            if f.batch != batch {
+                return;
+            }
+            f.gen += 1;
+        }
+        self.moved.notify_waiters();
     }
 
     /// Whether a follow begun under `gen` may still send here.
     fn follows_at(&self, gen: u64) -> bool {
-        self.follows.load(std::sync::atomic::Ordering::SeqCst) == gen
+        self.follows().gen == gen
     }
 }
 
@@ -176,38 +236,86 @@ impl Outbox {
     /// room for every one is reserved first, so a batch is never cut short; `false` when the
     /// speaker is gone or no room came within [`SEND_WAIT`] (then none was sent).
     async fn send_all(&self, items: &[SpeechItem]) -> bool {
-        self.send_if(items, None).await
+        self.send_if(items, None).await == Delivery::Sent
     }
 
-    /// [`Outbox::send_all`] for a follow begun under `gen`: `false`, nothing sent, once a
-    /// request or a stop replaced it, checked under the lock, right before sending.
-    async fn send_following(&self, items: &[SpeechItem], gen: u64) -> bool {
+    /// [`Outbox::send_all`] for what began under `gen` (a follow, a request): nothing sent
+    /// once a request or a stop replaced it, checked under the lock, right before sending.
+    async fn send_following(&self, items: &[SpeechItem], gen: u64) -> Delivery {
         self.send_if(items, Some(gen)).await
     }
 
-    async fn send_if(&self, items: &[SpeechItem], gen: Option<u64>) -> bool {
+    async fn send_if(&self, items: &[SpeechItem], gen: Option<u64>) -> Delivery {
         tokio::time::timeout(SEND_WAIT, async {
             let _turn = self.turn.lock().await;
             if gen.is_some_and(|g| !self.follows_at(g)) {
-                return false;
+                return Delivery::Replaced;
             }
             let Some(tx) = self.tx.upgrade() else {
-                return false;
+                return Delivery::Gone;
             };
             let Ok(permits) = tx.reserve_many(items.len()).await else {
-                return false;
+                return Delivery::Gone;
             };
             // Replaced while room was awaited: the room goes unused.
             if gen.is_some_and(|g| !self.follows_at(g)) {
-                return false;
+                return Delivery::Replaced;
             }
             for (permit, item) in permits.zip(items) {
                 permit.send(item.clone());
             }
-            true
+            Delivery::Sent
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(Delivery::Full)
+    }
+
+    /// The end of follow `batch`, begun under `gen`, which found no room ([`Delivery::Full`]): sent
+    /// as soon as the speaker's queue has room, unless a request or a stop replaced the
+    /// follow meanwhile (the speaker ends it then) or the speaker went away, for up to
+    /// [`FOLLOW_END_WAIT`]. Without it the speaker would report the follow under way for
+    /// as long as it waits for an end that never comes. The lock is never held while it waits.
+    fn end_follow_later(self: Arc<Self>, batch: u64, gen: u64) {
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + FOLLOW_END_WAIT;
+            loop {
+                match self
+                    .try_send_following(SpeechItem::FollowEnd { batch }, gen)
+                    .await
+                {
+                    Delivery::Full => {}
+                    _ => return,
+                }
+                if tokio::time::Instant::now() >= until {
+                    tracing::debug!(batch, "a follow's end found no room");
+                    return;
+                }
+                tokio::time::sleep(FOLLOW_END_RETRY).await;
+            }
+        });
+    }
+
+    /// [`Outbox::send_following`] of one item without waiting for room: [`Delivery::Full`] at once
+    /// when there is none.
+    async fn try_send_following(&self, item: SpeechItem, gen: u64) -> Delivery {
+        let Ok(_turn) = tokio::time::timeout(SEND_WAIT, self.turn.lock()).await else {
+            return Delivery::Full;
+        };
+        if !self.follows_at(gen) {
+            return Delivery::Replaced;
+        }
+        let Some(tx) = self.tx.upgrade() else {
+            return Delivery::Gone;
+        };
+        let sent = match tx.try_reserve() {
+            Ok(permit) => {
+                permit.send(item);
+                Delivery::Sent
+            }
+            Err(mpsc::error::TrySendError::Full(())) => Delivery::Full,
+            Err(mpsc::error::TrySendError::Closed(())) => Delivery::Gone,
+        };
+        sent
     }
 }
 
@@ -247,7 +355,7 @@ impl Drop for Detach {
         let gone = self.hub.speakers().by_key.remove(&self.key);
         if let Some(s) = gone {
             // Its follows end now, not when they next have something to send.
-            s.out.replace_follows();
+            s.out.end_follows();
             s.feed.abort();
         }
     }
@@ -1000,8 +1108,9 @@ enum Next {
 ///   text is its reply, sent whole at the end; texts before it are commentary. Only of a turn
 ///   that completed (`turn.ended` with `completed`): one interrupted, failed or cut off (its
 ///   thread stopped, a later turn begun without its end) may have stopped at a text written
-///   before a tool, no answer. And never once any text of the turn said what it is (a phase):
-///   its answer is the phased one.
+///   before a tool, no answer. Nor when a tool call or result came after it: it was written
+///   before that tool. And never once any text of the turn said what it is (a phase): its
+///   answer is the phased one.
 /// - **What is not read:** a turn that is not a conversation turn ([`speakable_turn`]), or the
 ///   user took back (`turn.withdrawn`: what was not said yet of it is dropped).
 /// - **Until:** the turn's end (or its thread's crash, stop, or a later turn's start), at most
@@ -1030,6 +1139,9 @@ struct Follower {
     completed: bool,
     /// Its `turn.started` was seen (or stored before the request).
     started: bool,
+    /// Where its subscription started: after this seq (subscribed again from here, until an
+    /// event came).
+    after: u64,
 }
 
 /// Counts a [`Follower`] while it runs.
@@ -1062,7 +1174,9 @@ impl Follower {
     async fn read(&mut self, mut sub: ThreadSubscription) -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(FOLLOW_MAX_SECS);
         let start_by = tokio::time::Instant::now() + Duration::from_secs(FOLLOW_START_SECS);
-        let mut last = 0u64;
+        // Not 0: subscribed again before any event came, it would read the thread from its
+        // start, and a stop of before the turn would end it.
+        let mut last = self.after;
         let mut retry = RETRY_FIRST;
         loop {
             // Made before the check, so a stop that comes after it still wakes this.
@@ -1175,6 +1289,12 @@ impl Follower {
                     Next::Go
                 }
             },
+            // A tool after the text held: it was written before the tool ("I'll run the
+            // tests"), no reply. Only a text after the turn's last tool is.
+            EventBody::AgentToolCall(_) | EventBody::AgentToolResult(_) => {
+                self.held = None;
+                Next::Go
+            }
             _ => Next::Go,
         }
     }
@@ -1371,12 +1491,19 @@ impl Follower {
         self.send(&part).await
     }
 
-    /// Sends `items` to every speaker still following; `false` once none is.
+    /// Sends `items` to every speaker still following; `false` once none is. A speaker with
+    /// no room for them in time gets nothing more of the follow but its end, once it has room
+    /// ([`Outbox::end_follow_later`]): no way a follow ends for a speaker leaves it waiting.
     async fn send(&mut self, items: &[SpeechItem]) -> bool {
         let mut kept = Vec::with_capacity(self.targets.len());
         for (out, gen) in std::mem::take(&mut self.targets) {
-            if out.send_following(items, gen).await {
-                kept.push((out, gen));
+            match out.send_following(items, gen).await {
+                Delivery::Sent => kept.push((out, gen)),
+                Delivery::Full => {
+                    tracing::debug!(thread = %self.thread, batch = self.batch, "a speaker had no room for a follow; it gets its end");
+                    out.end_follow_later(self.batch, gen);
+                }
+                Delivery::Replaced | Delivery::Gone => {}
             }
         }
         self.targets = kept;
@@ -1468,7 +1595,7 @@ impl Hub {
         let out = Arc::new(Outbox {
             turn: tokio::sync::Mutex::new(()),
             tx: tx.downgrade(),
-            follows: std::sync::atomic::AtomicU64::new(0),
+            follows: std::sync::Mutex::default(),
             moved: Arc::clone(&self.speakers().moved),
         });
         let key = {
@@ -1534,6 +1661,11 @@ impl Hub {
                 "the speaker of this connection is no longer attached",
             ));
         };
+        // Stopped on the speaker itself: nothing more of that follow is sent to it. A signal
+        // to this hub, not part of what `speech.status` shows.
+        if let Some(batch) = p.stopped_follow.take() {
+            s.out.stop_follow(batch);
+        }
         s.state = Some(p);
         Ok(json!({ "ok": true }))
     }
@@ -1665,8 +1797,11 @@ impl Hub {
         items.extend(msgs);
         let mut speakers = 0;
         for out in targets {
-            out.replace_follows();
-            if out.send_all(&items).await {
+            // A newer request reached this speaker first: this one is not sent to it.
+            let Some(gen) = out.supersede(batch) else {
+                continue;
+            };
+            if out.send_following(&items, gen).await == Delivery::Sent {
                 speakers += 1;
             }
         }
@@ -1723,10 +1858,11 @@ impl Hub {
         // comes through it, one before is read from there.
         let mut sub = self.subscribe_thread(&thread, 0)?;
         let start = self.turn_start(&thread, turn).map_err(internal)?;
-        sub.start_after(match &start {
+        let after = match &start {
             Some(ev) => ev.seq.saturating_sub(1),
             None => sub.head(),
-        });
+        };
+        sub.start_after(after);
         // Each speaker gets the follow now, before anything its feed sends after: a live
         // message of the turn that comes later is the follow's to read, so it is not read a
         // second time ([`SpeechItem::Follow`]).
@@ -1737,8 +1873,12 @@ impl Hub {
         }];
         let mut following = Vec::with_capacity(targets.len());
         for out in targets {
-            let gen = out.replace_follows();
-            if out.send_following(&begin, gen).await {
+            // A newer request reached this speaker while this one waited on another: this
+            // follow is not its (and never ends that one).
+            let Some(gen) = out.supersede(batch) else {
+                continue;
+            };
+            if out.send_following(&begin, gen).await == Delivery::Sent {
                 following.push((out, gen));
             }
         }
@@ -1758,6 +1898,7 @@ impl Hub {
                 phased: false,
                 completed: false,
                 started: start.is_some(),
+                after,
             };
             let running = Running::new(Arc::clone(&self.speakers().followers));
             tokio::spawn(follower.run(sub, running));
@@ -1786,7 +1927,7 @@ impl Hub {
     /// The answer of turn `turn` of `thread`, as stored, oldest first: its final texts Codex
     /// says are the final answer; without a phase, its last final text (its reply), only when
     /// the turn completed ([`Hub::turn_completed`]: one interrupted or cut off may have
-    /// stopped at a text written before a tool).
+    /// stopped at a text written before a tool) and no tool came after it (as followed).
     fn turn_answers(&self, thread: &str, turn: u64) -> anyhow::Result<Vec<Event>> {
         let mut texts = Vec::new();
         let mut before = None;
@@ -1824,24 +1965,45 @@ impl Hub {
                 })
                 .collect()
         } else if self.turn_completed(thread, turn)? {
-            texts.pop().into_iter().collect()
+            // Its last text, unless a tool came after it (it was written before that tool).
+            let last = texts.pop();
+            let tool = ["agent.tool_call", "agent.tool_result"]
+                .into_iter()
+                .map(|kind| self.turn_last_of_kind(thread, turn, kind))
+                .collect::<anyhow::Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .map(|e| e.seq)
+                .max();
+            last.filter(|t| tool.is_none_or(|s| s < t.seq))
+                .into_iter()
+                .collect()
         } else {
             Vec::new()
         })
     }
 
+    /// The latest event of `kind` of turn `turn` of `thread`: `twr.db`'s, else the archive's
+    /// (what is archived is older).
+    fn turn_last_of_kind(
+        &self,
+        thread: &str,
+        turn: u64,
+        kind: &str,
+    ) -> anyhow::Result<Option<Event>> {
+        match store::last_of_kind(&self.inner.reader(), thread, Some(turn), kind)? {
+            Some(e) => Ok(Some(e)),
+            None => match self.inner.archive_reader().as_ref() {
+                Some(a) => store::last_of_kind(a, thread, Some(turn), kind),
+                None => Ok(None),
+            },
+        }
+    }
+
     /// Whether turn `turn` of `thread` ended completed: its `turn.ended` (`twr.db`, then the
     /// archive) says `completed`, and nothing interrupted it (`turn.interrupted`).
     fn turn_completed(&self, thread: &str, turn: u64) -> anyhow::Result<bool> {
-        let of_kind = |kind: &str| -> anyhow::Result<Option<Event>> {
-            match store::last_of_kind(&self.inner.reader(), thread, Some(turn), kind)? {
-                Some(e) => Ok(Some(e)),
-                None => match self.inner.archive_reader().as_ref() {
-                    Some(a) => store::last_of_kind(a, thread, Some(turn), kind),
-                    None => Ok(None),
-                },
-            }
-        };
+        let of_kind = |kind: &str| self.turn_last_of_kind(thread, turn, kind);
         let completed = matches!(
             of_kind("turn.ended")?.map(|e| e.body),
             Some(EventBody::TurnEnded(TurnEnded {
@@ -1862,18 +2024,24 @@ impl Hub {
         if let Some(e) = p.error() {
             return Err(rpc(codes::BAD_REQUEST, e));
         }
-        let (targets, _) = self.speech_targets(p.speaker.as_deref())?;
+        let (targets, batch) = self.speech_targets(p.speaker.as_deref())?;
         let item = [SpeechItem::Ctl {
             op: p.op,
             value: p.value.clone(),
         }];
         let mut speakers = 0;
         for out in targets {
-            // Stopped: nothing more of a turn being followed is read.
-            if p.op == CtlOp::Stop {
-                out.replace_follows();
-            }
-            if out.send_all(&item).await {
+            let sent = if p.op == CtlOp::Stop {
+                // Stopped: nothing more of a turn being followed is read. A request taken
+                // after it that reached the speaker first stands.
+                match out.supersede(batch) {
+                    Some(gen) => out.send_following(&item, gen).await == Delivery::Sent,
+                    None => false,
+                }
+            } else {
+                out.send_all(&item).await
+            };
+            if sent {
                 speakers += 1;
             }
         }
@@ -2004,7 +2172,7 @@ mod tests {
         let out = Arc::new(Outbox {
             turn: tokio::sync::Mutex::new(()),
             tx: tx.downgrade(),
-            follows: std::sync::atomic::AtomicU64::new(0),
+            follows: std::sync::Mutex::default(),
             moved: Arc::default(),
         });
         (out, tx, rx)
@@ -2027,7 +2195,7 @@ mod tests {
     #[tokio::test]
     async fn a_stop_while_a_follow_waits_to_send_ends_it_there() {
         let (out, _tx, mut rx) = outbox();
-        let gen = out.replace_follows();
+        let gen = out.supersede(1).unwrap();
         // Another sender holds the speaker: the follow waits for its turn, its generation
         // still current.
         let held = out.turn.lock().await;
@@ -2041,18 +2209,25 @@ mod tests {
         let stop = {
             let out = out.clone();
             tokio::spawn(async move {
-                out.replace_follows();
-                out.send_all(&[SpeechItem::Ctl {
-                    op: CtlOp::Stop,
-                    value: None,
-                }])
+                let gen = out.supersede(2).unwrap();
+                out.send_following(
+                    &[SpeechItem::Ctl {
+                        op: CtlOp::Stop,
+                        value: None,
+                    }],
+                    gen,
+                )
                 .await
             })
         };
         tokio::task::yield_now().await;
         drop(held);
-        assert!(!follow.await.unwrap(), "the follow sends nothing more");
-        assert!(stop.await.unwrap());
+        assert_eq!(
+            follow.await.unwrap(),
+            Delivery::Replaced,
+            "the follow sends nothing more"
+        );
+        assert_eq!(stop.await.unwrap(), Delivery::Sent);
         assert!(matches!(
             rx.try_recv(),
             Ok(SpeechItem::Ctl {
@@ -2070,8 +2245,8 @@ mod tests {
     #[tokio::test]
     async fn a_follow_replaced_while_it_waits_for_room_sends_nothing() {
         let (out, _tx, mut rx) = outbox();
-        let gen = out.replace_follows();
-        assert!(out.send_following(&[part()], gen).await);
+        let gen = out.supersede(1).unwrap();
+        assert_eq!(out.send_following(&[part()], gen).await, Delivery::Sent);
         assert!(matches!(rx.try_recv(), Ok(SpeechItem::Part { .. })));
         // The channel full: the follow waits for room under the lock.
         for _ in 0..8 {
@@ -2082,13 +2257,159 @@ mod tests {
             tokio::spawn(async move { out.send_following(&[part()], gen).await })
         };
         tokio::task::yield_now().await;
-        out.replace_follows();
+        out.supersede(2).unwrap();
         let _ = rx.recv().await;
-        assert!(!follow.await.unwrap());
+        assert_eq!(follow.await.unwrap(), Delivery::Replaced);
         let mut left = 0;
         while rx.try_recv().is_ok() {
             left += 1;
         }
         assert_eq!(left, 7, "only what was there before");
+    }
+
+    /// Requests reach a speaker in any order (one waited on another speaker): an older one
+    /// that comes after a newer one ends nothing of it, and is not sent. A stop on the
+    /// speaker itself ends only the follow it names, if it is still the last.
+    #[tokio::test]
+    async fn an_older_request_never_ends_a_newer_follow() {
+        let (out, _tx, _rx) = outbox();
+        let newer = out.supersede(5).unwrap();
+        assert_eq!(out.supersede(4), None, "the older request reached it last");
+        assert_eq!(out.supersede(5), None);
+        assert!(out.follows_at(newer), "the newer follow goes on");
+        out.stop_follow(4);
+        assert!(
+            out.follows_at(newer),
+            "a stop of another follow ends nothing"
+        );
+        out.stop_follow(5);
+        assert!(!out.follows_at(newer), "stopped on the speaker");
+        assert!(out.supersede(6).is_some());
+        out.end_follows();
+        assert_eq!(out.supersede(6), None, "detached: still in order");
+    }
+
+    /// A follow whose subscription failed before any event came subscribes again where it
+    /// started, after the turn's start: not from the thread's start, where a stop of before
+    /// the turn would end it with nothing read.
+    #[tokio::test]
+    async fn a_follow_subscribed_again_before_any_event_goes_on_from_its_start() {
+        use twr_core::config::Config;
+        use twr_core::event::{Source, ThreadCreated, TurnEnded, TurnStarted};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let mut o = crate::HubOptions::new(&db, Config::default());
+        o.wake_after = Some(Duration::ZERO);
+        o.stall_after = Some(Duration::ZERO);
+        let hub = Hub::open(o).await.unwrap();
+        let on = |turn: Option<u64>, body: EventBody| {
+            hub.append("c1", turn, Source::Hub, body, None).unwrap()
+        };
+        on(
+            None,
+            EventBody::ThreadCreated(ThreadCreated {
+                name: "c1".into(),
+                box_name: "local".into(),
+                runtime: "claude".into(),
+                ..Default::default()
+            }),
+        );
+        // Turn 1, then its thread stopped: history before the turn followed.
+        on(
+            Some(1),
+            EventBody::TurnStarted(TurnStarted {
+                prompt: "one".into(),
+                ..Default::default()
+            }),
+        );
+        on(Some(1), EventBody::TurnEnded(TurnEnded::default()));
+        on(None, EventBody::ThreadStopped(Default::default()));
+        let start = on(
+            Some(2),
+            EventBody::TurnStarted(TurnStarted {
+                prompt: "two".into(),
+                ..Default::default()
+            }),
+        );
+        let (out, _tx, mut rx) = outbox();
+        let gen = out.supersede(1).unwrap();
+        let mut sub = hub.subscribe_thread("c1", 0).unwrap();
+        let after = start.seq - 1;
+        sub.start_after(after);
+        let follower = Follower {
+            hub: hub.clone(),
+            thread: "c1".into(),
+            turn: 2,
+            targets: vec![(out, gen)],
+            moved: Arc::default(),
+            batch: 1,
+            next_n: 0,
+            cur: None,
+            held: None,
+            phased: false,
+            completed: false,
+            started: true,
+            after,
+        };
+        // Its first read fails: the events are out of reach until it subscribes again.
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.busy_timeout(Duration::from_secs(5)).unwrap();
+        c.execute_batch("ALTER TABLE events RENAME TO events_hidden")
+            .unwrap();
+        let task = tokio::spawn(follower.run(sub, Running::new(Arc::default())));
+        tokio::time::sleep(RETRY_FIRST / 3).await;
+        c.execute_batch("ALTER TABLE events_hidden RENAME TO events")
+            .unwrap();
+        on(
+            Some(2),
+            EventBody::AgentText(AgentText {
+                text: "Done.".into(),
+                is_final: true,
+                ..Default::default()
+            }),
+        );
+        on(Some(2), EventBody::TurnEnded(TurnEnded::default()));
+        let item = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&item, SpeechItem::Part { text, end: true, .. } if text == "Done."),
+            "{item:?}"
+        );
+        assert_eq!(rx.recv().await, Some(SpeechItem::FollowEnd { batch: 1 }));
+        task.await.unwrap();
+        hub.shutdown().await;
+    }
+
+    /// A follow's end that found no room is sent once the speaker has room; not once a newer
+    /// request replaced the follow, nor to a speaker gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_follows_end_waits_for_room() {
+        let (out, _tx, mut rx) = outbox();
+        let gen = out.supersede(1).unwrap();
+        for _ in 0..8 {
+            assert!(out.send_all(&[part()]).await);
+        }
+        assert_eq!(out.send_following(&[part()], gen).await, Delivery::Full);
+        Arc::clone(&out).end_follow_later(1, gen);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        for _ in 0..8 {
+            assert!(matches!(rx.recv().await, Some(SpeechItem::Part { .. })));
+        }
+        tokio::time::sleep(FOLLOW_END_RETRY * 2).await;
+        assert_eq!(rx.try_recv(), Ok(SpeechItem::FollowEnd { batch: 1 }));
+        // Replaced while it waited: the speaker hears the newer request, not this end.
+        let gen = out.supersede(2).unwrap();
+        for _ in 0..8 {
+            assert!(out.send_all(&[part()]).await);
+        }
+        Arc::clone(&out).end_follow_later(2, gen);
+        out.supersede(3).unwrap();
+        for _ in 0..8 {
+            rx.recv().await.unwrap();
+        }
+        tokio::time::sleep(FOLLOW_END_RETRY * 2).await;
+        assert!(rx.try_recv().is_err());
     }
 }

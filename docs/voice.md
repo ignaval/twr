@@ -282,9 +282,14 @@ The protocol is one JSON object per line. The first line out is `{"type":"ready"
 (`whisper-server`, `whisper-cli`, `command`, or `silence`). `error` is what `transcribe`
 would print. `warm` starts the server now (an app calls it when it starts listening) and
 answers once it is ready, or `{"warm":false,"reason":...}` when there is none. Answers carry
-their request's `id` and may come out of order. The end of stdin stops it once what was
-asked is answered; SIGTERM stops it at once. `--no-server` (or `TWR_VOICE_NO_SERVER=1`)
-never starts a server: each recording goes to the CLI.
+their request's `id` and may come out of order. Four requests are answered at once at most,
+and only a few answers wait for stdout to be read: past that the next request waits in stdin,
+so a program that writes requests without reading the answers is held up rather than `twr`
+holding them all. The end of stdin stops it once what was asked is answered; SIGTERM stops it
+at once, with stdin still open. An app that gives up on a request (it did not answer in time)
+closes its stdin and sends SIGTERM, and uses a new `twr voice serve` (or `transcribe`) for
+the next recording, not that one. `--no-server` (or `TWR_VOICE_NO_SERVER=1`) never starts a
+server: each recording goes to the CLI.
 
 The server starts on first use, is stopped after five minutes without a recording, and
 stops with `twr voice serve` however it ends: it runs under a small watchdog (`sh`, with
@@ -339,7 +344,8 @@ the same speaker and turns live reading on; the toolbar follows that change. Tur
 reading off in the toolbar leaves hands-free listening under its usual rules.
 
 `twr speak --control stdio` is how any program can drive a speaker: controls on stdin, one per
-line (`pause`, `resume`, `stop`, `skip`, `quit`; anything else is ignored), and what it plays
+line (`pause`, `resume`, `stop`, `skip`, `quit`; anything else is ignored; `stop` also ends a
+followed answer on the hub, which sends nothing more of it), and what it plays
 on stdout, one JSON object per line when it changes: `{"type": "state", "workspace", "playing",
 "paused", "queued", "live", "following", "error"}` (`playing` counts an announcement being said
 too; `following`, a followed answer under way, also between its messages:

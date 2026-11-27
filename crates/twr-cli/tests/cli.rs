@@ -97,6 +97,50 @@ impl Drop for HubProc {
     }
 }
 
+/// `twr voice serve` ends at once on SIGTERM with its stdin still open (the desktop app
+/// giving up on it): its blocking read of stdin holds nothing up.
+#[test]
+fn voice_serve_ends_on_sigterm_with_stdin_open() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = HubProc(
+        twr_cmd()
+            .args(["voice", "serve", "--stdio", "--no-server"])
+            .env("TWR_HOME", home.path())
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let _stdin = child.0.stdin.take().unwrap();
+    let mut first = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&first).unwrap()["type"],
+        "ready",
+        "{first}"
+    );
+    // SAFETY: signals our own child, not reaped yet.
+    unsafe {
+        libc::kill(child.0.id() as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(s) = child.0.try_wait().unwrap() {
+            break s;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still running after SIGTERM, stdin open"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
+}
+
 #[test]
 fn hub_thread_send_events() {
     let home = tempfile::tempdir().unwrap();

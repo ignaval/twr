@@ -226,6 +226,9 @@ pub struct Machine {
     live: BTreeMap<String, bool>,
     /// The newest batch id each workspace's hub sent (its ids only grow while it is attached).
     latest_batch: BTreeMap<String, u64>,
+    /// Per workspace, the follow last stopped here ([`Machine::stop_here`]): its hub is told
+    /// (`stopped_follow`), and sends nothing more of it.
+    stopped_follow: BTreeMap<String, u64>,
     seen: HashSet<(String, u64)>,
     /// Per thread, places handled that its watermark could not move to yet (a message waits
     /// before them): reached by the next mark that may ([`Machine::mark`]).
@@ -252,6 +255,7 @@ impl Machine {
             paused: false,
             live: BTreeMap::new(),
             latest_batch: BTreeMap::new(),
+            stopped_follow: BTreeMap::new(),
             seen: HashSet::new(),
             deferred: BTreeMap::new(),
             seen_order: VecDeque::new(),
@@ -812,6 +816,7 @@ impl Machine {
         }
         self.live.remove(ws);
         self.latest_batch.remove(ws);
+        self.stopped_follow.remove(ws);
         let mut kept = VecDeque::new();
         let mut kept_batch = 0;
         let mut forget = Vec::new();
@@ -861,6 +866,20 @@ impl Machine {
         // Nothing left to resume: what comes next plays.
         self.paused = false;
         self.batch = None;
+    }
+
+    /// [`Machine::stop`] the user asked of this speaker itself (`s`, `stop` on its control
+    /// input), not its hub: a follow under way whose end has not come is told to its hub
+    /// ([`SpeechStateParams::stopped_follow`]), which sends nothing more of it.
+    pub fn stop_here(&mut self) {
+        if let Some(b) = self
+            .batch
+            .as_ref()
+            .filter(|b| b.follow.is_some() && !b.ended)
+        {
+            self.stopped_follow.insert(b.ws.clone(), b.id);
+        }
+        self.stop();
     }
 
     /// Ends the current entry and drops the queue.
@@ -1181,6 +1200,7 @@ impl Machine {
             rate: self.prefs.rate,
             error: self.error.clone(),
             following: self.following(ws),
+            stopped_follow: self.stopped_follow.get(ws).copied(),
         }
     }
 }

@@ -174,6 +174,12 @@ mod shell;
 mod spawn;
 mod speech;
 pub use speech::SpeechAttachment;
+/// Items a speaker's stream holds before what is sent to it waits (tests fill it).
+#[doc(hidden)]
+pub use speech::QUEUE as SPEECH_QUEUE;
+/// How long a send to a speaker waits for room (tests wait it out).
+#[doc(hidden)]
+pub use speech::SEND_WAIT as SPEECH_SEND_WAIT;
 mod stall;
 mod subscribe;
 mod suggest;

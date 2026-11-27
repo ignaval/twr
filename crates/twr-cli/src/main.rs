@@ -1575,7 +1575,9 @@ fn main() -> ExitCode {
     // its deadline, without a walk of the box's folders that hangs (a dead network mount). And
     // so does `twr speech feed`, whose proxy reads stdin the same way: once its output is gone
     // (or its speaker went quiet) it ends with stdin still open. Every line it wrote was
-    // flushed as it was written.
+    // flushed as it was written. And so does `twr voice serve` on SIGTERM, with its stdin
+    // still open: the app giving up on it waits for nothing (its whisper-server's group was
+    // killed as `serve` was dropped, and the watchdog's pipe ends with this process).
     let relaying = matches!(
         cli.cmd,
         Some(
@@ -1586,6 +1588,9 @@ fn main() -> ExitCode {
                 }
                 | Cmd::Speech {
                     cmd: SpeechCmd::Feed { .. }
+                }
+                | Cmd::Voice {
+                    cmd: VoiceCmd::Serve { .. }
                 }
         )
     );

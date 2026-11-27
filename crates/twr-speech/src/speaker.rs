@@ -416,7 +416,8 @@ pub async fn run_with(
             _ = &mut shutdown => break,
             key = next_key(&mut keys) => match key {
                 Some(Key::Quit) => break,
-                Some(Key::Stop) => player.machine.stop(),
+                // Its hub is told of a follow stopped so, and sends nothing more of it.
+                Some(Key::Stop) => player.machine.stop_here(),
                 Some(Key::PauseResume) => player.machine.toggle_pause(),
                 Some(Key::Skip) => player.machine.skip(),
                 Some(Key::Pause) => player.machine.pause(),
@@ -1763,6 +1764,46 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let after = latest(&mut r).expect("a state");
         assert!(!after.following && after.playing.is_none(), "{after:?}");
+        r.shut().await;
+    }
+
+    /// Stopped on the speaker itself (`s`, `stop` on its control input) during a follow, the
+    /// hub hears which follow (`stopped_follow`), to send nothing more of it; a stop with no
+    /// follow under way, or of one over, tells it nothing new.
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_stopped_here_is_told_to_its_hub() {
+        let (_d, store) = store();
+        let mut r = start(&store, FakeEngine::timed(Duration::from_millis(100)));
+        r.connect("default", Some("T"), 0).await;
+        let latest = |r: &mut Rig| {
+            let mut last = None;
+            while let Ok((_, s)) = r.hub.states.try_recv() {
+                last = Some(s);
+            }
+            last
+        };
+        r.keys.send(Key::Stop).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(latest(&mut r).and_then(|s| s.stopped_follow), None);
+        let follow = |batch: u64| SpeechItem::Follow {
+            thread: "T".into(),
+            turn: batch,
+            batch,
+        };
+        r.item("default", follow(3));
+        until("following", || latest(&mut r).is_some_and(|s| s.following)).await;
+        r.keys.send(Key::Stop).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let s = latest(&mut r).expect("a state");
+        assert_eq!((s.following, s.stopped_follow), (false, Some(3)), "{s:?}");
+        // One whose end came: nothing new to tell.
+        r.item("default", follow(4));
+        r.item("default", SpeechItem::FollowEnd { batch: 4 });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r.keys.send(Key::Stop).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let s = latest(&mut r).unwrap_or(s);
+        assert_eq!(s.stopped_follow, Some(3), "{s:?}");
         r.shut().await;
     }
 

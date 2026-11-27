@@ -121,13 +121,16 @@ How early depends on the runtime:
 | Runtime | Followed |
 |---|---|
 | Codex | Codex says when it starts a text whether it is commentary or the final answer (`phase`), and twr carries that onto each streamed piece: the final answer is read from its first sentence on; commentary never. A final answer whose pieces carry no phase (an older twr adapter on a runner) is read whole once stored |
-| Claude Code, ACP agents, Grok Build, others | which text is the reply is known only at the turn's end (the last one; the ones before are commentary): it is read whole then, as before, and only when the turn completed. A turn interrupted, failed or cut off (its thread stopped) may have stopped at a text written before a tool, which is no answer: nothing of it is read, as followed or asked for once it ended |
+| Claude Code, ACP agents, Grok Build, others | which text is the reply is known only at the turn's end (the last one; the ones before are commentary): it is read whole then, as before, and only when the turn completed and no tool came after it. A turn interrupted, failed or cut off (its thread stopped) may have stopped at a text written before a tool, which is no answer, as is a text a tool call or result came after ("I'll run the tests", the tool, nothing after): nothing of it is read, as followed or asked for once it ended |
 
 Everything else stays as it is: stop, pause, skip and live mode act on a followed answer as on
-any message (stopped, nothing more of that turn is read; skipped, the rest of that message is
-dropped); handoffs, compactions and turns taken back are never read (taken back while it is
-read, what was not said yet is dropped); a request with `speaker` reads on that speaker only.
-A later request, or `/read stop`, ends the follow on the speakers it reaches. With live mode
+any message (stopped, nothing more of that turn is read, also stopped on the speaker itself:
+`s`, or `stop` on its control input, and its hub sends nothing more of it; skipped, the rest of
+that message is dropped); handoffs, compactions and turns taken back are never read (taken back
+while it is read, what was not said yet is dropped); a request with `speaker` reads on that
+speaker only. A later request, or `/read stop`, ends the follow on the speakers it reaches,
+in the order the hub took them: one taken earlier that reaches a speaker after a later one
+(it waited on another speaker) is not sent to it and ends nothing there. With live mode
 on, the turn's reply is read once: the speaker learns of the follow as the hub takes the
 request, and the live copy of the turn that comes after is the follow's to read (one already
 being read when the follow came is stopped there, and the follow reads it).
@@ -439,8 +442,19 @@ empty the queue, read this next; a live message of the turn coming later is not 
 answer (`end` with its last; `truncated` when it is cut short, `drop` when the user took the
 turn back), then `{"item":"follow_end","batch"}` once the follow is over (the turn ended, was
 taken back or is not read, its thread stopped, or two minutes passed without it starting, an
-hour of following at most); none comes after a stop or another request ended it. Its speaker
-reports `following` in `speech.state` until then. A speaker older than follows skips them.
+hour of following at most); none comes after a stop or another request ended it. A speaker
+that had no room for a part in time (it reads its stream slowly) gets nothing more of the
+follow but this end, as soon as it has room. Its speaker reports `following` in `speech.state`
+until then, and `stopped_follow` (the follow's batch) once the user stopped it on the speaker
+itself: the hub sends it nothing more of it (`speech.status` never shows it). A speaker older
+than follows skips them.
+
+How long a program waits for `following` to go false: a follow reads a turn for an hour at
+most (`FOLLOW_MAX_SECS`, from the request), then the speaker says what came of it. A turn of a
+runtime that says its reply only at the turn's end (Claude Code, and the others but Codex)
+sends nothing until then, so a quiet follow is not a stuck one. A program with a shorter limit
+(a voice mode that gives up after ten minutes) sends `stop` to that speaker when it gives up,
+which ends the follow there at once.
 
 ## Who can make it speak
 

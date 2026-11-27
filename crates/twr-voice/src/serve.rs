@@ -15,7 +15,8 @@
 //!
 //! One JSON object per line on stdin and on stdout. The first line out is
 //! `{"type":"ready","protocol":1}`. Requests carry an `id` (any JSON value) echoed in their
-//! answer; answers may come out of order.
+//! answer; answers may come out of order. At most [`MAX_IN_FLIGHT`] are answered at once, and
+//! only a few answers wait for stdout to be read: past that the next request waits in stdin.
 //!
 //! - `{"id":1,"op":"transcribe","wav":"<base64 WAV>","hint":["api","docs"]}`: the recording
 //!   `twr voice transcribe` takes (16 kHz mono 16-bit PCM WAV, at most two minutes) and the
@@ -97,6 +98,13 @@ const MAX_FAILURES: u32 = 3;
 const MAX_LINE: usize = crate::wav::MAX_BYTES.div_ceil(3) * 4 + 64 * 1024;
 /// The most bytes of a server's reply kept.
 const MAX_REPLY: u64 = 1024 * 1024;
+/// Requests answered at once, at most: past it the next line is not read until one is
+/// answered (each holds its recording, up to [`MAX_LINE`]).
+pub const MAX_IN_FLIGHT: usize = 4;
+/// Answers waiting for stdout, at most: past it the requests answered wait, and so (through
+/// [`MAX_IN_FLIGHT`]) does the reading of stdin, while whoever runs this does not read what it
+/// wrote.
+const MAX_ANSWERS: usize = MAX_IN_FLIGHT + 4;
 
 /// The watchdog `whisper-server` runs under (`sh -c`, the program and its arguments after
 /// it, never through the shell's parsing): it holds the read end of a pipe whose write end
@@ -165,7 +173,7 @@ where
     // Stops the server however this ends: answered, failed, or dropped (SIGTERM).
     let _stop = StopOnDrop(warm.clone());
     let load = Arc::new(load);
-    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let (tx, mut rx) = mpsc::channel::<Value>(MAX_ANSWERS);
     let writer = tokio::spawn(async move {
         let mut output = output;
         while let Some(v) = rx.recv().await {
@@ -176,12 +184,21 @@ where
             }
         }
     });
-    let _ = tx.send(json!({"type": "ready", "protocol": PROTOCOL}));
+    let _ = tx
+        .send(json!({"type": "ready", "protocol": PROTOCOL}))
+        .await;
     let idle = tokio::spawn(warm.clone().idle_loop());
     let mut tasks = JoinSet::new();
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
     let mut input = BufReader::new(input);
     let mut line = Vec::new();
     loop {
+        // A slot before the next line is read: with every one taken (or the answers not read)
+        // stdin waits, and so does whoever writes to it.
+        let slot = Arc::clone(&slots)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed");
         line.clear();
         let n = (&mut input)
             .take(MAX_LINE as u64 + 1)
@@ -204,7 +221,9 @@ where
                     break;
                 }
             }
-            let _ = tx.send(json!({"id": null, "error": "the request is too long"}));
+            let _ = tx
+                .send(json!({"id": null, "error": "the request is too long"}))
+                .await;
             continue;
         }
         while tasks.try_join_next().is_some() {}
@@ -212,14 +231,18 @@ where
             Ok(v) if v.is_object() => v,
             Ok(_) if trim(&line).is_empty() => continue,
             _ => {
-                let _ = tx.send(json!({"id": null, "error": "the request is not a JSON object"}));
+                let _ = tx
+                    .send(json!({"id": null, "error": "the request is not a JSON object"}))
+                    .await;
                 continue;
             }
         };
         let (warm, load, tx) = (warm.clone(), load.clone(), tx.clone());
         tasks.spawn(async move {
             let answer = answer(&warm, &*load, request).await;
-            let _ = tx.send(answer);
+            // The slot is held until the answer is queued for stdout.
+            let _ = tx.send(answer).await;
+            drop(slot);
         });
     }
     // The end of input: what was asked is answered, then the server is stopped.
@@ -1751,6 +1774,53 @@ mod tests {
         assert!(rig.server_args().is_none(), "no server was started");
         drop(c.tx);
         c.done.await.unwrap().unwrap();
+    }
+
+    /// Answers nobody reads hold up the reading of stdin: a writer that never reads what
+    /// comes back is held up too, instead of requests and answers piling up in memory. Once
+    /// the answers are read, every request is answered.
+    #[tokio::test]
+    async fn unread_answers_hold_up_the_requests() {
+        let rig = Rig::new(false);
+        let setup = rig.setup();
+        let (mut tx, input) = tokio::io::duplex(1024);
+        let (output, rx) = tokio::io::duplex(256);
+        let done = tokio::spawn(run(
+            input,
+            output,
+            move || Ok(setup.clone()),
+            Options::default(),
+        ));
+        const N: usize = 2000;
+        let writer = tokio::spawn(async move {
+            for id in 0..N {
+                tx.write_all(format!("{{\"id\":{id},\"op\":\"nothing\"}}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            tx
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !writer.is_finished(),
+            "every request was taken with no answer read"
+        );
+        let mut rx = TokioBufReader::new(rx).lines();
+        let ready: Value = serde_json::from_str(&rx.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(ready["type"], "ready");
+        let mut ids = std::collections::BTreeSet::new();
+        while ids.len() < N {
+            let line = tokio::time::timeout(Duration::from_secs(10), rx.next_line())
+                .await
+                .expect("an answer")
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v["error"], "unknown op \"nothing\"", "{v}");
+            ids.insert(v["id"].as_u64().unwrap());
+        }
+        drop(writer.await.unwrap());
+        done.await.unwrap().unwrap();
     }
 
     #[tokio::test]

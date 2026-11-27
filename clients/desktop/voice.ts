@@ -149,6 +149,20 @@ interface Serve {
   ready: Promise<boolean>;
   pending: Map<number, (answer: ServeAnswer | undefined) => void>;
   stderr: string;
+  /**
+   * Gives up on it (it did not answer in time): no request goes to it any more, what it was
+   * asked is recognized by the CLI, and the next recording uses a new one (or the CLI, after
+   * a second). Its stdin is closed and it is asked to stop (SIGTERM), then killed.
+   */
+  retire: () => void;
+}
+
+/** How long `DesktopVoice` waits on `twr voice serve` before it gives up on it. */
+export interface DesktopVoiceOptions {
+  /** For a recording ({@link TRANSCRIBE_TIMEOUT} by default). */
+  transcribeTimeout?: number;
+  /** For it to say it is ready ({@link SERVE_READY_TIMEOUT} by default). */
+  readyTimeout?: number;
 }
 
 export class DesktopVoice {
@@ -188,6 +202,7 @@ export class DesktopVoice {
     private twr: () => string,
     private env: () => NodeJS.ProcessEnv,
     private emit: (event: DesktopEvent) => void,
+    private options: DesktopVoiceOptions = {},
   ) {}
 
   async status() {
@@ -262,7 +277,7 @@ export class DesktopVoice {
           wav: Buffer.from(wav).toString("base64"),
           hint: words,
         },
-        TRANSCRIBE_TIMEOUT,
+        this.options.transcribeTimeout ?? TRANSCRIBE_TIMEOUT,
       );
       // Undefined: it ended (crashed) or hung meanwhile; recognized once more, by the CLI.
       if (answer) {
@@ -304,14 +319,25 @@ export class DesktopVoice {
       return undefined;
     }
     let ready!: (value: boolean) => void;
+    let wasReady = false;
+    let over = false;
     const serve: Serve = {
       child,
       ready: new Promise((resolve) => (ready = resolve)),
       pending: new Map(),
       stderr: "",
+      retire: () => {
+        // Retired now, not once it exits: one that ignores SIGTERM (a `twr` whose read of
+        // stdin held its exit up) is never asked again. Counted as a crash.
+        ended();
+        child.stdin.end();
+        child.kill("SIGTERM");
+        setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null)
+            child.kill("SIGKILL");
+        }, STOP_GRACE).unref();
+      },
     };
-    let wasReady = false;
-    let over = false;
     this.serve = serve;
     let out = "";
     child.stdout.on("data", (chunk) => {
@@ -360,13 +386,16 @@ export class DesktopVoice {
   private async waitReady(serve: Serve) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), SERVE_READY_TIMEOUT);
+      timer = setTimeout(
+        () => resolve(false),
+        this.options.readyTimeout ?? SERVE_READY_TIMEOUT,
+      );
     });
     const ready = await Promise.race([serve.ready, late]);
     clearTimeout(timer);
     if (!ready) {
       this.serveOff = true;
-      serve.child.kill("SIGTERM");
+      serve.retire();
     }
     return ready;
   }
@@ -385,8 +414,8 @@ export class DesktopVoice {
       }
       const timer = setTimeout(() => {
         serve.pending.delete(id);
-        // Hung: stopped (counted as a crash), and this one recognized by the CLI.
-        serve.child.kill("SIGTERM");
+        // Hung: retired at once (counted as a crash), and this one recognized by the CLI.
+        serve.retire();
         resolve(undefined);
       }, timeout);
       serve.pending.set(id, (answer) => {

@@ -1861,6 +1861,13 @@ pub struct SpeechStateParams {
     /// Absent when false (only a hub that follows ever makes it true).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub following: bool,
+    /// The follow (its batch) the user stopped on the speaker itself (`s` in `twr speak`,
+    /// `stop` on its control input) before its end came: the hub sends it nothing more of it.
+    /// The last one stopped so, until the speaker detaches; absent before. Only a speaker sent
+    /// a follow ever reports it (so only to a hub that follows), and `speech.status` never
+    /// shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_follow: Option<u64>,
 }
 
 /// `speech.request` params: read messages now.

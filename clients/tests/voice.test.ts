@@ -585,7 +585,7 @@ describe("desktop voice: the recognizer kept warm and the speaker", async () => 
    * on the first request, `old`: an older twr without it), `voice transcribe` answers "from
    * cli", `speak` says it is attached. Every run and request is logged.
    */
-  const fake = (mode: string) => {
+  const fake = (mode: string, options = {}) => {
     const dir = mkdtempSync(join(tmpdir(), "twr-voice-serve-"));
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
     const log = join(dir, "log");
@@ -610,6 +610,7 @@ if (cmd === "voice" && sub === "serve") {
       buf = buf.slice(end + 1);
       log("request " + req.op + " " + (req.hint || []).join(",") + " " + (req.wav ? Buffer.from(req.wav, "base64").length : 0));
       if (mode === "crash") process.exit(1);
+      if (mode === "hang") continue;
       const answer = req.op === "warm" ? { id: req.id, warm: true }
         : mode === "error" ? { id: req.id, error: "whisper-cli: no text after 60 seconds" }
         : { id: req.id, text: "from serve", via: "whisper-server" };
@@ -617,6 +618,8 @@ if (cmd === "voice" && sub === "serve") {
     }
   });
   process.stdin.on("end", () => { log("eof"); process.exit(0); });
+  // As a twr whose blocking read of stdin held its exit up: SIGTERM alone never ends it.
+  if (mode === "hang") process.on("SIGTERM", () => log("term"));
 } else if (cmd === "voice" && sub === "transcribe") {
   process.stdin.resume();
   process.stdin.on("end", () => console.log(JSON.stringify({ text: "from cli" })));
@@ -653,6 +656,7 @@ if (cmd === "voice" && sub === "serve") {
       () => twr,
       () => process.env,
       (e) => events.push(e as never),
+      options,
     );
     const runs = () =>
       existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
@@ -693,6 +697,24 @@ if (cmd === "voice" && sub === "serve") {
     expect(await f.voice.transcribe(wav, [])).toEqual({ text: "from cli" });
     const runs = f.runs();
     expect(runs.filter((r) => r === "voice serve --stdio")).toHaveLength(2);
+    expect(runs.filter((r) => r.startsWith("voice transcribe"))).toHaveLength(
+      3,
+    );
+  });
+  it("retires a serve that stops answering at once: its stdin closed, the next recording on a new one", async () => {
+    const f = fake("hang", { transcribeTimeout: 300 });
+    expect(await f.voice.transcribe(wav, [])).toEqual({ text: "from cli" });
+    // Retired as it timed out, not once it exits: its stdin ends it.
+    await until(() => f.runs().filter((r) => r === "eof").length === 1);
+    expect(await f.voice.transcribe(wav, [])).toEqual({ text: "from cli" });
+    await until(() => f.runs().filter((r) => r === "eof").length === 2);
+    // Two that hung: the CLI from now on, at once.
+    expect(await f.voice.transcribe(wav, [])).toEqual({ text: "from cli" });
+    const runs = f.runs();
+    expect(runs.filter((r) => r === "voice serve --stdio")).toHaveLength(2);
+    expect(runs.filter((r) => r.startsWith("request transcribe"))).toHaveLength(
+      2,
+    );
     expect(runs.filter((r) => r.startsWith("voice transcribe"))).toHaveLength(
       3,
     );
