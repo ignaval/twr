@@ -3377,3 +3377,75 @@ async fn a_request_only_speaker_hears_only_requests_that_name_it() {
     drop((r, n, ears));
     th.stop().await;
 }
+
+/// A request-only speaker has no feed: nothing live, no catch-up after a watermark (even one
+/// its params carry), no `missed`, no `orchestrator` on a switch, and its ack names no
+/// orchestrator to start a watermark at. So a regular speaker of the same device, back after
+/// it, is caught up on every reply it has not heard.
+#[tokio::test]
+async fn a_request_only_speaker_has_no_feed() {
+    let th = start().await;
+    let h = &th.hub;
+    let (_, mut link) = attach(&th, &speaker("mac")).await.unwrap();
+    let heard = exchange(h, ORCH, 1, "heard");
+    said(&mut link, "heard", MsgKind::Message, Origin::Live).await;
+    drop(link);
+    th.detached("mac").await;
+    let away = |n: u64| format!("away {n}");
+    exchange(h, ORCH, 2, &away(2));
+    // The device's request-only speaker, while the regular one is away: with the device's
+    // watermarks or without, it gets nothing of what is said.
+    for (n, watermarks) in [
+        (3, BTreeMap::from([(ORCH.to_string(), heard.seq)])),
+        (4, BTreeMap::new()),
+    ] {
+        let only = SpeechAttachParams {
+            request_only: true,
+            watermarks,
+            ..speaker("mac")
+        };
+        let (ack, mut r) = attach(&th, &only).await.unwrap();
+        assert_eq!((ack.orchestrator.as_deref(), ack.head), (None, 0));
+        exchange(h, ORCH, n, &away(n));
+        assert!(
+            timeout(Duration::from_millis(300), r.next()).await.is_err(),
+            "nothing of the feed"
+        );
+        // What names it still reaches it.
+        let got = th
+            .call("speech.request", json!({"last": 1, "speaker": "mac"}))
+            .await
+            .unwrap();
+        assert_eq!(got["speakers"], 1, "{got}");
+        replaced(&mut r, 1).await;
+        assert_eq!(msg(&next(&mut r).await).2, away(n));
+        drop(r);
+        th.detached("mac").await;
+    }
+    // The regular speaker back, where it left off: caught up on all it has not heard.
+    let p = SpeechAttachParams {
+        watermarks: BTreeMap::from([(ORCH.to_string(), heard.seq)]),
+        ..speaker("mac")
+    };
+    let (ack, mut link) = attach(&th, &p).await.unwrap();
+    assert_eq!(ack.orchestrator.as_deref(), Some(ORCH));
+    said(&mut link, &away(2), MsgKind::Message, Origin::Catchup).await;
+    said(&mut link, &away(3), MsgKind::Message, Origin::Catchup).await;
+    said(&mut link, &away(4), MsgKind::Message, Origin::Catchup).await;
+    drop(link);
+    th.detached("mac").await;
+    // A switch: no `orchestrator` item, nothing of the new one.
+    let only = SpeechAttachParams {
+        request_only: true,
+        ..speaker("mac")
+    };
+    let (_, mut r) = attach(&th, &only).await.unwrap();
+    orchestrator(h, "o2");
+    exchange(h, "o2", 1, "from o2");
+    assert!(
+        timeout(Duration::from_millis(300), r.next()).await.is_err(),
+        "nothing of the new orchestrator"
+    );
+    drop(r);
+    th.stop().await;
+}

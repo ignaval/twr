@@ -17,7 +17,10 @@
 //!   thread left has logged already (without waiting) and sends a text it still holds as its
 //!   turn's reply (the switch ends that turn), then sends `orchestrator` and reads the new
 //!   thread from its start (after the attach's watermark for it, if any), all of it live: the
-//!   speaker was there while it was said, so nothing is aged into `missed`.
+//!   speaker was there while it was said, so nothing is aged into `missed`. A request-only
+//!   speaker ([`SpeechAttachParams::request_only`]) has no feed: nothing live, no catch-up, no
+//!   `missed` and no `orchestrator` item (its ack names no orchestrator), so it never handles
+//!   what the device's other speakers have yet to hear.
 //!   A subscription that fails (a store read) is made again after a pause (1 s, doubling up
 //!   to 30 s), after the last event handled: nothing repeated, nothing lost.
 //! - **What is read:** the final `agent.text`s (never a delta, thinking, a tool call or its
@@ -439,6 +442,8 @@ impl Drop for Detach {
 
 /// What a speaker reads, from its attach.
 struct Wants {
+    /// Sent the orchestrator's messages, live and caught up (not a request-only speaker).
+    feed: bool,
     replies: bool,
     commentary: bool,
     /// Announcements of attention items ([`ReadKind::Attention`]).
@@ -785,7 +790,7 @@ impl Feed {
                         }
                     }
                     backoff = RETRY_FIRST;
-                    let Some(thread) = following.clone() else {
+                    let Some(thread) = following.clone().filter(|_| self.wants.feed) else {
                         continue;
                     };
                     let item = SpeechItem::Orchestrator {
@@ -1708,7 +1713,8 @@ impl Hub {
             let core = self.inner.core();
             (core.orch.thread.clone(), core.gseq)
         };
-        let follow = following.as_deref().and_then(|t| {
+        // A request-only speaker follows nothing: what it is sent names it.
+        let follow = following.as_deref().filter(|_| !p.request_only).and_then(|t| {
             Follow::open(self, t, p.watermarks.get(t).copied(), Some(catchup))
                 .inspect_err(|e| {
                     tracing::debug!(thread = %t, error = %e.message, "a speaker's feed cannot follow the orchestrator");
@@ -1721,6 +1727,7 @@ impl Hub {
             attachment: Some(attachment.clone()),
         };
         let wants = Wants {
+            feed: !p.request_only,
             replies: p.read.contains(&ReadKind::Replies),
             commentary: p.read.contains(&ReadKind::Commentary),
             // A request-only speaker announces nothing (it reads nothing of its own).

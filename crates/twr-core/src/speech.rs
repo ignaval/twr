@@ -1549,7 +1549,8 @@ pub struct SpeechAttachParams {
     pub catchup_secs: u64,
     /// A request-only speaker (`twr speak --request-only`): it plays only what a request
     /// naming it (`speaker` or `attachment`) sends, so a request or follow naming no speaker
-    /// never reaches it. Absent when false; a hub older than it refuses the attach (an
+    /// never reaches it, and it has no feed (nothing live, no catch-up, `missed` or
+    /// `orchestrator`; its ack names no orchestrator). Absent when false; a hub older than it refuses the attach (an
     /// unknown field), and the speaker stays unattached there rather than be sent requests
     /// meant for every speaker.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1610,7 +1611,8 @@ pub fn name_error(what: &str, value: &str, max: usize) -> Option<String> {
 /// The ack of `speech.attach`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SpeechAttachAck {
-    /// The orchestrator thread the feed follows, if there is one.
+    /// The orchestrator thread the feed follows, if there is one (never for a request-only
+    /// speaker, which has no feed).
     pub orchestrator: Option<String>,
     /// Its head when the feed began.
     pub head: u64,
@@ -1874,8 +1876,10 @@ pub struct SpeechStateParams {
     /// Absent when false (only a hub that follows ever makes it true).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub following: bool,
-    /// The follow (its batch) the user stopped on the speaker itself (`s` in `twr speak`,
-    /// `stop` on its control input) before its end came: the hub sends it nothing more of it.
+    /// The follow (its batch) that ended on the speaker before its end came, by anything but
+    /// this hub: the user stopped it on the speaker itself (`s` in `twr speak`, `stop` on its
+    /// control input), another hub's request, follow or stop replaced it, or the engine
+    /// failed. The hub sends it nothing more of it.
     /// The last one stopped so, until the speaker detaches; absent before. Only a speaker sent
     /// a follow ever reports it (so only to a hub that follows), and `speech.status` never
     /// shows it.

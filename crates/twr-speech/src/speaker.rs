@@ -24,8 +24,8 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use twr_core::config::SpeechConfig;
 use twr_core::speech::{
-    name_error, utterances, utterances_more, CtlOp, SpeakOpts, SpeechAttachParams, SpeechItem,
-    SpeechStateParams, TEXT_MAX,
+    name_error, utterances, utterances_more, CtlOp, Origin, SpeakOpts, SpeechAttachParams,
+    SpeechItem, SpeechStateParams, TEXT_MAX,
 };
 
 use crate::engine::{Engine, Prefs};
@@ -75,7 +75,10 @@ pub struct SpeakerOpts {
     /// nor is saved; no announcements (`attention` is not asked for). So nothing of the feed
     /// is said, live or caught up, and nothing of its own: only what a request or follow
     /// naming this speaker sends ([`SpeechAttachParams::request_only`]: the hub sends it
-    /// nothing meant for every speaker).
+    /// nothing meant for every speaker, and no feed). The device's watermarks are the other
+    /// speakers': it neither sends them, nor starts, moves or saves one, and drops a live or
+    /// catch-up message, a `missed` or an announcement a hub would send it anyway, so a
+    /// regular speaker of this device catches up on all it has not heard.
     pub request_only: bool,
 }
 
@@ -351,7 +354,12 @@ pub async fn run_with(
                 live: !request_only && s.state.live(&host, ws),
                 read: read.clone(),
                 turn_from,
-                watermarks: s.state.watermarks.clone(),
+                // Request-only: no feed to resume (the watermarks are the other speakers').
+                watermarks: if request_only {
+                    Default::default()
+                } else {
+                    s.state.watermarks.clone()
+                },
                 catchup_secs: catchup,
                 request_only,
             }
@@ -403,7 +411,13 @@ pub async fn run_with(
     // link before it passes it on, so an attach made meanwhile (a quick reconnect) has it.
     let persist: crate::link::PersistFn = {
         let (store, shared) = (store.clone(), shared.clone());
+        let request_only = opts.request_only;
         Arc::new(move |_ws: &str, p: crate::link::Persist<'_>| {
+            // Request-only: it reads no feed, so it starts none (the watermarks are the other
+            // speakers', who have yet to hear what comes after theirs).
+            if request_only {
+                return;
+            }
             let (thread, seq) = match p {
                 crate::link::Persist::Attached(ack) => match &ack.orchestrator {
                     Some(o) => (o.clone(), ack.head),
@@ -441,6 +455,7 @@ pub async fn run_with(
         report: report.clone(),
         failed: false,
         starts: Vec::new(),
+        request_only: opts.request_only,
     };
     // The machine keeps no clock: it is told each second ([`Machine::tick`]: a batch whose
     // messages stopped coming ends).
@@ -506,7 +521,7 @@ pub async fn run_with(
                         if player.machine.prefs().rate != rate {
                             player.machine.set_rate(rate);
                         }
-                        if let Some(orch) = ack.orchestrator {
+                        if let Some(orch) = ack.orchestrator.filter(|_| !opts.request_only) {
                             let head = ack.head;
                             changes.push(Box::new(move |s| s.init_watermark(&orch, head)));
                         }
@@ -602,6 +617,8 @@ struct Saver {
     failed: bool,
     /// Starts not saved yet: saved once the engine said the start ([`Effect::Started`]).
     starts: Vec<(String, u64)>,
+    /// [`SpeakerOpts::request_only`]: no watermark is ever saved (it plays no feed).
+    request_only: bool,
 }
 
 impl Saver {
@@ -609,6 +626,11 @@ impl Saver {
     /// shared one ([`Shared::adopt`]). Nothing to save, no write.
     fn save(&mut self, player: &mut Player, mut changes: Vec<Change>, started: bool) {
         for e in player.machine.take_effects() {
+            if self.request_only {
+                // Nothing of a feed reaches its machine; a watermark would be another
+                // speaker's to move.
+                continue;
+            }
             match e {
                 Effect::Watermark { thread, seq } => {
                     changes.push(Box::new(move |s| s.set_watermark(&thread, seq)))
@@ -672,7 +694,9 @@ async fn next_key(keys: &mut Option<KeyInput>) -> Option<Key> {
 }
 
 /// Hands an item of `ws`'s feed to the player; what to save goes to `changes`.
-/// `request_only` ([`SpeakerOpts::request_only`]): a `live` control is ignored.
+/// `request_only` ([`SpeakerOpts::request_only`]): a `live` control is ignored, and what is
+/// not a request's (a live or catch-up message, `missed`, `orchestrator`, an announcement) is
+/// dropped untouched: no watermark moves for it.
 fn item_to_player(
     player: &mut Player,
     ws: &str,
@@ -683,6 +707,20 @@ fn item_to_player(
     changes: &mut Vec<Change>,
 ) {
     let m = &mut player.machine;
+    if request_only {
+        let feed = match &item {
+            SpeechItem::Msg { origin, .. } => *origin != Origin::Request,
+            SpeechItem::Missed { .. }
+            | SpeechItem::Orchestrator { .. }
+            | SpeechItem::Announce { .. }
+            | SpeechItem::Retract { .. } => true,
+            _ => false,
+        };
+        if feed {
+            tracing::debug!("request-only: dropping an item of the feed");
+            return;
+        }
+    }
     match item {
         SpeechItem::Msg {
             thread,
@@ -743,7 +781,7 @@ fn item_to_player(
             m.part(ws, batch, n, seq, chunks, end || truncated, truncated, drop)
         }
         SpeechItem::Ctl { op, value } => match op {
-            CtlOp::Stop => m.stop(),
+            CtlOp::Stop => m.stop_from(ws),
             CtlOp::Pause => m.pause(),
             CtlOp::Resume => m.resume(),
             CtlOp::Skip => m.skip(),
@@ -1207,11 +1245,16 @@ mod tests {
     /// `[speech] read`: it attaches with live off and without them, at its first attach and
     /// after a reconnect, and says nothing of the feed (live, caught up, missed, announced)
     /// nor turns live on for a `live` control (which it doesn't save either: the device's
-    /// switch is another speaker's). A request's batch is still read.
+    /// switch is another speaker's). A request's batch is still read. The device's
+    /// watermarks are the other speakers': it sends none, and starts, moves or saves none (of
+    /// the orchestrator it is told of, of what it drops), so a regular speaker of the device
+    /// started after it resumes where it left off, and is caught up on all it has not heard.
     #[tokio::test(start_paused = true)]
     async fn a_request_only_speaker_says_only_what_it_was_asked() {
         let (_d, store) = store();
         live_on(&store, "default");
+        // A regular speaker of this device heard T up to 2; U was never followed here.
+        store.update(|s| s.set_watermark("T", 2)).unwrap();
         let mut r = start_with(&store, FakeEngine::timed(Duration::from_secs(1)), |o| {
             o.request_only = true;
             o.config.read.push(twr_core::speech::ReadKind::Attention);
@@ -1236,16 +1279,23 @@ mod tests {
             );
         };
         for (head, from) in [(3, 4), (5, 20)] {
-            let p = r.connect("default", Some("T"), head).await;
+            let p = r.connect("default", Some("U"), head).await;
             assert!(p.request_only);
+            assert!(p.watermarks.is_empty(), "{:?}", p.watermarks);
             assert!(!p.live, "live reading saved on, sent off");
             assert!(!p.read.contains(&twr_core::speech::ReadKind::Attention));
             unsolicited(&r, "default", from);
             r.item("default", ctl(CtlOp::Live, Some(json!(true))));
             unsolicited(&r, "default", from + 2);
-            until("handled", || r.state().watermark("T") == Some(from + 3)).await;
+            r.item("default", SpeechItem::Orchestrator { thread: "V".into() });
             tokio::time::sleep(Duration::from_secs(5)).await;
             assert!(r.fake.spoken().is_empty(), "{:?}", r.fake.spoken());
+            let st = r.state();
+            assert_eq!(
+                (st.watermark("T"), st.watermark("U"), st.watermark("V")),
+                (Some(2), None, None),
+                "no watermark started or moved"
+            );
             assert!(
                 r.state().live("local", "default"),
                 "the saved switch is left as it was"
@@ -1268,6 +1318,7 @@ mod tests {
         r.item("default", req(30, "Asked for.", 1));
         until("said", || r.fake.finished().len() == 1).await;
         assert_eq!(r.fake.spoken(), vec!["Asked for."]);
+        assert_eq!(r.state().watermark("T"), Some(2), "a request moves none");
         assert!(
             r.notes
                 .lock()
@@ -1277,6 +1328,15 @@ mod tests {
             "{:?}",
             r.notes.lock().unwrap()
         );
+        r.shut().await;
+        // The regular speaker back: it resumes T after what it heard, so its hub catches it
+        // up on what came since (`catchup`), none of it consumed by the request-only one.
+        let mut r = start(&store, FakeEngine::timed(Duration::from_millis(100)));
+        let p = r.connect("default", Some("T"), 30).await;
+        assert_eq!(p.watermarks.get("T"), Some(&2), "{:?}", p.watermarks);
+        r.item("default", msg(3, "Unheard.", Origin::Catchup));
+        until("said", || r.fake.finished().len() == 1).await;
+        assert_eq!(r.fake.spoken(), vec!["Unheard."]);
         r.shut().await;
     }
 
@@ -2002,6 +2062,51 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let s = latest(&mut r).unwrap_or(s);
         assert_eq!(s.stopped_follow, Some(3), "{s:?}");
+        r.shut().await;
+    }
+
+    /// A follow of one hub's replaced by another hub's request on the same speaker: the first
+    /// hub hears which follow (`stopped_follow`), to stop following it; the other hears
+    /// nothing of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_replaced_by_another_hub_is_told_to_its_hub() {
+        let (_d, store) = store();
+        let mut r = start(&store, FakeEngine::timed(Duration::from_millis(100)));
+        r.connect("a", Some("T"), 0).await;
+        r.connect("b", Some("T"), 0).await;
+        let mut last: std::collections::BTreeMap<String, SpeechStateParams> = Default::default();
+        let mut latest = |r: &mut Rig| {
+            while let Ok((ws, s)) = r.hub.states.try_recv() {
+                last.insert(ws, s);
+            }
+            last.clone()
+        };
+        r.item(
+            "a",
+            SpeechItem::Follow {
+                thread: "T".into(),
+                turn: 1,
+                batch: 3,
+            },
+        );
+        until("following", || {
+            latest(&mut r).get("a").is_some_and(|s| s.following)
+        })
+        .await;
+        r.item(
+            "b",
+            ctl(CtlOp::Replace, Some(json!({"batch": 1, "count": 1}))),
+        );
+        r.item("b", req(1, "hello", 1));
+        until("a told", || {
+            latest(&mut r)
+                .get("a")
+                .is_some_and(|s| s.stopped_follow == Some(3))
+        })
+        .await;
+        let states = latest(&mut r);
+        assert!(!states["a"].following, "{states:?}");
+        assert_eq!(states.get("b").and_then(|s| s.stopped_follow), None);
         r.shut().await;
     }
 

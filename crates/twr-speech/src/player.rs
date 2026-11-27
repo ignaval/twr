@@ -226,8 +226,9 @@ pub struct Machine {
     live: BTreeMap<String, bool>,
     /// The newest batch id each workspace's hub sent (its ids only grow while it is attached).
     latest_batch: BTreeMap<String, u64>,
-    /// Per workspace, the follow last stopped here ([`Machine::stop_here`]): its hub is told
-    /// (`stopped_follow`), and sends nothing more of it.
+    /// Per workspace, the follow last ended here before its end came, by anything but its own
+    /// hub ([`Machine::displace`]: a stop on this speaker, another hub's request or stop, an
+    /// engine failure): its hub is told (`stopped_follow`), and sends nothing more of it.
     stopped_follow: BTreeMap<String, u64>,
     seen: HashSet<(String, u64)>,
     /// Per thread, places handled that its watermark could not move to yet (a message waits
@@ -484,6 +485,8 @@ impl Machine {
             return;
         }
         self.latest_batch.insert(ws.to_string(), id);
+        // A follow of another hub's, displaced: its hub stops following.
+        self.displace(Some(ws));
         self.clear();
         // Asked for: read now, paused or not.
         self.paused = false;
@@ -872,14 +875,29 @@ impl Machine {
     /// input), not its hub: a follow under way whose end has not come is told to its hub
     /// ([`SpeechStateParams::stopped_follow`]), which sends nothing more of it.
     pub fn stop_here(&mut self) {
+        self.displace(None);
+        self.stop();
+    }
+
+    /// [`Machine::stop`] `ws`'s hub asked for: a follow of another hub's under way is told to
+    /// that hub, as a stop here is; `ws`'s own knows it stopped its follow.
+    pub fn stop_from(&mut self, ws: &str) {
+        self.displace(Some(ws));
+        self.stop();
+    }
+
+    /// The batch is about to be dropped by `by`'s hub (none: by this speaker): a follow whose
+    /// end has not come, of another hub than `by`, is recorded for its hub
+    /// ([`SpeechStateParams::stopped_follow`]), which then sends nothing more of it. Its own
+    /// hub knows it replaced or stopped it.
+    fn displace(&mut self, by: Option<&str>) {
         if let Some(b) = self
             .batch
             .as_ref()
-            .filter(|b| b.follow.is_some() && !b.ended)
+            .filter(|b| b.follow.is_some() && !b.ended && by != Some(b.ws.as_str()))
         {
             self.stopped_follow.insert(b.ws.clone(), b.id);
         }
-        self.stop();
     }
 
     /// Ends the current entry and drops the queue.
@@ -1060,6 +1078,8 @@ impl Machine {
             }
             Err(e) => {
                 self.error = Some(e);
+                // Nothing more of a follow is said: its hub stops following.
+                self.displace(None);
                 self.stop();
             }
         }
@@ -1938,6 +1958,49 @@ mod tests {
             marks(&mut m).iter().all(|e| *e != wm(10) && *e != wm(11)),
             "a follow moves no watermark"
         );
+    }
+
+    /// A follow displaced by another hub (its request, its follow, its stop) or by an engine
+    /// failure is told to its own hub (`stopped_follow`), as a stop on the speaker is; its own
+    /// hub's request or stop, which it knows of, is not.
+    #[test]
+    fn a_follow_displaced_by_another_hub_is_told_to_its_hub() {
+        let stopped = |m: &Machine, ws: &str| m.state_for(ws).stopped_follow;
+        // Another hub's request.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["a1", "a2"], false);
+        m.replace("b", 1, 1);
+        assert_eq!((stopped(&m, "w"), stopped(&m, "b")), (Some(5), None));
+        assert!(!m.following("w"));
+        // Another hub's follow, then its stop.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        m.follow("b", "U", 1, 1);
+        assert_eq!(stopped(&m, "w"), Some(5));
+        m.stop_from("w");
+        assert_eq!(stopped(&m, "b"), Some(1), "a's stop ended b's follow");
+        // Its own hub's request or stop: not told.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        m.replace("w", 6, 1);
+        m.follow("w", "T", 3, 7);
+        m.stop_from("w");
+        assert_eq!(stopped(&m, "w"), None);
+        // One whose end came: nothing to tell.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["a1"], true);
+        m.follow_end("w", 5);
+        m.replace("b", 1, 1);
+        assert_eq!(stopped(&m, "w"), None);
+        // An engine failure.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["a1"], false);
+        let (key, _) = m.current().unwrap();
+        m.chunk_done(key, Err("broken".into()));
+        assert_eq!(stopped(&m, "w"), Some(5));
     }
 
     /// Stop drops the follow's later parts; skip ends its message (later parts of it are

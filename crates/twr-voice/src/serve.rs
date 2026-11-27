@@ -32,8 +32,9 @@
 //!   listening) and answers once it is ready, or can't be: `{"id":2,"warm":true}`, or
 //!   `{"id":2,"warm":false,"reason":"..."}`.
 //!
-//! The end of stdin ends it once the requests under way are answered; SIGTERM ends it at once.
-//! Either way the server's process group is stopped.
+//! The end of stdin ends it once the requests under way are answered; SIGTERM ends it at once,
+//! also while those are still being answered after stdin ended. Either way the server's
+//! process group is stopped.
 //!
 //! ## The server
 //!
@@ -319,26 +320,40 @@ where
         }
         anyhow::Ok(())
     };
+    // Watched until this returns: while requests are read, and while those under way are
+    // answered once input ended (a client closes stdin, then signals).
+    tokio::pin!(shutdown);
     tokio::select! {
         r = served => r?,
-        () = shutdown => {
-            // Each recognition dropped where it is (its CLI's group killed, its copy of the
-            // recording removed), and waited for: aborted tasks are dropped on the runtime's
-            // threads, which a process exiting now would not wait for.
-            idle.abort();
-            let _ = tokio::time::timeout(SHUTDOWN_WAIT, tasks.shutdown()).await;
-            // The server's group, killed (not asked: this is the way out at once).
-            drop(_stop);
+        () = &mut shutdown => {
+            shut_down(&idle, &mut tasks, _stop).await;
             return Ok(());
         }
     }
     // The end of input: what was asked is answered, then the server is stopped.
-    while tasks.join_next().await.is_some() {}
-    idle.abort();
-    warm.stop_server().await;
-    drop(tx);
-    let _ = writer.await;
+    let drained = async {
+        while tasks.join_next().await.is_some() {}
+        idle.abort();
+        warm.stop_server().await;
+        drop(tx);
+        let _ = writer.await;
+    };
+    tokio::select! {
+        () = drained => {}
+        () = &mut shutdown => shut_down(&idle, &mut tasks, _stop).await,
+    }
     Ok(())
+}
+
+/// [`run_until`]'s way out at once (`shutdown` resolved).
+async fn shut_down(idle: &tokio::task::JoinHandle<()>, tasks: &mut JoinSet<()>, stop: StopOnDrop) {
+    // Each recognition dropped where it is (its CLI's group killed, its copy of the
+    // recording removed), and waited for: aborted tasks are dropped on the runtime's
+    // threads, which a process exiting now would not wait for.
+    idle.abort();
+    let _ = tokio::time::timeout(SHUTDOWN_WAIT, tasks.shutdown()).await;
+    // The server's group, killed (not asked: this is the way out at once).
+    drop(stop);
 }
 
 fn trim(line: &[u8]) -> &[u8] {
@@ -2114,6 +2129,79 @@ mod tests {
             .expect("it returns at once")
             .unwrap();
         // At once, before anything else runs: the copy is gone, and the group was killed.
+        assert!(!wav.exists(), "the recording's copy is removed");
+        assert!(!wav.parent().unwrap().exists(), "its private directory too");
+        assert!(gone(pid).await, "the recognizer is killed");
+        assert!(rx.next_line().await.unwrap().is_none(), "nothing answered");
+    }
+
+    /// stdin closed with a recording still recognized (a client closes stdin, then sends
+    /// SIGTERM): the shutdown still ends it at once, as it does while requests are read.
+    #[tokio::test]
+    async fn a_shutdown_after_the_end_of_input_still_ends_it_at_once() {
+        let rig = Arc::new(Rig::new(false));
+        script(
+            &rig.bin,
+            "whisper-cli",
+            "printf '%s\\n' \"$@\" > \"$0.args.tmp\"; echo $$ > \"$0.pid\"; mv \"$0.args.tmp\" \"$0.args\"; exec sleep 300",
+        );
+        let r = rig.clone();
+        let (mut tx, input) = tokio::io::duplex(1 << 22);
+        let (output, rx) = tokio::io::duplex(1 << 22);
+        let mut rx = TokioBufReader::new(rx).lines();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let run = run_until(
+            input,
+            output,
+            move || Ok(r.setup()),
+            Options::default(),
+            async move {
+                let _ = stopped.await;
+            },
+        );
+        tokio::pin!(run);
+        let args = rig.bin.join("whisper-cli.args");
+        let drive = async {
+            rx.next_line().await.unwrap().unwrap();
+            let req = json!({"id": 1, "op": "transcribe", "wav": b64(&speech()), "hint": []});
+            tx.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+            for _ in 0..500 {
+                if args.exists() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the CLI never ran");
+        };
+        tokio::select! {
+            r = &mut run => panic!("it ended: {r:?}"),
+            () = drive => {}
+        }
+        // stdin ends: the recognition under way is waited for, and it does not end.
+        drop(tx);
+        tokio::select! {
+            r = &mut run => panic!("it ended before its recognition: {r:?}"),
+            () = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        let args: Vec<String> = std::fs::read_to_string(&args)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let wav = PathBuf::from(arg(&args, "-f"));
+        assert!(wav.exists());
+        let pid: i32 = std::fs::read_to_string(rig.bin.join("whisper-cli.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        stop.send(()).unwrap();
+        let begun = Instant::now();
+        tokio::time::timeout(SHUTDOWN_WAIT + Duration::from_secs(1), &mut run)
+            .await
+            .expect("it returns at once")
+            .unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(2), "at once");
         assert!(!wav.exists(), "the recording's copy is removed");
         assert!(!wav.parent().unwrap().exists(), "its private directory too");
         assert!(gone(pid).await, "the recognizer is killed");

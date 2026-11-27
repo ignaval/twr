@@ -485,8 +485,18 @@ describe("voice session", () => {
 });
 
 describe("desktop voice host", async () => {
-  const { speakerName, recordingSchema, hintSchema, runWithInput } =
-    await import("../desktop/voice");
+  const {
+    speakerName,
+    recordingSchema,
+    hintSchema,
+    runWithInput,
+    stderrError,
+  } = await import("../desktop/voice");
+  const { existsSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const builtTwr = fileURLToPath(
+    new URL("../../target/debug/twr", import.meta.url),
+  );
   it("names this computer's speaker within a hub's limits", () => {
     expect(speakerName("nachos-mbp.local")).toBe("nachos-mbp desktop");
     expect(speakerName("é;rm -rf")).toBe("rm-rf desktop");
@@ -556,6 +566,39 @@ else echo '{"available":false,"local":false,"problem":"no speech model yet","set
     const calls = readFileSync(log, "utf8").trim().split("\n");
     expect(calls.filter((c) => c === "voice setup")).toHaveLength(1);
   });
+  it("says a usage error's own line, not clap's last one", () => {
+    // As `twr speak --control stdio --bogus-flag` prints it (a twr older than a flag).
+    const clap =
+      "error: unexpected argument '--bogus-flag' found\n\nUsage: twr speak --control <MODE>\n\nFor more information, try '--help'.\n";
+    expect(stderrError(clap)).toBe("unexpected argument '--bogus-flag' found");
+    expect(stderrError("twr: first\ntwr: the recognizer is not local\n")).toBe(
+      "the recognizer is not local",
+    );
+    expect(
+      stderrError(
+        "2026-11-27 10:00:00 twr speak: default: connected\ntwr speak: no engine\n",
+        /^.*twr speak:\s*/,
+      ),
+    ).toBe("no engine");
+    expect(stderrError("\n\n")).toBeUndefined();
+  });
+  it.runIf(existsSync(builtTwr))(
+    "says the built twr's usage error",
+    async () => {
+      const run = await runWithInput(
+        builtTwr,
+        ["speak", "--control", "stdio", "--bogus-flag"],
+        undefined,
+        process.env,
+        10000,
+      );
+      expect(run.code).toBe(2);
+      expect(run.stderr.trim().split("\n").pop()).toMatch(/--help/);
+      expect(stderrError(run.stderr)).toBe(
+        "unexpected argument '--bogus-flag' found",
+      );
+    },
+  );
   it("says why the download failed", async () => {
     const { DesktopVoice } = await import("../desktop/voice");
     const voice = new DesktopVoice(
@@ -626,6 +669,7 @@ if (cmd === "voice" && sub === "serve") {
   process.stdin.resume();
   process.stdin.on("end", () => console.log(JSON.stringify({ text: "from cli" })));
 } else if (cmd === "speak") {
+  if (mode === "unknown-flag") { process.stderr.write("error: unexpected argument '--request-only' found\\n\\n  tip: to pass '--request-only' as a value, use '-- --request-only'\\n\\nUsage: twr speak --control <MODE>\\n\\nFor more information, try '--help'.\\n"); process.exit(2); }
   console.log(JSON.stringify({ type: "speaker", device: "dev-1", name: "x" }));
   let n = 0;
   const attached = (ws) => console.log(JSON.stringify(mode === "old-speak" ? { type: "attached", device: "dev-1" } : { type: "attached", device: "dev-1", workspace: ws, attachment: "att-" + ++n, ...(process.argv.includes("--request-only") ? { request_only: true } : {}) }));
@@ -824,6 +868,17 @@ if (cmd === "voice" && sub === "serve") {
       { workspace: "default", thread: "c-1", seq: 7 },
     ]);
     await only.voice.speakerControl("stop");
+  });
+  it("says why a twr older than --request-only refused it", async () => {
+    const f = fake("unknown-flag", { requestOnly: true });
+    await f.voice.speakerControl("start");
+    const error = () =>
+      f.events
+        .map((e) => (e.speaker as { error?: string }).error)
+        .find(Boolean);
+    await until(() => error() !== undefined);
+    expect(error()).toBe("unexpected argument '--request-only' found");
+    expect(f.events.at(-1)?.speaker.running).toBe(false);
   });
   it("publishes a follow under way between its messages, while nothing plays", async () => {
     const f = fake("follow");

@@ -260,7 +260,10 @@ start, and again at every attach and reconnect, live reading is off for every wo
 whatever this machine saved (`/read on`, another speaker's switch): nothing of the live feed,
 no catch-up after a reconnect, no "messages came while I was disconnected", and no
 announcements (`--announce` is refused with it, and `"attention"` in `[speech] read` is not
-asked for). A `live` control is ignored, and not saved: the machine's switch stays the other
+asked for). Its hub sends it no feed at all (its attach's ack names no orchestrator), and it
+neither sends, starts nor moves the machine's watermarks: they are the other speakers', so a
+regular speaker of the machine that comes back after it is caught up on every reply it has
+not heard. A `live` control is ignored, and not saved: the machine's switch stays the other
 speakers'. Its hub sends it no request or follow that names no speaker (`/read 3` in the
 TUI reads on the other speakers only). Its `attached` line ends with `"request_only":true`
 (`{"type":"attached","device":…,"workspace":…,"attachment":…,"request_only":true}`), and so
@@ -479,8 +482,10 @@ hour of following at most); none comes after a stop or another request ended it.
 that had no room for a part in time (it reads its stream slowly) gets nothing more of the
 follow but this end, as soon as it has room; so does one that had no room for the request
 or stop that replaced the follow. Its speaker reports `following` in `speech.state`
-until then, and `stopped_follow` (the follow's batch) once the user stopped it on the speaker
-itself: the hub sends it nothing more of it (`speech.status` never shows it). A speaker older
+until then, and `stopped_follow` (the follow's batch) once it ended there before its end came
+by anything but this hub: the user stopped it on the speaker itself, another workspace's hub
+sent the same speaker a request, a follow or a stop, or the engine failed. The hub sends it
+nothing more of it (`speech.status` never shows it). A speaker older
 than follows skips them.
 
 How long a program waits for `following` to go false: a follow reads a turn for an hour at

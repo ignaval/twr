@@ -110,12 +110,27 @@ export function runWithInput(
   });
 }
 
-const cliError = (run: Run) =>
-  run.stderr
+/**
+ * Why a `twr` that failed says it did, from its stderr: the line of a usage error
+ * (`error: unexpected argument '--request-only' found`, from a `twr` older than a flag; its
+ * last line is only "For more information, try '--help'."), without its `error:`; else the
+ * last line. Each line without `prefix` (`twr:`, `twr speak:`, a timestamp before it).
+ */
+export function stderrError(
+  stderr: string,
+  prefix = /^twr:\s*/,
+): string | undefined {
+  const lines = stderr
     .split("\n")
-    .map((l) => l.replace(/^twr:\s*/, "").trim())
-    .filter(Boolean)
-    .pop() || `twr exited with ${run.code}`;
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const usage = lines.find((l) => /^error:/.test(l))?.replace(/^error:\s*/, "");
+  if (usage) return usage;
+  return lines.pop()?.replace(prefix, "").trim() || undefined;
+}
+
+const cliError = (run: Run) =>
+  stderrError(run.stderr) || `twr exited with ${run.code}`;
 
 export interface SpeakerEvent {
   running: boolean;
@@ -719,7 +734,7 @@ export class DesktopVoice {
     child.on("close", (code) => {
       if (this.speaker === child) this.speaker = undefined;
       this.workspaces.clear();
-      const last = err.split("\n").filter(Boolean).pop();
+      const last = stderrError(err, /^.*twr speak:\s*/);
       this.publish({
         running: false,
         active: false,
@@ -729,7 +744,7 @@ export class DesktopVoice {
         queued: 0,
         following: false,
         reading: undefined,
-        error: code ? last?.replace(/^.*twr speak:\s*/, "") : undefined,
+        error: code ? last : undefined,
       });
     });
     return this.state;
