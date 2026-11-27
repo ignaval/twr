@@ -446,10 +446,15 @@ async fn subscribe(
         .as_str()
         .context("Subscription ID required")?
         .to_string();
-    let mut map = streams.lock().await;
     // Replacing a subscription closes its socket.
-    let rpc = Rpc::open(socket, RPC_POOL.epoch()).await?;
-    same_hub(&rpc, hub)?;
+    let (mut map, rpc) = pending
+        .before_send(async {
+            let map = streams.lock().await;
+            let rpc = Rpc::open(socket, RPC_POOL.epoch()).await?;
+            same_hub(&rpc, hub)?;
+            Ok((map, rpc))
+        })
+        .await?;
     let mut sub = rpc
         .c
         .subscribe_guarded(
@@ -642,11 +647,11 @@ async fn run_call(
             let id = call.params["attn_id"].as_str().context("Request ID required")?;
             anyhow::ensure!(!presentation.lock().unwrap().incomplete.contains(id), "Load and review the full request before answering it.");
         }
-        let mut c = acquire(&RPC_POOL, &socket, call.hub.as_deref(), call.once).await?;
+        let mut c = acquire(&RPC_POOL, &socket, call.hub.as_deref(), call.once, send).await?;
+        let requested_turn = call.params["turn"].as_u64();
         let mut params = call.params;
         if call.method == "memory.save" && params["rev"].as_str().is_none() {
-            send.check()?;
-            match c.c.call("memory.read", json!({"name":params["name"]})).await {
+            match send.before_send(c.c.call("memory.read", json!({"name":params["name"]}))).await {
                 Ok(_) => anyhow::bail!("This note already exists. Open it with Read / edit so its current revision is preserved."),
                 Err(error) if error.downcast_ref::<twr_core::proto::RpcError>().is_some_and(|e| e.code == twr_core::proto::codes::NOT_FOUND) => {},
                 Err(error) => return Err(error),
@@ -689,6 +694,11 @@ async fn run_call(
                 }
                 if events.len()<total {
                     let next=events.last().and_then(|e|e["seq"].as_u64()).context("Transcript event sequence missing")?;
+                    let turns: std::collections::HashSet<_> = events.iter()
+                        .filter_map(|e| e["turn"].as_u64()).chain(requested_turn).collect();
+                    if let Some(phased) = result["phased_turns"].as_array_mut() {
+                        phased.retain(|t| t.as_u64().is_some_and(|t| turns.contains(&t)));
+                    }
                     result["more"]=json!(true);
                     result["next"]=json!(next);
                     result["last_seq"]=json!(next);
@@ -755,34 +765,44 @@ async fn deliver(
     if !resend {
         return Err(error);
     }
-    *c = Rpc::open(socket, c.epoch).await?;
-    same_hub(c, hub)?;
+    *c = send
+        .before_send(async {
+            let rpc = Rpc::open(socket, c.epoch).await?;
+            same_hub(&rpc, hub)?;
+            Ok(rpc)
+        })
+        .await?;
     c.c.call_guarded(method, params, send).await
 }
 
 /// A connection for a request, `hub` its hub session if it names one: an idle one of this
 /// epoch to that hub ([`Pool::take`]; another hub's is dropped), else a new one, checked on
 /// its own `hello` before anything is sent over it ([`same_hub`]). No connection: the error
-/// says `not sent` when the request is `once` ([`unsent`]).
+/// says `not sent` when the request is `once` ([`unsent`]). An accepted cancellation also
+/// ends acquisition with a `not sent` error.
 async fn acquire(
     pool: &Pool,
     socket: &std::path::Path,
     hub: Option<&str>,
     once: bool,
+    send: &PendingSend,
 ) -> Result<Rpc> {
-    while let Some(rpc) = pool.take() {
-        if same_hub(&rpc, hub).is_ok() {
-            return Ok(rpc);
+    send.before_send(async {
+        while let Some(rpc) = pool.take() {
+            if same_hub(&rpc, hub).is_ok() {
+                return Ok(rpc);
+            }
         }
-    }
-    let rpc = Rpc::open(socket, pool.epoch())
-        .await
-        .map_err(|e| unsent(e, once))?;
-    if let Err(e) = same_hub(&rpc, hub) {
-        pool.put(rpc);
-        return Err(e);
-    }
-    Ok(rpc)
+        let rpc = Rpc::open(socket, pool.epoch())
+            .await
+            .map_err(|e| unsent(e, once))?;
+        if let Err(e) = same_hub(&rpc, hub) {
+            pool.put(rpc);
+            return Err(e);
+        }
+        Ok(rpc)
+    })
+    .await
 }
 
 /// Whether `rpc` is a connection to the hub session `hub` (none: to any hub). A request bound
@@ -1077,7 +1097,7 @@ mod tests {
             json!({"cancelled": false})
         );
         let call = tokio::spawn(async move {
-            let mut rpc = acquire(&Pool::new(), &socket, Some("A"), true).await?;
+            let mut rpc = acquire(&Pool::new(), &socket, Some("A"), true, &original.send).await?;
             deliver(
                 &mut rpc,
                 &socket,
@@ -1091,7 +1111,7 @@ mod tests {
         });
 
         let (stream, _) = listener.accept().await.unwrap();
-        let (read, mut write) = stream.into_split();
+        let (read, _write) = stream.into_split();
         let mut read = BufReader::new(read);
         let hello: Request = read_frame(&mut read).await.unwrap().unwrap();
         assert_eq!(hello.method, "hello");
@@ -1099,17 +1119,12 @@ mod tests {
             pending.cancel(&json!({"id": 17})).unwrap(),
             json!({"cancelled": true})
         );
-        write_frame(
-            &mut write,
-            &Response::ok(
-                hello.id,
-                json!({"identity": "user:test", "hub_session": "A"}),
-            ),
-        )
-        .await
-        .unwrap();
-
-        let error = call.await.unwrap().unwrap_err().to_string();
+        let error = tokio::time::timeout(Duration::from_secs(1), call)
+            .await
+            .expect("cancellation completes while the hub is still stalled in hello")
+            .unwrap()
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("not sent") && error.contains("cancelled"),
             "{error}"
@@ -1129,7 +1144,7 @@ mod tests {
         let pending = PendingCalls::default();
         let original = pending.register(17).unwrap();
         let call = tokio::spawn(async move {
-            let mut rpc = acquire(&Pool::new(), &socket, Some("A"), true).await?;
+            let mut rpc = acquire(&Pool::new(), &socket, Some("A"), true, &original.send).await?;
             deliver(
                 &mut rpc,
                 &socket,
@@ -1332,7 +1347,9 @@ mod tests {
         let gone_a = Arc::new(tokio::sync::Notify::new());
         let mut a = session_hub(&socket, "A", gone_a.clone());
         // Same hub: sent; its connection is pooled.
-        let mut c = acquire(&pool, &socket, Some("A"), true).await.unwrap();
+        let mut c = acquire(&pool, &socket, Some("A"), true, &PendingSend::default())
+            .await
+            .unwrap();
         deliver(
             &mut c,
             &socket,
@@ -1353,7 +1370,9 @@ mod tests {
         let mut b = session_hub(&socket, "B", Arc::new(tokio::sync::Notify::new()));
         // A's pooled connection (the control loop had not seen A go yet): the request goes
         // over it, to A, which is gone, and fails; never to B.
-        let mut c = acquire(&pool, &socket, Some("A"), true).await.unwrap();
+        let mut c = acquire(&pool, &socket, Some("A"), true, &PendingSend::default())
+            .await
+            .unwrap();
         assert_eq!(c.hub.as_deref(), Some("A"));
         deliver(
             &mut c,
@@ -1369,7 +1388,7 @@ mod tests {
         // A new connection reaches B: nothing is written to it.
         let e = format!(
             "{:#}",
-            acquire(&pool, &socket, Some("A"), true)
+            acquire(&pool, &socket, Some("A"), true, &PendingSend::default())
                 .await
                 .err()
                 .expect("not sent")
@@ -1380,7 +1399,9 @@ mod tests {
         assert!(drain(&mut a).is_empty());
         // For B (or for any hub): sent to B, never over A's pooled connection.
         for hub in [Some("B"), None] {
-            let mut c = acquire(&pool, &socket, hub, true).await.unwrap();
+            let mut c = acquire(&pool, &socket, hub, true, &PendingSend::default())
+                .await
+                .unwrap();
             assert_eq!(c.hub.as_deref(), Some("B"));
             deliver(
                 &mut c,

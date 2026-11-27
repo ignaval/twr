@@ -35,12 +35,17 @@ CREATE TABLE IF NOT EXISTS events (
     raw    TEXT,
     PRIMARY KEY (thread, seq)
 );
-CREATE INDEX IF NOT EXISTS events_thread_id ON events(thread,id);
 CREATE TABLE IF NOT EXISTS blobs (
     hash  TEXT PRIMARY KEY,
     bytes BLOB NOT NULL
 );
 "#;
+
+// Also applied when opening an existing schema-1 archive.
+const INDEXES: &str = "
+    CREATE INDEX IF NOT EXISTS events_thread_id ON events(thread, id);
+    CREATE INDEX IF NOT EXISTS events_kind_turn ON events(kind, thread, turn);
+";
 
 /// The archive of the log at `db`: `archive.db` in the same directory.
 pub fn path_of(db: &Path) -> PathBuf {
@@ -64,8 +69,7 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
         ))
         .with_context(|| format!("creating the archive {}", path.display()))?;
     }
-    // Schema-1 archives created by older builds also need the search index.
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS events_thread_id ON events(thread,id);")?;
+    conn.execute_batch(INDEXES)?;
     crate::store::restrict_db_files(path)?;
     Ok(conn)
 }
@@ -87,10 +91,8 @@ pub fn open_reader(path: &Path) -> Option<Connection> {
         conn.pragma_query_value(None, "user_version", |r| r.get(0));
     match version {
         Ok(ARCHIVE_SCHEMA_VERSION) => {
-            if let Err(error) = conn
-                .execute_batch("CREATE INDEX IF NOT EXISTS events_thread_id ON events(thread,id);")
-            {
-                tracing::debug!(%error,"archive search index unavailable");
+            if let Err(error) = conn.execute_batch(INDEXES) {
+                tracing::debug!(%error, "archive indexes unavailable");
             }
             Some(conn)
         }

@@ -301,9 +301,10 @@ pub fn which(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
 /// that failed midway leaves a line cut short, which counts for nothing): `new` (the speaker
 /// made it, [`Live::create`]: a file under that name never is without it), `started` (its
 /// guard wrote it, whole, before it started the program: one it could not write it in starts
-/// nothing), then, as the guard ends, `confirmed` (the program's process group was seen empty)
-/// or `unconfirmed`. Whoever looks at a file ([`look`]) takes a shared lock, so two of them
-/// never take each other for its guard, and only reads it; nothing here signals a process:
+/// nothing), then its `pgid` once spawned, and, as the guard ends, `confirmed` (the group
+/// was seen empty and any dispatcher cancel succeeded) or `unconfirmed`. Whoever looks at
+/// a file ([`look`]) takes a shared lock and reads it, so two readers never take each other
+/// for its guard:
 ///
 /// - held (its guard lives, or its speaker is making it): not over yet;
 /// - free and `new`: no guard started a program for it (nothing was played): removed;
@@ -311,7 +312,8 @@ pub fn which(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
 /// - free and anything else (`unconfirmed`, `started` from a guard that died before it could
 ///   say or could not write its outcome, or what can't be read as a record at all, empty
 ///   included): not confirmed, however old, and kept (at most [`MAX_UNCONFIRMED`] of them,
-///   the oldest dropped beyond: [`cap_dir`]).
+///   the oldest dropped beyond: [`cap_dir`]). [`silence_engine_of`] can recheck a recorded
+///   process group and recover the entry once it is gone and any dispatcher cancel succeeds.
 ///
 /// A speaker makes an entry as `<random>.new` and renames it once it holds `new` and is
 /// locked; one left under that name (its speaker died meanwhile) never went to a guard, and is
@@ -338,8 +340,7 @@ static TRACKED: Mutex<Option<PathBuf>> = Mutex::new(None);
 static DYING: Mutex<Vec<Dying>> = Mutex::new(Vec::new());
 
 /// How many utterances of this process were not confirmed gone (their guard said
-/// `unconfirmed`, or ended without saying). Nothing can confirm them later (their group's id
-/// may be another's by then): every [`settle`] from then on says so.
+/// `unconfirmed`, or ended without saying). Every [`settle`] in this speaker reports them.
 static UNCONFIRMED: AtomicUsize = AtomicUsize::new(0);
 
 /// Most unconfirmed entries kept in a speaker's directory ([`cap_dir`]): beyond, the oldest
@@ -402,7 +403,7 @@ fn sweep(parent: &Path, own: &Path) {
                 continue;
             };
             for entry in entries(&names) {
-                if look(&entry) == Look::Unconfirmed {
+                if matches!(look(&entry), Look::Unconfirmed(_)) {
                     let _ = std::fs::remove_file(&entry);
                 }
             }
@@ -456,7 +457,7 @@ enum Look {
     /// Over (confirmed, or `new`: never started), or not there: removed.
     Over,
     /// Its guard is gone without confirming it: it may still be speaking.
-    Unconfirmed,
+    Unconfirmed(Option<libc::pid_t>),
 }
 
 /// Looks at the entry at `path` under a shared lock, only reading it, and removes it when it
@@ -465,27 +466,28 @@ fn look(path: &Path) -> Look {
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Look::Over,
-        Err(_) => return Look::Unconfirmed,
+        Err(_) => return Look::Unconfirmed(None),
     };
     // SAFETY: an open descriptor of ours.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
         return match std::io::Error::last_os_error().raw_os_error() {
             Some(libc::EWOULDBLOCK) => Look::Held,
-            _ => Look::Unconfirmed,
+            _ => Look::Unconfirmed(None),
         };
     }
     let mut said = String::new();
     // A few records; a file much longer is none of a speaker's.
     if (&mut file).take(4096).read_to_string(&mut said).is_err() {
-        return Look::Unconfirmed;
+        return Look::Unconfirmed(None);
     }
     match guard::last_record(&said) {
         Some("new" | "confirmed") => {
             let _ = std::fs::remove_file(path);
             Look::Over
         }
-        // `started`, `unconfirmed`, or no record at all (empty, or cut short).
-        _ => Look::Unconfirmed,
+        Some("started" | "unconfirmed") => Look::Unconfirmed(guard::recorded_pgid(&said)),
+        // No recognizable record (empty, or cut short).
+        _ => Look::Unconfirmed(None),
     }
 }
 
@@ -499,7 +501,7 @@ fn cap_dir(dir: &Path) {
 fn cap_names(names: &[PathBuf]) -> std::io::Result<()> {
     let mut unconfirmed = entries(names)
         .into_iter()
-        .filter(|p| look(p) == Look::Unconfirmed)
+        .filter(|p| matches!(look(p), Look::Unconfirmed(_)))
         .filter_map(|p| match std::fs::metadata(&p).and_then(|m| m.modified()) {
             Ok(t) => Some(Ok((t, p))),
             // Removed meanwhile (over, or capped by another): not one to count.
@@ -766,7 +768,7 @@ impl Control {
             // Its lock is released as it exits, a moment after its socket's end.
             Some(Look::Held) => None,
             Some(Look::Over) => Some(true),
-            Some(Look::Unconfirmed) | None => Some(false),
+            Some(Look::Unconfirmed(_)) | None => Some(false),
         }
     }
 
@@ -898,7 +900,8 @@ pub(crate) async fn settle(limit: Duration) -> anyhow::Result<()> {
     if unconfirmed > 0 {
         bail!(
             "{unconfirmed} utterance(s) not confirmed gone (something stayed in its process \
-             group, or its guard was killed): it may still be speaking"
+             group, its guard could not confirm it, or its dispatcher cancel failed): \
+             it may still be speaking"
         );
     }
     Ok(())
@@ -907,13 +910,22 @@ pub(crate) async fn settle(limit: Duration) -> anyhow::Result<()> {
 /// Makes sure no program of the utterances tracked in `dir` (a speaker's [`live_dir`]) is
 /// left, within `limit`, without signalling anything: each entry is waited for until its
 /// guard is gone (its lock free), then read ([`look`]): `confirmed` (or never started), it is
-/// removed; anything else is not confirmed (kept: nothing can confirm it later). The directory
-/// is removed once empty. `Ok` once every entry is over (no directory: nothing was played, an
+/// removed; anything else is unconfirmed and kept. The directory is removed once empty.
+/// `Ok` once every entry is over (no directory: nothing was played, an
 /// utterance that can't be tracked is not played); an error when one is not confirmed, or its
 /// guard still runs after `limit`, or when the directory can't be read whole (with one open:
 /// [`read_names`]; out of descriptors, say), since what it holds is not known then. Entries
 /// beyond [`MAX_UNCONFIRMED`] are dropped, the oldest first, after counting.
 pub async fn quiet_dir(dir: &Path, limit: Duration) -> anyhow::Result<()> {
+    scan_quiet_dir(dir, limit, None).await
+}
+
+/// Also collects entries eligible for removal after the caller's dispatcher cancel.
+async fn scan_quiet_dir(
+    dir: &Path,
+    limit: Duration,
+    mut recover: Option<&mut Vec<PathBuf>>,
+) -> anyhow::Result<()> {
     let until = tokio::time::Instant::now() + limit;
     let names = match read_names(dir) {
         Ok(names) => names,
@@ -931,8 +943,13 @@ pub async fn quiet_dir(dir: &Path, limit: Duration) -> anyhow::Result<()> {
         waiting.retain(|path| match look(path) {
             Look::Held => true,
             Look::Over => false,
-            Look::Unconfirmed => {
-                unconfirmed += 1;
+            Look::Unconfirmed(pgid) => {
+                match (&mut recover, pgid) {
+                    (Some(paths), Some(pgid)) if guard::group_gone(pgid, Duration::ZERO) => {
+                        paths.push(path.clone());
+                    }
+                    _ => unconfirmed += 1,
+                }
                 false
             }
         });
@@ -951,7 +968,7 @@ pub async fn quiet_dir(dir: &Path, limit: Duration) -> anyhow::Result<()> {
     bail!(
         "{left} of the speaker's utterances not confirmed gone after {limit:?} ({} still \
          running, {unconfirmed} that something stayed in the process group of, or whose guard \
-         was killed): it may still be speaking",
+         could not confirm it): it may still be speaking",
         waiting.len()
     )
 }
@@ -1463,12 +1480,9 @@ pub async fn silence_engine(name: &str) -> anyhow::Result<bool> {
 
 /// [`silence_engine`] for the speaker whose tracking directory is `live` ([`live_dir`] of
 /// its `instance`; `twr speech silence --speaker`): first the guard of every utterance of it
-/// is waited for until it is gone and said its program's group is empty ([`quiet_dir`]: it
-/// signals nothing; each guard kills its own program the moment the speaker is gone), then
-/// the engine's cancel runs. So a `spd-say` that outlived the speaker can't hand
-/// speech-dispatcher its text after the cancel. An error, after the cancel, when one is not
-/// confirmed gone (by two thirds of [`SILENCE_MAX`], or ever: its guard said it is not, or was
-/// killed before it could say).
+/// is waited for, then the engine's cancel runs. A free entry with a recorded process group
+/// can be recovered if a signal-0 check finds the group gone and the cancel succeeds. An
+/// entry still unconfirmed after the wait causes an error, even if the cancel succeeds.
 pub async fn silence_engine_of(name: &str, live: Option<&Path>) -> anyhow::Result<bool> {
     silence_engine_in(name, live, std::env::var_os("PATH").as_deref(), SILENCE_MAX).await
 }
@@ -1484,8 +1498,9 @@ async fn silence_engine_in(
         bail!("speech engine {name:?}: one of {}", ENGINE_NAMES.join(", "));
     }
     let begun = tokio::time::Instant::now();
+    let mut recover = Vec::new();
     let quiet = match live {
-        Some(dir) => quiet_dir(dir, limit * 2 / 3).await,
+        Some(dir) => scan_quiet_dir(dir, limit * 2 / 3, Some(&mut recover)).await,
         None => Ok(()),
     };
     let cancelled = match name {
@@ -1498,7 +1513,13 @@ async fn silence_engine_in(
         }
         _ => false,
     };
+    for entry in recover {
+        let _ = std::fs::remove_file(entry);
+    }
     quiet?;
+    if let Some(dir) = live {
+        let _ = std::fs::remove_dir(dir);
+    }
     Ok(cancelled)
 }
 
@@ -2066,6 +2087,20 @@ mod tests {
         assert!(!group_alive(ids[0]), "still running: {ids:?}");
     }
 
+    async fn wait_for_pgid_record(path: &Path, pgid: libc::pid_t) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let text = std::fs::read_to_string(path).unwrap();
+                if guard::recorded_pgid(&text) == Some(pgid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the guard recorded the program group");
+    }
+
     /// Whether a process of group `pgid` is still there (a zombie counts until reaped).
     fn group_alive(pgid: i32) -> bool {
         // SAFETY: signal 0 only checks; a negative pid names the group.
@@ -2161,8 +2196,12 @@ mod tests {
                 "not this process's"
             );
         }
+        wait_for_pgid_record(&path, synth_pid).await;
         assert_eq!(look(&path), Look::Held, "only the guard holds it");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\nstarted\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("new\nstarted\npgid {synth_pid}\n")
+        );
         let begun = std::time::Instant::now();
         let mut g = vanish(run);
         let status = tokio::time::timeout(Duration::from_secs(5), g.wait())
@@ -2179,7 +2218,7 @@ mod tests {
         assert_eq!(read(&cancel, "args"), "-C\n--\n", "the cancel ran");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "new\nstarted\nconfirmed\n"
+            format!("new\nstarted\npgid {synth_pid}\nconfirmed\n")
         );
         assert!(
             other.try_wait().unwrap().is_none(),
@@ -2243,6 +2282,57 @@ mod tests {
             "start\ncancel\n",
             "nothing after the cancel"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_guard_cancel_is_unconfirmed_until_a_successful_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let spd = dir.path().join("spd-say");
+        crate::test_support::install(
+            &spd,
+            "#!/bin/sh\nif [ \"$1\" = -C ]; then exit 7; fi\necho start > \"$0.log\"\nexec sleep 300\n",
+        );
+        let live = dir.path().join("live");
+        let entry = Live::create(&live).unwrap();
+        let entry_path = entry.path.clone();
+        let cancel = [spd.as_os_str(), OsStr::new("-C")];
+        let mut run = Watched::spawn(&spd, &[], &cancel, Some(entry), false)
+            .await
+            .unwrap();
+        logged(&spd, "start").await;
+        run.control.stop();
+        assert!(
+            run.control
+                .wait(Some(Duration::from_secs(5)), |s| s.outcome.is_some())
+                .await
+        );
+        assert_eq!(run.control.said.outcome, Some(false));
+        let mut child = run.guard.take().unwrap();
+        run.done = true;
+        child.wait().await.unwrap();
+        let record = std::fs::read_to_string(&entry_path).unwrap();
+        assert_eq!(guard::last_record(&record), Some("unconfirmed"));
+        let pgid = guard::recorded_pgid(&record).expect("the guard recorded the program group");
+        assert!(guard::group_gone(pgid, Duration::ZERO));
+        let path = Some(dir.path().as_os_str());
+        let limit = Duration::from_secs(3);
+        assert!(silence_engine_in("spd", Some(&live), path, limit)
+            .await
+            .is_err());
+        assert!(entry_path.exists(), "a failed cancel keeps the entry");
+
+        // A guard killed after its program ended also leaves a recoverable entry.
+        let started = Live::create(&live).unwrap();
+        let started_path = started.path.clone();
+        drop(started);
+        std::fs::write(&started_path, format!("new\nstarted\npgid {pgid}\n")).unwrap();
+        crate::test_support::install(&spd, "#!/bin/sh\nexit 0\n");
+        assert!(silence_engine_in("spd", Some(&live), path, limit)
+            .await
+            .unwrap());
+        assert!(!entry_path.exists());
+        assert!(!started_path.exists());
+        assert!(!live.exists());
     }
 
     /// Whether `perl` is there (it starts a process in a session of its own, as a daemon
@@ -2642,11 +2732,10 @@ mod tests {
         panic!("not capped");
     }
 
-    /// A guard killed (alone) while its program plays: it said no outcome, and nothing can
-    /// confirm the program gone (its group's id may be another's by then): its entry stays
-    /// `started`, not confirmed, an hour later too.
+    /// A guard killed while its program plays leaves a started entry. A silence still
+    /// reports it as unconfirmed while the group exists.
     #[tokio::test]
-    async fn an_entry_whose_guard_died_without_an_outcome_is_never_confirmed() {
+    async fn an_entry_whose_guard_died_with_a_live_group_stays_unconfirmed() {
         let dir = tempfile::tempdir().unwrap();
         let synth = dir.path().join("synth");
         let pid = dir.path().join("pid");
@@ -2661,13 +2750,17 @@ mod tests {
             .await
             .unwrap();
         let synth_pid = pid_in(&pid, Duration::from_secs(10)).await;
+        wait_for_pgid_record(&path, synth_pid).await;
         let mut g = run.guard.take().unwrap();
         run.done = true;
         // The test's own child, not reaped yet.
         g.start_kill().unwrap();
         g.wait().await.unwrap();
         drop(run);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\nstarted\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("new\nstarted\npgid {synth_pid}\n")
+        );
         assert!(pid_alive(synth_pid), "the program plays on");
         assert!(quiet_dir(&live, Duration::from_millis(100)).await.is_err());
         let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
@@ -2677,7 +2770,11 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        assert!(quiet_dir(&live, Duration::from_millis(100)).await.is_err());
+        assert!(
+            silence_engine_in("command", Some(&live), None, Duration::from_millis(100))
+                .await
+                .is_err()
+        );
         assert!(path.exists());
         // The program this test started, still running (init's child now).
         // SAFETY: signals the group of a process this test started, still there.
@@ -2821,15 +2918,14 @@ touch {}
         assert!(!path.exists());
     }
 
-    /// A guard whose outcome can't be recorded (the limit past `started`, or midway through
-    /// its outcome) leaves its entry at `started`: not confirmed, never empty nor read as
-    /// never started. The socket still says how it went.
+    /// A guard with no space left after `started` leaves an unconfirmed entry even if
+    /// it can report the outcome on the socket.
     #[test]
     fn an_outcome_that_cannot_be_recorded_leaves_the_entry_unconfirmed() {
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("live");
         let room = (guard::NEW.len() + guard::STARTED.len()) as u64;
-        for (limit, left) in [(room, "new\nstarted\n"), (room + 3, "new\nstarted\ncon")] {
+        for (limit, left) in [(room, "new\nstarted\n"), (room + 3, "new\nstarted\npgi")] {
             let (said, status, path) = guard_run(
                 Path::new("/bin/sh"),
                 &["-c", "exit 0"],
@@ -2839,7 +2935,7 @@ touch {}
             assert_eq!(said, "exited 0\nconfirmed\n", "{limit}");
             assert!(status.success(), "{status}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), left);
-            assert_eq!(look(&path), Look::Unconfirmed, "{left:?}");
+            assert_eq!(look(&path), Look::Unconfirmed(None), "{left:?}");
             assert!(path.exists(), "kept");
         }
     }

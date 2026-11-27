@@ -448,6 +448,8 @@ pub struct Translator {
     /// `item/completed`: carried onto its deltas (`ext.codex.phase`, `ext.codex.item`), so a
     /// reader knows a final answer from commentary as it streams.
     phases: Recent<Value>,
+    /// Text streamed by unfinished items, keyed by item id with its Codex turn id.
+    agent_text: HashMap<String, (Option<String>, String)>,
     pending: Vec<Pending>,
     /// The last [`ATTN_IDS_KEPT`] attention ids raised (ids still pending are never reused
     /// either, see [`Translator::attn_id`]).
@@ -506,6 +508,7 @@ impl Translator {
             context_window: None,
             items: HashMap::new(),
             phases: Recent::new(PHASES_KEPT),
+            agent_text: HashMap::new(),
             pending: Vec::new(),
             used_attn_ids: Recent::new(ATTN_IDS_KEPT),
             usage: crate::usage::Reads::default(),
@@ -2308,6 +2311,13 @@ impl Translator {
                     let turn = self.turn_of(turn_id.as_deref());
                     // Its item's phase, as its start said (none for an item not seen start).
                     let item = str_at(p, "itemId");
+                    if !item.is_empty() {
+                        self.agent_text
+                            .entry(item.to_string())
+                            .or_insert_with(|| (turn_id.clone(), String::new()))
+                            .1
+                            .push_str(delta);
+                    }
                     let mut codex = Map::new();
                     if let Some(ph) = self.phases.get(item) {
                         codex.insert("phase".into(), ph.clone());
@@ -2653,6 +2663,12 @@ impl Translator {
                 let text = str_at(item, "text");
                 let id = str_at(item, "id");
                 let phase = self.final_phase(item, id);
+                let streamed = self.agent_text.remove(id);
+                let text = if text.trim().is_empty() {
+                    streamed.as_ref().map_or("", |(_, text)| text.as_str())
+                } else {
+                    text
+                };
                 // Stored transcripts omit deltas, so an empty completion still carries
                 // the item's phase for readers classifying the rest of the turn.
                 if !text.is_empty() || phase.is_some() {
@@ -2719,6 +2735,8 @@ impl Translator {
     }
 
     fn on_turn_completed(&mut self, p: &Value, line: &str, out: &mut Translated) {
+        let turn = p.pointer("/turn/id").and_then(Value::as_str);
+        self.agent_text.retain(|_, (id, _)| id.as_deref() != turn);
         self.on_turn_completed_at(p, line, self.tokens, out);
     }
 

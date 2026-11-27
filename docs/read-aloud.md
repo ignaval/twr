@@ -380,10 +380,9 @@ Once it reaped the program the guard only checks the group (signal 0, which deli
 nothing), never signals it: nothing proves the id is still that group's then. It waits (at
 most 5 seconds) until the group is empty, and says its outcome: `confirmed`, or
 `unconfirmed` when something stayed (a process that can't be killed, a zombie its parent does
-not reap, one it may not signal). What leaves the group is not tracked and not waited for: a
-daemon one of them starts (speech-dispatcher, which `spd-say` may start, `setsid`), whose
-speech `spd-say -C` cancels. A `command` whose player leaves its group (`setsid`) is not
-tracked: keep yours in it. The guard ignores SIGTERM, SIGINT, SIGHUP, SIGQUIT and SIGXFSZ (the
+not reap, one it may not signal) or the dispatcher cancel failed or timed out. What leaves
+the group escapes tracking. A daemon such as speech-dispatcher can keep playing until
+`spd-say -C` cancels it. Keep a `command` player in its process group. The guard ignores SIGTERM, SIGINT, SIGHUP, SIGQUIT and SIGXFSZ (the
 program gets them at their default), so a stop of the speaker's terminal or group leaves it to
 finish, and a write past a file size limit fails rather than killing it. It puts SIGCHLD back at
 its default whatever it inherited (ignored, the system would reap its program for it), and it
@@ -393,10 +392,10 @@ A speaker's own stop and quit tell each guard of a sentence still under way to s
 (at most a second) for every guard's outcome, whatever the engine, also after a sentence said
 to its end (whose group may not be empty yet); then, for `spd`, the speaker runs its own
 `spd-say -C`. Its `silenced` is true only once every guard of the sentences it stopped or saw
-end said `confirmed`; it says it may still be speaking when one has not said by then, and
-from then on whenever one said `unconfirmed` (or its guard was killed before it could say):
-nothing can confirm such a sentence later. The programs and their guards get neither the
-speaker's stdout nor its stderr, so a program that reads those sees them end with the speaker.
+end said `confirmed`. It says it may still be speaking while it waits for an outcome. It
+keeps reporting an utterance as unconfirmed if the guard said `unconfirmed` or died before
+reporting an outcome. The programs and their guards get neither the speaker's stdout nor its
+stderr, so a program that reads those sees them end with the speaker.
 `avspeech` and twr's own voices play inside the speaker and stop with it.
 
 #### Silence
@@ -411,25 +410,28 @@ speaker's first `--control stdio` line named, once the speaker is gone. It signa
    it said: the speaker tracks them in `<data dir>/speech-live/<instance>/`, one file per
    sentence, which only the sentence's guard holds locked (`flock`, exclusive), as long as it
    lives (the program and what it starts, speech-dispatcher included, never get the lock).
-   The file is a log of one-line records, only appended, whose last whole line counts (a
-   write cut short leaves a line without its end, which counts for nothing): the speaker
+   The file is a log of one-line records. Only complete lines count. The speaker
    makes it saying `new` (under another name, renamed once it is written and locked, so it is
    never seen empty), the guard adds `started` before it starts the program (one that can't
-   write it starts nothing: the sentence is not played, and its error says why), and its
-   outcome (`confirmed` or `unconfirmed`) last, before it exits and lets the lock go. A file
-   that is free and says `confirmed`, or `new` (no guard started a program for it), is over
+   write it starts nothing: the sentence is not played, and its error says why), records the
+   program's process group ID after it starts, and writes its outcome (`confirmed` or
+   `unconfirmed`) before it exits and releases the lock. A free file that says `confirmed`
+   or `new` (no guard started a program for it) is over
    and removed; one that says anything else (`unconfirmed`, `started` from a guard killed
    before it could say or that could not write its outcome, or nothing that reads as a
-   record, an empty file included) is not confirmed, however old, and kept. A silence takes
-   the lock shared, so two of
-   them at once (or a speaker's start, which removes what other speakers left that is over)
-   never take each other for a guard. At most 16 unconfirmed files are kept per speaker, and
+   record, an empty file included) starts out unconfirmed. For a free `started` or
+   `unconfirmed` entry with a recorded process group ID, silence checks the group with
+   signal 0, which delivers nothing. Only a response of `ESRCH` (no such group) confirms
+   that the group is gone. A still-present or reused group ID keeps the entry unconfirmed.
+   Silence takes a shared lock. Concurrent checks can read the same entry without treating
+   each other as its guard. At most 16 unconfirmed files are kept per speaker, and
    those of 32 speakers: beyond, the oldest go (the silence that drops one still reports it).
    A sentence whose file can't be made is not played (its error says why), so a speaker that
    played something has its files;
 2. then it stops what that engine may still be playing outside a speaker: for `spd`,
    `spd-say -C` (from `PATH`), waited for; `say`, `command`, `avspeech` and `neural` have
-   nothing left once their programs are gone (or they played inside the speaker);
+   nothing left once their programs are gone (or they played inside the speaker). Entries
+   recovered by the group check are removed after any required dispatcher cancel succeeds;
 3. it exits 0 only once both are done: nothing of that speaker can hand speech on after the
    cancel. That directory is removed.
 

@@ -943,7 +943,7 @@ impl Feed {
                 }
                 true
             }
-            EventBody::AgentText(t) if t.is_final && !t.text.is_empty() => {
+            EventBody::AgentText(t) if t.is_final && !t.text.trim().is_empty() => {
                 self.on_final(f, ev.clone(), t).await
             }
             _ => true,
@@ -1145,7 +1145,7 @@ fn message(
     let EventBody::AgentText(t) = &full.body else {
         return None;
     };
-    if t.text.is_empty() {
+    if t.text.trim().is_empty() {
         return None;
     }
     let (text, cut) = cap_text(&t.text, TEXT_MAX);
@@ -1392,9 +1392,10 @@ impl Follower {
                     Next::Go
                 }
             }
-            EventBody::AgentText(t) if t.is_final && !t.text.is_empty() => match phase_kind(t) {
+            EventBody::AgentText(t) if t.is_final => match phase_kind(t) {
                 Some(MsgKind::Reply) => self.on_answer(ev, t).await,
                 Some(_) => Next::Go,
+                None if t.text.trim().is_empty() => Next::Go,
                 None => {
                     self.held = Some(Arc::clone(ev));
                     Next::Go
@@ -1463,6 +1464,9 @@ impl Follower {
             .cur
             .as_ref()
             .is_some_and(|c| c.item.is_none() || item.is_none() || c.item == item);
+        if text.trim().is_empty() && !mine {
+            return Next::Go;
+        }
         if !mine && self.cur.is_some() && !self.end_current().await {
             return Next::Quit;
         }
@@ -1476,7 +1480,8 @@ impl Follower {
                         n
                     }
                 };
-                match (cur.done, cur.text.finish(&text)) {
+                let text = if text.trim().is_empty() { "" } else { &text };
+                match (cur.done, cur.text.finish(text)) {
                     // Ended already, cut at its size.
                     (true, _) => true,
                     (false, Some(rest)) => {
@@ -1569,6 +1574,9 @@ impl Follower {
         if let Some(h) = reply {
             let (full, whole) = hydrated(&self.hub, &h);
             if let EventBody::AgentText(t) = &full.body {
+                if t.text.trim().is_empty() {
+                    return !self.targets.is_empty();
+                }
                 let (text, cut) = cap_text(&t.text, TEXT_MAX);
                 let n = self.next_n;
                 self.next_n += 1;
@@ -2260,7 +2268,7 @@ impl Hub {
                 let (Some(turn), EventBody::AgentText(t)) = (ev.turn, &ev.body) else {
                     continue;
                 };
-                if t.text.is_empty() {
+                if t.text.trim().is_empty() {
                     continue;
                 }
                 let readable = *turns
@@ -2322,7 +2330,7 @@ impl Hub {
             };
             found.ok_or_else(|| bad(format!("the message at {seq} is still being written")))?
         };
-        if matches!(&ev.body, EventBody::AgentText(t) if t.text.is_empty()) {
+        if matches!(&ev.body, EventBody::AgentText(t) if t.text.trim().is_empty()) {
             return Err(bad(format!("event {seq} of {thread} is no message")));
         }
         if !turn_readable(self, thread, turn, false) {

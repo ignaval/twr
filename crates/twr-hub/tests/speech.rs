@@ -2808,6 +2808,151 @@ async fn a_delta_or_empty_final_keeps_a_turn_phased() {
     th.stop().await;
 }
 
+#[tokio::test]
+async fn transcript_phases_are_scoped_to_the_page_and_include_archived_deltas() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let delta = codex(h, "c1", 1, "Checking.", "commentary", "m1", false);
+    let unphased = say(h, "c1", 1, "No phase here.", None);
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    codex(h, "c1", 2, "", "future_phase", "m2", true);
+    end(h, "c1", 2);
+    turn(h, "c1", 3, TurnFrom::User, None);
+    on(
+        h,
+        "c1",
+        3,
+        EventBody::AgentText(AgentText {
+            text: "An unphased turn.".into(),
+            is_final: true,
+            ext: Some(JsonMap::from_iter([(
+                "codex".to_string(),
+                json!({"phase": null}),
+            )])),
+            ..Default::default()
+        }),
+    );
+    end(h, "c1", 3);
+
+    let archive = twr_hub::archive::open(&twr_hub::archive::path_of(&th.db)).unwrap();
+    archive
+        .execute("ATTACH DATABASE ?1 AS hot", [th.db.to_str().unwrap()])
+        .unwrap();
+    archive
+        .execute(
+            "INSERT INTO events SELECT * FROM hot.events WHERE id = ?1",
+            [&delta.id],
+        )
+        .unwrap();
+    archive
+        .execute("DELETE FROM hot.events WHERE id = ?1", [&delta.id])
+        .unwrap();
+    drop(archive);
+
+    let read = |params| th.call("thread.transcript", params);
+    let page = read(json!({"thread": "c1", "since_seq": delta.seq}))
+        .await
+        .unwrap();
+    assert_eq!(page["phased_turns"], json!([1, 2]));
+    assert!(page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|ev| ev["seq"] != delta.seq));
+
+    let first = read(json!({"thread": "c1", "since_seq": unphased.seq, "limit": 1}))
+        .await
+        .unwrap();
+    assert_eq!(first["phased_turns"], json!([1]));
+    assert_eq!(first["more"], true);
+
+    let cursor = head(h, "c1");
+    let empty = read(json!({"thread": "c1", "turn": 1, "since_seq": cursor}))
+        .await
+        .unwrap();
+    assert_eq!(empty["events"], json!([]));
+    assert_eq!(empty["phased_turns"], json!([1]));
+
+    let latest = read(json!({"thread": "c1"})).await.unwrap();
+    assert_eq!(latest["turn"], 3);
+    assert_eq!(latest["phased_turns"], json!([]));
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_blank_final_closes_only_its_matching_streamed_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    next_follow(&mut link).await;
+    codex(h, "c1", 1, "", "final_answer", "never-streamed", true);
+    codex(h, "c1", 1, "One. ", "final_answer", "m1", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "One. ", false, false, false)
+    );
+    codex(
+        h,
+        "c1",
+        1,
+        " \t\n\u{2003}",
+        "final_answer",
+        "another-item",
+        true,
+    );
+    codex(h, "c1", 1, "", "final_answer", "m1", true);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "", true, true, false)
+    );
+    // A final after a gap, with the translated delta text, sends the unsaid tail.
+    codex(h, "c1", 1, "Two. ", "final_answer", "m2", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (1, "Two. ", false, false, false)
+    );
+    codex(h, "c1", 1, "Two. The tail", "final_answer", "m2", true);
+    part_said(&mut link, 1, "The tail").await;
+    end(h, "c1", 1);
+    follow_ended(&mut link).await;
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn whitespace_finals_do_not_displace_an_unphased_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let follow = || th.call("speech.request", json!({"thread": "c1", "follow": true}));
+    follow().await.unwrap();
+    next_follow(&mut link).await;
+    say(h, "c1", 1, "The real answer.", None);
+    let blank = say(h, "c1", 1, " \t\n\u{2003}", None);
+    end(h, "c1", 1);
+    part_said(&mut link, 0, "The real answer.").await;
+    follow_ended(&mut link).await;
+    assert_eq!(follow().await.unwrap()["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "The real answer.");
+    assert!(th
+        .call("speech.request", json!({"thread": "c1", "seq": blank.seq}))
+        .await
+        .is_err());
+    drop(link);
+    th.stop().await;
+}
+
 /// The `follow` item reaches the speaker as the request is taken, before the feed's live
 /// copy of the turn's reply: the speaker knows the turn is the follow's to read (and drops
 /// that copy) whichever comes first after.

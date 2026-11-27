@@ -182,10 +182,12 @@ p=$!
     kill -KILL 0
 } &
 w=$!
+s=
 while :; do
 t=
 wait "$p" 2>/dev/null
-s=$?
+r=$?
+if [ "$r" -ne 127 ] || [ -z "$s" ]; then s=$r; fi
 [ -n "$t" ] || break
 done
 # The server has exited. Interrupt the pipe reader by signalling our own group,
@@ -3504,6 +3506,42 @@ mod tests {
         assert_eq!(output.status.code(), Some(17));
         let trace = String::from_utf8_lossy(&output.stderr);
         assert!(trace.contains("kill -USR1 0"), "{trace}");
+        drop(pipe);
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_keeps_the_exit_status_when_term_forces_a_second_wait() {
+        // Inject TERM before the first wait, after t is reset. Some shells remember a
+        // child's exit for repeated waits, so force the second one to report 127.
+        let script = WATCHDOG.replace(
+            "wait \"$p\" 2>/dev/null",
+            r#"if [ -z "$s" ]; then
+    kill -TERM "$$"
+    wait "$p" 2>/dev/null
+else
+    (exit 127)
+fi"#,
+        );
+        let mut watchdog = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                &script,
+                "twr-whisper-server",
+                "/bin/sh",
+                "-c",
+                "exit 17",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pipe = watchdog.stdin.take().unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), watchdog.wait())
+            .await
+            .expect("the watchdog ends")
+            .unwrap();
+        assert_eq!(status.code(), Some(17));
         drop(pipe);
     }
 

@@ -711,18 +711,28 @@ fn deltas_carry_their_items_phase() {
 
 /// The final texts of the `resume` recording after `edit` rewrote each completion.
 fn edited_finals(edit: impl Fn(&mut Value)) -> Vec<AgentText> {
+    edited_finals_skipping_deltas(edit, None)
+}
+
+fn edited_finals_skipping_deltas(edit: impl Fn(&mut Value), skip: Option<&str>) -> Vec<AgentText> {
     let lines = fixture("resume")
         .into_iter()
-        .map(|(dir, line)| {
+        .filter_map(|(dir, line)| {
             let mut j = parse(&line);
+            if dir == "<<"
+                && j["method"] == "item/agentMessage/delta"
+                && skip.is_some_and(|id| j["params"]["itemId"] == id)
+            {
+                return None;
+            }
             if dir == "<<"
                 && j["method"] == "item/completed"
                 && j["params"]["item"]["type"] == "agentMessage"
             {
                 edit(&mut j["params"]["item"]);
-                return (dir, j.to_string());
+                return Some((dir, j.to_string()));
             }
-            (dir, line)
+            Some((dir, line))
         })
         .collect();
     let r = replay_lines(
@@ -752,31 +762,44 @@ fn final_phases(edit: impl Fn(&mut Value)) -> Vec<(String, Option<String>)> {
 }
 
 #[test]
-fn an_empty_completion_records_its_streamed_commentary_phase() {
-    let recorded = final_phases(|_| {});
-    let id = recorded
-        .iter()
-        .find(|(_, p)| p.as_deref() == Some("commentary"))
-        .unwrap()
-        .0
-        .clone();
-    let finals = edited_finals(|item| {
-        if item["id"] == id.as_str() {
-            item["text"] = json!("");
-            item.as_object_mut().unwrap().remove("phase");
+fn a_blank_completion_retains_its_streamed_text_and_phase() {
+    for wanted_phase in ["commentary", "final_answer"] {
+        let id = final_phases(|_| {})
+            .into_iter()
+            .find(|(_, phase)| phase.as_deref() == Some(wanted_phase))
+            .unwrap()
+            .0;
+        let streamed: String = fixture("resume")
+            .into_iter()
+            .map(|(_, line)| parse(&line))
+            .filter(|j| j["method"] == "item/agentMessage/delta" && j["params"]["itemId"] == id)
+            .map(|j| j["params"]["delta"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!streamed.is_empty());
+
+        for blank in ["", " \t\n\u{2003}"] {
+            let edit = |item: &mut Value| {
+                if item["id"] == id {
+                    item["text"] = json!(blank);
+                    item.as_object_mut().unwrap().remove("phase");
+                }
+            };
+            for (skip, expected) in [(None, streamed.as_str()), (Some(id.as_str()), "")] {
+                let finals = edited_finals_skipping_deltas(edit, skip);
+                let final_text = finals
+                    .iter()
+                    .map(|t| serde_json::to_value(t).unwrap())
+                    .find(|t| t["ext"]["codex"]["item"] == id)
+                    .expect("the final is recorded");
+                assert_eq!(final_text["text"], expected);
+                assert_eq!(final_text["final"], true);
+                assert_eq!(
+                    final_text["ext"]["codex"],
+                    json!({"phase": wanted_phase, "item": id})
+                );
+            }
         }
-    });
-    let empty = finals
-        .iter()
-        .find(|t| t.text.is_empty())
-        .expect("the empty final is recorded");
-    let json = serde_json::to_value(empty).unwrap();
-    assert_eq!(json["text"], "");
-    assert_eq!(json["final"], true);
-    assert_eq!(
-        json["ext"]["codex"],
-        json!({"phase": "commentary", "item": id})
-    );
+    }
 }
 
 /// A completion without a phase keeps the one its `item/started` gave (and its deltas carried):

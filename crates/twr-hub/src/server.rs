@@ -3450,9 +3450,11 @@ fn call(
                 hub.transcript_events(&p.thread, p.since_seq, p.turn, limit + 1)?;
             let (page, more) = page(&events, limit, |e| e)?;
             let next = page.last().map_or(since, |_| events[page.len() - 1].seq);
+            let phased_turns =
+                hub.transcript_phased_turns(&thread, &events[..page.len()], p.turn)?;
             Ok(
                 json!({ "thread": thread, "events": page, "since_seq": since,
-                "last_seq": next, "next": next, "turn": turn, "more": more }),
+                "last_seq": next, "next": next, "turn": turn, "more": more, "phased_turns": phased_turns }),
             )
         }
         "control.read" => {

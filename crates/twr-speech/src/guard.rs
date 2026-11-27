@@ -21,10 +21,9 @@
 //! that reports an `exec` error) can be overwritten.
 //!
 //! An entry is a log of records, one line each, only ever appended ([`record`]): `new` (the
-//! speaker's, as it made it), `started`, then `confirmed` or `unconfirmed`. A write that fails
-//! midway leaves at most a line without its end, which counts for nothing: what the entry says
-//! is its last whole line ([`last_record`]). So no failed write ever leaves it empty, nor
-//! makes it say less than what happened.
+//! speaker's, as it made it), `started`, `pgid <id>` if recorded, then `confirmed` or
+//! `unconfirmed`. A write that fails midway leaves a line without its end. The last complete
+//! status line determines the outcome ([`last_record`]).
 //!
 //! What it does:
 //!
@@ -48,13 +47,10 @@
 //! 5. Stopped, with a cancel (`--cancel`: `spd-say -C`), that runs next (at most
 //!    [`CANCEL_WAIT`], in a group of its own handled the same way): speech-dispatcher, not
 //!    `spd-say`, plays the text, and the program is gone by then, so it can't hand anything on
-//!    after it. Its result is not the guard's to judge (the speaker and `twr speech silence`
-//!    run their own and say how it went).
-//! 6. Its outcome: `confirmed` when the program's group was seen empty, `unconfirmed`
-//!    otherwise (the program did not exit, or something stayed in its group: a process that
-//!    can't be killed, a zombie its parent does not reap; or whether it exited could not be
-//!    known). Recorded in the entry first, then said on the socket; then the guard exits as
-//!    the program did (its exit code, or the signal that ended it), releasing the lock.
+//!    after it. A failed or timed-out cancel leaves the utterance unconfirmed.
+//! 6. The guard records `confirmed` if it saw the group empty and any cancel succeeded.
+//!    Otherwise it records `unconfirmed`. It writes the outcome to the entry and then sends
+//!    it on the socket. The guard exits with the program's status, releasing the lock.
 //!
 //! A process that left the program's group (`setsid`, a daemon such as speech-dispatcher) is
 //! not tracked: for a daemon, the cancel is what silences it. The guard ignores SIGTERM,
@@ -83,18 +79,34 @@ pub const NEW: &str = "new\n";
 /// The record the guard makes before it starts the program.
 pub const STARTED: &str = "started\n";
 
-/// An entry's outcome, or the socket's: the program's group was seen empty.
+/// An entry's or the socket's outcome when the group was seen empty and any cancel succeeded.
 pub const CONFIRMED: &str = "confirmed\n";
 
-/// An entry's outcome, or the socket's: the program's group was not seen empty.
+/// An entry's or the socket's outcome when the group was not seen empty or cancel failed.
 pub const UNCONFIRMED: &str = "unconfirmed\n";
 
-/// What an entry's records (`text`, all of it) say: its last whole line, without its end
+/// What an entry's records (`text`, all of it) say: the last whole status line
 /// (`new`, `started`, `confirmed`, `unconfirmed`); none when it has no whole line. A line
 /// without its end (a write that failed midway) counts for nothing.
 pub fn last_record(text: &str) -> Option<&str> {
     let whole = &text[..text.rfind('\n')?];
-    Some(whole.rsplit('\n').next().unwrap_or(whole))
+    let mut lines = whole.rsplit('\n');
+    let last = lines.next()?;
+    if last.starts_with("pgid ") {
+        lines.next()
+    } else {
+        Some(last)
+    }
+}
+
+/// A positive group id from a complete tracking record.
+pub(crate) fn recorded_pgid(text: &str) -> Option<libc::pid_t> {
+    let whole = &text[..text.rfind('\n')?];
+    whole
+        .lines()
+        .find_map(|line| line.strip_prefix("pgid "))
+        .and_then(|pid| pid.parse().ok())
+        .filter(|&pid| pid > 1)
 }
 
 /// How long a stopped program (or a cancel past its time) is waited for once killed.
@@ -240,6 +252,9 @@ fn run(a: Args) -> ! {
             std::process::exit(127)
         }
     };
+    if let Some(entry) = a.entry {
+        let _ = record(entry, &format!("pgid {}\n", program.pid));
+    }
     // The program has its standard descriptors: none is held open by the guard from now on
     // (its stdin's writer sees it end with the program, its stderr's reader too).
     quiet_stdio();
@@ -273,7 +288,7 @@ fn run(a: Args) -> ! {
         Exit::Running | Exit::Lost => confirmed = false,
     }
     if stopped && !a.cancel.is_empty() {
-        cancel(&a.cancel);
+        confirmed &= cancel(&a.cancel);
     }
     let outcome = if confirmed { CONFIRMED } else { UNCONFIRMED };
     if let Some(entry) = a.entry {
@@ -530,7 +545,7 @@ fn readable(fds: &[RawFd], limit: Option<Duration>) -> Vec<bool> {
 
 /// Whether process group `pgid` is empty, checked (signal 0 delivers nothing) until it is, at
 /// most `limit`. A member that can't be signalled (EPERM) counts as there.
-fn group_gone(pgid: libc::pid_t, limit: Duration) -> bool {
+pub(crate) fn group_gone(pgid: libc::pid_t, limit: Duration) -> bool {
     let until = Instant::now() + limit;
     let mut step = Duration::from_millis(1);
     loop {
@@ -550,21 +565,23 @@ fn group_gone(pgid: libc::pid_t, limit: Duration) -> bool {
 /// Runs the cancel (`argv`), its standard descriptors the guard's `/dev/null`, at most
 /// [`CANCEL_WAIT`]; killed (its group) past that, and what it left in its group killed as it
 /// ends.
-fn cancel(argv: &[OsString]) {
+fn cancel(argv: &[OsString]) -> bool {
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     let Ok(mut c) = Unreaped::spawn(&mut cmd) else {
-        return;
+        return false;
     };
-    if !c.wait_exit(CANCEL_WAIT, false) {
+    let in_time = c.wait_exit(CANCEL_WAIT, false);
+    if !in_time {
         c.kill_group();
         c.wait_exit(LEADER_WAIT, true);
     }
     if c.state != Exit::Exited {
-        return;
+        return false;
     }
     c.kill_group();
-    c.reap();
+    let status = c.reap();
+    in_time && status == Some(0)
 }
 
 /// Puts `/dev/null` on the guard's standard descriptors.
@@ -707,6 +724,13 @@ mod tests {
         assert_eq!(last_record("new\nstarted\nconf"), Some("started"));
         assert_eq!(last_record("new\nstarted\nconfirmed\n"), Some("confirmed"));
         assert_eq!(last_record("\n"), Some(""));
+        assert_eq!(last_record("new\nstarted\npgid 42\n"), Some("started"));
+        assert_eq!(
+            recorded_pgid("new\nstarted\npgid 42\nunconfirmed\n"),
+            Some(42)
+        );
+        assert_eq!(recorded_pgid("new\nstarted\npgid 42"), None);
+        assert_eq!(recorded_pgid("new\nstarted\npgid -42\n"), None);
     }
 
     /// Every signal of the guard's goes through [`Unreaped::kill_group`] (a group whose leader

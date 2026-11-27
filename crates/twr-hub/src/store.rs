@@ -2554,12 +2554,22 @@ const FIRST_OF_KIND: &str = concat!(
      WHERE kind = ?1 AND thread = ?2 ORDER BY +seq LIMIT 1)"
 );
 
+// SQLite's default trim strips only spaces. Match the Unicode White_Space set used by Rust.
+macro_rules! nonblank_agent_text {
+    () => {
+        "trim(json_extract(data, '$.text'), char(9,10,11,12,13,32,133,160,5760,
+         8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) != ''"
+    };
+}
+
 /// [`last_final_text`] (`final` survives capping: only long strings move to blobs).
 const LAST_FINAL_TEXT: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
-     AND json_extract(data, '$.final') = 1 AND json_extract(data, '$.text') != ''
+     AND json_extract(data, '$.final') = 1 AND ",
+    nonblank_agent_text!(),
+    "
      ORDER BY +seq DESC LIMIT 1"
 );
 
@@ -2571,7 +2581,9 @@ const LATEST_FINAL_TEXT: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1
-     AND json_extract(data, '$.final') = 1 AND json_extract(data, '$.text') != ''
+     AND json_extract(data, '$.final') = 1 AND ",
+    nonblank_agent_text!(),
+    "
      ORDER BY turn DESC, seq DESC LIMIT 1"
 );
 
@@ -2584,7 +2596,9 @@ const FINALS_BEFORE: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE thread = ?1 AND seq < ?2 AND +kind = 'agent.text' AND turn IS NOT NULL
-     AND json_extract(data, '$.final') = 1 AND json_extract(data, '$.text') != ''
+     AND json_extract(data, '$.final') = 1 AND ",
+    nonblank_agent_text!(),
+    "
      ORDER BY seq DESC LIMIT ?3"
 );
 
@@ -2594,7 +2608,9 @@ const TURN_FINALS: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
-     AND json_extract(data, '$.final') = 1 AND json_extract(data, '$.text') != ''
+     AND json_extract(data, '$.final') = 1 AND ",
+    nonblank_agent_text!(),
+    "
      ORDER BY +seq DESC LIMIT ?3"
 );
 
@@ -2774,6 +2790,7 @@ pub fn turn_start(conn: &Connection, thread: &str, turn: u64) -> anyhow::Result<
 
 /// The first final `agent.text` of turn `turn` of `thread` at or after `seq`, as stored
 /// (possibly capped): the message a streamed text from `seq` (a delta of it) became.
+/// A blank final is still the boundary of that message. The caller rejects it as unspeakable.
 pub fn next_final_text(
     conn: &Connection,
     thread: &str,
@@ -3384,6 +3401,8 @@ mod tests {
             at("t1", 7, 3, text("three")),
             at("t1", 8, 3, text("three, again")),
             at("t1", 9, 3, text("")),
+            at("t1", 10, 3, text(" \t\n\u{2003}")),
+            at("t1", 11, 4, text(" \t\n\u{a0}")),
         ];
         for e in &log {
             s.append(e, false, AppendExtras::default()).unwrap();
@@ -3401,17 +3420,20 @@ mod tests {
         assert_eq!(seq(last_final_text(c, "t1", 1).unwrap()), Some(2));
         assert_eq!(seq(last_final_text(c, "t1", 2).unwrap()), None);
         assert_eq!(seq(last_final_text(c, "t1", 3).unwrap()), Some(8));
+        assert_eq!(seq(last_final_text(c, "t1", 4).unwrap()), None);
         assert_eq!(seq(latest_final_text(c, "t1").unwrap()), Some(8));
+        assert_eq!(seqs(turn_finals(c, "t1", 3, 9).unwrap()), [8, 7]);
+        assert_eq!(seqs(speakable_finals(c, "t1", None, 9).unwrap()), [8, 7, 2]);
         assert_eq!(seq(latest_final_text(c, "t2").unwrap()), Some(1));
         assert_eq!(seq(latest_final_text(c, "t3").unwrap()), None);
         assert_eq!(seqs(latest_of_kind(c, "t1", kind, 2).unwrap()), [6, 4]);
         assert_eq!(
             seqs(latest_of_kind(c, "t1", "agent.text", 9).unwrap()),
-            [9, 8, 7, 5, 3, 2]
+            [11, 10, 9, 8, 7, 5, 3, 2]
         );
         assert_eq!(seqs_of_kind(c, "t1", kind).unwrap(), [6, 4, 1]);
         assert_eq!(event_at(c, "t1", 7).unwrap(), Some(log[7].clone()));
-        assert_eq!(event_at(c, "t1", 10).unwrap(), None);
+        assert_eq!(event_at(c, "t1", 12).unwrap(), None);
     }
 
     /// `decision.made` items, newest first, before a control position, at most so many; read

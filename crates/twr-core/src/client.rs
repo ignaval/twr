@@ -64,6 +64,33 @@ impl PendingSend {
         Ok(())
     }
 
+    /// Runs preflight work while this request can still be cancelled.
+    pub async fn before_send<T>(
+        &self,
+        work: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let cancelled = std::future::poll_fn(|cx| {
+            use std::task::Poll;
+            let mut state = self.0.lock().unwrap();
+            match &*state {
+                SendState::Cancelled => Poll::Ready(anyhow!("not sent: request cancelled")),
+                SendState::Written => Poll::Pending,
+                SendState::Unsent | SendState::Waiting(_) => {
+                    *state = SendState::Waiting(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        });
+        tokio::select! {
+            biased;
+            error = cancelled => Err(error),
+            result = work => {
+                self.check()?;
+                result
+            }
+        }
+    }
+
     async fn write(
         &self,
         writer: &mut Writer,
