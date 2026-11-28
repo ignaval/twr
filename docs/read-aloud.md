@@ -654,9 +654,15 @@ follow but this end, as soon as it has room; so does one that had no room for th
 or stop that replaced the follow. Its speaker reports `following` in `speech.state`
 until then, and `stopped_follow` (the follow's batch) once it ended there before its end came
 by anything but this hub: the user stopped it on the speaker itself, another workspace's hub
-sent the same speaker a request, a follow or a stop, or the engine failed. The hub sends it
-nothing more of it (`speech.status` never shows it). A speaker older
-than follows skips them.
+sent the same speaker a request, a follow or a stop, the engine failed, or the playback
+backlog overflowed. The hub sends it nothing more of it (`speech.status` never shows it).
+A speaker older than follows skips them.
+
+The speaker keeps up to 64 follow messages and 256 KiB of UTF-8 utterance text, including
+the current message. If another part would exceed either limit, the speaker finishes the
+buffered text in order, says "message cut short; the rest is on screen", and ignores later
+parts of that follow. An individual item that goes 120 seconds without a part also ends
+with the cut-short notice, even if other items in the turn are still streaming.
 
 How long a program waits for `following` to go false: a follow reads a turn for an hour at
 most (`FOLLOW_MAX_SECS`, from the request), then the speaker says what came of it. A turn of a
