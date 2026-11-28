@@ -163,8 +163,8 @@ impl Side {
 /// Each engine's silence is its own: a chunk of twr's voices said to its end says nothing of
 /// speech-dispatcher, which an earlier stop (`spd-say -C`) may have failed to silence. So each
 /// side that may still speak is marked (from the moment a chunk starts on it until one is said
-/// to its end there or its stop confirms it), every stop ([`Engine::after_stop`]) stops each
-/// marked side, and [`Engine::unconfirmed`] says one is left.
+/// to its end there or its stop confirms it). Each side can also report earlier unresolved
+/// utterances. [`Engine::after_stop`] stops every side that may still speak.
 pub struct AutoEngine {
     system: Option<Box<dyn Engine>>,
     neural: Option<Box<dyn Engine>>,
@@ -289,10 +289,10 @@ impl Engine for AutoEngine {
         let mut stops = Vec::new();
         for side in Side::ALL {
             let unsure = self.unsure(side).clone();
-            if !unsure.load(Ordering::SeqCst) {
-                continue;
-            }
-            if let Some(e) = self.engine(side) {
+            if let Some(e) = self
+                .engine(side)
+                .filter(|e| unsure.load(Ordering::SeqCst) || e.unconfirmed())
+            {
                 stops.push((e.after_stop(), unsure));
             }
         }
@@ -315,6 +315,11 @@ impl Engine for AutoEngine {
 
     fn unconfirmed(&self) -> bool {
         self.unsure.iter().any(|u| u.load(Ordering::SeqCst))
+            || self
+                .system
+                .iter()
+                .chain(&self.neural)
+                .any(|e| e.unconfirmed())
     }
 }
 

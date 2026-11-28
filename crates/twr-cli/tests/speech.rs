@@ -578,6 +578,45 @@ fn speech_silence_all_recovers_orphaned_speaker_records_and_names_remaining_file
     ok(home.path(), &["speech", "silence", "--all"]);
 }
 
+#[test]
+fn speech_silence_all_cancels_dispatcher_for_legacy_only_records() {
+    let home = tempfile::tempdir().unwrap();
+    let data = Paths::with_home(home.path()).root().data_dir;
+    let live = twr_speech::engine::live_dir(&data, &format!("{:032x}", 1));
+    std::fs::create_dir_all(&live).unwrap();
+    let pgid = libc::pid_t::MAX;
+    for (name, tail) in [("started", ""), ("unconfirmed", "unconfirmed\n")] {
+        std::fs::write(
+            live.join(format!("{name}.lock")),
+            format!("new\nstarted\npgid {pgid}\n{tail}"),
+        )
+        .unwrap();
+    }
+    let bin = tempfile::tempdir().unwrap();
+    script(
+        bin.path(),
+        "spd-say",
+        r#"printf '%s\n' "$@" >> "$0.log"
+[ "$1" = -C ]
+"#,
+    );
+
+    let out = command(home.path(), &["speech", "silence", "--all"])
+        .env("PATH", bin.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!live.exists());
+    assert_eq!(
+        std::fs::read_to_string(bin.path().join("spd-say.log")).unwrap(),
+        "-C\n"
+    );
+}
+
 /// `twr speech silence` (no hub): with `spd`, `spd-say -C` is run and waited for, however
 /// long it takes within 3 s, exit 0 once it is done; one that fails or does not finish in
 /// time is a non-zero exit saying why. Another engine plays nothing outside a speaker: done

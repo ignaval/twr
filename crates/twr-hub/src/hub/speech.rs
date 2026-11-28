@@ -1443,9 +1443,7 @@ impl Follower {
                 Some(_) => Next::Go,
                 None if codex_phase(t).is_none()
                     && codex_item(t).is_some_and(|id| {
-                        follow_item_id_fits(id)
-                            && (self.answers.contains_key(&Some(id.to_owned()))
-                                || self.deferred.contains(id))
+                        follow_item_id_fits(id) && self.answers.contains_key(&Some(id.to_owned()))
                     }) =>
                 {
                     self.on_answer(ev, t, false).await

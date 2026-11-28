@@ -122,11 +122,8 @@ pub trait Engine: Send {
         Box::pin(settle(SETTLE_TIMEOUT))
     }
 
-    /// Whether something it said may still be playing although the player saw its last chunk
-    /// end, or its last stop confirmed: an engine made of others (`auto`: the system's and
-    /// twr's voices) whose other one's stop was not confirmed. [`Engine::after_stop`] then
-    /// stops that one too. False by default: one engine's chunk said to its end, or its stop
-    /// confirmed, leaves nothing of it.
+    /// Whether an earlier utterance may still be playing after the last chunk finished or
+    /// stopped. [`Engine::after_stop`] can retry its stop. False by default.
     fn unconfirmed(&self) -> bool {
         false
     }
@@ -1817,6 +1814,15 @@ impl Engine for SpdEngine {
             check_unconfirmed()
         })
     }
+
+    fn unconfirmed(&self) -> bool {
+        UNCONFIRMED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .dispatchers
+            .iter()
+            .any(|utterance| utterance.program == self.program)
+    }
 }
 
 /// Most [`silence`] takes.
@@ -1890,9 +1896,10 @@ async fn silence_engine_in(
     Ok(cancelled)
 }
 
-/// Recovers free tracking entries across all speakers in this data directory. A free
-/// entry with a known engine and a gone group can be recovered after any required
-/// dispatcher cancel. Returns the paths and reasons of entries still unresolved.
+/// Recovers free tracking entries with gone groups across all speakers in this data
+/// directory. Dispatcher entries and legacy entries in directories with no evidence
+/// of another engine require a successful dispatcher cancel. Returns the paths and
+/// reasons of entries still unresolved.
 pub async fn silence_all(data_dir: &Path) -> anyhow::Result<()> {
     silence_all_in(
         &data_dir.join("speech-live"),
@@ -1967,15 +1974,12 @@ async fn silence_all_in(
                 (record, engine)
             })
             .collect();
-        // With no explicit --engine, require evidence of a dispatcher in the
-        // directory before treating its engine-less records as dispatcher entries.
-        let legacy_spd = records
-            .iter()
-            .any(|(_, e)| matches!(e, Ok(Some(name)) if name == "spd"))
-            && records.iter().all(|(_, e)| match e {
-                Ok(name) => name.as_deref().is_none_or(|name| name == "spd"),
-                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-            });
+        // Legacy entries require a dispatcher cancel. Other engines or unreadable
+        // records in the same directory make their engine ambiguous.
+        let legacy_spd = records.iter().all(|(_, e)| match e {
+            Ok(name) => name.as_deref().is_none_or(|name| name == "spd"),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        });
         for (record, engine) in records {
             let why = match inspect_entry(&record, false) {
                 Look::Over => {
@@ -3257,41 +3261,72 @@ echo next > "$0.log"
             return;
         }
 
+        use crate::player::{Msg, Player};
+        use twr_core::speech::Origin;
+
         let dir = tempfile::tempdir().unwrap();
+        let live = live_dir(dir.path(), track(dir.path()).unwrap());
         let spd = dir.path().join("spd-say");
+        let ready = spd.with_extension("ok");
         crate::test_support::install(
             &spd,
-            "#!/bin/sh\nif [ \"$1\" = -C ]; then [ -f \"$0.ok\" ]; exit $?; fi\necho start > \"$0.log\"\nexec sleep 300\n",
+            r#"#!/bin/sh
+if [ "$1" = -C ]; then
+    echo cancel >> "$0.log"
+    [ -f "$0.ok" ]
+    exit $?
+fi
+read -r line
+[ "$line" = "Second utterance." ]
+"#,
         );
-        let live = dir.path().join("live");
-        let entry = Live::create(&live, "spd").unwrap();
-        let entry_path = entry.path.clone();
-        let run = Watched::spawn(
-            &spd,
-            &[],
-            &[spd.as_os_str(), OsStr::new("-C")],
-            Some(entry),
-            true,
-        )
-        .await
-        .unwrap();
-        logged(&spd, "start").await;
-        run.control.stop();
-        drop(run);
-        let mut engine = SpdEngine::with_program(&spd);
-        assert!(engine.after_stop().await.is_err());
-        assert!(check_unconfirmed().is_err());
-        assert!(entry_path.exists());
-        let record = std::fs::read_to_string(&entry_path).unwrap();
-        let gone = guard::recorded_pgid(&record).unwrap();
+        let engines: Vec<Box<dyn Engine>> = vec![
+            Box::new(SpdEngine::with_program(&spd)),
+            #[cfg(feature = "neural")]
+            Box::new(crate::neural::AutoEngine::new(
+                Some(Box::new(SpdEngine::with_program(&spd))),
+                Err("no neural engine for this test"),
+            )),
+        ];
+        for engine in engines {
+            let mut player = Player::new(engine, Prefs::default());
+            player.machine.set_live("w", true);
+            let msg = |seq, text: &str| Msg::new("w", "T", seq, vec![text.into()], Origin::Live);
+            player.machine.push(msg(1, "First utterance."));
+            player.sync().await;
+            player.next_done().await;
+            assert!(player.machine.error().is_some());
+            assert!(check_unconfirmed().is_err());
+            let records = entries(&read_names(&live).unwrap());
+            assert_eq!(records.len(), 1);
+            let record = &records[0];
+            assert_eq!(
+                guard::last_record(&std::fs::read_to_string(record).unwrap()),
+                Some("unconfirmed")
+            );
 
-        std::fs::write(spd.with_extension("ok"), "").unwrap();
-        engine.after_stop().await.unwrap();
-        settle(Duration::from_millis(100)).await.unwrap();
-        assert!(!entry_path.exists());
+            player.machine.push(msg(2, "Second utterance."));
+            player.sync().await;
+            player.next_done().await;
+            assert_eq!(player.machine.error(), None);
+            assert!(record.exists());
+            assert_eq!(read(&spd, "log"), "cancel\n");
+
+            std::fs::write(&ready, "").unwrap();
+            player.silence().await.unwrap();
+            assert!(!record.exists());
+            player.silence().await.unwrap();
+            assert_eq!(read(&spd, "log"), "cancel\ncancel\n");
+            std::fs::remove_file(&ready).unwrap();
+            std::fs::remove_file(spd.with_extension("log")).unwrap();
+        }
 
         // Repeated failed cancels cannot accumulate an unbounded recovery list.
         // Even when the retained entries recover, the discarded one is unresolved.
+        std::fs::write(ready, "").unwrap();
+        let mut engine = SpdEngine::with_program(&spd);
+        let gone = libc::pid_t::MAX;
+        assert!(guard::group_gone(gone, Duration::ZERO));
         for _ in 0..=MAX_PER_SPEAKER {
             conclude(None, false, Some(gone), Some(spd.clone()));
         }
@@ -4047,7 +4082,8 @@ touch {}
         let command = first.join("command.lock");
         let spd = second.join("spd.lock");
         let spd_legacy = second.join("legacy.lock");
-        let unknown_legacy = third.join("legacy.lock");
+        let mixed_legacy = first.join("legacy.lock");
+        let legacy_only = third.join("legacy.lock");
         let unknown_group = first.join("no-pgid.lock");
         let unreadable = first.join("unreadable.lock");
         let still_running = first.join("still-running.lock");
@@ -4063,7 +4099,11 @@ touch {}
                 format!("engine spd\nnew\nstarted\npgid {pgid}\nunconfirmed\n"),
             ),
             (&spd_legacy, format!("new\nstarted\npgid {pgid}\n")),
-            (&unknown_legacy, format!("new\nstarted\npgid {pgid}\n")),
+            (&mixed_legacy, format!("new\nstarted\npgid {pgid}\n")),
+            (
+                &legacy_only,
+                format!("new\nstarted\npgid {pgid}\nunconfirmed\n"),
+            ),
             (&unknown_group, "engine say\nnew\nstarted\n".to_owned()),
             (
                 &still_running,
@@ -4089,7 +4129,8 @@ touch {}
             &held.path,
             &spd,
             &spd_legacy,
-            &unknown_legacy,
+            &mixed_legacy,
+            &legacy_only,
             &unknown_group,
             &unreadable,
             &still_running,
@@ -4097,7 +4138,13 @@ touch {}
             assert!(record.exists(), "{}", record.display());
             assert!(error.contains(record.to_str().unwrap()), "{error}");
         }
-        assert!(error.contains("dispatcher cancel failed"), "{error}");
+        assert!(
+            error.lines().any(|line| {
+                line.starts_with(legacy_only.to_str().unwrap())
+                    && line.contains("dispatcher cancel failed")
+            }),
+            "{error}"
+        );
         crate::test_support::install(
             &dispatcher,
             "#!/bin/sh\n[ \"$1\" = -C ] || exit 2\necho cancel >> \"$0.log\"\n",
@@ -4107,11 +4154,12 @@ touch {}
             .await
             .unwrap_err()
             .to_string();
-        for record in [&unknown_legacy, &unknown_group, &unreadable, &still_running] {
+        for record in [&mixed_legacy, &unknown_group, &unreadable, &still_running] {
             assert!(record.exists(), "{}", record.display());
             assert!(error.contains(record.to_str().unwrap()), "{error}");
         }
         assert!(!second.exists(), "both dispatcher records were recovered");
+        assert!(!third.exists(), "the legacy-only directory was recovered");
         assert_eq!(
             std::fs::read_to_string(dispatcher.with_extension("log")).unwrap(),
             "cancel\n"

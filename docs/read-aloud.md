@@ -461,10 +461,9 @@ only for a speaker that may have played something.
 
 Run `twr speech silence --all` to recover records across speakers, including instances
 whose IDs were lost after a restart. It checks free records for gone process groups and
-runs one dispatcher cancel if any eligible dispatcher records need it. For records
-without an engine name, it requires evidence of `spd` in the same speaker directory
-with no evidence of another engine. If you independently know that an older speaker
-used `spd`, use `--engine spd --speaker <instance>` for its legacy records.
+runs one dispatcher cancel if any eligible dispatcher records need it. This also
+recovers legacy records without an engine name when the speaker directory contains
+only legacy or `spd` records.
 `--all` exits non-zero and prints the paths and reasons for records that remain,
 including held records and held `alive` locks. Re-run it once the active speakers and their
 guards have stopped.

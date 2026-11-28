@@ -2506,6 +2506,17 @@ async fn a_follow_bounds_item_state_without_forgetting_what_it_read() {
     }
     // With 32 open streams, a new item plays from its final in full.
     codex(h, "c1", 1, "At the limit. ", "final_answer", "B", false);
+    on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            text: "Unphased text for B.".into(),
+            is_final: true,
+            ext: Some(JsonMap::from_iter([("codex".into(), json!({"item": "B"}))])),
+            ..Default::default()
+        }),
+    );
     codex(h, "c1", 1, "Buffered.", "final_answer", "1", true);
     part_said(&mut link, 1, "Buffered.").await;
     codex(
