@@ -25,12 +25,17 @@ const emit = (event: DesktopEvent) => {
 };
 const pending = new Map<string, (page: Json) => void>();
 let subscription = "";
+let subscribeAttempts = 0;
+let firstSubscribeAck: (() => void) | undefined;
 let sequence = 500;
 const withUser = new URLSearchParams(location.search).has("with-user");
 const combined = new URLSearchParams(location.search).has("combined");
 const short = new URLSearchParams(location.search).has("short");
 const sparse = new URLSearchParams(location.search).has("sparse");
 const fastHistory = new URLSearchParams(location.search).has("fast-history");
+const replaceBeforeAck = new URLSearchParams(location.search).has(
+  "replace-before-ack",
+);
 // The hub runs another build of the app's version: the engine notice shows in the strip.
 const engineNotice = new URLSearchParams(location.search).has("engine-notice");
 const historyRequests: string[] = [];
@@ -78,6 +83,7 @@ declare global {
   interface Window {
     conversationScrollQA: {
       pending: () => string[];
+      subscribeAttempts: () => number;
       historyRequests: () => string[];
       release: (thread: string, turn: number) => void;
       releaseNext: () => void;
@@ -92,6 +98,7 @@ declare global {
   }
 }
 window.conversationScrollQA = {
+  subscribeAttempts: () => subscribeAttempts,
   historyReads: () => historyReads,
   stream: (kind, data, ts) =>
     emit({
@@ -244,7 +251,24 @@ window.twr = {
       : {};
   },
   rpc: async (method: string, params: Json = {}) => {
-    if (method === "desktop.subscribe") subscription = params.subscription;
+    if (method === "desktop.subscribe") {
+      subscription = params.subscription;
+      subscribeAttempts++;
+      if (replaceBeforeAck && subscribeAttempts === 1) {
+        return new Promise<Json>((resolve) => {
+          firstSubscribeAck = () => resolve({ ok: true, head: 460 });
+          emit({
+            type: "thread",
+            thread: params.thread,
+            subscription,
+            ended: "replaced",
+          });
+        });
+      }
+      firstSubscribeAck?.();
+      firstSubscribeAck = undefined;
+      return { ok: true, head: 460 };
+    }
     if (method === "thread.transcript") {
       const logged = recorded.filter((event) => event.thread === params.thread);
       if (

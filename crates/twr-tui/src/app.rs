@@ -1891,6 +1891,7 @@ impl Transcript {
                     *withdrawn = true;
                 }
             }
+            EventBody::AgentText(p) if p.is_final && p.text.is_empty() => self.close_text(),
             EventBody::AgentText(p) => {
                 let capped = p
                     .extra
@@ -3992,7 +3993,7 @@ impl AppState {
         }
         let answer = match &ev.body {
             EventBody::TurnStarted(_) | EventBody::TurnEnded(_) => true,
-            EventBody::AgentText(p) => p.is_final,
+            EventBody::AgentText(p) => p.is_final && !p.text.is_empty(),
             _ => false,
         };
         if answer && self.orchestrator().is_some_and(|o| o.id == ev.thread) {
@@ -13561,6 +13562,29 @@ pub(crate) mod tests {
         st.apply_event(&raise);
         assert!(st.attention.is_empty());
         assert_eq!(st.last_gseq, 3);
+    }
+
+    #[test]
+    fn transcript_keeps_streamed_text_without_rendering_an_empty_final() {
+        let mut script = ThreadScript::new("t1");
+        let mut transcript = Transcript::new("t1");
+        transcript.apply(&script.turn_started("hello"));
+        let empty = script.text("");
+        transcript.apply(&empty);
+        assert!(!transcript
+            .entries
+            .iter()
+            .any(|e| matches!(e, Entry::Text { .. })));
+        transcript.apply(&script.event(EventBody::AgentText(AgentText {
+            text: "Checking.".into(),
+            delta: true,
+            ..Default::default()
+        })));
+        transcript.apply(&script.text(""));
+        assert!(matches!(
+            transcript.entries.last(),
+            Some(Entry::Text { text, open: false, final_seq: None, .. }) if text == "Checking."
+        ));
     }
 
     #[test]

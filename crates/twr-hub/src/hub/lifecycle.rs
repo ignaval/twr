@@ -230,6 +230,7 @@ impl Hub {
             job_members_hook: opts.job_members_hook,
             loop_record_hook: opts.loop_record_hook,
             started_at: Utc::now(),
+            session: ulid::Ulid::generate().to_string(),
             warnings: Mutex::new(warnings),
             fatal: Mutex::new(None),
             ladder: Ladder::standard(),

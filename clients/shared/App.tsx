@@ -1259,6 +1259,15 @@ export default function App({
         }
       }
       if (
+        event.type === "thread" &&
+        event.ended === "replaced" &&
+        event.subscription === activeSubscription.current &&
+        event.thread === activeThread.current
+      ) {
+        activeSubscription.current = "";
+        setTranscriptRefresh((n) => n + 1);
+      }
+      if (
         event.type === "transcript-error" &&
         event.subscription === activeSubscription.current &&
         event.thread === activeThread.current
@@ -2562,7 +2571,10 @@ export default function App({
             );
           else if (cmd.kind === "This") {
             const event = events.findLast(
-              (event) => event.kind === "agent.text" && event.data.final,
+              (event) =>
+                event.kind === "agent.text" &&
+                event.data.final &&
+                event.data.text,
             );
             if (!target || !event)
               throw new Error(

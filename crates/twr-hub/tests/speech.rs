@@ -43,11 +43,17 @@ struct TestHub {
 
 /// A hub serving its socket, with orchestrator thread [`ORCH`] (stopped: nothing runs).
 async fn start() -> TestHub {
+    start_in(None).await
+}
+
+/// A hub of the named workspace `workspace` (`None`: the root's, `default`).
+async fn start_in(workspace: Option<&str>) -> TestHub {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::with_home(dir.path());
     let listener = server::bind(&paths.socket).await.unwrap();
     let mut o = HubOptions::new(paths.db_file(), Config::default());
     o.socket = Some(paths.socket.clone());
+    o.workspace = workspace.map(str::to_string);
     o.stop_timeout = Duration::from_secs(5);
     // Nothing the hub does on its own meanwhile: no wake, no stall.
     o.wake_after = Some(Duration::ZERO);
@@ -230,6 +236,7 @@ fn speaker(device: &str) -> SpeechAttachParams {
         turn_from: TurnsRead::All,
         watermarks: BTreeMap::new(),
         catchup_secs: 120,
+        request_only: false,
     }
 }
 
@@ -642,6 +649,29 @@ async fn a_watermark_resumes_exactly() {
     th.stop().await;
 }
 
+#[tokio::test]
+async fn a_feed_reads_blank_capped_previews_in_catchup_and_live() {
+    let th = start().await;
+    let h = &th.hub;
+    let watermark = head(h, ORCH);
+    let caught_up = format!("{}An answer while away.", " ".repeat(5000));
+    let stored = exchange(h, ORCH, 1, &caught_up);
+    assert!(matches!(&stored.body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+    let p = SpeechAttachParams {
+        watermarks: BTreeMap::from([(ORCH.to_string(), watermark)]),
+        ..speaker("mac")
+    };
+    let (_, mut link) = attach(&th, &p).await.unwrap();
+    said(&mut link, &caught_up, MsgKind::Message, Origin::Catchup).await;
+
+    let live = format!("{}An answer while attached.", " ".repeat(5000));
+    let stored = exchange(h, ORCH, 2, &live);
+    assert!(matches!(&stored.body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+    said(&mut link, &live, MsgKind::Message, Origin::Live).await;
+    drop(link);
+    th.stop().await;
+}
+
 /// After a watermark, what was said longer than `catchup_secs` ago is counted in one
 /// `missed` (with the newest one's seq), before what came since, which is read.
 #[tokio::test]
@@ -1019,7 +1049,9 @@ async fn a_request_pages_past_silent_texts() {
 
 /// Requests at once never interleave on a speaker, nor with what its feed sends meanwhile:
 /// each one's `replace` is followed by its own messages only, whole and in order, also when
-/// the speaker's queue is full and they wait their turn.
+/// the speaker's queue is full and they wait their turn. They reach it in the order they were
+/// taken: one taken before another that reached the speaker first is not sent to it (it
+/// would only be dropped there), and the last one taken always is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_at_once_do_not_interleave() {
     let th = start().await;
@@ -1032,26 +1064,43 @@ async fn requests_at_once_do_not_interleave() {
     let mut att = h
         .speech_attach(speaker("mac"), &Caller::user("speak"))
         .unwrap();
-    let asks: Vec<_> = (0..30u32)
-        .map(|i| {
-            let hub = th.hub.clone();
-            tokio::spawn(async move {
-                let p = SpeechRequestParams {
-                    last: Some(REQUEST_MAX - i % 5),
-                    ..Default::default()
-                };
-                hub.speech_request(&p, &Caller::user("tui")).await.unwrap()
-            })
-        })
-        .collect();
+    let mut asks = tokio::task::JoinSet::new();
+    for i in 0..30u32 {
+        let hub = th.hub.clone();
+        asks.spawn(async move {
+            let p = SpeechRequestParams {
+                last: Some(REQUEST_MAX - i % 5),
+                ..Default::default()
+            };
+            hub.speech_request(&p, &Caller::user("tui")).await.unwrap()
+        });
+    }
     for n in 51..=60 {
         exchange(h, ORCH, n, &format!("live {n}"));
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut batches = std::collections::HashSet::new();
+    let mut batches: Vec<u64> = Vec::new();
     let mut live = 0;
-    while batches.len() < asks.len() || live < 10 {
-        match taken(&mut att).await {
+    let mut sent = 0;
+    loop {
+        // Every request answered and the live ones read: what is left comes at once.
+        let item = if live >= 10 && asks.is_empty() {
+            match timeout(Duration::from_millis(300), att.next()).await {
+                Ok(item) => item.unwrap(),
+                Err(_) => break,
+            }
+        } else {
+            // The last request may finish after its last item was read. Wake for
+            // replies as well as queue items so this cannot wait for an extra item.
+            tokio::select! {
+                item = taken(&mut att) => item,
+                Some(reply) = asks.join_next(), if !asks.is_empty() => {
+                    sent += reply.unwrap().speakers as usize;
+                    continue;
+                }
+            }
+        };
+        match item {
             SpeechItem::Ctl {
                 op: CtlOp::Replace,
                 value: Some(v),
@@ -1067,7 +1116,11 @@ async fn requests_at_once_do_not_interleave() {
                     assert!(seq > last, "{item:?}");
                     last = seq;
                 }
-                assert!(batches.insert(batch), "batch {batch} twice");
+                assert!(
+                    batches.last().is_none_or(|&b| b < batch),
+                    "batch {batch} after {batches:?}"
+                );
+                batches.push(batch);
             }
             SpeechItem::Msg {
                 origin: Origin::Live,
@@ -1077,9 +1130,25 @@ async fn requests_at_once_do_not_interleave() {
             item => panic!("{item:?}"),
         }
     }
-    for a in asks {
-        let r = timeout(WAIT, a).await.unwrap().unwrap();
-        assert_eq!(r.speakers, 1, "{r:?}");
+    assert_eq!(sent, batches.len(), "each request that reached it says so");
+    // The last one taken reached it: the next request is the next batch.
+    let r = h
+        .speech_request(
+            &SpeechRequestParams {
+                last: Some(1),
+                ..Default::default()
+            },
+            &Caller::user("tui"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.speakers, 1);
+    match taken(&mut att).await {
+        SpeechItem::Ctl {
+            op: CtlOp::Replace,
+            value: Some(v),
+        } => assert_eq!(v["batch"], batches.last().unwrap() + 1, "{v}"),
+        item => panic!("{item:?}"),
     }
     drop(att);
     th.stop().await;
@@ -1169,6 +1238,8 @@ async fn controls_state_and_status() {
     let asked: SpeechStatus =
         serde_json::from_value(th.call("speech.status", json!({})).await.unwrap()).unwrap();
     assert_eq!(asked, s);
+    // The workspace it serves, as a speaker's `attached` line names it.
+    assert_eq!(s.workspace, "default");
     let shown: Vec<_> = s
         .speakers
         .iter()
@@ -1298,7 +1369,14 @@ async fn a_switch_right_after_attach_is_followed() {
     let mut att = hub
         .speech_attach(speaker("mac"), &Caller::user("speak"))
         .unwrap();
-    assert_eq!(att.ack(), &SpeechAttachAck::default());
+    assert_eq!(
+        att.ack(),
+        &SpeechAttachAck {
+            attachment: att.ack().attachment.clone(),
+            ..Default::default()
+        }
+    );
+    assert!(att.ack().attachment.is_some());
     orchestrator(&hub, "first");
     exchange(&hub, "first", 1, "hello");
     let item = timeout(WAIT, att.next()).await.unwrap().unwrap();
@@ -1675,6 +1753,7 @@ async fn only_the_user_reads_aloud() {
         op: CtlOp::Stop,
         value: None,
         speaker: None,
+        attachment: None,
     };
     let e = hub.speech_control(&p, &orch).await.unwrap_err();
     assert_eq!(e.code, codes::UNAUTHORIZED);
@@ -2008,5 +2087,3126 @@ async fn announcements_are_never_caught_up() {
     exchange(h, ORCH, 2, "Back.");
     said(&mut ears, "Back.", MsgKind::Message, Origin::Live).await;
     drop(ears);
+    th.stop().await;
+}
+
+// ---- Following a turn's answer as it is written (`speech.request` with `follow`) ----
+
+/// A thread `id` of runtime `runtime` (stopped: nothing runs; the test writes its events).
+fn thread_of(hub: &Hub, id: &str, runtime: &str) {
+    hub.append(
+        id,
+        None,
+        Source::Hub,
+        EventBody::ThreadCreated(ThreadCreated {
+            name: id.into(),
+            box_name: "local".into(),
+            runtime: runtime.into(),
+            ..Default::default()
+        }),
+        None,
+    )
+    .unwrap();
+}
+
+/// A text of turn `n` as Codex writes it: of `item`, in `phase`, a delta or the final one.
+fn codex(hub: &Hub, thread: &str, n: u64, text: &str, phase: &str, item: &str, fin: bool) -> Event {
+    let mut ext = JsonMap::new();
+    ext.insert("codex".into(), json!({"phase": phase, "item": item}));
+    on(
+        hub,
+        thread,
+        n,
+        EventBody::AgentText(AgentText {
+            text: text.into(),
+            delta: !fin,
+            is_final: fin,
+            ext: Some(ext),
+            ..Default::default()
+        }),
+    )
+}
+
+/// The next follow item (a live message the feed sends meanwhile is skipped).
+async fn next_follow(link: &mut SpeechLink) -> SpeechItem {
+    loop {
+        let item = next(link).await;
+        match item {
+            SpeechItem::Msg {
+                origin: Origin::Live,
+                ..
+            } => continue,
+            _ => return item,
+        }
+    }
+}
+
+/// A part's fields: (n, text, end, truncated, drop).
+fn part(item: &SpeechItem) -> (u32, &str, bool, bool, bool) {
+    match item {
+        SpeechItem::Part {
+            n,
+            text,
+            end,
+            truncated,
+            drop,
+            ..
+        } => (*n, text, *end, *truncated, *drop),
+        _ => panic!("not a part: {item:?}"),
+    }
+}
+
+/// The next follow item is `follow_end`: the follow is over. Its batch.
+async fn follow_ended(link: &mut SpeechLink) -> u64 {
+    match next_follow(link).await {
+        SpeechItem::FollowEnd { batch } => batch,
+        item => panic!("expected the follow's end, got {item:?}"),
+    }
+}
+
+/// The batch of a `follow` item.
+fn follow_batch(item: &SpeechItem) -> u64 {
+    match item {
+        SpeechItem::Follow { batch, .. } => *batch,
+        _ => panic!("not a follow: {item:?}"),
+    }
+}
+
+/// Asks for message `seq` the old way, and checks that its `replace` is the next item a
+/// follow would have sent before: nothing of the follow came meanwhile.
+async fn nothing_more_followed(th: &TestHub, link: &mut SpeechLink, seq: u64) {
+    th.call("speech.request", json!({"thread": "c1", "seq": seq}))
+        .await
+        .unwrap();
+    let item = next_follow(link).await;
+    assert!(
+        matches!(
+            item,
+            SpeechItem::Ctl {
+                op: CtlOp::Replace,
+                ..
+            }
+        ),
+        "{item:?}"
+    );
+    next_follow(link).await;
+}
+
+/// Codex's final answer is read as it is written, sentence by sentence, never inside an open
+/// code block; commentary never; its final text adds only what was not read.
+#[tokio::test]
+async fn a_codex_answer_is_followed_as_it_is_written() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let r = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "follow": true, "speaker": "dev1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r,
+        json!({"count": 0, "speakers": 1, "thread": "c1", "turn": 1, "following": true, "streaming": true})
+    );
+    codex(
+        h,
+        "c1",
+        1,
+        "COMMENTARY I will check. ",
+        "commentary",
+        "m0",
+        false,
+    );
+    codex(
+        h,
+        "c1",
+        1,
+        "COMMENTARY I will check. Then more.",
+        "commentary",
+        "m0",
+        true,
+    );
+    let first = codex(
+        h,
+        "c1",
+        1,
+        "Hola, ya revisé el módulo. ",
+        "final_answer",
+        "m1",
+        false,
+    );
+    let item = next_follow(&mut link).await;
+    assert_eq!(
+        item,
+        SpeechItem::Follow {
+            thread: "c1".into(),
+            turn: 1,
+            batch: match &item {
+                SpeechItem::Follow { batch, .. } => *batch,
+                _ => 0,
+            }
+        }
+    );
+    let p = next_follow(&mut link).await;
+    assert_eq!(
+        part(&p),
+        (0, "Hola, ya revisé el módulo. ", false, false, false)
+    );
+    let SpeechItem::Part { seq, .. } = p else {
+        unreachable!()
+    };
+    assert_eq!(seq, first.seq, "the first delta's seq");
+    let rest = [
+        "Encontré dos ",
+        "errores en la validación.\n\n```rust\nfn x() {\n\n",
+        "  y.\n}\n",
+        "```\n\nListo, ",
+        "ya está.",
+    ];
+    for d in rest {
+        codex(h, "c1", 1, d, "final_answer", "m1", false);
+    }
+    let full = format!("Hola, ya revisé el módulo. {}", rest.concat());
+    let fin = codex(h, "c1", 1, &full, "final_answer", "m1", true);
+    end(h, "c1", 1);
+    let mut got = vec!["Hola, ya revisé el módulo. ".to_string()];
+    loop {
+        let p = next_follow(&mut link).await;
+        let (n, text, end, truncated, _) = part(&p);
+        assert_eq!(n, 0);
+        assert!(!text.contains("COMMENTARY"));
+        got.push(text.to_string());
+        // Never a part ending inside the code block.
+        assert_eq!(got.concat().matches("```").count() % 2, 0, "{got:?}");
+        if end {
+            assert!(!truncated);
+            let SpeechItem::Part { seq, .. } = p else {
+                unreachable!()
+            };
+            assert_eq!(seq, fin.seq, "the final text's seq at its end");
+            break;
+        }
+    }
+    assert_eq!(got.concat(), full, "each word once, none again: {got:?}");
+    assert_eq!(got[1], "Encontré dos errores en la validación.\n\n");
+    assert_eq!(got.last().unwrap(), "Listo, ya está.");
+    assert_eq!(follow_ended(&mut link).await, follow_batch(&item));
+    nothing_more_followed(&th, &mut link, fin.seq).await;
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn interleaved_codex_items_keep_their_own_spoken_prefixes_and_ends() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call(
+        "speech.request",
+        json!({"thread": "c1", "follow": true, "speaker": "dev1"}),
+    )
+    .await
+    .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    for (item, text, final_, expected) in [
+        ("A", "One. ", false, (0, "One. ", false, false, false)),
+        ("B", "Two. ", false, (1, "Two. ", false, false, false)),
+        (
+            "A",
+            "One. The tail",
+            true,
+            (0, "The tail", true, false, false),
+        ),
+        ("B", "Three. ", false, (1, "Three. ", false, false, false)),
+        ("B", "A different answer.", true, (1, "", true, true, false)),
+    ] {
+        codex(h, "c1", 1, text, "final_answer", item, final_);
+        assert_eq!(part(&next_follow(&mut link).await), expected);
+    }
+    codex(h, "c1", 1, "One. The tail", "final_answer", "A", true);
+    codex(h, "c1", 1, "Never read this. ", "commentary", "C", false);
+    codex(h, "c1", 1, "Never read this.", "commentary", "C", true);
+    codex(
+        h,
+        "c1",
+        1,
+        "Three. Unfinished words",
+        "final_answer",
+        "D",
+        false,
+    );
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (2, "Three. ", false, false, false)
+    );
+    codex(h, "c1", 1, "Four.", "final_answer", "E", true);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (3, "Four.", true, false, false)
+    );
+    end(h, "c1", 1);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (2, "", true, true, false)
+    );
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn an_itemless_final_is_read_whole_between_two_named_drafts() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    for (n, id, text) in [(0, "A", "First. "), (1, "B", "Second. ")] {
+        codex(h, "c1", 1, text, "final_answer", id, false);
+        assert_eq!(
+            part(&next_follow(&mut link).await),
+            (n, text, false, false, false)
+        );
+    }
+    say(h, "c1", 1, "Standalone.", Some("final_answer"));
+    part_said(&mut link, 2, "Standalone.").await;
+    codex(h, "c1", 1, "First. First tail.", "final_answer", "A", true);
+    part_said(&mut link, 0, "First tail.").await;
+    codex(
+        h,
+        "c1",
+        1,
+        "Second. Second tail.",
+        "final_answer",
+        "B",
+        true,
+    );
+    part_said(&mut link, 1, "Second tail.").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn blank_codex_finals_read_buffered_text_even_after_adapter_eviction() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call(
+        "speech.request",
+        json!({"thread": "c1", "follow": true, "speaker": "dev1"}),
+    )
+    .await
+    .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    codex(
+        h,
+        "c1",
+        1,
+        "First sentence. Last words",
+        "final_answer",
+        "A",
+        false,
+    );
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "First sentence. ", false, false, false)
+    );
+    codex(h, "c1", 1, "Done", "final_answer", "B", false);
+    codex(h, "c1", 1, "All set", "final_answer", "C", false);
+    // A lost its phase in the adapter. Only an exact item match can close it.
+    on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            is_final: true,
+            ext: Some(JsonMap::from_iter([(
+                "codex".into(),
+                json!({"item": "unknown", "truncated": true}),
+            )])),
+            ..Default::default()
+        }),
+    );
+    codex(h, "c1", 1, "", "commentary", "A", true);
+    for (ext, expected) in [
+        (
+            json!({"item": "A", "truncated": true}),
+            (0, "Last words", true, false, false),
+        ),
+        (
+            json!({"phase": "final_answer", "item": "B", "truncated": true}),
+            (1, "Done", true, false, false),
+        ),
+        (
+            json!({"phase": "final_answer", "item": "C"}),
+            (2, "All set", true, false, false),
+        ),
+    ] {
+        on(
+            h,
+            "c1",
+            1,
+            EventBody::AgentText(AgentText {
+                is_final: true,
+                ext: Some(JsonMap::from_iter([("codex".into(), ext)])),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(part(&next_follow(&mut link).await), expected);
+    }
+    codex(h, "c1", 1, "Another sentence. ", "final_answer", "D", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (3, "Another sentence. ", false, false, false)
+    );
+    codex(h, "c1", 1, "Never read this.", "commentary", "E", false);
+    for (id, text) in [
+        ("E", "Never read this."),
+        ("D", "Another sentence. Unread tail."),
+    ] {
+        on(
+            h,
+            "c1",
+            1,
+            EventBody::AgentText(AgentText {
+                text: text.into(),
+                is_final: true,
+                ext: Some(JsonMap::from_iter([("codex".into(), json!({"item": id}))])),
+                ..Default::default()
+            }),
+        );
+    }
+    part_said(&mut link, 3, "Unread tail.").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_follow_bounds_item_state_without_forgetting_what_it_read() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call(
+        "speech.request",
+        json!({"thread": "c1", "follow": true, "speaker": "dev1"}),
+    )
+    .await
+    .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    codex(h, "c1", 1, "One. ", "final_answer", "A", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "One. ", false, false, false)
+    );
+    for n in 1..32 {
+        codex(
+            h,
+            "c1",
+            1,
+            "Buffered",
+            "final_answer",
+            &n.to_string(),
+            false,
+        );
+    }
+    // With 32 open streams, a new item plays from its final in full.
+    codex(h, "c1", 1, "At the limit. ", "final_answer", "B", false);
+    on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            text: "Unphased text for B.".into(),
+            is_final: true,
+            ext: Some(JsonMap::from_iter([("codex".into(), json!({"item": "B"}))])),
+            ..Default::default()
+        }),
+    );
+    codex(h, "c1", 1, "Buffered.", "final_answer", "1", true);
+    part_said(&mut link, 1, "Buffered.").await;
+    codex(
+        h,
+        "c1",
+        1,
+        "After space freed. ",
+        "final_answer",
+        "B",
+        false,
+    );
+    codex(
+        h,
+        "c1",
+        1,
+        "At the limit. After space freed.",
+        "final_answer",
+        "B",
+        true,
+    );
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (2, "At the limit. After space freed.", true, false, false)
+    );
+    for n in 2..32 {
+        codex(
+            h,
+            "c1",
+            1,
+            "Buffered.",
+            "final_answer",
+            &n.to_string(),
+            true,
+        );
+        assert_eq!(
+            part(&next_follow(&mut link).await),
+            (n + 1, "Buffered.", true, false, false)
+        );
+    }
+    // Itemless blanks leave the completed IDs and A's offset alone.
+    for _ in 0..40 {
+        on(
+            h,
+            "c1",
+            1,
+            EventBody::AgentText(AgentText {
+                is_final: true,
+                ext: Some(JsonMap::from_iter([(
+                    "codex".into(),
+                    json!({"phase": "final_answer"}),
+                )])),
+                ..Default::default()
+            }),
+        );
+    }
+    codex(h, "c1", 1, "At the limit.", "final_answer", "B", true);
+    for n in 1..32 {
+        codex(
+            h,
+            "c1",
+            1,
+            "Buffered.",
+            "final_answer",
+            &n.to_string(),
+            true,
+        );
+    }
+    codex(h, "c1", 1, "One. Last words", "final_answer", "A", true);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "Last words", true, false, false)
+    );
+    codex(h, "c1", 1, "One. Last words", "final_answer", "A", true);
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+/// Another runtime says which text is the reply only at the turn's end: its last final text
+/// is sent whole then, never what came before it.
+#[tokio::test]
+async fn another_runtimes_reply_is_read_at_the_turns_end() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let r = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 1, "follow": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (r["following"].clone(), r["streaming"].clone()),
+        (json!(true), json!(false))
+    );
+    delta(h, "c1", 1, "Let me look. ");
+    say(h, "c1", 1, "Let me look.", None);
+    delta(h, "c1", 1, "It works. Done.");
+    let reply = say(h, "c1", 1, "It works. Done.", None);
+    end(h, "c1", 1);
+    assert!(matches!(
+        next_follow(&mut link).await,
+        SpeechItem::Follow { turn: 1, .. }
+    ));
+    let p = next_follow(&mut link).await;
+    assert_eq!(part(&p), (0, "It works. Done.", true, false, false));
+    follow_ended(&mut link).await;
+    nothing_more_followed(&th, &mut link, reply.seq).await;
+    drop(link);
+    th.stop().await;
+}
+
+/// A turn that had ended is read as stored, its answer only; a request without `follow` is
+/// as before, and `turn` alone is refused.
+#[tokio::test]
+async fn a_turn_that_ended_reads_its_answer_and_old_requests_are_unchanged() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    // A client tells a hub that follows from an older one by `speech.status`.
+    let st = th.call("speech.status", Value::Null).await.unwrap();
+    assert_eq!(
+        st["features"],
+        json!(["follow", "attachment", "follow-after"])
+    );
+    turn(h, "c1", 1, TurnFrom::User, None);
+    codex(h, "c1", 1, "Checking.", "commentary", "m0", true);
+    let answer = codex(h, "c1", 1, "All good.", "final_answer", "m1", true);
+    end(h, "c1", 1);
+    let r = th
+        .call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        r,
+        json!({"count": 1, "speakers": 1, "thread": "c1", "turn": 1, "following": false, "streaming": false})
+    );
+    assert!(matches!(
+        next_follow(&mut link).await,
+        SpeechItem::Ctl {
+            op: CtlOp::Replace,
+            ..
+        }
+    ));
+    let m = next_follow(&mut link).await;
+    assert_eq!(msg(&m).2, "All good.");
+    assert_eq!(msg(&m).3, MsgKind::Reply);
+    // The old way: as before, no follow fields.
+    let r = th
+        .call("speech.request", json!({"thread": "c1", "seq": answer.seq}))
+        .await
+        .unwrap();
+    assert_eq!(r, json!({"count": 1, "speakers": 1, "thread": "c1"}));
+    let e = th
+        .call("speech.request", json!({"thread": "c1", "turn": 1}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), codes::BAD_REQUEST);
+    let e = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "follow": true, "last": 2}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), codes::BAD_REQUEST);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn commanded_turn_follow_reads_stored_answers_then_streams_while_running() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    codex(h, "c1", 2, "Checking.", "commentary", "progress", true);
+    codex(h, "c1", 2, "First answer.", "final_answer", "A", true);
+    codex(h, "c1", 2, "Second answer.", "final_answer", "B", true);
+    codex(h, "c1", 2, "Already underway. ", "final_answer", "C", false);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let response = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 2, "follow": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response,
+        json!({"count": 0, "speakers": 1, "thread": "c1", "turn": 2, "following": true, "streaming": true})
+    );
+    let begin = next_follow(&mut link).await;
+    assert!(matches!(begin, SpeechItem::Follow { turn: 2, .. }));
+    let batch = follow_batch(&begin);
+    part_said(&mut link, 0, "First answer.").await;
+    part_said(&mut link, 1, "Second answer.").await;
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (2, "Already underway. ", false, false, false)
+    );
+
+    codex(h, "c1", 1, "Late from turn 1.", "final_answer", "C", true);
+    codex(h, "c1", 2, "More progress. ", "commentary", "live", false);
+    codex(h, "c1", 2, "More progress.", "commentary", "live", true);
+    codex(h, "c1", 2, "First answer.", "final_answer", "A", true);
+    codex(h, "c1", 2, "Live sentence. ", "final_answer", "C", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (2, "Live sentence. ", false, false, false)
+    );
+    let last = codex(
+        h,
+        "c1",
+        2,
+        "Already underway. Live sentence. Done.",
+        "final_answer",
+        "C",
+        true,
+    );
+    part_said(&mut link, 2, "Done.").await;
+    end(h, "c1", 2);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    nothing_more_followed(&th, &mut link, last.seq).await;
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn commanded_turn_follow_reads_all_completed_answers_once() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    codex(h, "c1", 1, "Another turn.", "final_answer", "A", true);
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    let first = codex(h, "c1", 2, "First answer.", "final_answer", "A", true);
+    codex(h, "c1", 2, "Checking.", "commentary", "progress", true);
+    let second = codex(h, "c1", 2, "Second answer.", "final_answer", "B", true);
+    codex(h, "c1", 2, "First answer.", "final_answer", "A", true);
+    end(h, "c1", 2);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let response = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 2, "follow": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response,
+        json!({"count": 2, "speakers": 1, "thread": "c1", "turn": 2, "following": false, "streaming": false})
+    );
+    replaced(&mut link, 2).await;
+    for (answer, text) in [(first, "First answer."), (second, "Second answer.")] {
+        let item = said(&mut link, text, MsgKind::Reply, Origin::Request).await;
+        assert!(
+            matches!(item, SpeechItem::Msg { seq, turn: Some(2), truncated: false, .. }
+            if seq == answer.seq)
+        );
+    }
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_late_final_is_only_read_by_a_follow_requested_after_completion() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let follow = || {
+        th.call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 1, "follow": true}),
+        )
+    };
+    assert_eq!(follow().await.unwrap()["following"], true);
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    let first = codex(h, "c1", 1, "Before the end.", "final_answer", "A", true);
+    part_said(&mut link, 0, "Before the end.").await;
+    end(h, "c1", 1);
+    let late = codex(h, "c1", 1, "After the end.", "final_answer", "B", true);
+    assert_eq!(follow_ended(&mut link).await, batch);
+
+    let response = follow().await.unwrap();
+    assert_eq!(response["following"], false);
+    assert_eq!(response["count"], 2);
+    replaced(&mut link, 2).await;
+    for (answer, text) in [(first, "Before the end."), (late, "After the end.")] {
+        let item = said(&mut link, text, MsgKind::Reply, Origin::Request).await;
+        assert!(matches!(item, SpeechItem::Msg { seq, turn: Some(1), .. } if seq == answer.seq));
+    }
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn commanded_turn_follow_includes_late_finals_tagged_with_that_turn() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let first = codex(h, "c1", 1, "Before the end.", "final_answer", "A", true);
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    codex(h, "c1", 2, "From turn 2.", "final_answer", "B", true);
+    codex(
+        h,
+        "c1",
+        1,
+        "Late commentary.",
+        "commentary",
+        "progress",
+        true,
+    );
+    let late = codex(
+        h,
+        "c1",
+        1,
+        "After turn 2 started.",
+        "final_answer",
+        "B",
+        true,
+    );
+    codex(h, "c1", 1, "Before the end.", "final_answer", "A", true);
+    codex(h, "c1", 2, "Still turn 2.", "final_answer", "C", true);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let response = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 1, "follow": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (response["count"].as_u64(), response["following"].as_bool()),
+        (Some(2), Some(false))
+    );
+    replaced(&mut link, 2).await;
+    for (answer, text) in [(first, "Before the end."), (late, "After turn 2 started.")] {
+        let item = said(&mut link, text, MsgKind::Reply, Origin::Request).await;
+        assert!(
+            matches!(item, SpeechItem::Msg { seq, turn: Some(1), truncated: false, .. }
+            if seq == answer.seq)
+        );
+    }
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn follow_after_reads_straddling_items_whole_in_running_and_ended_turns() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+
+    for (n, ended) in [(1, false), (2, true)] {
+        turn(h, "c1", n, TurnFrom::User, None);
+        codex(h, "c1", n, "Already finished.", "final_answer", "A", true);
+        let first_delta = codex(h, "c1", n, "Old prefix. ", "final_answer", "B", false);
+        let cutoff = say(h, "c1", n, "At the boundary.", Some("commentary")).seq;
+        assert_eq!(cutoff, first_delta.seq + 1);
+        codex(h, "c1", n, "Old suffix. ", "final_answer", "B", false);
+        codex(
+            h,
+            "c1",
+            n,
+            "Old prefix. Old suffix.",
+            "final_answer",
+            "B",
+            true,
+        );
+        codex(h, "c1", n, "Already finished.", "final_answer", "A", true);
+        codex(h, "c1", n, "Silent commentary.", "commentary", "X", true);
+        codex(
+            h,
+            "c1",
+            n,
+            "New prefix. New tail",
+            "final_answer",
+            "C",
+            false,
+        );
+        if ended {
+            codex(
+                h,
+                "c1",
+                n,
+                "New prefix. New tail",
+                "final_answer",
+                "C",
+                true,
+            );
+            codex(h, "c1", n, "New final.", "final_answer", "D", true);
+            end(h, "c1", n);
+            // The first delta can be archived while the final remains in the hot log.
+            let archive = twr_hub::archive::open(&twr_hub::archive::path_of(&th.db)).unwrap();
+            archive
+                .execute("ATTACH DATABASE ?1 AS hot", [th.db.to_str().unwrap()])
+                .unwrap();
+            archive
+                .execute(
+                    "INSERT INTO events SELECT * FROM hot.events WHERE id = ?1",
+                    [&first_delta.id],
+                )
+                .unwrap();
+            archive
+                .execute("DELETE FROM hot.events WHERE id = ?1", [&first_delta.id])
+                .unwrap();
+        }
+        let response = th
+            .call(
+                "speech.request",
+                json!({
+                    "thread": "c1", "follow": true, "turn": n, "after": cutoff
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response["following"], !ended);
+        if ended {
+            assert_eq!(response["count"], 3);
+            replaced(&mut link, 3).await;
+            assert_eq!(
+                msg(&next_follow(&mut link).await).2,
+                "Old prefix. Old suffix."
+            );
+            assert_eq!(msg(&next_follow(&mut link).await).2, "New prefix. New tail");
+            assert_eq!(msg(&next_follow(&mut link).await).2, "New final.");
+            let response = th
+                .call(
+                    "speech.request",
+                    json!({
+                        "thread": "c1", "follow": true, "turn": n
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response["count"], 4);
+            replaced(&mut link, 4).await;
+            for text in [
+                "Already finished.",
+                "Old prefix. Old suffix.",
+                "New prefix. New tail",
+                "New final.",
+            ] {
+                assert_eq!(msg(&next_follow(&mut link).await).2, text);
+            }
+        } else {
+            let batch = follow_batch(&next_follow(&mut link).await);
+            part_said(&mut link, 0, "Old prefix. Old suffix.").await;
+            assert_eq!(
+                part(&next_follow(&mut link).await),
+                (1, "New prefix. ", false, false, false)
+            );
+            codex(
+                h,
+                "c1",
+                n,
+                "New prefix. New tail",
+                "final_answer",
+                "C",
+                true,
+            );
+            part_said(&mut link, 1, "New tail").await;
+            codex(h, "c1", n, "New final.", "final_answer", "D", true);
+            part_said(&mut link, 2, "New final.").await;
+            end(h, "c1", n);
+            assert_eq!(follow_ended(&mut link).await, batch);
+        }
+    }
+
+    let error = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "last": 1, "after": 0}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), codes::BAD_REQUEST);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn follow_after_reads_an_itemless_unphased_reply_by_its_final() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "fake");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let cutoff = on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            text: "Old prefix".into(),
+            delta: true,
+            ..Default::default()
+        }),
+    )
+    .seq;
+    let follow = json!({"thread": "c1", "follow": true, "turn": 1, "after": cutoff});
+    th.call("speech.request", follow.clone()).await.unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    say(h, "c1", 1, "Old prefix and tail.", None);
+    end(h, "c1", 1);
+    part_said(&mut link, 0, "Old prefix and tail.").await;
+    assert_eq!(follow_ended(&mut link).await, batch);
+    let response = th.call("speech.request", follow).await.unwrap();
+    assert_eq!(response["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "Old prefix and tail.");
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn unrelated_itemless_finals_do_not_end_a_cutoff_deferred_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let cutoff = codex(h, "c1", 1, "Old prefix. ", "final_answer", "", false).seq;
+    say(h, "c1", 1, "Commentary.", Some("commentary"));
+    say(
+        h,
+        "c1",
+        1,
+        "A phaseless final before the first suffix.",
+        None,
+    );
+    let request = json!({"thread": "c1", "follow": true, "turn": 1, "after": cutoff});
+    th.call("speech.request", request.clone()).await.unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    codex(h, "c1", 1, "First suffix. ", "final_answer", "", false);
+    say(h, "c1", 1, "More commentary.", Some("commentary"));
+    say(h, "c1", 1, "A phaseless final during the answer.", None);
+    codex(h, "c1", 1, "Second suffix. ", "final_answer", "", false);
+    let whole = "Old prefix. First suffix. Second suffix.";
+    say(h, "c1", 1, whole, Some("final_answer"));
+    part_said(&mut link, 0, whole).await;
+
+    codex(h, "c1", 1, "Fresh answer. ", "final_answer", "", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (1, "Fresh answer. ", false, false, false)
+    );
+    say(h, "c1", 1, "Fresh answer. Tail.", Some("final_answer"));
+    part_said(&mut link, 1, "Tail.").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+
+    let response = th.call("speech.request", request).await.unwrap();
+    assert_eq!(response["count"], 2);
+    replaced(&mut link, 2).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, whole);
+    assert_eq!(msg(&next_follow(&mut link).await).2, "Fresh answer. Tail.");
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_named_final_closes_an_itemless_cutoff_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let cutoff = codex(h, "c1", 1, "Old prefix. ", "final_answer", "", false).seq;
+    th.call(
+        "speech.request",
+        json!({"thread": "c1", "follow": true, "after": cutoff}),
+    )
+    .await
+    .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    codex(h, "c1", 1, "Old suffix. ", "final_answer", "", false);
+    codex(
+        h,
+        "c1",
+        1,
+        "Old prefix. Old suffix.",
+        "final_answer",
+        "A",
+        true,
+    );
+    part_said(&mut link, 0, "Old prefix. Old suffix.").await;
+
+    codex(h, "c1", 1, "Fresh answer. ", "final_answer", "", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (1, "Fresh answer. ", false, false, false)
+    );
+    say(h, "c1", 1, "Fresh answer. Tail.", Some("final_answer"));
+    part_said(&mut link, 1, "Tail.").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn first_final_finds_a_late_readable_original_in_the_log_and_archive() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    codex(h, "c1", 1, "Checking.", "commentary", "A", true);
+    on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            text: "Final without a phase.".into(),
+            is_final: true,
+            ext: Some(JsonMap::from_iter([("codex".into(), json!({"item": "A"}))])),
+            ..Default::default()
+        }),
+    );
+    codex(h, "c1", 1, "A delta.", "final_answer", "A", false);
+    codex(h, "c1", 1, " \t\n\u{2003}", "final_answer", "A", true);
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    codex(h, "c1", 2, "Different turn.", "final_answer", "A", true);
+    codex(h, "c1", 1, &" ".repeat(5000), "final_answer", "A", true);
+    let full = format!("{}{}", " ".repeat(600), "Late original. ".repeat(300));
+    let original = codex(h, "c1", 1, &full, "final_answer", "A", true);
+    assert!(matches!(&original.body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+    codex(h, "c1", 1, "Later copy.", "final_answer", "A", true);
+    end(h, "c1", 2);
+
+    let lookup = |item| {
+        th.call(
+            "thread.first_final",
+            json!({"thread": "c1", "turn": 1, "item": item}),
+        )
+    };
+    assert_eq!(lookup("A").await.unwrap(), json!({"seq": original.seq}));
+    assert_eq!(lookup("missing").await.unwrap(), json!({"seq": null}));
+    let max_item = "é".repeat(256);
+    assert_eq!(lookup(&max_item).await.unwrap(), json!({"seq": null}));
+    for params in [
+        json!({"thread": "c1", "turn": 1, "item": "é".repeat(257)}),
+        json!({"thread": "c1", "turn": 1, "item": ""}),
+        json!({"thread": "c1", "turn": 0, "item": "A"}),
+        json!({"thread": "c1", "turn": u64::MAX, "item": "A"}),
+        json!({"thread": "", "turn": 1, "item": "A"}),
+    ] {
+        let e = th.call("thread.first_final", params).await.unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<RpcError>().unwrap().code,
+            codes::BAD_REQUEST
+        );
+    }
+
+    let archive = twr_hub::archive::open(&twr_hub::archive::path_of(&th.db)).unwrap();
+    archive
+        .execute("ATTACH DATABASE ?1 AS hot", [th.db.to_str().unwrap()])
+        .unwrap();
+    archive
+        .execute_batch("INSERT INTO blobs SELECT * FROM hot.blobs; DELETE FROM hot.blobs;")
+        .unwrap();
+    archive
+        .execute(
+            "INSERT INTO events SELECT * FROM hot.events WHERE id = ?1",
+            [&original.id],
+        )
+        .unwrap();
+    archive
+        .execute("DELETE FROM hot.events WHERE id = ?1", [&original.id])
+        .unwrap();
+    drop(archive);
+    assert_eq!(lookup("A").await.unwrap(), json!({"seq": original.seq}));
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn completed_follow_windows_only_canonical_readable_answers() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+
+    let start = say(h, "c1", 1, "Before the answers.", Some("commentary"));
+    let first = codex(h, "c1", 1, "Original.", "final_answer", "A", true);
+    let long = format!("{}{}", " ".repeat(600), "Original answer. ".repeat(300));
+    let capped = codex(h, "c1", 1, &long, "final_answer", "B", true);
+    assert!(matches!(&capped.body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+    for _ in 0..1280 {
+        say(h, "c1", 1, "Commentary.", Some("commentary"));
+    }
+    for _ in 0..80 {
+        codex(h, "c1", 1, "Duplicate A.", "final_answer", "A", true);
+    }
+    codex(h, "c1", 1, "Duplicate B.", "final_answer", "B", true);
+    codex(h, "c1", 1, "Fresh.", "final_answer", "C", true);
+    end(h, "c1", 1);
+
+    // The originals precede a full window of commentary and later copies. Archive B.
+    let archive = twr_hub::archive::open(&twr_hub::archive::path_of(&th.db)).unwrap();
+    archive
+        .execute("ATTACH DATABASE ?1 AS hot", [th.db.to_str().unwrap()])
+        .unwrap();
+    archive
+        .execute(
+            "INSERT INTO events SELECT * FROM hot.events WHERE id = ?1",
+            [&capped.id],
+        )
+        .unwrap();
+    archive
+        .execute("DELETE FROM hot.events WHERE id = ?1", [&capped.id])
+        .unwrap();
+    drop(archive);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let included = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "follow": true, "turn": 1, "after": start.seq}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(included["count"], 3);
+    replaced(&mut link, 3).await;
+    for expected in [first.seq, capped.seq] {
+        assert!(matches!(next_follow(&mut link).await,
+            SpeechItem::Msg { seq, .. } if seq == expected));
+    }
+    assert_eq!(msg(&next_follow(&mut link).await).2, "Fresh.");
+
+    let response = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "follow": true, "turn": 1, "after": capped.seq}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "Fresh.");
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn completed_follow_after_skips_duplicates_beyond_the_item_cache() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let ids: Vec<_> = (0..FOLLOW_BUFFER_MESSAGES + 2)
+        .map(|i| format!("item-{i}"))
+        .collect();
+    for id in &ids {
+        codex(h, "c1", 1, "Already heard.", "final_answer", id, true);
+    }
+    let cutoff = head(h, "c1");
+    let fresh = codex(h, "c1", 1, "Fresh.", "final_answer", "fresh", true);
+    // The newest copies fill the cache before the scan reaches this item's copies.
+    for _ in 0..160 {
+        codex(h, "c1", 1, "Duplicate.", "final_answer", &ids[0], true);
+    }
+    for id in &ids[1..] {
+        codex(h, "c1", 1, "Duplicate.", "final_answer", id, true);
+    }
+    end(h, "c1", 1);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let response = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "follow": true, "after": cutoff}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response["count"], 1);
+    replaced(&mut link, 1).await;
+    assert!(matches!(next_follow(&mut link).await,
+        SpeechItem::Msg { seq, truncated: false, .. } if seq == fresh.seq));
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn completed_follow_marks_a_codex_final_cut_short_by_the_adapter() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let stored = on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            text: "A short prefix".into(),
+            is_final: true,
+            ext: Some(JsonMap::from_iter([(
+                "codex".into(),
+                json!({"phase": "final_answer", "item": "A", "truncated": true}),
+            )])),
+            ..Default::default()
+        }),
+    );
+    assert!(blobs_of(&stored).is_empty());
+    end(h, "c1", 1);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let response = th
+        .call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    assert_eq!(response["count"], 1);
+    replaced(&mut link, 1).await;
+    let item = next_follow(&mut link).await;
+    assert!(
+        matches!(&item,
+        SpeechItem::Msg { seq, text, truncated: true, .. }
+            if *seq == stored.seq && text == "A short prefix"),
+        "{item:?}"
+    );
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn running_follow_marks_a_held_codex_final_cut_short_by_the_adapter() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    th.call(
+        "speech.request",
+        json!({"thread": "c1", "turn": 1, "follow": true}),
+    )
+    .await
+    .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    // With no phase on the final, the follower holds it until the turn completes.
+    let stored = on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            text: "A short prefix".into(),
+            is_final: true,
+            ext: Some(JsonMap::from_iter([(
+                "codex".into(),
+                json!({"item": "A", "truncated": true}),
+            )])),
+            ..Default::default()
+        }),
+    );
+    end(h, "c1", 1);
+    let item = next_follow(&mut link).await;
+    assert_eq!(part(&item), (0, "A short prefix", true, true, false));
+    assert!(matches!(item, SpeechItem::Part { seq, .. } if seq == stored.seq));
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn running_follow_hydrates_blank_capped_finals_in_log_deduplication() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    // IDs too large for the in-memory cache use the prior-final lookup.
+    let item = "A".repeat(257);
+    let long = format!("{}{}", " ".repeat(600), "Original answer. ".repeat(300));
+    let stored = codex(h, "c1", 1, &long, "final_answer", &item, true);
+    assert!(matches!(&stored.body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+    part_said(&mut link, 0, &long).await;
+    codex(h, "c1", 1, "Duplicate.", "final_answer", &item, true);
+
+    let other = "B".repeat(257);
+    codex(h, "c1", 1, &" ".repeat(5000), "final_answer", &other, true);
+    codex(h, "c1", 1, "Fresh.", "final_answer", &other, true);
+    part_said(&mut link, 1, "Fresh.").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn completed_follows_deduplicate_tagged_finals_but_keep_itemless_finals() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let first = codex(h, "c1", 1, "Tagged.", "final_answer", "A", true);
+    codex(h, "c1", 1, "Duplicate.", "final_answer", "A", true);
+    let a = say(h, "c1", 1, "Itemless.", Some("final_answer"));
+    let b = say(h, "c1", 1, "Itemless.", Some("final_answer"));
+    end(h, "c1", 1);
+    let response = th
+        .call(
+            "speech.request",
+            json!({
+                "thread": "c1", "follow": true, "turn": 1
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response["count"], 3);
+    replaced(&mut link, 3).await;
+    for (seq, text) in [
+        (first.seq, "Tagged."),
+        (a.seq, "Itemless."),
+        (b.seq, "Itemless."),
+    ] {
+        let item = next_follow(&mut link).await;
+        assert_eq!((msg(&item).1, msg(&item).2), (seq, text));
+    }
+    drop(link);
+    th.stop().await;
+}
+
+/// A turn that is never read aloud is refused as a message of it is; one that turns out to be
+/// one (a compaction followed before it started) reads nothing; one taken back drops what was
+/// not said.
+#[tokio::test]
+async fn turns_not_read_aloud_are_never_followed() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    // A message to ask for the old way: what comes after a follow would have sent.
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let readable = codex(h, "c1", 1, "Readable.", "final_answer", "m1", true);
+    end(h, "c1", 1);
+    turn(
+        h,
+        "c1",
+        2,
+        TurnFrom::Orchestrator,
+        Some(json!({"compact": true})),
+    );
+    let e = th
+        .call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("is not read aloud"), "{e:#}");
+    end(h, "c1", 2);
+    // Turn 3, followed before it starts: a handoff.
+    let r = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 3, "follow": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["following"], true);
+    turn(
+        h,
+        "c1",
+        3,
+        TurnFrom::Orchestrator,
+        Some(json!({"handoff": "o0"})),
+    );
+    codex(h, "c1", 3, "SILENT summary. ", "final_answer", "m3", false);
+    codex(
+        h,
+        "c1",
+        3,
+        "SILENT summary. Done.",
+        "final_answer",
+        "m3",
+        true,
+    );
+    end(h, "c1", 3);
+    // Its follow began with the request, and ends without a word.
+    assert!(matches!(
+        next_follow(&mut link).await,
+        SpeechItem::Follow { turn: 3, .. }
+    ));
+    follow_ended(&mut link).await;
+    nothing_more_followed(&th, &mut link, readable.seq).await;
+    // Turn 4, taken back while it streams.
+    turn(h, "c1", 4, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    codex(h, "c1", 4, "First. ", "final_answer", "m4", false);
+    assert!(matches!(
+        next_follow(&mut link).await,
+        SpeechItem::Follow { turn: 4, .. }
+    ));
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "First. ", false, false, false)
+    );
+    on(
+        h,
+        "c1",
+        4,
+        EventBody::TurnWithdrawn(TurnWithdrawn {
+            msg_ref: 7,
+            turn: 4,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "", true, false, true)
+    );
+    follow_ended(&mut link).await;
+    codex(
+        h,
+        "c1",
+        4,
+        "First. SILENT after.",
+        "final_answer",
+        "m4",
+        true,
+    );
+    end(h, "c1", 4);
+    nothing_more_followed(&th, &mut link, readable.seq).await;
+    drop(link);
+    th.stop().await;
+}
+
+/// An answer whose code block never closes has no place to cut: at most `TEXT_MAX` bytes of
+/// it are kept, and once that is reached the rest of them is sent as its last part,
+/// `truncated`, as a final text that long is; nothing more of it after.
+#[tokio::test]
+async fn a_followed_answer_ends_truncated_at_text_max() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    codex(h, "c1", 1, "Here it is. ", "final_answer", "m1", false);
+    codex(h, "c1", 1, "\n\n```rust\n", "final_answer", "m1", false);
+    assert!(matches!(
+        next_follow(&mut link).await,
+        SpeechItem::Follow { .. }
+    ));
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "Here it is. ", false, false, false)
+    );
+    let line = format!("let x = 1; // {}. Two.\n", "a".repeat(1000));
+    let mut full = "Here it is. \n\n```rust\n".to_string();
+    while full.len() <= twr_core::speech::TEXT_MAX + 4096 {
+        codex(h, "c1", 1, &line, "final_answer", "m1", false);
+        full.push_str(&line);
+    }
+    let p = next_follow(&mut link).await;
+    let (n, text, ended, truncated, _) = part(&p);
+    assert_eq!((n, ended, truncated), (0, true, true));
+    assert!(text.starts_with("```rust\n"), "{}", &text[..40]);
+    assert_eq!(
+        "Here it is. ".len() + "\n\n".len() + text.len(),
+        twr_core::speech::TEXT_MAX
+    );
+    // The eventual final of the capped stream is still suppressed after many
+    // other items finish, including after the completed-ID cache fills.
+    for n in 1..=514 {
+        codex(
+            h,
+            "c1",
+            1,
+            "Complete.",
+            "final_answer",
+            &n.to_string(),
+            true,
+        );
+        assert_eq!(
+            part(&next_follow(&mut link).await),
+            (n, "Complete.", true, false, false)
+        );
+    }
+    // The event-log fallback skips blank finals that had nothing to read.
+    codex(
+        h,
+        "c1",
+        1,
+        " \u{2003}",
+        "final_answer",
+        "first-readable",
+        true,
+    );
+    codex(
+        h,
+        "c1",
+        1,
+        "Readable.",
+        "final_answer",
+        "first-readable",
+        true,
+    );
+    part_said(&mut link, 515, "Readable.").await;
+    codex(
+        h,
+        "c1",
+        1,
+        "Silent duplicate.",
+        "final_answer",
+        "first-readable",
+        true,
+    );
+
+    // A blank final that closed spoken text still suppresses subsequent copies.
+    codex(
+        h,
+        "c1",
+        1,
+        "Already spoken. ",
+        "final_answer",
+        "blank-end",
+        false,
+    );
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (516, "Already spoken. ", false, false, false)
+    );
+    codex(h, "c1", 1, "", "final_answer", "blank-end", true);
+    part_said(&mut link, 516, "").await;
+    codex(h, "c1", 1, "", "final_answer", "blank-end", true);
+    codex(
+        h,
+        "c1",
+        1,
+        "Already spoken.",
+        "final_answer",
+        "blank-end",
+        true,
+    );
+    codex(
+        h,
+        "c1",
+        1,
+        "Silent duplicate.",
+        "final_answer",
+        "blank-end",
+        true,
+    );
+
+    codex(h, "c1", 1, "Complete. ", "final_answer", "514", false);
+    codex(h, "c1", 1, "Complete.", "final_answer", "514", true);
+    full.push_str("```\n\nDone.");
+    codex(h, "c1", 1, "```\n\nDone. ", "final_answer", "m1", false);
+    let fin = codex(h, "c1", 1, &full, "final_answer", "m1", true);
+    end(h, "c1", 1);
+    follow_ended(&mut link).await;
+    nothing_more_followed(&th, &mut link, fin.seq).await;
+    drop(link);
+    th.stop().await;
+}
+
+/// `stop` mid-stream ends the follow on that speaker: nothing more of the turn is sent; a
+/// final that changed from what was read sends nothing more of it, said to be cut short.
+#[tokio::test]
+async fn stop_ends_a_follow_and_a_changed_final_is_cut_short() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    codex(h, "c1", 1, "One. ", "final_answer", "m1", false);
+    next_follow(&mut link).await;
+    assert_eq!(part(&next_follow(&mut link).await).1, "One. ");
+    th.call("speech.control", json!({"op": "stop"}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_follow(&mut link).await,
+        SpeechItem::Ctl {
+            op: CtlOp::Stop,
+            ..
+        }
+    ));
+    codex(h, "c1", 1, "SILENT two. ", "final_answer", "m1", false);
+    let fin = codex(h, "c1", 1, "One. SILENT two.", "final_answer", "m1", true);
+    end(h, "c1", 1);
+    nothing_more_followed(&th, &mut link, fin.seq).await;
+
+    turn(h, "c1", 2, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    codex(h, "c1", 2, "Uno. ", "final_answer", "m2", false);
+    next_follow(&mut link).await;
+    assert_eq!(part(&next_follow(&mut link).await).1, "Uno. ");
+    codex(
+        h,
+        "c1",
+        2,
+        "Something else entirely.",
+        "final_answer",
+        "m2",
+        true,
+    );
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "", true, true, false)
+    );
+    end(h, "c1", 2);
+    drop(link);
+    th.stop().await;
+}
+
+/// `speech.status` names the workspace its hub serves, by the id a speaker's `attached` line
+/// gives (`twr speak --control stdio`), so a program knows which line to wait for.
+#[tokio::test]
+async fn speech_status_names_the_hubs_workspace() {
+    let th = start_in(Some("ws-3f9a")).await;
+    let v = th.call("speech.status", Value::Null).await.unwrap();
+    assert_eq!(v["workspace"], "ws-3f9a", "{v}");
+    assert_eq!(v["speakers"], json!([]));
+    let s: SpeechStatus = serde_json::from_value(v).unwrap();
+    assert_eq!(s.workspace, "ws-3f9a");
+    th.stop().await;
+    let th = start().await;
+    let v = th.call("speech.status", Value::Null).await.unwrap();
+    assert_eq!(v["workspace"], "default", "{v}");
+    // An older hub's answer, without it.
+    let old: SpeechStatus = serde_json::from_value(json!({"speakers": []})).unwrap();
+    assert_eq!(old.workspace, "");
+    th.stop().await;
+}
+
+/// The next follow item is a part saying `text` (its end), of message `n`.
+async fn part_said(link: &mut SpeechLink, n: u32, text: &str) {
+    let p = next_follow(link).await;
+    assert_eq!(part(&p), (n, text, true, false, false), "{p:?}");
+}
+
+/// The next follow item is `replace` of a batch of `count`.
+async fn replaced(link: &mut SpeechLink, count: u64) {
+    match next_follow(link).await {
+        SpeechItem::Ctl {
+            op: CtlOp::Replace,
+            value: Some(v),
+        } => assert_eq!(v["count"], count, "{v}"),
+        item => panic!("expected a replace, got {item:?}"),
+    }
+}
+
+/// Another runtime's turn cut off after a text written before a tool (interrupted, failed,
+/// its thread stopped) has no reply: the follow reads nothing of it, nor does one asked for
+/// once it ended. A turn that completed still reads its last text.
+#[tokio::test]
+async fn a_text_before_a_tool_of_a_turn_cut_off_is_never_its_reply() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let follow = |turn: u64| {
+        th.call(
+            "speech.request",
+            json!({"thread": "c1", "turn": turn, "follow": true}),
+        )
+    };
+    // Interrupted (a message sent now): its `turn.interrupted`, then its end.
+    turn(h, "c1", 1, TurnFrom::User, None);
+    follow(1).await.unwrap();
+    assert!(matches!(
+        next_follow(&mut link).await,
+        SpeechItem::Follow { turn: 1, .. }
+    ));
+    say(h, "c1", 1, "SILENT I will run the tests.", None);
+    on(
+        h,
+        "c1",
+        1,
+        EventBody::TurnInterrupted(TurnInterrupted {
+            msg_ref: 1,
+            turn: 1,
+            ..Default::default()
+        }),
+    );
+    on(
+        h,
+        "c1",
+        1,
+        EventBody::TurnEnded(TurnEnded {
+            result: TurnResult::Interrupted,
+            ..Default::default()
+        }),
+    );
+    follow_ended(&mut link).await;
+    // Asked for once it ended: read as stored, nothing.
+    let r = follow(1).await.unwrap();
+    assert_eq!(
+        (r["count"].clone(), r["following"].clone()),
+        (json!(0), json!(false))
+    );
+    replaced(&mut link, 0).await;
+    // Failed.
+    turn(h, "c1", 2, TurnFrom::User, None);
+    follow(2).await.unwrap();
+    next_follow(&mut link).await;
+    say(h, "c1", 2, "SILENT Let me check the logs.", None);
+    on(
+        h,
+        "c1",
+        2,
+        EventBody::TurnEnded(TurnEnded {
+            result: TurnResult::Error,
+            ..Default::default()
+        }),
+    );
+    follow_ended(&mut link).await;
+    assert_eq!(follow(2).await.unwrap()["count"], 0);
+    replaced(&mut link, 0).await;
+    // Its thread stopped while it ran.
+    turn(h, "c1", 3, TurnFrom::User, None);
+    follow(3).await.unwrap();
+    next_follow(&mut link).await;
+    say(h, "c1", 3, "SILENT Looking.", None);
+    h.append(
+        "c1",
+        None,
+        Source::Hub,
+        EventBody::ThreadStopped(Default::default()),
+        None,
+    )
+    .unwrap();
+    follow_ended(&mut link).await;
+    // Completed: its last text is its reply, as followed and as stored.
+    turn(h, "c1", 4, TurnFrom::User, None);
+    follow(4).await.unwrap();
+    next_follow(&mut link).await;
+    say(h, "c1", 4, "Checking.", None);
+    say(h, "c1", 4, "All green.", None);
+    end(h, "c1", 4);
+    part_said(&mut link, 0, "All green.").await;
+    follow_ended(&mut link).await;
+    assert_eq!(follow(4).await.unwrap()["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "All green.");
+    drop(link);
+    th.stop().await;
+}
+
+/// Once a text of the turn said what it is (Codex's phase), a text of no phase is never read
+/// as its reply: not after its final answer was read, nor beside its commentary alone.
+#[tokio::test]
+async fn an_unphased_text_is_never_read_beside_a_phased_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    next_follow(&mut link).await;
+    codex(h, "c1", 1, "The answer.", "final_answer", "m1", true);
+    part_said(&mut link, 0, "The answer.").await;
+    say(h, "c1", 1, "SILENT an unphased text after it.", None);
+    end(h, "c1", 1);
+    follow_ended(&mut link).await;
+
+    turn(h, "c1", 2, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    next_follow(&mut link).await;
+    codex(h, "c1", 2, "SILENT checking.", "commentary", "m2", true);
+    say(h, "c1", 2, "SILENT no phase.", None);
+    end(h, "c1", 2);
+    follow_ended(&mut link).await;
+    let r = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 2, "follow": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["count"], 0, "as stored, the same");
+    replaced(&mut link, 0).await;
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_delta_or_empty_final_keeps_a_turn_phased() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    for (n, delta, final_phase) in [
+        (1, true, None),
+        (2, false, Some("final_answer")),
+        (3, true, Some("commentary")),
+        (4, false, Some("future_phase")),
+    ] {
+        turn(h, "c1", n, TurnFrom::User, None);
+        th.call("speech.request", json!({"thread": "c1", "follow": true}))
+            .await
+            .unwrap();
+        next_follow(&mut link).await;
+        let delta =
+            delta.then(|| codex(h, "c1", n, "SILENT checking.", "commentary", "item", false));
+        let empty = final_phase.map(|p| codex(h, "c1", n, "", p, "item", true));
+        say(h, "c1", n, "SILENT unphased text.", None);
+        end(h, "c1", n);
+        follow_ended(&mut link).await;
+
+        let r = th
+            .call(
+                "speech.request",
+                json!({"thread": "c1", "turn": n, "follow": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["count"], 0, "stored turn {n}");
+        replaced(&mut link, 0).await;
+        if let Some(empty) = empty {
+            let transcript = th
+                .call("thread.transcript", json!({"thread": "c1"}))
+                .await
+                .unwrap();
+            let events = transcript["events"].as_array().unwrap();
+            let ev = events.iter().find(|ev| ev["seq"] == empty.seq).unwrap();
+            assert_eq!(ev["data"]["text"], "");
+            assert_eq!(ev["data"]["ext"]["codex"]["phase"], final_phase.unwrap());
+            if let Some(delta) = delta {
+                assert!(events.iter().all(|ev| ev["seq"] != delta.seq));
+                assert!(th
+                    .call("speech.request", json!({"thread": "c1", "seq": delta.seq}))
+                    .await
+                    .is_err());
+            }
+            assert!(th
+                .call("speech.request", json!({"thread": "c1", "seq": empty.seq}))
+                .await
+                .is_err());
+        }
+    }
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn transcript_phases_are_scoped_to_the_page_and_include_archived_deltas() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let delta = codex(h, "c1", 1, "Checking.", "commentary", "m1", false);
+    let unphased = say(h, "c1", 1, "No phase here.", None);
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    codex(h, "c1", 2, "", "future_phase", "m2", true);
+    end(h, "c1", 2);
+    turn(h, "c1", 3, TurnFrom::User, None);
+    on(
+        h,
+        "c1",
+        3,
+        EventBody::AgentText(AgentText {
+            text: "An unphased turn.".into(),
+            is_final: true,
+            ext: Some(JsonMap::from_iter([(
+                "codex".to_string(),
+                json!({"phase": null}),
+            )])),
+            ..Default::default()
+        }),
+    );
+    end(h, "c1", 3);
+
+    let archive = twr_hub::archive::open(&twr_hub::archive::path_of(&th.db)).unwrap();
+    archive
+        .execute("ATTACH DATABASE ?1 AS hot", [th.db.to_str().unwrap()])
+        .unwrap();
+    archive
+        .execute(
+            "INSERT INTO events SELECT * FROM hot.events WHERE id = ?1",
+            [&delta.id],
+        )
+        .unwrap();
+    archive
+        .execute("DELETE FROM hot.events WHERE id = ?1", [&delta.id])
+        .unwrap();
+    drop(archive);
+
+    let read = |params| th.call("thread.transcript", params);
+    let page = read(json!({"thread": "c1", "since_seq": delta.seq}))
+        .await
+        .unwrap();
+    assert_eq!(page["phased_turns"], json!([1, 2]));
+    assert!(page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|ev| ev["seq"] != delta.seq));
+
+    let first = read(json!({"thread": "c1", "since_seq": unphased.seq, "limit": 1}))
+        .await
+        .unwrap();
+    assert_eq!(first["phased_turns"], json!([1]));
+    assert_eq!(first["more"], true);
+
+    let cursor = head(h, "c1");
+    let empty = read(json!({"thread": "c1", "turn": 1, "since_seq": cursor}))
+        .await
+        .unwrap();
+    assert_eq!(empty["events"], json!([]));
+    assert_eq!(empty["phased_turns"], json!([1]));
+
+    let latest = read(json!({"thread": "c1"})).await.unwrap();
+    assert_eq!(latest["turn"], 3);
+    assert_eq!(latest["phased_turns"], json!([]));
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_live_transcript_turn_gains_phase_evidence_on_a_later_page() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let cursor = say(h, "c1", 1, "No phase here.", None).seq;
+    let read = || {
+        th.call(
+            "thread.transcript",
+            json!({
+                "thread": "c1", "turn": 1, "since_seq": cursor
+            }),
+        )
+    };
+    assert_eq!(read().await.unwrap()["phased_turns"], json!([]));
+    codex(h, "c1", 1, "Checking.", "commentary", "m1", false);
+    let page = read().await.unwrap();
+    assert_eq!(page["events"], json!([]));
+    assert_eq!(page["phased_turns"], json!([1]));
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_blank_final_closes_only_its_matching_streamed_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    next_follow(&mut link).await;
+    codex(h, "c1", 1, "", "final_answer", "never-streamed", true);
+    codex(h, "c1", 1, "One. ", "final_answer", "m1", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "One. ", false, false, false)
+    );
+    codex(
+        h,
+        "c1",
+        1,
+        " \t\n\u{2003}",
+        "final_answer",
+        "another-item",
+        true,
+    );
+    codex(h, "c1", 1, "", "final_answer", "m1", true);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "", true, false, false)
+    );
+    // A final after a gap, with the translated delta text, sends the unsaid tail.
+    codex(h, "c1", 1, "Two. ", "final_answer", "m2", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (1, "Two. ", false, false, false)
+    );
+    on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            is_final: true,
+            ext: Some(JsonMap::from_iter([(
+                "codex".into(),
+                json!({"phase": "final_answer"}),
+            )])),
+            ..Default::default()
+        }),
+    );
+    codex(h, "c1", 1, "Two. The tail", "final_answer", "m2", true);
+    part_said(&mut link, 1, "The tail").await;
+    codex(h, "c1", 1, "  ", "final_answer", "blank-draft", false);
+    codex(h, "c1", 1, "", "final_answer", "blank-draft", true);
+    for (n, id) in ["never-streamed", "another-item", "blank-draft"]
+        .into_iter()
+        .enumerate()
+    {
+        codex(
+            h,
+            "c1",
+            1,
+            "First readable final.",
+            "final_answer",
+            id,
+            true,
+        );
+        part_said(&mut link, 2 + n as u32, "First readable final.").await;
+        codex(h, "c1", 1, "Silent duplicate.", "final_answer", id, true);
+    }
+    end(h, "c1", 1);
+    follow_ended(&mut link).await;
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn blank_capped_previews_are_hydrated_before_reading_an_unphased_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let follow = || th.call("speech.request", json!({"thread": "c1", "follow": true}));
+    follow().await.unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    say(h, "c1", 1, "Prior final.", None);
+    let long = format!("{}{}", " ".repeat(600), "Readable final. ".repeat(300));
+    let final_ = say(h, "c1", 1, &long, None);
+    let blank = say(h, "c1", 1, &" ".repeat(5000), None);
+    for ev in [&final_, &blank] {
+        assert!(matches!(&ev.body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+        assert!(!blobs_of(ev).is_empty());
+    }
+    end(h, "c1", 1);
+
+    part_said(&mut link, 0, &long).await;
+    assert_eq!(follow_ended(&mut link).await, batch);
+    assert_eq!(follow().await.unwrap()["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, long);
+    for request in [
+        json!({"thread": "c1", "seq": final_.seq}),
+        json!({"thread": "c1", "last": 1}),
+    ] {
+        assert_eq!(
+            th.call("speech.request", request).await.unwrap()["count"],
+            1
+        );
+        replaced(&mut link, 1).await;
+        assert_eq!(msg(&next_follow(&mut link).await).2, long);
+    }
+    assert!(th
+        .call("speech.request", json!({"thread": "c1", "seq": blank.seq}))
+        .await
+        .is_err());
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn whitespace_finals_do_not_displace_an_unphased_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let follow = || th.call("speech.request", json!({"thread": "c1", "follow": true}));
+    follow().await.unwrap();
+    next_follow(&mut link).await;
+    say(h, "c1", 1, "The real answer.", None);
+    let blank = say(h, "c1", 1, " \t\n\u{2003}", None);
+    end(h, "c1", 1);
+    part_said(&mut link, 0, "The real answer.").await;
+    follow_ended(&mut link).await;
+    assert_eq!(follow().await.unwrap()["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "The real answer.");
+    assert!(th
+        .call("speech.request", json!({"thread": "c1", "seq": blank.seq}))
+        .await
+        .is_err());
+    drop(link);
+    th.stop().await;
+}
+
+/// The `follow` item reaches the speaker as the request is taken, before the feed's live
+/// copy of the turn's reply: the speaker knows the turn is the follow's to read (and drops
+/// that copy) whichever comes first after.
+#[tokio::test]
+async fn a_follow_begins_before_the_live_copy_of_its_reply() {
+    let th = start().await;
+    let h = &th.hub;
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    // The orchestrator's turn, read live by the feed as well.
+    turn(h, ORCH, 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"follow": true, "turn": 1}))
+        .await
+        .unwrap();
+    let first = next(&mut link).await;
+    assert!(
+        matches!(&first, SpeechItem::Follow { thread, turn: 1, .. } if thread == ORCH),
+        "{first:?}"
+    );
+    say(h, ORCH, 1, "It works.", None);
+    let live = said(&mut link, "It works.", MsgKind::Message, Origin::Live).await;
+    end(h, ORCH, 1);
+    let p = next(&mut link).await;
+    assert_eq!(part(&p), (0, "It works.", true, false, false));
+    let (SpeechItem::Part { seq, .. }, SpeechItem::Msg { seq: live_seq, .. }) = (&p, &live) else {
+        unreachable!()
+    };
+    assert_eq!(seq, live_seq, "the same message");
+    assert_eq!(follow_ended(&mut link).await, follow_batch(&first));
+    drop(link);
+    th.stop().await;
+}
+
+/// Waits until `n` follows run.
+async fn followers(th: &TestHub, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while th.hub.speech_followers() != n {
+        assert!(
+            Instant::now() < deadline,
+            "{} follows run, not {n}",
+            th.hub.speech_followers()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A follow waiting on a quiet turn ends as soon as no speaker is left to it (a stop, another
+/// follow, the speaker gone), not when its turn next says something: follow and stop again
+/// and again leave nothing running.
+#[tokio::test]
+async fn a_follow_with_no_speaker_left_ends_at_once() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let follow = || th.call("speech.request", json!({"thread": "c1", "follow": true}));
+    for _ in 0..5 {
+        follow().await.unwrap();
+        followers(&th, 1).await;
+        th.call("speech.control", json!({"op": "stop"}))
+            .await
+            .unwrap();
+        followers(&th, 0).await;
+    }
+    // Another follow replaces it; the speaker gone ends the last.
+    follow().await.unwrap();
+    follow().await.unwrap();
+    followers(&th, 1).await;
+    drop(link);
+    followers(&th, 0).await;
+    // Still the turn's: nothing of it reaches anyone, and nothing is left running.
+    say(h, "c1", 1, "Done.", None);
+    end(h, "c1", 1);
+    let (_, mut link) = attach(&th, &speaker("dev2")).await.unwrap();
+    th.call("speech.control", json!({"op": "pause"}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut link).await,
+        SpeechItem::Ctl {
+            op: CtlOp::Pause,
+            ..
+        }
+    ));
+    assert_eq!(th.hub.speech_followers(), 0);
+    drop(link);
+    th.stop().await;
+}
+
+/// A tool of turn `n`: its call, and its result unless `call_only`.
+fn tool(hub: &Hub, thread: &str, n: u64, call_only: bool) {
+    on(
+        hub,
+        thread,
+        n,
+        EventBody::AgentToolCall(AgentToolCall {
+            call_id: format!("t{n}"),
+            tool: "Bash".into(),
+            input_summary: "cargo test".into(),
+            ..Default::default()
+        }),
+    );
+    if !call_only {
+        on(
+            hub,
+            thread,
+            n,
+            EventBody::AgentToolResult(AgentToolResult {
+                call_id: format!("t{n}"),
+                ok: true,
+                output_summary: "ok".into(),
+                ..Default::default()
+            }),
+        );
+    }
+}
+
+/// A text written before a tool ("I'll run the tests") is no reply, even of a turn that
+/// completed with nothing after the tool: followed, it is not read; asked for once the turn
+/// ended, nothing is. A text after the turn's last tool is its reply.
+#[tokio::test]
+async fn a_text_before_the_turns_last_tool_is_never_its_reply() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let follow = |turn: u64| {
+        th.call(
+            "speech.request",
+            json!({"thread": "c1", "turn": turn, "follow": true}),
+        )
+    };
+    // The tool and its result after the text, then the turn completed.
+    turn(h, "c1", 1, TurnFrom::User, None);
+    follow(1).await.unwrap();
+    next_follow(&mut link).await;
+    say(h, "c1", 1, "SILENT I'll run the tests.", None);
+    tool(h, "c1", 1, false);
+    end(h, "c1", 1);
+    follow_ended(&mut link).await;
+    let r = follow(1).await.unwrap();
+    assert_eq!(
+        (r["count"].clone(), r["following"].clone()),
+        (json!(0), json!(false)),
+        "as stored, the same"
+    );
+    replaced(&mut link, 0).await;
+    // A tool call alone after it (no result came).
+    turn(h, "c1", 2, TurnFrom::User, None);
+    follow(2).await.unwrap();
+    next_follow(&mut link).await;
+    say(h, "c1", 2, "SILENT Now the build.", None);
+    tool(h, "c1", 2, true);
+    end(h, "c1", 2);
+    follow_ended(&mut link).await;
+    assert_eq!(follow(2).await.unwrap()["count"], 0);
+    replaced(&mut link, 0).await;
+    // A text after the tool: the reply, followed and as stored.
+    turn(h, "c1", 3, TurnFrom::User, None);
+    follow(3).await.unwrap();
+    next_follow(&mut link).await;
+    say(h, "c1", 3, "SILENT Running them.", None);
+    tool(h, "c1", 3, false);
+    say(h, "c1", 3, "All green.", None);
+    end(h, "c1", 3);
+    part_said(&mut link, 0, "All green.").await;
+    follow_ended(&mut link).await;
+    assert_eq!(follow(3).await.unwrap()["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "All green.");
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_running_whole_turn_follow_reads_the_canonical_unphased_final_at_turn_end() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let follow = || {
+        th.call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 1, "follow": true}),
+        )
+    };
+    let response = follow().await.unwrap();
+    assert_eq!(response["following"], true);
+    assert_eq!(response["streaming"], false);
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    say(h, "c1", 1, "I'll run the tests.", None);
+    tool(h, "c1", 1, false);
+    let final_text = "All tests passed.";
+    let answer = say(h, "c1", 1, final_text, None);
+    end(h, "c1", 1);
+    timeout(Duration::from_millis(500), async {
+        let item = next_follow(&mut link).await;
+        assert_eq!(part(&item), (0, final_text, true, false, false));
+        assert!(matches!(item, SpeechItem::Part { seq, .. } if seq == answer.seq));
+        assert_eq!(follow_ended(&mut link).await, batch);
+    })
+    .await
+    .expect("the follow ends with its reply as soon as the turn completes");
+
+    let response = follow().await.unwrap();
+    assert_eq!(response["following"], false);
+    assert_eq!(response["count"], 1);
+    replaced(&mut link, 1).await;
+    let item = said(&mut link, final_text, MsgKind::Message, Origin::Request).await;
+    assert!(matches!(item, SpeechItem::Msg { seq, turn: Some(1), .. } if seq == answer.seq));
+    drop(link);
+    th.stop().await;
+}
+
+/// `speech.control` `op` to speaker `device` alone, in memory: to how many speakers it went.
+async fn control_to(hub: &Hub, op: CtlOp, device: &str) -> u32 {
+    hub.speech_control(
+        &SpeechControlParams {
+            op,
+            value: None,
+            speaker: Some(device.into()),
+            attachment: None,
+        },
+        &Caller::user("tui"),
+    )
+    .await
+    .unwrap()
+    .speakers
+}
+
+/// A follow of every speaker waits on one whose queue is full; a newer follow of another
+/// speaker alone reaches it first. The older one reaching it after never ends the newer: that
+/// one's answer is read there whole, and it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_follow_never_strands_a_newer_one() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let user = Caller::user("tui");
+    let _full = h.speech_attach(speaker("dev1"), &user).unwrap();
+    let mut att = h.speech_attach(speaker("dev2"), &user).unwrap();
+    for _ in 0..twr_hub::hub::SPEECH_QUEUE {
+        assert_eq!(control_to(h, CtlOp::Pause, "dev1").await, 1);
+    }
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let older = {
+        let hub = h.clone();
+        tokio::spawn(async move {
+            let p = SpeechReadParams {
+                thread: Some("c1".into()),
+                follow: true,
+                ..Default::default()
+            };
+            hub.speech_read(&p, &Caller::user("tui")).await.unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let p = SpeechReadParams {
+        thread: Some("c1".into()),
+        follow: true,
+        speaker: Some("dev2".into()),
+        ..Default::default()
+    };
+    assert_eq!(h.speech_read(&p, &user).await.unwrap().speakers, 1);
+    let newer = follow_batch(&taken(&mut att).await);
+    let r = timeout(WAIT, older).await.unwrap().unwrap();
+    assert_eq!(
+        r.speakers, 0,
+        "neither the full speaker nor the newer follow's"
+    );
+    say(h, "c1", 1, "Done.", None);
+    end(h, "c1", 1);
+    let item = taken(&mut att).await;
+    assert!(
+        matches!(&item, SpeechItem::Part { batch, text, end: true, .. } if *batch == newer && text == "Done."),
+        "{item:?}"
+    );
+    assert_eq!(
+        taken(&mut att).await,
+        SpeechItem::FollowEnd { batch: newer }
+    );
+    th.stop().await;
+}
+
+/// A follow stopped on the speaker itself (`stopped_follow` in its state) sends it nothing
+/// more and ends; `speech.status` does not show it.
+#[tokio::test]
+async fn a_follow_stopped_on_the_speaker_ends_on_the_hub() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    followers(&th, 1).await;
+    link.state(&SpeechStateParams {
+        stopped_follow: Some(batch),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    followers(&th, 0).await;
+    let s = say(h, "c1", 1, "Done.", None);
+    end(h, "c1", 1);
+    nothing_more_followed(&th, &mut link, s.seq).await;
+    assert_eq!(status(&th).await.speakers[0].state.stopped_follow, None);
+    drop(link);
+    th.stop().await;
+}
+
+/// A speaker that had no room for a follow's part in time (it reads slowly) gets nothing more
+/// of it but its end, once it has room: it never waits for an end that never comes.
+#[tokio::test]
+async fn a_speaker_with_no_room_still_gets_the_follows_end() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let user = Caller::user("tui");
+    let mut att = h.speech_attach(speaker("dev1"), &user).unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let p = SpeechReadParams {
+        thread: Some("c1".into()),
+        follow: true,
+        ..Default::default()
+    };
+    assert_eq!(h.speech_read(&p, &user).await.unwrap().speakers, 1);
+    for _ in 1..twr_hub::hub::SPEECH_QUEUE {
+        assert_eq!(control_to(h, CtlOp::Pause, "dev1").await, 1);
+    }
+    say(h, "c1", 1, "Done.", None);
+    end(h, "c1", 1);
+    // The part waits for room, gives up, and the follow is over.
+    followers(&th, 1).await;
+    tokio::time::sleep(twr_hub::hub::SPEECH_SEND_WAIT + Duration::from_millis(500)).await;
+    followers(&th, 0).await;
+    let batch = follow_batch(&taken(&mut att).await);
+    for _ in 1..twr_hub::hub::SPEECH_QUEUE {
+        assert!(matches!(
+            taken(&mut att).await,
+            SpeechItem::Ctl {
+                op: CtlOp::Pause,
+                ..
+            }
+        ));
+    }
+    assert_eq!(taken(&mut att).await, SpeechItem::FollowEnd { batch });
+    th.stop().await;
+}
+
+/// A long completed follow replays a bounded batch and still replaces a running follow.
+#[tokio::test]
+async fn a_completed_follow_obeys_backlog_limits_and_replaces_a_running_follow() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let user = Caller::user("tui");
+    let replies = twr_hub::hub::SPEECH_QUEUE + 76;
+    turn(h, "c1", 1, TurnFrom::User, None);
+    for i in 1..=replies {
+        codex(
+            h,
+            "c1",
+            1,
+            &format!("Reply {i}."),
+            "final_answer",
+            &format!("m{i}"),
+            true,
+        );
+    }
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    let mut att = h.speech_attach(speaker("dev1"), &user).unwrap();
+    let follow = |turn| SpeechReadParams {
+        thread: Some("c1".into()),
+        follow: true,
+        turn: Some(turn),
+        ..Default::default()
+    };
+    assert_eq!(h.speech_read(&follow(2), &user).await.unwrap().speakers, 1);
+    let first = follow_batch(&taken(&mut att).await);
+    followers(&th, 1).await;
+    let r = h.speech_read(&follow(1), &user).await.unwrap();
+    let room = 64;
+    assert_eq!((r.count as usize, r.speakers), (room, 1));
+    followers(&th, 0).await;
+    match taken(&mut att).await {
+        SpeechItem::Ctl {
+            op: CtlOp::Replace,
+            value: Some(v),
+        } => {
+            assert!(v["batch"].as_u64().unwrap() > first);
+            assert_eq!(v["count"], json!(room));
+        }
+        item => panic!("expected the replace, got {item:?}"),
+    }
+    for i in (replies - room + 1)..=replies {
+        let item = taken(&mut att).await;
+        assert_eq!(msg(&item).2, format!("Reply {i}."));
+        assert!(matches!(item, SpeechItem::Msg { truncated, .. } if truncated == (i == replies)));
+    }
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_completed_follow_also_limits_utf8_bytes() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    // Individually these fit, but the five messages together exceed 256 KiB.
+    let answers: Vec<_> = (1..=5)
+        .map(|i| {
+            let text = format!("{i}{}", "é".repeat((twr_core::speech::TEXT_MAX - 2) / 2));
+            let ev = codex(h, "c1", 1, &text, "final_answer", &format!("m{i}"), true);
+            (ev, text)
+        })
+        .collect();
+    end(h, "c1", 1);
+
+    for (request, count) in [
+        (json!({"thread": "c1", "turn": 1, "follow": true}), 4),
+        (json!({"thread": "c1", "last": 5}), 5),
+    ] {
+        let response = th.call("speech.request", request).await.unwrap();
+        assert_eq!(response["count"], count);
+        replaced(&mut link, count).await;
+        for (ev, expected) in answers.iter().skip(5 - count as usize) {
+            let item = next_follow(&mut link).await;
+            assert_eq!(msg(&item).2, expected);
+            assert!(matches!(item, SpeechItem::Msg { seq, truncated, .. }
+                if seq == ev.seq && truncated == (count == 4 && seq == answers[4].0.seq)));
+        }
+    }
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_nonfinal_follow_part_can_render_as_no_words() {
+    use twr_core::speech::{utterances, CodeMode, SpeakOpts};
+
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    codex(
+        h,
+        "c1",
+        1,
+        "```rust\nx();\n```\n",
+        "final_answer",
+        "A",
+        false,
+    );
+    let item = next_follow(&mut link).await;
+    let (n, text, ended, truncated, dropped) = part(&item);
+    assert_eq!((n, ended, truncated, dropped), (0, false, false, false));
+    assert!(!text.is_empty());
+    let opts = SpeakOpts {
+        code: CodeMode::Skip,
+        ..Default::default()
+    };
+    assert!(utterances(text, &opts).is_empty());
+    codex(h, "c1", 1, text, "final_answer", "A", true);
+    part_said(&mut link, 0, "").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_buffered_prefix_does_not_open_a_speaker_item() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    codex(h, "c1", 1, "Unfinished", "final_answer", "A", false);
+    codex(h, "c1", 1, "Other answer.", "final_answer", "B", true);
+    part_said(&mut link, 0, "Other answer.").await;
+    codex(
+        h,
+        "c1",
+        1,
+        "Unfinished no longer.",
+        "final_answer",
+        "A",
+        true,
+    );
+    part_said(&mut link, 1, "Unfinished no longer.").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn running_follow_reads_the_final_after_a_silent_prefix_reaches_the_cap() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    th.call(
+        "speech.request",
+        json!({"thread": "c1", "turn": 1, "follow": true}),
+    )
+    .await
+    .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    let blanks = " ".repeat(1024);
+    for _ in 0..=twr_core::speech::TEXT_MAX / blanks.len() {
+        codex(h, "c1", 1, &blanks, "final_answer", "A", false);
+    }
+    codex(h, "c1", 1, "Other answer.", "final_answer", "B", true);
+    part_said(&mut link, 0, "Other answer.").await;
+
+    codex(h, "c1", 1, "", "final_answer", "A", true);
+    codex(
+        h,
+        "c1",
+        1,
+        "Independent itemless answer.",
+        "final_answer",
+        "",
+        true,
+    );
+    part_said(&mut link, 1, "Independent itemless answer.").await;
+    codex(h, "c1", 1, "Later draft. ", "final_answer", "A", false);
+    on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            text: "The readable final.".into(),
+            is_final: true,
+            ext: Some(JsonMap::from_iter([("codex".into(), json!({"item": "A"}))])),
+            ..Default::default()
+        }),
+    );
+    part_said(&mut link, 2, "The readable final.").await;
+    codex(h, "c1", 1, "Duplicate.", "final_answer", "A", true);
+
+    // An itemless stream also waits for its final, even if more deltas arrive.
+    for _ in 0..=twr_core::speech::TEXT_MAX / blanks.len() {
+        codex(h, "c1", 1, &blanks, "final_answer", "", false);
+    }
+    codex(h, "c1", 1, "Later draft. ", "final_answer", "", false);
+    let full = format!(
+        "{}The itemless final.",
+        " ".repeat(twr_core::speech::TEXT_MAX + 1)
+    );
+    codex(h, "c1", 1, &full, "final_answer", "", true);
+    part_said(&mut link, 3, "The itemless final.").await;
+
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+/// Whether `e` says the speaker an attachment named is gone (`not_found`).
+fn gone(e: &anyhow::Error) -> bool {
+    code(e) == codes::NOT_FOUND && format!("{e:#}").contains("speaker is gone")
+}
+
+/// Each registration of a speaker has its own attachment id (in its ack); a request or a
+/// control naming it reaches that speaker only. Once it detached, one naming it fails ("speaker
+/// is gone") even with another speaker of the same device attached in its place, which hears
+/// nothing of it.
+#[tokio::test]
+async fn a_request_aimed_at_an_attachment_never_reaches_another_speaker_of_its_device() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    exchange(h, "c1", 1, "One.");
+    let (ack, mut a) = attach(&th, &speaker("dev1")).await.unwrap();
+    let att_a = ack.attachment.clone().expect("an attachment id");
+    assert_eq!(att_a.len(), 32, "{att_a}");
+    assert!(att_a.chars().all(|c| c.is_ascii_hexdigit()), "{att_a}");
+    let r = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "last": 1, "attachment": att_a}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["speakers"], 1, "{r}");
+    replaced(&mut a, 1).await;
+    assert_eq!(msg(&next(&mut a).await).2, "One.");
+    let r = th
+        .call(
+            "speech.control",
+            json!({"op": "pause", "attachment": att_a, "speaker": "dev1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r, json!({"speakers": 1}));
+    assert!(matches!(
+        next(&mut a).await,
+        SpeechItem::Ctl {
+            op: CtlOp::Pause,
+            ..
+        }
+    ));
+    // Named and of another speaker: none.
+    let e = th
+        .call(
+            "speech.control",
+            json!({"op": "pause", "attachment": att_a, "speaker": "dev2"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(gone(&e), "{e:#}");
+    drop(a);
+    th.detached("dev1").await;
+    let (ack, mut b) = attach(&th, &speaker("dev1")).await.unwrap();
+    let att_b = ack.attachment.expect("an attachment id");
+    assert_ne!(att_a, att_b, "a new registration, a new id");
+    for (method, params) in [
+        (
+            "speech.request",
+            json!({"thread": "c1", "last": 1, "attachment": att_a}),
+        ),
+        (
+            "speech.request",
+            json!({"thread": "c1", "follow": true, "attachment": att_a}),
+        ),
+        ("speech.control", json!({"op": "stop", "attachment": att_a})),
+        (
+            "speech.control",
+            json!({"op": "resume", "attachment": att_a}),
+        ),
+    ] {
+        let e = th.call(method, params.clone()).await.unwrap_err();
+        assert!(gone(&e), "{method} {params}: {e:#}");
+    }
+    // B heard none of it: the first it gets is what is aimed at it.
+    let r = th
+        .call("speech.control", json!({"op": "skip", "attachment": att_b}))
+        .await
+        .unwrap();
+    assert_eq!(r, json!({"speakers": 1}));
+    assert_eq!(
+        next(&mut b).await,
+        SpeechItem::Ctl {
+            op: CtlOp::Skip,
+            value: None
+        }
+    );
+    drop(b);
+    th.stop().await;
+}
+
+/// A request aimed at attachment A that waits for room on A while A detaches, and B of the
+/// same device attaches, fails ("speaker is gone"): B plays nothing of it.
+#[tokio::test]
+async fn a_request_held_up_while_its_speaker_is_replaced_plays_nowhere() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    exchange(h, "c1", 1, "One.");
+    let user = Caller::user("tui");
+    let a = h.speech_attach(speaker("dev1"), &user).unwrap();
+    let att_a = a.ack().attachment.clone().unwrap();
+    let control = |op: CtlOp, attachment: &str| SpeechControlParams {
+        op,
+        value: None,
+        speaker: None,
+        attachment: Some(attachment.into()),
+    };
+    // A reads nothing: its queue fills, and the request waits for room.
+    for _ in 0..twr_hub::hub::SPEECH_QUEUE {
+        let r = h
+            .speech_control(&control(CtlOp::Pause, &att_a), &user)
+            .await;
+        assert_eq!(r.unwrap().speakers, 1);
+    }
+    let request = {
+        let hub = h.clone();
+        let p = SpeechReadParams {
+            thread: Some("c1".into()),
+            last: Some(1),
+            attachment: Some(att_a.clone()),
+            ..Default::default()
+        };
+        tokio::spawn(async move { hub.speech_read(&p, &Caller::user("tui")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!request.is_finished(), "it waits for room on A");
+    drop(a);
+    let mut b = h.speech_attach(speaker("dev1"), &user).unwrap();
+    let att_b = b.ack().attachment.clone().unwrap();
+    let e = timeout(WAIT, request).await.unwrap().unwrap().unwrap_err();
+    assert_eq!(e.code, codes::NOT_FOUND);
+    assert!(e.message.contains("speaker is gone"), "{}", e.message);
+    let r = h.speech_control(&control(CtlOp::Skip, &att_b), &user).await;
+    assert_eq!(r.unwrap().speakers, 1);
+    assert_eq!(
+        taken(&mut b).await,
+        SpeechItem::Ctl {
+            op: CtlOp::Skip,
+            value: None
+        },
+        "B heard nothing of the request"
+    );
+    th.stop().await;
+}
+
+/// A turn that ended is read as stored by its own turn: a late final text of an older turn
+/// after its answer in the log (a runtime's notice in a turn it reopened) hides nothing of it,
+/// in `twr.db` or in the archive.
+#[tokio::test]
+async fn a_late_text_of_an_older_turn_never_hides_a_turns_stored_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    exchange(h, "c1", 1, "One.");
+    let two = exchange(h, "c1", 2, "Two.");
+    say(h, "c1", 1, "A late notice of turn one.", None);
+    let follow = || async {
+        th.call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 2, "follow": true}),
+        )
+        .await
+        .unwrap()
+    };
+    let r = follow().await;
+    assert_eq!(r["count"], 1, "{r}");
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "Two.");
+    // Turn 2's answer archived, the late text still in `twr.db`.
+    let path = twr_hub::archive::path_of(&th.db);
+    let archive = twr_hub::archive::open(&path).unwrap();
+    archive
+        .execute("ATTACH DATABASE ?1 AS hot", [th.db.to_str().unwrap()])
+        .unwrap();
+    archive
+        .execute(
+            "INSERT INTO events SELECT * FROM hot.events WHERE id = ?1",
+            [&two.id],
+        )
+        .unwrap();
+    archive.execute("DETACH DATABASE hot", []).unwrap();
+    drop(archive);
+    let hot = rusqlite::Connection::open(&th.db).unwrap();
+    hot.busy_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        hot.execute("DELETE FROM events WHERE id = ?1", [&two.id])
+            .unwrap(),
+        1
+    );
+    let r = follow().await;
+    assert_eq!(r["count"], 1, "{r}");
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "Two.");
+    drop(link);
+    th.stop().await;
+}
+
+/// A request-only speaker (`twr speak --request-only`) is sent only what names it: a request
+/// or follow aimed at no speaker reaches the others, never it (nor counts it), while one
+/// naming its attachment, device or name does. It is attached with live reading off and asks
+/// for no announcements, whatever its params say of them.
+#[tokio::test]
+async fn a_request_only_speaker_hears_only_requests_that_name_it() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    exchange(h, "c1", 1, "One.");
+    let only = SpeechAttachParams {
+        request_only: true,
+        read: vec![ReadKind::Replies, ReadKind::Commentary, ReadKind::Attention],
+        ..speaker("dilo")
+    };
+    let (ack, mut r) = attach(&th, &only).await.unwrap();
+    let att = ack.attachment.clone().unwrap();
+    let (_, mut n) = attach(&th, &speaker("tui")).await.unwrap();
+    let s = status(&th).await;
+    let dilo = s.speakers.iter().find(|s| s.device == "dilo").unwrap();
+    assert!(!dilo.state.live, "live reading off");
+    for p in [
+        json!({"thread": "c1", "last": 1}),
+        json!({"thread": "c1", "follow": true}),
+    ] {
+        let got = th.call("speech.request", p.clone()).await.unwrap();
+        assert_eq!(got["speakers"], 1, "{p}: {got}");
+        replaced(&mut n, 1).await;
+        next(&mut n).await;
+    }
+    // Named any way: it hears it.
+    for p in [
+        json!({"thread": "c1", "last": 1, "attachment": att}),
+        json!({"thread": "c1", "last": 1, "speaker": "dilo"}),
+        json!({"thread": "c1", "last": 1, "speaker": "dilo speaker"}),
+    ] {
+        let got = th.call("speech.request", p.clone()).await.unwrap();
+        assert_eq!(got["speakers"], 1, "{p}: {got}");
+        replaced(&mut r, 1).await;
+        assert_eq!(msg(&next(&mut r).await).2, "One.", "{p}");
+    }
+    // Nothing of the requests aimed at every speaker came before them, and no announcement
+    // (one that asks for them hears it).
+    let (_, mut ears) = attach(&th, &listener("ears")).await.unwrap();
+    worker(h, "w1");
+    raise(h, "w1", "w1:p1", AttentionReason::Permission);
+    assert_eq!(
+        next(&mut ears).await,
+        announce("w1", "w1 needs your permission")
+    );
+    assert!(
+        timeout(Duration::from_millis(300), r.next()).await.is_err(),
+        "nothing more"
+    );
+    drop((r, n, ears));
+    th.stop().await;
+}
+
+/// A request-only speaker has no feed: nothing live, no catch-up after a watermark (even one
+/// its params carry), no `missed`, no `orchestrator` on a switch, and its ack names no
+/// orchestrator to start a watermark at. So a regular speaker of the same device, back after
+/// it, is caught up on every reply it has not heard.
+#[tokio::test]
+async fn a_request_only_speaker_has_no_feed() {
+    let th = start().await;
+    let h = &th.hub;
+    let (_, mut link) = attach(&th, &speaker("mac")).await.unwrap();
+    let heard = exchange(h, ORCH, 1, "heard");
+    said(&mut link, "heard", MsgKind::Message, Origin::Live).await;
+    drop(link);
+    th.detached("mac").await;
+    let away = |n: u64| format!("away {n}");
+    exchange(h, ORCH, 2, &away(2));
+    // The device's request-only speaker, while the regular one is away: with the device's
+    // watermarks or without, it gets nothing of what is said.
+    for (n, watermarks) in [
+        (3, BTreeMap::from([(ORCH.to_string(), heard.seq)])),
+        (4, BTreeMap::new()),
+    ] {
+        let only = SpeechAttachParams {
+            request_only: true,
+            watermarks,
+            ..speaker("mac")
+        };
+        let (ack, mut r) = attach(&th, &only).await.unwrap();
+        assert_eq!((ack.orchestrator.as_deref(), ack.head), (None, 0));
+        exchange(h, ORCH, n, &away(n));
+        assert!(
+            timeout(Duration::from_millis(300), r.next()).await.is_err(),
+            "nothing of the feed"
+        );
+        // What names it still reaches it.
+        let got = th
+            .call("speech.request", json!({"last": 1, "speaker": "mac"}))
+            .await
+            .unwrap();
+        assert_eq!(got["speakers"], 1, "{got}");
+        replaced(&mut r, 1).await;
+        assert_eq!(msg(&next(&mut r).await).2, away(n));
+        drop(r);
+        th.detached("mac").await;
+    }
+    // The regular speaker back, where it left off: caught up on all it has not heard.
+    let p = SpeechAttachParams {
+        watermarks: BTreeMap::from([(ORCH.to_string(), heard.seq)]),
+        ..speaker("mac")
+    };
+    let (ack, mut link) = attach(&th, &p).await.unwrap();
+    assert_eq!(ack.orchestrator.as_deref(), Some(ORCH));
+    said(&mut link, &away(2), MsgKind::Message, Origin::Catchup).await;
+    said(&mut link, &away(3), MsgKind::Message, Origin::Catchup).await;
+    said(&mut link, &away(4), MsgKind::Message, Origin::Catchup).await;
+    drop(link);
+    th.detached("mac").await;
+    // A switch: no `orchestrator` item, nothing of the new one.
+    let only = SpeechAttachParams {
+        request_only: true,
+        ..speaker("mac")
+    };
+    let (_, mut r) = attach(&th, &only).await.unwrap();
+    orchestrator(h, "o2");
+    exchange(h, "o2", 1, "from o2");
+    assert!(
+        timeout(Duration::from_millis(300), r.next()).await.is_err(),
+        "nothing of the new orchestrator"
+    );
+    drop(r);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn follow_streams_and_deduplicates_a_256_character_item() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let request = json!({"thread": "c1", "turn": 1, "follow": true});
+    th.call("speech.request", request.clone()).await.unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    let item = "é".repeat(256);
+    codex(h, "c1", 1, "First sentence. ", "final_answer", &item, false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "First sentence. ", false, false, false)
+    );
+    let original = codex(
+        h,
+        "c1",
+        1,
+        "First sentence. Last sentence.",
+        "final_answer",
+        &item,
+        true,
+    );
+    part_said(&mut link, 0, "Last sentence.").await;
+    codex(h, "c1", 1, "Duplicate.", "final_answer", &item, true);
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+
+    let lookup = th.call(
+        "thread.first_final",
+        json!({"thread": "c1", "turn": 1, "item": item}),
+    );
+    assert_eq!(lookup.await.unwrap(), json!({"seq": original.seq}));
+    let response = th.call("speech.request", request).await.unwrap();
+    assert_eq!(response["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(
+        msg(&next_follow(&mut link).await).2,
+        "First sentence. Last sentence."
+    );
+    drop(link);
     th.stop().await;
 }

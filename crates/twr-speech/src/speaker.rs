@@ -24,8 +24,8 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use twr_core::config::SpeechConfig;
 use twr_core::speech::{
-    name_error, utterances, CtlOp, SpeakOpts, SpeechAttachParams, SpeechItem, SpeechStateParams,
-    TEXT_MAX,
+    name_error, utterances, utterances_more, CtlOp, Origin, SpeakOpts, SpeechAttachParams,
+    SpeechItem, SpeechStateParams, TEXT_MAX,
 };
 
 use crate::engine::{Engine, Prefs};
@@ -70,6 +70,16 @@ pub struct SpeakerOpts {
     /// Where its voices come from while it runs ([`VoicesSource`]); `None`: `config`'s, as
     /// they were when it started.
     pub voices_source: Option<VoicesSource>,
+    /// Request-only (`twr speak --request-only`): live reading off from the start and at
+    /// every attach, whatever the state file saved, and a `live` control neither turns it on
+    /// nor is saved; no announcements (`attention` is not asked for). So nothing of the feed
+    /// is said, live or caught up, and nothing of its own: only what a request or follow
+    /// naming this speaker sends ([`SpeechAttachParams::request_only`]: the hub sends it
+    /// nothing meant for every speaker, and no feed). The device's watermarks are the other
+    /// speakers': it neither sends them, nor starts, moves or saves one, and drops a live or
+    /// catch-up message, a `missed` or an announcement a hub would send it anyway, so a
+    /// regular speaker of this device catches up on all it has not heard.
+    pub request_only: bool,
 }
 
 /// The voices a speaker reads with, as a settings screen chose them: the voice of any
@@ -133,6 +143,7 @@ impl std::fmt::Debug for SpeakerOpts {
             .field("rate", &self.rate)
             .field("state", &self.state)
             .field("voices", &self.voices)
+            .field("request_only", &self.request_only)
             .finish_non_exhaustive()
     }
 }
@@ -201,6 +212,44 @@ impl Shared {
     }
 }
 
+/// Told each time a workspace's hub has attached this speaker (registered it, so a request
+/// may name it), again after each reconnect: the workspace, the speaker's device id, and the
+/// id that hub gave this registration (`SpeechAttachAck::attachment`: a request naming it
+/// reaches this speaker only; `None` from an older hub).
+pub type AttachedHook = Arc<dyn Fn(&str, &str, Option<&str>) + Send + Sync>;
+
+/// Told each time a workspace's connection ends (its registration is gone): the workspace.
+/// What the speaker still has of it (a request being said) is observed
+/// ([`SpeakerOpts::observe`]) until it is over, its last state the idle one.
+pub type DetachedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Told once as [`run_with`] ends after it started (a quit, a shutdown, also while it stood
+/// by), last: whether its engine is known to be silent. It ran the engine's stop
+/// ([`crate::player::Player::silence`]: `spd-say -C` for `spd`) for what it may still play;
+/// false when that failed, or did not finish in 3 s.
+pub type StoppedHook = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// What [`run_with`] tells beyond [`SpeakerOpts`].
+#[derive(Clone, Default)]
+pub struct Hooks {
+    /// [`AttachedHook`]; `None`: nobody.
+    pub attached: Option<AttachedHook>,
+    /// [`DetachedHook`]; `None`: nobody.
+    pub detached: Option<DetachedHook>,
+    /// [`StoppedHook`]; `None`: nobody.
+    pub stopped: Option<StoppedHook>,
+}
+
+impl std::fmt::Debug for Hooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hooks")
+            .field("attached", &self.attached.is_some())
+            .field("detached", &self.detached.is_some())
+            .field("stopped", &self.stopped.is_some())
+            .finish()
+    }
+}
+
 /// Runs a speaker on `link` with `engine` until `shutdown` resolves or `q` is pressed
 /// (`keys`; `None`: no keys, as in a TUI). Fails at start on a bad name or an unusable state
 /// file; afterwards errors are reported and the speaker goes on.
@@ -208,8 +257,20 @@ pub async fn run(
     opts: SpeakerOpts,
     link: LinkSpec,
     engine: Box<dyn Engine>,
+    keys: Option<KeyInput>,
+    shutdown: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    run_with(opts, link, engine, keys, shutdown, Hooks::default()).await
+}
+
+/// [`run`], telling `hooks`.
+pub async fn run_with(
+    opts: SpeakerOpts,
+    link: LinkSpec,
+    engine: Box<dyn Engine>,
     mut keys: Option<KeyInput>,
     shutdown: impl Future<Output = ()>,
+    hooks: Hooks,
 ) -> anyhow::Result<()> {
     if let Some(e) = name_error("name", &opts.name, 64) {
         bail!("speaker {e}");
@@ -277,7 +338,20 @@ pub async fn run(
     let params: ParamsFn = {
         let (shared, host) = (shared.clone(), host.clone());
         let (name, engine_name) = (opts.name.clone(), engine.name().to_string());
-        let (read, turn_from, catchup) = (cfg.read.clone(), cfg.turn_from, cfg.catchup_secs);
+        let request_only = opts.request_only;
+        // Request-only: no announcements asked for (and none said: live reading is off).
+        let read: Vec<_> = cfg
+            .read
+            .iter()
+            .copied()
+            .filter(|k| !(request_only && *k == twr_core::speech::ReadKind::Attention))
+            .collect();
+        let read = if read.is_empty() {
+            twr_core::speech::default_read()
+        } else {
+            read
+        };
+        let (turn_from, catchup) = (cfg.turn_from, cfg.catchup_secs);
         let store = store.clone();
         Arc::new(move |ws: &str| {
             let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -294,11 +368,17 @@ pub async fn run(
                 name: name.clone(),
                 engine: engine_name.clone(),
                 voice: s.voice.clone(),
-                live: s.state.live(&host, ws),
+                live: !request_only && s.state.live(&host, ws),
                 read: read.clone(),
                 turn_from,
-                watermarks: s.state.watermarks.clone(),
+                // Request-only: no feed to resume (the watermarks are the other speakers').
+                watermarks: if request_only {
+                    Default::default()
+                } else {
+                    s.state.watermarks.clone()
+                },
                 catchup_secs: catchup,
+                request_only,
             }
         })
     };
@@ -315,9 +395,33 @@ pub async fn run(
                     report("standing by: another speaker of this machine speaks for these hubs; this one takes over when it stops");
                     said_standby = true;
                 }
-                tokio::select! {
-                    _ = &mut shutdown => return Ok(()),
-                    () = tokio::time::sleep(OWNER_RETRY) => {}
+                // Its controls are read while it stands by: a quit (`q`, `quit`, the end of
+                // `--control stdio`'s input) ends it now. The others have nothing to act on
+                // yet (nothing is queued or playing): dropped. It said nothing: silent.
+                let retry = tokio::time::sleep(OWNER_RETRY);
+                tokio::pin!(retry);
+                let stopped = || {
+                    if let Some(stopped) = &hooks.stopped {
+                        stopped(true);
+                    }
+                };
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown => {
+                            stopped();
+                            return Ok(());
+                        }
+                        key = next_key(&mut keys) => match key {
+                            Some(Key::Quit) => {
+                                stopped();
+                                return Ok(());
+                            }
+                            Some(_) => {}
+                            // The key reader ended (the terminal went away).
+                            None => keys = None,
+                        },
+                        () = &mut retry => break,
+                    }
                 }
             }
             Err(e) => {
@@ -335,7 +439,13 @@ pub async fn run(
     // link before it passes it on, so an attach made meanwhile (a quick reconnect) has it.
     let persist: crate::link::PersistFn = {
         let (store, shared) = (store.clone(), shared.clone());
+        let request_only = opts.request_only;
         Arc::new(move |_ws: &str, p: crate::link::Persist<'_>| {
+            // Request-only: it reads no feed, so it starts none (the watermarks are the other
+            // speakers', who have yet to hear what comes after theirs).
+            if request_only {
+                return;
+            }
             let (thread, seq) = match p {
                 crate::link::Persist::Attached(ack) => match &ack.orchestrator {
                     Some(o) => (o.clone(), ack.head),
@@ -366,6 +476,9 @@ pub async fn run(
     let mut key_guard: Option<KeyGuard> = None;
     let mut player = Player::new(engine, prefs);
     let mut connected: BTreeSet<String> = BTreeSet::new();
+    // Workspaces whose connection ended while something of theirs was under way (a request
+    // still said): observed until it is over, so an observer's last word of each is idle.
+    let mut draining: BTreeSet<String> = BTreeSet::new();
     let mut said_error: Option<String> = None;
     let mut saver = Saver {
         store: store.clone(),
@@ -373,6 +486,7 @@ pub async fn run(
         report: report.clone(),
         failed: false,
         starts: Vec::new(),
+        request_only: opts.request_only,
     };
     // The machine keeps no clock: it is told each second ([`Machine::tick`]: a batch whose
     // messages stopped coming ends).
@@ -385,7 +499,8 @@ pub async fn run(
             _ = &mut shutdown => break,
             key = next_key(&mut keys) => match key {
                 Some(Key::Quit) => break,
-                Some(Key::Stop) => player.machine.stop(),
+                // Its hub is told of a follow stopped so, and sends nothing more of it.
+                Some(Key::Stop) => player.machine.stop_here(),
                 Some(Key::PauseResume) => player.machine.toggle_pause(),
                 Some(Key::Skip) => player.machine.skip(),
                 Some(Key::Pause) => player.machine.pause(),
@@ -414,10 +529,18 @@ pub async fn run(
                             }
                         }
                         // As last saved or read: the voice follows every save ([`Shared::adopt`]).
-                        let (live, voice, rate) = {
+                        let (live, voice, rate, device) = {
                             let s = shared.lock().unwrap_or_else(|p| p.into_inner());
-                            (s.state.live(&host, &ws), s.voice.clone(), s.state.rate)
+                            (
+                                !opts.request_only && s.state.live(&host, &ws),
+                                s.voice.clone(),
+                                s.state.rate,
+                                s.state.device.clone(),
+                            )
                         };
+                        if let Some(attached) = &hooks.attached {
+                            attached(&ws, &device, ack.attachment.as_deref());
+                        }
                         player.machine.set_live(&ws, live);
                         // The voice and rate as the state file has them now (another speaker
                         // of this device may have changed them), unless given on the command
@@ -429,25 +552,44 @@ pub async fn run(
                         if player.machine.prefs().rate != rate {
                             player.machine.set_rate(rate);
                         }
-                        if let Some(orch) = ack.orchestrator {
+                        if let Some(orch) = ack.orchestrator.filter(|_| !opts.request_only) {
                             let head = ack.head;
                             changes.push(Box::new(move |s| s.init_watermark(&orch, head)));
                         }
                         report(&format!(
                             "{}: connected; live reading {}",
                             place(&host, &ws),
-                            if live { "on" } else { "off" }
+                            match (live, opts.request_only) {
+                                (_, true) => "off (request-only)",
+                                (true, false) => "on",
+                                (false, false) => "off",
+                            }
                         ));
+                        draining.remove(&ws);
                         connected.insert(ws);
                     }
                     LinkEvent::Detached { ws, why } => {
                         report(&format!("{}: disconnected ({why})", place(&host, &ws)));
+                        if let Some(detached) = &hooks.detached {
+                            detached(&ws);
+                        }
                         connected.remove(&ws);
                         player.machine.detached(&ws);
+                        if opts.observe.is_some() {
+                            draining.insert(ws);
+                        }
                     }
                     LinkEvent::Note(n) => report(&n),
                     LinkEvent::Item { ws, item } => {
-                        item_to_player(&mut player, &ws, &host, item, &speak, &mut changes);
+                        item_to_player(
+                            &mut player,
+                            &ws,
+                            &host,
+                            item,
+                            &speak,
+                            opts.request_only,
+                            &mut changes,
+                        );
                     }
                 }
             }
@@ -497,10 +639,35 @@ pub async fn run(
             }
             link.report(ws, state);
         }
+        // A workspace gone: what is left of it, until nothing is. Only its own message counts
+        // as playing (another workspace's says what the speaker says), and its last line is
+        // the idle one.
+        draining.retain(|ws| {
+            let state = player.machine.state_for(ws);
+            if let Some(observe) = &opts.observe {
+                observe(ws, &state, false);
+            }
+            state.playing.is_some() || state.queued > 0 || state.following
+        });
     }
-    // Quitting stops the voice, also what speech-dispatcher still has of the chunk.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), player.silence()).await;
+    // Quitting stops the voice, also what speech-dispatcher still has of the chunk (or of
+    // one an earlier stop could not confirm silent): told to `hooks.stopped`.
+    let silent =
+        match tokio::time::timeout(std::time::Duration::from_secs(3), player.silence()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                report(&format!("speaker: the voice may still be speaking: {e:#}"));
+                false
+            }
+            Err(_) => {
+                report("speaker: the voice may still be speaking: its stop did not finish in 3 s");
+                false
+            }
+        };
     drop(key_guard);
+    if let Some(stopped) = &hooks.stopped {
+        stopped(silent);
+    }
     Ok(())
 }
 
@@ -513,6 +680,8 @@ struct Saver {
     failed: bool,
     /// Starts not saved yet: saved once the engine said the start ([`Effect::Started`]).
     starts: Vec<(String, u64)>,
+    /// [`SpeakerOpts::request_only`]: no watermark is ever saved (it plays no feed).
+    request_only: bool,
 }
 
 impl Saver {
@@ -520,6 +689,11 @@ impl Saver {
     /// shared one ([`Shared::adopt`]). Nothing to save, no write.
     fn save(&mut self, player: &mut Player, mut changes: Vec<Change>, started: bool) {
         for e in player.machine.take_effects() {
+            if self.request_only {
+                // Nothing of a feed reaches its machine; a watermark would be another
+                // speaker's to move.
+                continue;
+            }
             match e {
                 Effect::Watermark { thread, seq } => {
                     changes.push(Box::new(move |s| s.set_watermark(&thread, seq)))
@@ -583,19 +757,38 @@ async fn next_key(keys: &mut Option<KeyInput>) -> Option<Key> {
 }
 
 /// Hands an item of `ws`'s feed to the player; what to save goes to `changes`.
+/// `request_only` ([`SpeakerOpts::request_only`]): a `live` control is ignored, and what is
+/// not a request's (a live or catch-up message, `missed`, `orchestrator`, an announcement) is
+/// dropped untouched: no watermark moves for it.
 fn item_to_player(
     player: &mut Player,
     ws: &str,
     host: &str,
     item: SpeechItem,
     speak: &SpeakOpts,
+    request_only: bool,
     changes: &mut Vec<Change>,
 ) {
     let m = &mut player.machine;
+    if request_only {
+        let feed = match &item {
+            SpeechItem::Msg { origin, .. } => *origin != Origin::Request,
+            SpeechItem::Missed { .. }
+            | SpeechItem::Orchestrator { .. }
+            | SpeechItem::Announce { .. }
+            | SpeechItem::Retract { .. } => true,
+            _ => false,
+        };
+        if feed {
+            tracing::debug!("request-only: dropping an item of the feed");
+            return;
+        }
+    }
     match item {
         SpeechItem::Msg {
             thread,
             seq,
+            turn,
             mut text,
             mut truncated,
             origin,
@@ -612,17 +805,46 @@ fn item_to_player(
                 truncated = true;
             }
             m.push(Msg {
-                ws: ws.to_string(),
-                thread,
-                seq,
-                chunks: utterances(&text, speak),
-                origin,
                 batch,
                 truncated,
+                turn,
+                ..Msg::new(ws, &thread, seq, utterances(&text, speak), origin)
             })
         }
+        SpeechItem::Follow {
+            thread,
+            turn,
+            batch,
+        } => m.follow(ws, &thread, turn, batch),
+        SpeechItem::FollowEnd { batch } => m.follow_end(ws, batch),
+        SpeechItem::Part {
+            batch,
+            n,
+            seq,
+            mut text,
+            end,
+            mut truncated,
+            drop,
+        } => {
+            // No more than a hub sends of a message, whatever this one sent.
+            if text.len() > TEXT_MAX {
+                let mut cut = TEXT_MAX;
+                while !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
+                truncated = true;
+            }
+            // Only a message's first words have their first chunk cut short.
+            let chunks = if m.part_is_first(ws, batch, n) {
+                utterances(&text, speak)
+            } else {
+                utterances_more(&text, speak)
+            };
+            m.part(ws, batch, n, seq, chunks, end || truncated, truncated, drop)
+        }
         SpeechItem::Ctl { op, value } => match op {
-            CtlOp::Stop => m.stop(),
+            CtlOp::Stop => m.stop_from(ws),
             CtlOp::Pause => m.pause(),
             CtlOp::Resume => m.resume(),
             CtlOp::Skip => m.skip(),
@@ -635,6 +857,9 @@ fn item_to_player(
                     _ => tracing::debug!("a replace without batch and count: {v}"),
                 }
             }
+            // Request-only: live reading stays off, and the device's saved switch (another
+            // speaker's) is left as it is.
+            CtlOp::Live if request_only => tracing::debug!("request-only: ignoring {value:?}"),
             CtlOp::Live => {
                 if let Some(on) = value.as_ref().and_then(Value::as_bool) {
                     m.set_live(ws, on);
@@ -810,6 +1035,9 @@ mod tests {
     use std::time::Duration;
     use twr_core::speech::{MsgKind, Origin, SpeechAttachAck};
 
+    /// What the attached hook was told: (workspace, device, attachment).
+    type Told = (String, String, Option<String>);
+
     /// A speaker on a manual link with a fake engine, its state in a tempdir.
     struct Rig {
         hub: ManualHub,
@@ -819,6 +1047,12 @@ mod tests {
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         task: tokio::task::JoinHandle<anyhow::Result<()>>,
         notes: Arc<Mutex<Vec<String>>>,
+        /// What the attached hook was told.
+        attached: Arc<Mutex<Vec<Told>>>,
+        /// What the detached hook was told.
+        detached: Arc<Mutex<Vec<String>>>,
+        /// What the stopped hook was told.
+        stopped: Arc<Mutex<Vec<bool>>>,
     }
 
     fn opts(store: &StateStore, notes: &Arc<Mutex<Vec<String>>>) -> SpeakerOpts {
@@ -827,6 +1061,7 @@ mod tests {
             tty_keys_once_attached: false,
             observe: None,
             voices_source: None,
+            request_only: false,
             name: "test speaker".into(),
             config: SpeechConfig::default(),
             voice: None,
@@ -854,7 +1089,30 @@ mod tests {
         let notes = Arc::new(Mutex::new(Vec::new()));
         let mut opts = opts(store, &notes);
         change(&mut opts);
-        let task = tokio::spawn(run(
+        let attached = Arc::new(Mutex::new(Vec::new()));
+        let told = attached.clone();
+        let detached = Arc::new(Mutex::new(Vec::new()));
+        let gone = detached.clone();
+        let stopped_told = Arc::new(Mutex::new(Vec::new()));
+        let silent = stopped_told.clone();
+        let hooks = Hooks {
+            stopped: Some(Arc::new(move |quiet: bool| {
+                silent.lock().unwrap().push(quiet)
+            })),
+            attached: Some(Arc::new(
+                move |ws: &str, device: &str, attachment: Option<&str>| {
+                    told.lock().unwrap().push((
+                        ws.to_string(),
+                        device.to_string(),
+                        attachment.map(str::to_string),
+                    ))
+                },
+            )),
+            detached: Some(Arc::new(move |ws: &str| {
+                gone.lock().unwrap().push(ws.to_string())
+            })),
+        };
+        let task = tokio::spawn(run_with(
             opts,
             LinkSpec::Manual(link),
             Box::new(engine),
@@ -862,6 +1120,7 @@ mod tests {
             async move {
                 let _ = stopped.await;
             },
+            hooks,
         ));
         Rig {
             hub,
@@ -871,6 +1130,9 @@ mod tests {
             stop: Some(stop),
             task,
             notes,
+            attached,
+            detached,
+            stopped: stopped_told,
         }
     }
 
@@ -886,11 +1148,23 @@ mod tests {
             orchestrator: Option<&str>,
             head: u64,
         ) -> SpeechAttachParams {
+            self.connect_as(ws, orchestrator, head, None).await
+        }
+
+        /// [`Rig::connect`], the hub naming this registration `attachment`.
+        async fn connect_as(
+            &mut self,
+            ws: &str,
+            orchestrator: Option<&str>,
+            head: u64,
+            attachment: Option<&str>,
+        ) -> SpeechAttachParams {
             self.send(ManualEvent::Connect {
                 ws: ws.into(),
                 ack: SpeechAttachAck {
                     orchestrator: orchestrator.map(str::to_string),
                     head,
+                    attachment: attachment.map(str::to_string),
                 },
             });
             let (w, p) = self.hub.attaches.recv().await.unwrap();
@@ -1043,6 +1317,177 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(r.fake.spoken(), vec!["Five.", "Six.", "Seven."]);
         assert_eq!(r.state().watermark("T"), Some(7));
+        r.shut().await;
+    }
+
+    /// `--request-only` with live reading saved on, and announcements asked for in
+    /// `[speech] read`: it attaches with live off and without them, at its first attach and
+    /// after a reconnect, and says nothing of the feed (live, caught up, missed, announced)
+    /// nor turns live on for a `live` control (which it doesn't save either: the device's
+    /// switch is another speaker's). A request's batch is still read. The device's
+    /// watermarks are the other speakers': it sends none, and starts, moves or saves none (of
+    /// the orchestrator it is told of, of what it drops), so a regular speaker of the device
+    /// started after it resumes where it left off, and is caught up on all it has not heard.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_only_speaker_says_only_what_it_was_asked() {
+        let (_d, store) = store();
+        live_on(&store, "default");
+        // A regular speaker of this device heard T up to 2; U was never followed here.
+        store.update(|s| s.set_watermark("T", 2)).unwrap();
+        let mut r = start_with(&store, FakeEngine::timed(Duration::from_secs(1)), |o| {
+            o.request_only = true;
+            o.config.read.push(twr_core::speech::ReadKind::Attention);
+        });
+        let unsolicited = |r: &Rig, ws: &str, from: u64| {
+            r.item(ws, msg(from, "Caught up.", Origin::Catchup));
+            r.item(ws, msg(from + 1, "Live.", Origin::Live));
+            r.item(
+                ws,
+                SpeechItem::Missed {
+                    thread: "T".into(),
+                    count: 2,
+                    upto: from - 1,
+                },
+            );
+            r.item(
+                ws,
+                SpeechItem::Announce {
+                    key: "api".into(),
+                    text: "api needs your permission".into(),
+                },
+            );
+        };
+        for (head, from) in [(3, 4), (5, 20)] {
+            let p = r.connect("default", Some("U"), head).await;
+            assert!(p.request_only);
+            assert!(p.watermarks.is_empty(), "{:?}", p.watermarks);
+            assert!(!p.live, "live reading saved on, sent off");
+            assert!(!p.read.contains(&twr_core::speech::ReadKind::Attention));
+            unsolicited(&r, "default", from);
+            r.item("default", ctl(CtlOp::Live, Some(json!(true))));
+            unsolicited(&r, "default", from + 2);
+            r.item("default", SpeechItem::Orchestrator { thread: "V".into() });
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(r.fake.spoken().is_empty(), "{:?}", r.fake.spoken());
+            let st = r.state();
+            assert_eq!(
+                (st.watermark("T"), st.watermark("U"), st.watermark("V")),
+                (Some(2), None, None),
+                "no watermark started or moved"
+            );
+            assert!(
+                r.state().live("local", "default"),
+                "the saved switch is left as it was"
+            );
+            let mut live = None;
+            while let Ok((_, s)) = r.hub.states.try_recv() {
+                live = Some(s.live);
+            }
+            assert_eq!(live, Some(false), "it tells its hub live reading is off");
+            r.send(ManualEvent::Disconnect {
+                ws: "default".into(),
+            });
+        }
+        // What a request sends it is read.
+        r.connect("default", Some("T"), 30).await;
+        r.item(
+            "default",
+            ctl(CtlOp::Replace, Some(json!({"batch": 1, "count": 1}))),
+        );
+        r.item("default", req(30, "Asked for.", 1));
+        until("said", || r.fake.finished().len() == 1).await;
+        assert_eq!(r.fake.spoken(), vec!["Asked for."]);
+        assert_eq!(r.state().watermark("T"), Some(2), "a request moves none");
+        assert!(
+            r.notes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n.contains("live reading off (request-only)")),
+            "{:?}",
+            r.notes.lock().unwrap()
+        );
+        r.shut().await;
+        // The regular speaker back: it resumes T after what it heard, so its hub catches it
+        // up on what came since (`catchup`), none of it consumed by the request-only one.
+        let mut r = start(&store, FakeEngine::timed(Duration::from_millis(100)));
+        let p = r.connect("default", Some("T"), 30).await;
+        assert_eq!(p.watermarks.get("T"), Some(&2), "{:?}", p.watermarks);
+        r.item("default", msg(3, "Unheard.", Origin::Catchup));
+        until("said", || r.fake.finished().len() == 1).await;
+        assert_eq!(r.fake.spoken(), vec!["Unheard."]);
+        r.shut().await;
+    }
+
+    /// A workspace whose connection ends is told (the detached hook) at once; a request of it
+    /// still being said is observed until it is over, and its last state is the idle one:
+    /// what watches the states never keeps that workspace playing. Another workspace's
+    /// changes are not its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_workspace_gone_is_observed_until_its_request_is_said() {
+        let (_d, store) = store();
+        type Seen = (String, bool, u32, bool);
+        let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+        let watch = seen.clone();
+        let mut r = start_with(&store, FakeEngine::manual(), move |o| {
+            o.observe = Some(Arc::new(move |ws, state, speaking| {
+                watch.lock().unwrap().push((
+                    ws.to_string(),
+                    state.playing.is_some(),
+                    state.queued,
+                    speaking,
+                ))
+            }));
+        });
+        r.connect("default", Some("T"), 30).await;
+        r.connect("work", Some("W"), 1).await;
+        r.item(
+            "default",
+            ctl(CtlOp::Replace, Some(json!({"batch": 1, "count": 2}))),
+        );
+        r.item("default", req(30, "Asked for.", 1));
+        r.item("default", req(31, "And this.", 1));
+        until("speaking", || r.fake.speaking()).await;
+        r.send(ManualEvent::Disconnect {
+            ws: "default".into(),
+        });
+        until("told", || {
+            r.detached.lock().unwrap().as_slice() == ["default"]
+        })
+        .await;
+        let last = |ws: &str| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|s| s.0 == ws)
+                .cloned()
+        };
+        // Still said after the disconnect: observed as its own (playing, the next queued).
+        until("observed gone", || {
+            last("default")
+                .is_some_and(|(_, playing, queued, speaking)| playing && queued == 1 && !speaking)
+        })
+        .await;
+        // Its announcement ("Reading 2 messages."), then both.
+        for n in 1..=3 {
+            r.fake.finish();
+            until("said", || r.fake.finished().len() == n).await;
+        }
+        assert_eq!(r.fake.finished()[1..], ["Asked for.", "And this."]);
+        until("idle", || {
+            last("default") == Some(("default".into(), false, 0, false))
+        })
+        .await;
+        // Over: no more of it, whatever the others do.
+        let count = seen.lock().unwrap().len();
+        r.item("work", ctl(CtlOp::Live, Some(json!(true))));
+        until("work observed", || seen.lock().unwrap().len() > count).await;
+        assert!(
+            seen.lock().unwrap()[count..].iter().all(|s| s.0 == "work"),
+            "{:?}",
+            &seen.lock().unwrap()[count..]
+        );
         r.shut().await;
     }
 
@@ -1272,6 +1717,50 @@ mod tests {
             said[2].1.get("en").map(String::as_str),
             Some("kokoro/af_heart")
         );
+        r.shut().await;
+    }
+
+    /// A speaker standing by for another one of this machine still hears its controls: a
+    /// quit ends it there (the desktop app stopping it), the others wait for nothing, and one
+    /// left running takes over once the other lets go.
+    #[tokio::test(start_paused = true)]
+    async fn a_speaker_standing_by_quits_when_told() {
+        let (_d, store) = store();
+        let held = store.try_own(crate::state::LOCAL_HOST).unwrap().unwrap();
+        let r = start(&store, FakeEngine::manual());
+        let standing = |r: &Rig| {
+            r.notes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n.starts_with("standing by"))
+        };
+        until("standing by", || standing(&r)).await;
+        r.keys.send(Key::Quit).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), r.task)
+            .await
+            .expect("it quit while standing by")
+            .unwrap()
+            .unwrap();
+        // It said nothing: silent.
+        assert_eq!(*r.stopped.lock().unwrap(), vec![true]);
+
+        // Other controls leave it standing by; it speaks once the other one is gone.
+        let mut r = start(&store, FakeEngine::manual());
+        until("standing by", || standing(&r)).await;
+        for key in [Key::Pause, Key::Stop, Key::Skip, Key::Resume] {
+            r.keys.send(key).await.unwrap();
+        }
+        tokio::time::sleep(OWNER_RETRY * 2).await;
+        assert!(!r.task.is_finished());
+        drop(held);
+        r.connect("default", None, 0).await;
+        assert!(r
+            .notes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == "this speaker speaks now"));
         r.shut().await;
     }
 
@@ -1569,6 +2058,211 @@ mod tests {
         r.task.abort();
     }
 
+    /// The attached hook hears of each attach, a reconnect's too, with the device's id and
+    /// the hub's id of that registration (none from an older hub): a program driving the
+    /// speaker knows when a request may name it, and aims it at this registration alone.
+    #[tokio::test(start_paused = true)]
+    async fn the_attached_hook_hears_each_attach() {
+        let (_d, store) = store();
+        let mut r = start(&store, FakeEngine::timed(Duration::from_secs(1)));
+        r.connect_as("w1", None, 0, Some("a1")).await;
+        let device = r.state().device;
+        until("told", || r.attached.lock().unwrap().len() == 1).await;
+        r.send(ManualEvent::Disconnect { ws: "w1".into() });
+        r.connect_as("w1", None, 0, Some("a2")).await;
+        until("told again", || r.attached.lock().unwrap().len() == 2).await;
+        r.send(ManualEvent::Disconnect { ws: "w1".into() });
+        r.connect("w1", None, 0).await;
+        until("told by an older hub", || {
+            r.attached.lock().unwrap().len() == 3
+        })
+        .await;
+        let told = |a: Option<&str>| ("w1".to_string(), device.clone(), a.map(str::to_string));
+        assert_eq!(
+            *r.attached.lock().unwrap(),
+            vec![told(Some("a1")), told(Some("a2")), told(None)]
+        );
+        r.shut().await;
+    }
+
+    /// A follow's parts are said as they come, live off or on: the first words with their
+    /// first chunk cut at a clause, the later ones as they are.
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_is_said_part_by_part() {
+        let (_d, store) = store();
+        let mut r = start(&store, FakeEngine::timed(Duration::from_millis(100)));
+        r.connect("default", Some("T"), 0).await;
+        r.item(
+            "default",
+            SpeechItem::Follow {
+                thread: "T".into(),
+                turn: 1,
+                batch: 1,
+            },
+        );
+        let part = |text: &str, end: bool| SpeechItem::Part {
+            batch: 1,
+            n: 0,
+            seq: 4,
+            text: text.into(),
+            end,
+            truncated: false,
+            drop: false,
+        };
+        let first = "Revisé el módulo de pagos que mencionaste ayer por la tarde, y encontré dos errores en la validación. ";
+        r.item("default", part(first, false));
+        until("first words", || r.fake.finished().len() == 2).await;
+        assert_eq!(
+            r.fake.spoken(),
+            vec![
+                "Revisé el módulo de pagos que mencionaste ayer por la tarde,",
+                "y encontré dos errores en la validación."
+            ]
+        );
+        let later = "Ya corregí los dos errores de validación que encontré, y agregué pruebas para cada uno de ellos. ";
+        r.item("default", part(later, false));
+        r.item("default", part("**Listo.**", true));
+        until("all", || r.fake.finished().len() == 4).await;
+        assert_eq!(&r.fake.spoken()[2..], [later.trim(), "Listo."]);
+        assert_eq!(
+            r.state().watermark("T"),
+            Some(0),
+            "a request's: no watermark"
+        );
+        r.shut().await;
+    }
+
+    /// The hub (and `--control stdio`) hears `following` from the follow's start until its
+    /// end was said, also between two of its messages while nothing plays.
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_is_reported_until_it_ends() {
+        let (_d, store) = store();
+        let mut r = start(&store, FakeEngine::timed(Duration::from_millis(100)));
+        r.connect("default", Some("T"), 0).await;
+        let latest = |r: &mut Rig| {
+            let mut last = None;
+            while let Ok((_, s)) = r.hub.states.try_recv() {
+                last = Some(s);
+            }
+            last
+        };
+        r.item(
+            "default",
+            SpeechItem::Follow {
+                thread: "T".into(),
+                turn: 1,
+                batch: 1,
+            },
+        );
+        let part = |n: u32, text: &str| SpeechItem::Part {
+            batch: 1,
+            n,
+            seq: 4 + u64::from(n),
+            text: text.into(),
+            end: true,
+            truncated: false,
+            drop: false,
+        };
+        r.item("default", part(0, "One."));
+        until("said", || r.fake.finished().len() == 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let between = latest(&mut r).expect("a state");
+        assert!(between.playing.is_none(), "{between:?}");
+        assert!(between.following, "between its messages: {between:?}");
+        r.item("default", part(1, "Two."));
+        r.item("default", SpeechItem::FollowEnd { batch: 1 });
+        until("all said", || r.fake.finished().len() == 2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after = latest(&mut r).expect("a state");
+        assert!(!after.following && after.playing.is_none(), "{after:?}");
+        r.shut().await;
+    }
+
+    /// Stopped on the speaker itself (`s`, `stop` on its control input) during a follow, the
+    /// hub hears which follow (`stopped_follow`), to send nothing more of it; a stop with no
+    /// follow under way, or of one over, tells it nothing new.
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_stopped_here_is_told_to_its_hub() {
+        let (_d, store) = store();
+        let mut r = start(&store, FakeEngine::timed(Duration::from_millis(100)));
+        r.connect("default", Some("T"), 0).await;
+        let latest = |r: &mut Rig| {
+            let mut last = None;
+            while let Ok((_, s)) = r.hub.states.try_recv() {
+                last = Some(s);
+            }
+            last
+        };
+        r.keys.send(Key::Stop).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(latest(&mut r).and_then(|s| s.stopped_follow), None);
+        let follow = |batch: u64| SpeechItem::Follow {
+            thread: "T".into(),
+            turn: batch,
+            batch,
+        };
+        r.item("default", follow(3));
+        until("following", || latest(&mut r).is_some_and(|s| s.following)).await;
+        r.keys.send(Key::Stop).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let s = latest(&mut r).expect("a state");
+        assert_eq!((s.following, s.stopped_follow), (false, Some(3)), "{s:?}");
+        // One whose end came: nothing new to tell.
+        r.item("default", follow(4));
+        r.item("default", SpeechItem::FollowEnd { batch: 4 });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r.keys.send(Key::Stop).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let s = latest(&mut r).unwrap_or(s);
+        assert_eq!(s.stopped_follow, Some(3), "{s:?}");
+        r.shut().await;
+    }
+
+    /// A follow of one hub's replaced by another hub's request on the same speaker: the first
+    /// hub hears which follow (`stopped_follow`), to stop following it; the other hears
+    /// nothing of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_replaced_by_another_hub_is_told_to_its_hub() {
+        let (_d, store) = store();
+        let mut r = start(&store, FakeEngine::timed(Duration::from_millis(100)));
+        r.connect("a", Some("T"), 0).await;
+        r.connect("b", Some("T"), 0).await;
+        let mut last: std::collections::BTreeMap<String, SpeechStateParams> = Default::default();
+        let mut latest = |r: &mut Rig| {
+            while let Ok((ws, s)) = r.hub.states.try_recv() {
+                last.insert(ws, s);
+            }
+            last.clone()
+        };
+        r.item(
+            "a",
+            SpeechItem::Follow {
+                thread: "T".into(),
+                turn: 1,
+                batch: 3,
+            },
+        );
+        until("following", || {
+            latest(&mut r).get("a").is_some_and(|s| s.following)
+        })
+        .await;
+        r.item(
+            "b",
+            ctl(CtlOp::Replace, Some(json!({"batch": 1, "count": 1}))),
+        );
+        r.item("b", req(1, "hello", 1));
+        until("a told", || {
+            latest(&mut r)
+                .get("a")
+                .is_some_and(|s| s.stopped_follow == Some(3))
+        })
+        .await;
+        let states = latest(&mut r);
+        assert!(!states["a"].following, "{states:?}");
+        assert_eq!(states.get("b").and_then(|s| s.stopped_follow), None);
+        r.shut().await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn keys_stop_and_quit() {
         let (_d, store) = store();
@@ -1590,5 +2284,84 @@ mod tests {
             .unwrap()
             .iter()
             .any(|n| n.contains("connected")));
+    }
+
+    /// A quit runs the engine's stop for what it may still play, and tells the stopped hook
+    /// whether it is silent: false when the stop failed (`spd-say -C` failed), true after a
+    /// stop that worked, or with nothing said since the engine was last known silent.
+    #[tokio::test(start_paused = true)]
+    async fn a_quit_tells_whether_its_engine_is_silent() {
+        let (_d, store) = store();
+        live_on(&store, "default");
+        // Quit mid-chunk, its stop failing.
+        let (engine, fake) = FakeEngine::manual();
+        let mut r = start(
+            &store,
+            (engine.with_failing_stop("spd-say -C failed"), fake),
+        );
+        r.connect("default", None, 0).await;
+        r.item("default", msg(1, "One.", Origin::Live));
+        until("speaking", || r.fake.speaking()).await;
+        r.keys.send(Key::Quit).await.unwrap();
+        let (stopped, notes) = (r.stopped.clone(), r.notes.clone());
+        r.task.await.unwrap().unwrap();
+        assert_eq!(*stopped.lock().unwrap(), vec![false]);
+        assert!(notes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("may still be speaking") && n.contains("spd-say -C failed")));
+
+        // A stop that failed earlier (`s`) is tried again at the quit, nothing playing then.
+        let (engine, fake) = FakeEngine::manual();
+        let mut r = start(
+            &store,
+            (engine.with_failing_stop("spd-say -C failed"), fake),
+        );
+        r.connect("default", None, 0).await;
+        r.item("default", msg(2, "Two.", Origin::Live));
+        until("speaking", || r.fake.speaking()).await;
+        r.keys.send(Key::Stop).await.unwrap();
+        until("stopped", || !r.fake.speaking()).await;
+        let stopped = r.stopped.clone();
+        r.shut().await;
+        assert_eq!(*stopped.lock().unwrap(), vec![false]);
+
+        // Its stop works: silent.
+        let mut r = start(&store, FakeEngine::manual());
+        r.connect("default", None, 0).await;
+        r.item("default", msg(3, "Three.", Origin::Live));
+        until("speaking", || r.fake.speaking()).await;
+        let stopped = r.stopped.clone();
+        r.shut().await;
+        assert_eq!(*stopped.lock().unwrap(), vec![true]);
+
+        // Said to its end, then quit: nothing to stop, silent (a failing stop is not run).
+        let (engine, fake) = FakeEngine::manual();
+        let mut r = start(
+            &store,
+            (engine.with_failing_stop("spd-say -C failed"), fake),
+        );
+        r.connect("default", None, 0).await;
+        r.item("default", msg(4, "Four.", Origin::Live));
+        until("speaking", || r.fake.speaking()).await;
+        r.fake.finish();
+        until("finished", || r.fake.finished().len() == 1).await;
+        let stopped = r.stopped.clone();
+        r.shut().await;
+        assert_eq!(*stopped.lock().unwrap(), vec![true]);
+
+        // A stop that does not finish in time: not silent.
+        let (engine, fake) = FakeEngine::manual();
+        let mut r = start(
+            &store,
+            (engine.with_slow_stop(Duration::from_secs(10)), fake),
+        );
+        r.connect("default", None, 0).await;
+        r.item("default", msg(5, "Five.", Origin::Live));
+        until("speaking", || r.fake.speaking()).await;
+        let stopped = r.stopped.clone();
+        r.shut().await;
+        assert_eq!(*stopped.lock().unwrap(), vec![false]);
     }
 }

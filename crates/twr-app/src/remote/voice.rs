@@ -1047,6 +1047,7 @@ impl DeviceVoice {
             rate: None,
             voices: Default::default(),
             voices_source: Some(voices_source),
+            request_only: false,
             state: start.store,
             report: Some(Arc::new(|note: &str| {
                 crate::gateway_log!("phone speaker: {note}")
@@ -1407,6 +1408,7 @@ mod tests {
                         ack: SpeechAttachAck {
                             orchestrator: Some("T".into()),
                             head: 1,
+                            attachment: None,
                         },
                     })
                     .unwrap();
@@ -1637,6 +1639,7 @@ mod tests {
                 ack: SpeechAttachAck {
                     orchestrator: Some("T".into()),
                     head: 1,
+                    attachment: None,
                 },
             })
             .unwrap();

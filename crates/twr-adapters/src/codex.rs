@@ -11,8 +11,8 @@
 //! | Codex app-server                                   | twr event                                    |
 //! |----------------------------------------------------|----------------------------------------------|
 //! | `thread/start` / `thread/resume` response          | `thread.started{session_id: thread.id}` + `ext.twr.pid` |
-//! | `item/agentMessage/delta`                          | `agent.text{delta:true}`                     |
-//! | `item/completed` agentMessage                      | `agent.text{final:true}` (`ext.codex.phase`) |
+//! | `item/agentMessage/delta`                          | `agent.text{delta:true}` (`ext.codex.phase` and `.item`, the phase its item's `item/started` gave) |
+//! | `item/completed` agentMessage                      | `agent.text{final:true}` (`ext.codex.phase`, its start's when it has none and never upgraded from commentary; `ext.codex.item`) |
 //! | `item/completed` reasoning (if `thinking`)         | `agent.thinking`                             |
 //! | `item/started` commandExecution / fileChange / mcpToolCall | `agent.tool_call` (`shell` / `apply_patch` / `mcp__<server>__<tool>`) |
 //! | `item/completed` of those                          | `agent.tool_result`                          |

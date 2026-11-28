@@ -494,8 +494,14 @@ enum Cmd {
         control: Option<String>,
         /// Also say when something needs you ("api needs your permission"), as `"attention"`
         /// in `[speech] read` does.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "request_only")]
         announce: bool,
+        /// Say only what a request or follow naming this speaker sends (by its name, device or
+        /// attachment): live reading off from the start and on every attach, whatever was
+        /// saved (`/read on`, a `live` control: ignored), and nothing caught up or announced
+        /// (docs/read-aloud.md#request-only).
+        #[arg(long)]
+        request_only: bool,
     },
     /// Speech to text for talking to the orchestrator (docs/voice.md): what the desktop app
     /// runs on the machine with the microphone, with `[voice]` of this machine's config.
@@ -983,6 +989,22 @@ enum VoiceCmd {
         /// `[A-Za-z0-9._-]` only, the rest left out.
         #[arg(long = "expect", value_name = "WORDS")]
         hint: Vec<String>,
+        /// Only with a recognizer that keeps the audio on this machine (whisper): with
+        /// `[voice] engine = "command"` it fails ("not local") and runs nothing.
+        #[arg(long)]
+        local_only: bool,
+    },
+    /// `transcribe` for a program that recognizes many recordings (the desktop apps): JSON
+    /// lines on stdin and stdout, the model kept loaded by whisper.cpp's `whisper-server`
+    /// (docs/voice.md#a-recognizer-kept-warm). Ends at the end of stdin.
+    Serve {
+        /// Requests on stdin, answers on stdout (the only way it serves).
+        #[arg(long, required = true)]
+        stdio: bool,
+        /// Never start whisper-server: whisper.cpp's CLI for each recording, as `transcribe`
+        /// (also `TWR_VOICE_NO_SERVER=1`).
+        #[arg(long)]
+        no_server: bool,
     },
 }
 
@@ -1194,6 +1216,25 @@ enum SpeechCmd {
         /// Every workspace of this machine, not only the current one (`-w`).
         #[arg(long)]
         all_workspaces: bool,
+    },
+    /// Stop what the engine a speaker played with may still be playing outside it, for a
+    /// program whose `twr speak` was killed: with `--speaker`, first it waits until the guard
+    /// of every utterance of that speaker confirmed its program gone (it signals nothing);
+    /// then, with speech-dispatcher (`spd`), `spd-say -C`, waited for. Within 3 seconds;
+    /// exits 0 once silent, non-zero with why when it could not be confirmed
+    /// (docs/read-aloud.md#silence).
+    Silence {
+        /// The engine the speaker played with (`engine` of its `--control stdio` first
+        /// line); without it, `[speech] engine`'s.
+        #[arg(long, value_name = "ENGINE", value_parser = ["say", "avspeech", "spd", "command", "neural"])]
+        engine: Option<String>,
+        /// The speaker (`instance` of its `--control stdio` first line): none of its
+        /// programs is left when the engine is cancelled.
+        #[arg(long, value_name = "INSTANCE")]
+        speaker: Option<String>,
+        /// Recover free records across all speakers and report remaining paths.
+        #[arg(long, conflicts_with_all = ["engine", "speaker"])]
+        all: bool,
     },
 }
 
@@ -1524,6 +1565,17 @@ fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(twr_hub::job_gate::GATE_ARG.as_ref()) {
         twr_hub::job_gate_main(std::env::args_os().skip(1).collect());
     }
+    // An utterance's guard (`twr speech guard`, hidden: a speaker runs it as the parent of
+    // each of its programs, `twr_speech::guard`): before anything else, so nothing of twr's
+    // (arguments, logging, a runtime) touches the program it starts.
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new("speech"))
+            && args.next().as_deref() == Some(std::ffi::OsStr::new("guard"))
+        {
+            twr_speech::guard::main(args.collect());
+        }
+    }
     // The bundled desktop validates form arguments with this exact clap grammar before
     // opening a terminal. No configuration, hub, runtime or user operation is started.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--desktop-validate")) {
@@ -1563,7 +1615,13 @@ fn main() -> ExitCode {
     // its deadline, without a walk of the box's folders that hangs (a dead network mount). And
     // so does `twr speech feed`, whose proxy reads stdin the same way: once its output is gone
     // (or its speaker went quiet) it ends with stdin still open. Every line it wrote was
-    // flushed as it was written.
+    // flushed as it was written. And so does `twr voice serve` on SIGTERM, with its stdin
+    // still open: the app giving up on it waits for nothing (`serve` returned only once its
+    // recognitions were dropped, their CLIs' groups killed and copies of the recording
+    // removed, and its whisper-server's group killed; the watchdog's pipe ends with this
+    // process). And so does `twr speak --control stdio` on SIGTERM with its control input
+    // still open: `speak` returned once its voice was silenced and its state saved, and its
+    // read of stdin would hold its exit up for good.
     let relaying = matches!(
         cli.cmd,
         Some(
@@ -1574,6 +1632,13 @@ fn main() -> ExitCode {
                 }
                 | Cmd::Speech {
                     cmd: SpeechCmd::Feed { .. }
+                }
+                | Cmd::Voice {
+                    cmd: VoiceCmd::Serve { .. }
+                }
+                | Cmd::Speak {
+                    control: Some(_),
+                    ..
                 }
         )
     );
@@ -2199,6 +2264,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 ExitCode::SUCCESS
             });
         }
+        // The root's `[speech]`, as a speaker's: no hub.
+        Some(Cmd::Speech {
+            cmd:
+                SpeechCmd::Silence {
+                    engine,
+                    speaker,
+                    all,
+                },
+        }) => {
+            speech::silence(engine.as_deref(), speaker.as_deref(), all, &paths).await?;
+            return Ok(ExitCode::SUCCESS);
+        }
         // Workspaces are the root's: these work from any workspace, existing or not.
         Some(Cmd::Ws { cmd }) => {
             ws(cmd, &paths).await?;
@@ -2217,6 +2294,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             print_service,
             control,
             announce,
+            request_only,
         }) => {
             refuse_agent_action("start a speaker")?;
             if cli.socket.is_some() {
@@ -2235,6 +2313,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     print_service,
                     control_stdio: control.is_some(),
                     announce,
+                    request_only,
                 },
                 &paths,
             )
@@ -8744,8 +8823,15 @@ async fn voice(cmd: VoiceCmd, paths: &Paths) -> anyhow::Result<()> {
                 (false, None) => println!("voice: unavailable"),
             }
         }
-        VoiceCmd::Transcribe { json, hint } => {
+        VoiceCmd::Transcribe {
+            json,
+            hint,
+            local_only,
+        } => {
             let kind = twr_voice::resolve(&config.voice, &root.data_dir, path.as_deref())?;
+            if local_only {
+                twr_voice::engine::require_local(&kind)?;
+            }
             let mut recording = Vec::new();
             std::io::stdin()
                 .lock()
@@ -8769,6 +8855,51 @@ async fn voice(cmd: VoiceCmd, paths: &Paths) -> anyhow::Result<()> {
             } else {
                 writeln!(out, "{text}")?;
             }
+        }
+        VoiceCmd::Serve {
+            stdio: _,
+            no_server,
+        } => {
+            // `[voice]` is read again for each request: a new model or language applies to
+            // the next recording.
+            let load = move || {
+                let config = Config::load_from(&root)?;
+                Ok(twr_voice::serve::Setup {
+                    voice: config.voice,
+                    data_dir: root.data_dir.clone(),
+                    path: std::env::var_os("PATH"),
+                })
+            };
+            // `TWR_VOICE_NO_SERVER=1`: the same, for an app's `twr` (docs/voice.md).
+            let no_server =
+                no_server || std::env::var_os("TWR_VOICE_NO_SERVER").is_some_and(|v| v == "1");
+            let options = twr_voice::serve::Options {
+                server: !no_server,
+                ..Default::default()
+            };
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .context("handling SIGTERM")?;
+            // SIGTERM or SIGINT, or stdout's reader gone with nothing written (a client
+            // that closed it, stdin still open): at once. `serve` returns only once each
+            // recognition under way was dropped (a CLI's process group killed, its copy of
+            // the recording removed) and the server's group killed: this process then exits
+            // without waiting for its read of stdin, leaving nothing behind.
+            let shutdown = async move {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                    () = twr_voice::serve::hung_up(libc::STDOUT_FILENO) => {}
+                }
+            };
+            twr_voice::serve::run_until(
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                load,
+                options,
+                shutdown,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -10739,6 +10870,32 @@ mod tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn speak_request_only_cli_contract() {
+        let parsed = Cli::try_parse_from(["twr", "speak", "--control", "stdio", "--request-only"]);
+        assert!(
+            matches!(
+                parsed.map(|c| c.cmd),
+                Ok(Some(Cmd::Speak {
+                    request_only: true,
+                    announce: false,
+                    ..
+                }))
+            ),
+            "request-only, combinable with --control stdio"
+        );
+        // It announces nothing: the two are refused together.
+        assert!(Cli::try_parse_from(["twr", "speak", "--request-only", "--announce"]).is_err());
+    }
+
+    #[test]
+    fn voice_serve_cli_contract() {
+        assert!(Cli::try_parse_from(["twr", "voice", "serve", "--stdio"]).is_ok());
+        assert!(Cli::try_parse_from(["twr", "voice", "serve", "--stdio", "--no-server"]).is_ok());
+        // stdio is the only way it serves, and is said.
+        assert!(Cli::try_parse_from(["twr", "voice", "serve"]).is_err());
+    }
 
     #[test]
     fn voice_setup_selection_and_cli_contract() {

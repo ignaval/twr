@@ -474,6 +474,20 @@ describe("streamed transcript presentation", () => {
     ]);
     expect(blocks[1].pending).toBe(false);
   });
+  it("does not render an empty final or replace its streamed text", () => {
+    const empty = event(2, "agent.text", { final: true, text: "" });
+    expect(blocksOf([empty])).toEqual([]);
+    const blocks = blocksOf([
+      event(1, "agent.text", { delta: true, text: "Checking." }),
+      empty,
+      event(3, "agent.text", { final: true, text: "Done." }),
+    ]);
+    expect(blocks.map(({ seq, text }) => [seq, text])).toEqual([
+      [1, "Checking."],
+      [3, "Done."],
+    ]);
+    expect(blocks[0].pending).toBe(false);
+  });
   it("deduplicates replay at a live subscription boundary", () => {
     const a = event(1, "agent.text", { text: "one" }),
       b = event(2, "agent.text", { text: "two" });

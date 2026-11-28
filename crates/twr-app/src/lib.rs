@@ -207,6 +207,7 @@ pub fn allowed_method(method: &str) -> bool {
             | "thread.queue"
             | "thread.events"
             | "thread.transcript"
+            | "thread.first_final"
             | "conversation.search"
             | "thread.event_context"
             | "attention.list"

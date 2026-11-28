@@ -35,12 +35,14 @@ CREATE TABLE IF NOT EXISTS events (
     raw    TEXT,
     PRIMARY KEY (thread, seq)
 );
-CREATE INDEX IF NOT EXISTS events_thread_id ON events(thread,id);
 CREATE TABLE IF NOT EXISTS blobs (
     hash  TEXT PRIMARY KEY,
     bytes BLOB NOT NULL
 );
 "#;
+
+// Also applied when opening an existing schema-1 archive.
+const SEARCH_INDEX: &str = "CREATE INDEX IF NOT EXISTS events_thread_id ON events(thread, id);";
 
 /// The archive of the log at `db`: `archive.db` in the same directory.
 pub fn path_of(db: &Path) -> PathBuf {
@@ -60,12 +62,14 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
     }
     if version < ARCHIVE_SCHEMA_VERSION {
         conn.execute_batch(&format!(
-            "BEGIN; {ARCHIVE_SCHEMA} PRAGMA user_version = {ARCHIVE_SCHEMA_VERSION}; COMMIT;"
+            "BEGIN IMMEDIATE; {ARCHIVE_SCHEMA} {} {} {} PRAGMA user_version = {ARCHIVE_SCHEMA_VERSION}; COMMIT;",
+            crate::store::KIND_TURN_INDEX,
+            crate::store::PHASE_INDEX,
+            crate::store::ITEM_FINAL_INDEX
         ))
         .with_context(|| format!("creating the archive {}", path.display()))?;
     }
-    // Schema-1 archives created by older builds also need the search index.
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS events_thread_id ON events(thread,id);")?;
+    conn.execute_batch(SEARCH_INDEX)?;
     crate::store::restrict_db_files(path)?;
     Ok(conn)
 }
@@ -87,10 +91,8 @@ pub fn open_reader(path: &Path) -> Option<Connection> {
         conn.pragma_query_value(None, "user_version", |r| r.get(0));
     match version {
         Ok(ARCHIVE_SCHEMA_VERSION) => {
-            if let Err(error) = conn
-                .execute_batch("CREATE INDEX IF NOT EXISTS events_thread_id ON events(thread,id);")
-            {
-                tracing::debug!(%error,"archive search index unavailable");
+            if let Err(error) = conn.execute_batch(SEARCH_INDEX) {
+                tracing::debug!(%error, "archive indexes unavailable");
             }
             Some(conn)
         }
@@ -113,6 +115,51 @@ pub fn open_reader(path: &Path) -> Option<Connection> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn existing_archives_defer_the_kind_index_and_can_query_before_it_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let archive = open(&path).unwrap();
+        archive
+            .execute_batch(
+                r#"DROP INDEX events_kind_turn;
+               DROP INDEX events_codex_phase_turn;
+               DROP INDEX events_item_final;
+               INSERT INTO events(thread, seq, id, v, ts, turn, source, kind, data)
+               VALUES ('t1', 1, '01', 1, '2026-11-06T12:00:00.000Z', 2, 'hub', 'agent.text',
+                       '{"text":"kept","final":true,"ext":{"codex":{"phase":"final_answer","item":"A"}}}');"#,
+            )
+            .unwrap();
+        drop(archive);
+        let reader = open_reader(&path).unwrap();
+        let writer = open(&path).unwrap();
+        let indexed = "SELECT seq FROM events INDEXED BY events_kind_turn";
+        for conn in [&reader, &writer] {
+            assert!(conn.prepare(indexed).is_err());
+            assert_eq!(
+                crate::store::item_final_page(conn, "t1", 2, "A", 1..=9, 1).unwrap()[0].seq,
+                1
+            );
+            assert!(crate::store::turn_has_phase(conn, "t1", 2).unwrap());
+            assert_eq!(
+                crate::store::turn_final_page(conn, "t1", 2, 1..=i64::MAX as u64, false, 1)
+                    .unwrap()[0]
+                    .seq,
+                1
+            );
+        }
+
+        crate::store::build_archive_kind_turn_index(&path).unwrap();
+        crate::store::build_phase_index(&path).unwrap();
+        assert!(crate::store::turn_has_phase(&reader, "t1", 2).unwrap());
+        assert_eq!(
+            reader
+                .query_row(indexed, [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
 
     #[test]
     fn existing_archives_gain_search_cursor_index_without_changing_data_or_schema() {

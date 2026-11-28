@@ -4,8 +4,8 @@
 //!
 //! | method              | params                                              | result |
 //! |---------------------|-----------------------------------------------------|--------|
-//! | `hello`             | `{client, token?, protocol?}`                       | `{client, identity, workspace, why?}` (`why`: for an agent's connection, why it counts as one, [`Conn::why`]) |
-//! | `hub.info`          | -                                                   | `{version, build, checkpoint_build, runner_protocol, drainable_protocols, listening, pid, db, started_at, threads, control_head, open_attention, orchestrator, boxes: [{name, transport, state, online, version, refused, last_error, notes, os, arch, build, running_build, switch_pending, restart_pending, epoch, launch, drain, agents}], agents, accounts, client, identity, why?, warnings}` (`why`: as `hello`'s; `accounts`: every runtime's, without directories, `hub::accounts`; the orchestrator and agents get each box's `name, state, online, version, agents` only, and of each agent `runtime, found, login`: `hub::box_agents`) |
+//! | `hello`             | `{client, token?, protocol?}`                       | `{client, identity, workspace, workspace_name, hub_session, why?}` (`why`: for an agent's connection, why it counts as one, [`Conn::why`]; `hub_session`: this hub process's random identity, `Hub::session`) |
+//! | `hub.info`          | -                                                   | `{version, build, checkpoint_build, runner_protocol, drainable_protocols, listening, pid, db, started_at, hub_session, threads, control_head, open_attention, orchestrator, boxes: [{name, transport, state, online, version, refused, last_error, notes, os, arch, build, running_build, switch_pending, restart_pending, epoch, launch, drain, agents}], agents, accounts, client, identity, why?, warnings}` (`why`: as `hello`'s; `accounts`: every runtime's, without directories, `hub::accounts`; the orchestrator and agents get each box's `name, state, online, version, agents` only, and of each agent `runtime, found, login`: `hub::box_agents`) |
 //! | `hub.glance`        | -                                                   | `{workspace, threads, running, permissions, questions, active, orchestrator: {id, name, status, preview, preview_seq} \| null}`: the hub's counts in one call, for the TUI's workspace sidebar (`hub::glance`) |
 //! | `box.add`           | `{name}` (users only)                               | `{box, transport, listening}`: box `name` of `config.toml` / `boxes.toml`, read again, added to the running hub (`hub::boxes`) |
 //! | `box.install`       | `{name}` (users only)                               | `{box}`: SSH box `name`'s supervisor tries again now (`crate::ssh_box`) |
@@ -19,7 +19,8 @@
 //! | `thread.spawn_status` | `{operation_id}` | durable operation |
 //! | `conversation.search` | `{query, thread?, before?:event_id, limit?}` | literal case-insensitive search across messages, tool output and decisions, including archive; `{items, next, more, workspace}` |
 //! | `thread.event_context` | `{thread, event_id, before?, after?, query?}` | exact event plus nearby events in its recorded workspace/thread, including archive |
-//! | `thread.transcript` | `{thread, turn?, since_seq?, limit?}` | filtered semantic events (reasoning included, streamed deltas not), default latest turn |
+//! | `thread.transcript` | `{thread, turn?, since_seq?, limit?}` | filtered semantic events (reasoning, `turn.withdrawn` and `turn.interrupted` included, streamed deltas not), default latest turn |
+//! | `thread.first_final` | `{thread, turn, item}` | `{seq: number \| null}`: earliest nonblank `final_answer` final for the exact turn and runtime item, after hydration, in the log or archive (including late finals). Older hubs return unknown method. |
 //! | `thread.new`        | `{project, runtime?, name?, mode?, model?, effort?, aliases?, box?, worktree?, no_worktree?, base?}` | thread object |
 //! | `thread.list`       | -                                                   | `[thread object]` |
 //! | `thread.get`        | `{thread}`                                          | thread object + `attention: [item]` |
@@ -72,11 +73,11 @@
 //! | `memory.read`       | `{name}`                                            | a note of `memory.list` with its `body` |
 //! | `memory.save`       | `{name, type, description, body, rev?}`             | `{name, rev, op: saved \| updated, count, bytes}` (`conflict` when `rev` is stale, or missing for a note that exists) |
 //! | `memory.forget`     | `{name, rev?}`                                      | `{name, op: forgotten, count}` |
-//! | `speech.attach`     | `{device, name, engine, voice?, live?, read?, turn_from?, watermarks?, catchup_secs?}` (users only) | ack `{orchestrator, head}`, then `{"stream":"speech","item":{...}}` items (`msg`, `ctl`, `missed`, `orchestrator`; `announce` and `retract` with `read` naming `attention`): a speaker reads the orchestrator's messages aloud (`hub::speech`, `twr_core::speech`); `conflict` while a speaker of the device is attached |
-//! | `speech.state`      | `{playing?, queued, batch?, paused, live, voice?, rate, error?}` (on the connection that attached a speaker) | `{ok: true}`: what that speaker plays, for `speech.status` |
-//! | `speech.request`    | `{thread?, last? \| seq?, speaker?}` (users only)   | `{count, speakers, thread}`: reads the last `last` messages, or the one at `seq`, on the speakers now, as one batch (`hub::speech`) |
-//! | `speech.control`    | `{op, value?, speaker?}` (users only)               | `{speakers}`: stop, pause, resume, skip, live, voice or rate, sent to the speakers |
-//! | `speech.status`     | - (users only)                                      | `{speakers: [{device, name, engine, since, playing?, queued, batch?, paused, live, voice?, rate, error?}]}` |
+//! | `speech.attach`     | `{device, name, engine, voice?, live?, read?, turn_from?, watermarks?, catchup_secs?}` (users only) | ack `{orchestrator, head, attachment}` (`attachment`: this registration's id, new per attach), then `{"stream":"speech","item":{...}}` items (`msg`, `ctl`, `missed`, `orchestrator`; `announce` and `retract` with `read` naming `attention`): a speaker reads the orchestrator's messages aloud (`hub::speech`, `twr_core::speech`); `conflict` while a speaker of the device is attached |
+//! | `speech.state`      | `{playing?, queued, batch?, paused, live, voice?, rate, error?, following?}` (on the connection that attached a speaker) | `{ok: true}`: what that speaker plays, for `speech.status` |
+//! | `speech.request`    | `{thread?, last? \| seq?, speaker?, attachment?}`, or `{thread?, follow, turn? \| seq?, after?, speaker?, attachment?}` (users only) | `{count, speakers, thread}`: reads the last `last` messages, or the one at `seq`, on the speakers now, as one batch; with `follow`, a turn's answer as it is written (`hub::speech`); `after`: optional sequence cutoff for answer items; `attachment`: only that registration of a speaker, `not_found` ("speaker is gone") once it is gone |
+//! | `speech.control`    | `{op, value?, speaker?, attachment?}` (users only)  | `{speakers}`: stop, pause, resume, skip, live, voice or rate, sent to the speakers (`attachment` as `speech.request`'s) |
+//! | `speech.status`     | - (users only)                                      | `{speakers: [{device, name, engine, since, playing?, queued, batch?, paused, live, voice?, rate, error?}], workspace, features}` (`workspace`: the id of the workspace this hub serves; `features`: `follow`, `attachment`, `follow-after`) |
 //! | `usage.get`         | -                                                   | `{now, runtimes: [{runtime, account, label, plan, windows: [{window, label, used_pct, resets_at, minutes}], observed_at, age_secs, stale, source}]}` |
 //! | `account.list`      | `{runtime?}` (not agents)                           | `{runtimes: {<runtime>: {shown, native, native_dir?, native_var?, accounts: [{runtime, name, native, dir, share, source, login, method, note, checked_at, removed, threads, conflict?, shared_credentials?, retained_paths?}]}}, now}`: every runtime that takes accounts (or `runtime`), the native account first (`hub::accounts`); `native_dir` (the runtime's own directory as the hub has it, `null` when none) and `native_var` (`{name, set, value?}`: its selector variable in the hub's environment) for each runtime that takes accounts; the orchestrator gets no `dir`, `native_dir`, `native_var`, `shared_credentials` nor `retained_paths` (`[{thread, path}]`: its threads given its directory by a path it is no longer configured with) |
 //! | `account.add`       | `{runtime, account, dir?, share?, native?, dry_run?, after_native_name?}` (users only) | `{runtime, account, native, dir, share, source, config, existing, recorded}`: records `account.added` unless config.toml declares it or a live record says the same; `dry_run` records nothing; `after_native_name` (a named account's dry run only) answers as if the native account were named that first, that rename checked too |
@@ -546,6 +547,7 @@ pub async fn serve(
     let sub_count = Arc::new(SubCount::default());
     tokio::pin!(signal);
     twr_core::trace::mark("hub: serving");
+    hub.start_optional_index_builds();
     loop {
         tokio::select! {
             r = listener.accept() => match r {
@@ -770,6 +772,7 @@ pub const METHODS: &[&str] = &[
     "thread.trim",
     "thread.events",
     "thread.transcript",
+    "thread.first_final",
     "conversation.search",
     "thread.event_context",
     "thread.subscribe",
@@ -868,6 +871,7 @@ pub const ORCHESTRATOR_METHODS: &[&str] = &[
     "thread.resume",
     "thread.events",
     "thread.transcript",
+    "thread.first_final",
     "conversation.search",
     "thread.event_context",
     "thread.subscribe",
@@ -954,6 +958,7 @@ pub const AGENT_METHODS: &[&str] = &[
     "thread.get",
     "thread.events",
     "thread.transcript",
+    "thread.first_final",
     "conversation.search",
     "thread.event_context",
     "thread.subscribe",
@@ -2438,8 +2443,8 @@ async fn call_async(
         }
         // Sent to the speakers attached, each in its turn (`hub::speech`).
         "speech.request" => {
-            let p: twr_core::speech::SpeechRequestParams = params(p)?;
-            let out = hub.speech_request(&p, caller).await?;
+            let p: twr_core::speech::SpeechReadParams = params(p)?;
+            let out = hub.speech_read(&p, caller).await?;
             serde_json::to_value(out).map_err(internal)
         }
         "speech.control" => {
@@ -2738,7 +2743,7 @@ async fn hello(hub: &Hub, conn: &mut Conn, p: Value) -> Result<Value, RpcError> 
         conn.client = format!("device:{}", device.id);
         conn.device = Some(device);
         return Ok(
-            json!({"client":conn.client,"identity":format!("user:{}",conn.client),"workspace":hub.workspace(),"workspace_name":hub.workspace_name()}),
+            json!({"client":conn.client,"identity":format!("user:{}",conn.client),"workspace":hub.workspace(),"workspace_name":hub.workspace_name(),"hub_session":hub.session()}),
         );
     }
     if conn.device.is_some() {
@@ -2803,7 +2808,7 @@ async fn hello(hub: &Hub, conn: &mut Conn, p: Value) -> Result<Value, RpcError> 
             conn.client = p.client;
             conn.token = Some(token);
             Ok(
-                json!({ "client": conn.client, "identity": "orchestrator", "workspace": hub.workspace(), "workspace_name": hub.workspace_name() }),
+                json!({ "client": conn.client, "identity": "orchestrator", "workspace": hub.workspace(), "workspace_name": hub.workspace_name(), "hub_session": hub.session() }),
             )
         }
         // Once a connection presented a token it stays the orchestrator's (or nobody's, when
@@ -2832,6 +2837,7 @@ async fn hello(hub: &Hub, conn: &mut Conn, p: Value) -> Result<Value, RpcError> 
                 "identity": identity,
                 "workspace": hub.workspace(),
                 "workspace_name": hub.workspace_name(),
+                "hub_session": hub.session(),
             });
             if let Some(why) = conn.why() {
                 out["why"] = json!(why);
@@ -3211,7 +3217,11 @@ fn call(
         }
         "speech.status" => {
             let _: EmptyParams = params(p)?;
-            serde_json::to_value(hub.speech_status(caller)?).map_err(internal)
+            let mut v = serde_json::to_value(hub.speech_status(caller)?).map_err(internal)?;
+            // What this hub's `speech.*` can do beyond the first version: a client asks for a
+            // follow only of one that says `follow`.
+            v["features"] = serde_json::json!(twr_core::speech::FEATURES);
+            Ok(v)
         }
         "thread.activity" => Ok(hub.thread_activity()),
         "hub.glance" => hub.glance(),
@@ -3445,10 +3455,23 @@ fn call(
                 hub.transcript_events(&p.thread, p.since_seq, p.turn, limit + 1)?;
             let (page, more) = page(&events, limit, |e| e)?;
             let next = page.last().map_or(since, |_| events[page.len() - 1].seq);
+            let phased_turns =
+                hub.transcript_phased_turns(&thread, &events[..page.len()], p.turn)?;
             Ok(
                 json!({ "thread": thread, "events": page, "since_seq": since,
-                "last_seq": next, "next": next, "turn": turn, "more": more }),
+                "last_seq": next, "next": next, "turn": turn, "more": more, "phased_turns": phased_turns }),
             )
+        }
+        "thread.first_final" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct FirstFinalParams {
+                thread: String,
+                turn: u64,
+                item: String,
+            }
+            let p: FirstFinalParams = required_params(p)?;
+            Ok(json!({ "seq": hub.thread_first_final(&p.thread, p.turn, &p.item)? }))
         }
         "control.read" => {
             let p: ControlParams = params(p)?;
@@ -3902,8 +3925,13 @@ mod tests {
             format!("device:{}", device.id),
             "{r}"
         );
+        // This hub process's session, the same in `hello` and `hub.info`.
+        let session = r["result"]["hub_session"].clone();
+        assert_eq!(session.as_str().map(str::len), Some(26), "{r}");
+        assert_eq!(session, hub.session());
         let r = call(2, "hub.info", Value::Null).await.unwrap();
         assert!(r["result"].is_object(), "{r}");
+        assert_eq!(r["result"]["hub_session"], session, "{r}");
         std::fs::write(&records, b"{\"devices\": [").unwrap();
         let r = call(3, "hub.info", Value::Null).await.unwrap();
         assert_eq!(r["error"]["code"], codes::INTERNAL, "{r}");

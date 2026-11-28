@@ -668,6 +668,173 @@ fn interrupt_waits_for_the_turn_id() {
     assert_eq!(tr.interrupt(), None, "sent once");
 }
 
+/// Every streamed text carries its item's phase (`item/started` says it) and the item's id,
+/// as its final text does: a reader knows the final answer from commentary as it streams
+/// (`docs/read-aloud.md`, "As it is written").
+#[test]
+fn deltas_carry_their_items_phase() {
+    for name in ["resume", "mcp_elicitation", "cancel", "approve"] {
+        let r = replay(name);
+        // Item id -> phase of the final texts.
+        let mut finals = std::collections::HashMap::new();
+        let mut deltas = Vec::new();
+        for e in &r.events {
+            let EventBody::AgentText(t) = &e.body else {
+                continue;
+            };
+            let codex = t.ext.as_ref().and_then(|x| x.get("codex"));
+            let phase = codex.and_then(|c| c.get("phase")).and_then(Value::as_str);
+            let item = codex.and_then(|c| c.get("item")).and_then(Value::as_str);
+            if t.is_final {
+                if let (Some(i), Some(p)) = (item, phase) {
+                    finals.insert(i.to_string(), p.to_string());
+                }
+            } else {
+                deltas.push((item.map(str::to_string), phase.map(str::to_string)));
+            }
+        }
+        assert!(!deltas.is_empty(), "{name}");
+        for (item, phase) in deltas {
+            let item = item.unwrap_or_else(|| panic!("{name}: a delta without its item"));
+            assert!(phase.is_some(), "{name}: {item}");
+            // An interrupted item has no final text.
+            if let Some(f) = finals.get(&item) {
+                assert_eq!(Some(f), phase.as_ref(), "{name}: {item}");
+            }
+        }
+        assert!(
+            finals.values().any(|p| p == "commentary") || name != "resume",
+            "{name}: both phases"
+        );
+    }
+}
+
+/// The final texts of the `resume` recording after `edit` rewrote each completion.
+fn edited_finals(edit: impl Fn(&mut Value)) -> Vec<AgentText> {
+    edited_finals_skipping_deltas(edit, None)
+}
+
+fn edited_finals_skipping_deltas(edit: impl Fn(&mut Value), skip: Option<&str>) -> Vec<AgentText> {
+    let lines = fixture("resume")
+        .into_iter()
+        .filter_map(|(dir, line)| {
+            let mut j = parse(&line);
+            if dir == "<<"
+                && j["method"] == "item/agentMessage/delta"
+                && skip.is_some_and(|id| j["params"]["itemId"] == id)
+            {
+                return None;
+            }
+            if dir == "<<"
+                && j["method"] == "item/completed"
+                && j["params"]["item"]["type"] == "agentMessage"
+            {
+                edit(&mut j["params"]["item"]);
+                return Some((dir, j.to_string()));
+            }
+            Some((dir, line))
+        })
+        .collect();
+    let r = replay_lines(
+        lines,
+        new_translator(&fixture_cfg("resume"), Default::default()),
+        1,
+    );
+    r.events
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EventBody::AgentText(t) if t.is_final => Some(t),
+            _ => None,
+        })
+        .collect()
+}
+
+fn final_phases(edit: impl Fn(&mut Value)) -> Vec<(String, Option<String>)> {
+    edited_finals(edit)
+        .iter()
+        .filter_map(|t| {
+            let codex = t.ext.as_ref()?.get("codex")?;
+            let item = codex["item"].as_str()?;
+            let phase = codex["phase"].as_str();
+            Some((item.to_string(), phase.map(str::to_string)))
+        })
+        .collect()
+}
+
+#[test]
+fn a_blank_completion_retains_its_streamed_text_and_phase() {
+    for wanted_phase in ["commentary", "final_answer"] {
+        let id = final_phases(|_| {})
+            .into_iter()
+            .find(|(_, phase)| phase.as_deref() == Some(wanted_phase))
+            .unwrap()
+            .0;
+        let streamed: String = fixture("resume")
+            .into_iter()
+            .map(|(_, line)| parse(&line))
+            .filter(|j| j["method"] == "item/agentMessage/delta" && j["params"]["itemId"] == id)
+            .map(|j| j["params"]["delta"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!streamed.is_empty());
+
+        for blank in ["", " \t\n\u{2003}"] {
+            let edit = |item: &mut Value| {
+                if item["id"] == id {
+                    item["text"] = json!(blank);
+                    item.as_object_mut().unwrap().remove("phase");
+                }
+            };
+            for (skip, expected) in [(None, streamed.as_str()), (Some(id.as_str()), "")] {
+                let finals = edited_finals_skipping_deltas(edit, skip);
+                let final_text = finals
+                    .iter()
+                    .map(|t| serde_json::to_value(t).unwrap())
+                    .find(|t| t["ext"]["codex"]["item"] == id)
+                    .expect("the final is recorded");
+                assert_eq!(final_text["text"], expected);
+                assert_eq!(final_text["final"], true);
+                assert_eq!(
+                    final_text["ext"]["codex"],
+                    json!({"phase": wanted_phase, "item": id})
+                );
+            }
+        }
+    }
+}
+
+/// A completion without a phase keeps the one its `item/started` gave (and its deltas carried):
+/// a commentary item's stored text is never classified as the answer for lack of a phase.
+#[test]
+fn a_final_without_a_phase_keeps_its_starts() {
+    let recorded = final_phases(|_| {});
+    let missing = final_phases(|item| {
+        item.as_object_mut().unwrap().remove("phase");
+    });
+    let null = final_phases(|item| item["phase"] = Value::Null);
+    assert_eq!(recorded.len(), 3, "{recorded:?}");
+    assert!(recorded
+        .iter()
+        .any(|(_, p)| p.as_deref() == Some("commentary")));
+    assert_eq!(missing, recorded);
+    assert_eq!(null, recorded);
+}
+
+/// A completion never upgrades an item its start marked commentary to the final answer (its
+/// deltas were commentary); a completion's own phase is kept otherwise.
+#[test]
+fn a_final_never_upgrades_commentary() {
+    let recorded = final_phases(|_| {});
+    let upgraded = final_phases(|item| item["phase"] = json!("final_answer"));
+    assert_eq!(upgraded, recorded, "commentary stays commentary");
+    let downgraded = final_phases(|item| item["phase"] = json!("commentary"));
+    assert!(
+        downgraded
+            .iter()
+            .all(|(_, p)| p.as_deref() == Some("commentary")),
+        "{downgraded:?}"
+    );
+}
+
 /// A `turn/started` (and even the turn's completion) before the `turn/start` answer: the turn's
 /// events and its end wait for the answer to name it twr's, then all go to twr's turn.
 #[test]

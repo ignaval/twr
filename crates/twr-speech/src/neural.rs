@@ -13,12 +13,14 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use twr_neural::audio::Output;
 use twr_neural::synth::{Say, Speech, Synth};
 
-use crate::engine::{Engine, Prefs, QuietFuture, SpeakFuture};
+use crate::engine::{Engine, Prefs, SpeakFuture, StopFuture};
 
 /// Why twr's voices can't play on a machine without an output device.
 pub const NO_OUTPUT: &str = "no audio output device for twr's voices";
@@ -103,10 +105,10 @@ impl Engine for NeuralEngine {
         true
     }
 
-    fn after_stop(&mut self) -> QuietFuture {
+    fn after_stop(&mut self) -> StopFuture {
         self.output.pause(false);
         self.output.clear();
-        Box::pin(async {})
+        Box::pin(async { Ok(()) })
     }
 
     fn prepare(&mut self, next: &str, prefs: &Prefs) {
@@ -144,21 +146,34 @@ async fn play(mut speech: Speech, output: Output, volume: f32) -> anyhow::Result
     Ok(())
 }
 
-/// Which engine said the chunk being said.
+/// One of [`AutoEngine`]'s engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
     System,
     Neural,
 }
 
+impl Side {
+    const ALL: [Side; 2] = [Side::System, Side::Neural];
+}
+
 /// `auto`: twr's own voices for theirs, the system's engine for any other (see the module
 /// documentation). Either may be missing: a voice that needs it fails with why.
+///
+/// Each engine's silence is its own: a chunk of twr's voices said to its end says nothing of
+/// speech-dispatcher, which an earlier stop (`spd-say -C`) may have failed to silence. So each
+/// side that may still speak is marked (from the moment a chunk starts on it until one is said
+/// to its end there or its stop confirms it). Each side can also report earlier unresolved
+/// utterances. [`Engine::after_stop`] stops every side that may still speak.
 pub struct AutoEngine {
     system: Option<Box<dyn Engine>>,
-    neural: Option<NeuralEngine>,
+    neural: Option<Box<dyn Engine>>,
     /// Why there is no neural engine (no output device), for its voices' errors.
     no_neural: &'static str,
+    /// The side of the chunk said last (pause and resume go to it).
     active: Option<Side>,
+    /// Per side ([`Side::ALL`]'s order): it may still be speaking.
+    unsure: [Arc<AtomicBool>; 2],
     /// What the engines' names were reported as.
     name: String,
 }
@@ -169,6 +184,17 @@ impl AutoEngine {
         system: Option<Box<dyn Engine>>,
         neural: Result<NeuralEngine, &'static str>,
     ) -> AutoEngine {
+        Self::with(system, neural.map(|n| Box::new(n) as Box<dyn Engine>))
+    }
+
+    /// [`AutoEngine::new`] with any engine for twr's voices (tests).
+    fn with(
+        system: Option<Box<dyn Engine>>,
+        neural: Result<Box<dyn Engine>, &'static str>,
+    ) -> AutoEngine {
+        // The first line's engine, which `twr speech silence --engine` takes once the speaker
+        // is gone: the system's, the only one that can outlive it (twr's voices play inside
+        // the speaker's process).
         let name = match &system {
             Some(s) => s.name().to_string(),
             None => "neural".to_string(),
@@ -182,6 +208,7 @@ impl AutoEngine {
             neural,
             no_neural,
             active: None,
+            unsure: Default::default(),
             name,
         }
     }
@@ -196,11 +223,12 @@ impl AutoEngine {
     fn engine(&mut self, side: Side) -> Option<&mut (dyn Engine + 'static)> {
         match side {
             Side::System => self.system.as_deref_mut(),
-            Side::Neural => self
-                .neural
-                .as_mut()
-                .map(|n| n as &mut (dyn Engine + 'static)),
+            Side::Neural => self.neural.as_deref_mut(),
         }
+    }
+
+    fn unsure(&self, side: Side) -> &Arc<AtomicBool> {
+        &self.unsure[side as usize]
     }
 }
 
@@ -213,8 +241,18 @@ impl Engine for AutoEngine {
         let side = Self::side(prefs);
         self.active = Some(side);
         let no_neural = self.no_neural;
+        let unsure = self.unsure(side).clone();
         match self.engine(side) {
-            Some(e) => e.speak(chunk, prefs),
+            Some(e) => {
+                let speak = e.speak(chunk, prefs);
+                unsure.store(true, Ordering::SeqCst);
+                Box::pin(async move {
+                    let r = speak.await;
+                    // Said to its end: nothing of this side is left. Failed: it may be.
+                    unsure.store(r.is_err(), Ordering::SeqCst);
+                    r
+                })
+            }
             None => {
                 let err = match side {
                     Side::Neural => anyhow!("{no_neural}"),
@@ -245,11 +283,43 @@ impl Engine for AutoEngine {
         }
     }
 
-    fn after_stop(&mut self) -> QuietFuture {
-        match self.active.and_then(|side| self.engine(side)) {
-            Some(e) => e.after_stop(),
-            None => Box::pin(async {}),
+    /// Stops every side that may still speak: the chunk's, and one whose stop failed before.
+    /// An error when any could not confirm it (that side stays marked, to be tried again).
+    fn after_stop(&mut self) -> StopFuture {
+        let mut stops = Vec::new();
+        for side in Side::ALL {
+            let unsure = self.unsure(side).clone();
+            if let Some(e) = self
+                .engine(side)
+                .filter(|e| unsure.load(Ordering::SeqCst) || e.unconfirmed())
+            {
+                stops.push((e.after_stop(), unsure));
+            }
         }
+        Box::pin(async move {
+            let mut failed = Vec::new();
+            for (stop, unsure) in stops {
+                let r = stop.await;
+                unsure.store(r.is_err(), Ordering::SeqCst);
+                if let Err(e) = r {
+                    failed.push(format!("{e:#}"));
+                }
+            }
+            if failed.is_empty() {
+                Ok(())
+            } else {
+                Err(anyhow!("{}", failed.join("; ")))
+            }
+        })
+    }
+
+    fn unconfirmed(&self) -> bool {
+        self.unsure.iter().any(|u| u.load(Ordering::SeqCst))
+            || self
+                .system
+                .iter()
+                .chain(&self.neural)
+                .any(|e| e.unconfirmed())
     }
 }
 
@@ -327,6 +397,114 @@ mod tests {
             e.to_string().contains("twr voices install supertonic"),
             "{e}"
         );
+    }
+
+    /// `auto` with a system engine (`spd`'s stand-in) and one for twr's voices, both fakes,
+    /// in a player; the system's stops failing (`spd-say -C`).
+    fn auto_player() -> (
+        crate::player::Player,
+        crate::engine::FakeHandle,
+        crate::engine::FakeHandle,
+    ) {
+        let (system, sh) = FakeEngine::manual();
+        let (neural, nh) = FakeEngine::manual();
+        let auto = AutoEngine::with(
+            Some(Box::new(system.with_failing_stop("spd-say -C failed"))),
+            Ok(Box::new(neural)),
+        );
+        let mut p = crate::player::Player::new(Box::new(auto), Prefs::default());
+        p.machine.set_live("w", true);
+        (p, sh, nh)
+    }
+
+    fn live(seq: u64, chunk: &str) -> crate::player::Msg {
+        crate::player::Msg::new(
+            "w",
+            "T",
+            seq,
+            vec![chunk.to_string()],
+            twr_core::speech::Origin::Live,
+        )
+    }
+
+    /// A system chunk stopped, its stop failing (speech-dispatcher may still speak), then a
+    /// chunk of twr's voices: neither that chunk said to its end nor its own stop that worked
+    /// silences the system's engine. A quit stops it again, and is silent only once that is
+    /// confirmed.
+    #[tokio::test(start_paused = true)]
+    async fn auto_is_silent_only_once_every_engine_that_spoke_is() {
+        // twr's chunk said to its end.
+        let (mut p, sh, nh) = auto_player();
+        p.machine.push(live(1, "One."));
+        p.sync().await;
+        assert_eq!(sh.spoken(), vec!["One."]);
+        p.machine.stop();
+        p.sync().await;
+        assert_eq!(sh.stops(), 1);
+        p.machine.set_voice(Some("kokoro/ef_dora".into()));
+        p.machine.push(live(2, "Dos."));
+        p.sync().await;
+        assert_eq!(nh.spoken(), vec!["Dos."]);
+        nh.finish();
+        p.next_done().await;
+        p.sync().await;
+        assert_eq!(nh.finished(), vec!["Dos."]);
+        assert_eq!(nh.stops(), 0, "said to its end: nothing of twr's to stop");
+        // The quit tries the system's stop again: still failing, not silent.
+        let e = p.silence().await.unwrap_err();
+        assert!(e.to_string().contains("spd-say -C failed"), "{e}");
+        assert_eq!((sh.stops(), nh.stops()), (2, 0));
+        // Once it works, silent; and then nothing is left to run.
+        sh.fail_stops(None);
+        p.silence().await.unwrap();
+        assert_eq!(sh.stops(), 3);
+        p.silence().await.unwrap();
+        assert_eq!((sh.stops(), nh.stops()), (3, 0));
+
+        // twr's chunk stopped, its own stop working: the system's is tried too, and fails.
+        let (mut p, sh, nh) = auto_player();
+        p.machine.push(live(1, "One."));
+        p.sync().await;
+        p.machine.stop();
+        p.sync().await;
+        p.machine.set_voice(Some("kokoro/ef_dora".into()));
+        p.machine.push(live(2, "Dos."));
+        p.sync().await;
+        assert_eq!(nh.spoken().len(), 1);
+        p.machine.stop();
+        p.sync().await;
+        assert_eq!((sh.stops(), nh.stops()), (2, 1));
+        assert!(p.silence().await.is_err());
+        assert_eq!(
+            (sh.stops(), nh.stops()),
+            (3, 1),
+            "twr's, confirmed, isn't run again"
+        );
+        sh.fail_stops(None);
+        p.silence().await.unwrap();
+
+        // Only twr's voices spoke: the system's stop (failing) is never run.
+        let (mut p, sh, nh) = auto_player();
+        p.machine.set_voice(Some("kokoro/ef_dora".into()));
+        p.machine.push(live(1, "Uno."));
+        p.sync().await;
+        assert_eq!(nh.spoken().len(), 1);
+        p.silence().await.unwrap();
+        assert_eq!((sh.stops(), nh.stops()), (0, 1));
+
+        // A system chunk said to its end after its stop failed: that engine is silent again.
+        let (mut p, sh, _nh) = auto_player();
+        p.machine.push(live(1, "One."));
+        p.sync().await;
+        p.machine.stop();
+        p.sync().await;
+        p.machine.push(live(2, "Two."));
+        p.sync().await;
+        sh.finish();
+        p.next_done().await;
+        p.sync().await;
+        p.silence().await.unwrap();
+        assert_eq!(sh.stops(), 1);
     }
 
     #[test]

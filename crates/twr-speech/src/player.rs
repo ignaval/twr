@@ -26,10 +26,30 @@
 //! - **Prefaces.** `Reading N messages` before a batch of several; the workspace's name when
 //!   several workspaces read live; `long message, about N minutes` for one over two minutes;
 //!   `message cut short; the rest is on screen` after a truncated one.
+//! - **Follows** ([`Machine::follow`], [`Machine::part`]): a batch whose messages are still
+//!   being written. Each message starts open, its chunks coming with its parts; it is said as
+//!   they come (waiting for more once it said what came), and ends with its last part. It
+//!   starts once its language is known (when voices per language are set: a reply never
+//!   changes voice after its first words), or it has [`LANG_WAIT_CHARS`], or it ended. A
+//!   message taken back drops what was not said; one that gets no part for
+//!   [`FOLLOW_IDLE_TICKS`], or whose hub went away, ends cut short. The speaker keeps up to
+//!   `FOLLOW_BUFFER_MESSAGES` messages and `FOLLOW_BUFFER_BYTES` bytes of follow text,
+//!   including the current message. If a part would exceed either limit, it finishes the
+//!   buffered text in order, says the cut-short notice and stops accepting parts.
+//!   A live copy of a followed turn is not read again; other live messages wait behind the
+//!   follow's queued messages. Stop, pause and skip act on a follow as on any message (stopped
+//!   or skipped, the rest of it is dropped as it comes). A follow is under way
+//!   ([`Machine::following`], `following` in `speech.state`) from its `follow` until its hub
+//!   says it is over ([`Machine::follow_end`]) and what came of it was said, or a stop, another
+//!   request, or its hub going away ends it; also between two of its messages, while nothing
+//!   plays. A follow its hub never ends (a newer hub's failure) stops counting after
+//!   [`FOLLOW_GONE_TICKS`] with nothing of it.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use twr_core::speech::{estimate_secs, Origin, Playing, SpeechStateParams};
+use twr_core::speech::{
+    estimate_secs, Origin, Playing, SpeechStateParams, FOLLOW_BUFFER_BYTES, FOLLOW_BUFFER_MESSAGES,
+};
 
 use crate::engine::{Engine, Prefs, SpeakFuture};
 
@@ -42,6 +62,22 @@ pub const LONG_SECS: u64 = 120;
 /// How many [`Machine::tick`]s a batch still coming may go without a message of it before it
 /// ends with what came (the speaker ticks every second).
 pub const BATCH_IDLE_TICKS: u32 = 10;
+
+/// How many [`Machine::tick`]s a followed message may go without a part before it ends, cut
+/// short.
+pub const FOLLOW_IDLE_TICKS: u32 = 120;
+
+/// A followed message starts with this many characters even when its language is not known
+/// yet.
+pub const LANG_WAIT_CHARS: usize = 160;
+
+/// Turns followed that the machine remembers (their live messages are not read again).
+const FOLLOWED_MAX: usize = 64;
+
+/// How many [`Machine::tick`]s a follow may go with nothing of it (no part, nothing of it
+/// waiting or said) before it no longer counts as under way without its `follow_end`: past
+/// the longest a hub follows a turn.
+pub const FOLLOW_GONE_TICKS: u32 = twr_core::speech::FOLLOW_MAX_SECS as u32 + 60;
 
 /// A message to say, as it reaches the player (its text already in utterances).
 #[derive(Debug, Clone, PartialEq)]
@@ -60,7 +96,34 @@ pub struct Msg {
     pub batch: Option<u64>,
     /// Not all of it came.
     pub truncated: bool,
+    /// Its turn, if the hub said.
+    pub turn: Option<u64>,
+    /// More of it is coming ([`Machine::part`]).
+    pub open: bool,
+    /// Which message of a follow it is.
+    pub part: Option<u32>,
 }
+
+impl Msg {
+    /// A message with its chunks, closed.
+    pub fn new(ws: &str, thread: &str, seq: u64, chunks: Vec<String>, origin: Origin) -> Msg {
+        Msg {
+            ws: ws.to_string(),
+            thread: thread.to_string(),
+            seq,
+            chunks,
+            origin,
+            batch: None,
+            truncated: false,
+            turn: None,
+            open: false,
+            part: None,
+        }
+    }
+}
+
+/// What a speaker says after a message cut short.
+pub const CUT_SHORT: &str = "message cut short; the rest is on screen.";
 
 /// What the machine asks of the speaker around it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +158,8 @@ enum Entry {
         ws: String,
         /// An announcement's key ([`Machine::announce`]); none for the speaker's own notes.
         key: Option<String>,
+        /// The batch this notice ends, if its playback backlog overflowed.
+        follow: Option<u64>,
         /// What to say.
         text: String,
     },
@@ -130,6 +195,10 @@ struct Current {
     chunk: usize,
     /// Its place in the batch, if it is a batch message: (n from 1, of).
     batch: Option<(u32, u32)>,
+    /// The message's language, once known.
+    lang: Option<&'static str>,
+    /// Ticks since its last part (an open message).
+    idle: u32,
 }
 
 /// The `/read N` batch being read.
@@ -142,6 +211,14 @@ struct Batch {
     started: u32,
     /// Ticks since the last of its messages came (or its `replace`).
     idle: u32,
+    /// A follow's: its thread and turn.
+    follow: Option<(String, u64)>,
+    /// A follow's: the `n` of its next message.
+    next_n: u64,
+    /// A follow's: its hub said it is over ([`Machine::follow_end`]), or it went away.
+    ended: bool,
+    /// A follow's: ticks with nothing of it (no part, nothing of it waiting or said).
+    quiet: u32,
 }
 
 /// The player's state (see the module documentation). Pure: no engine, no time.
@@ -156,11 +233,19 @@ pub struct Machine {
     live: BTreeMap<String, bool>,
     /// The newest batch id each workspace's hub sent (its ids only grow while it is attached).
     latest_batch: BTreeMap<String, u64>,
+    /// Per workspace, the follow last ended here before its end came, by anything but its own
+    /// hub ([`Machine::displace`]: a stop on this speaker, another hub's request or stop, an
+    /// engine failure): its hub is told (`stopped_follow`), and sends nothing more of it.
+    stopped_follow: BTreeMap<String, u64>,
     seen: HashSet<(String, u64)>,
     /// Per thread, places handled that its watermark could not move to yet (a message waits
     /// before them): reached by the next mark that may ([`Machine::mark`]).
     deferred: BTreeMap<String, std::collections::BTreeSet<u64>>,
     seen_order: VecDeque<(String, u64)>,
+    /// Turns followed, the latest last: `(ws, thread, turn)`.
+    followed: VecDeque<(String, String, u64)>,
+    /// Per queued open message (by its batch and `n`), ticks since its last part.
+    waiting_idle: BTreeMap<(u64, u32), u32>,
     prefs: Prefs,
     next_play: u64,
     error: Option<String>,
@@ -178,9 +263,12 @@ impl Machine {
             paused: false,
             live: BTreeMap::new(),
             latest_batch: BTreeMap::new(),
+            stopped_follow: BTreeMap::new(),
             seen: HashSet::new(),
             deferred: BTreeMap::new(),
             seen_order: VecDeque::new(),
+            followed: VecDeque::new(),
+            waiting_idle: BTreeMap::new(),
             prefs,
             next_play: 1,
             error: None,
@@ -347,7 +435,7 @@ impl Machine {
                 return;
             };
             b.idle = 0;
-            if msg.chunks.is_empty() {
+            if msg.chunks.is_empty() && !msg.truncated {
                 // Nothing to say: the batch is one shorter (and may be all here now, which
                 // lets what waits behind it go on).
                 b.count -= 1;
@@ -361,6 +449,16 @@ impl Machine {
             self.queue.insert(self.batch_queued, Entry::Msg(msg));
             self.batch_queued += 1;
             self.advance();
+            return;
+        }
+        // A turn followed: its answer was read as it was written.
+        let followed = msg.turn.is_some_and(|t| {
+            self.followed
+                .iter()
+                .any(|(w, th, tu)| *w == msg.ws && *th == msg.thread && *tu == t)
+        });
+        if followed {
+            self.mark(&msg.thread, msg.seq);
             return;
         }
         if !self.first_sight(&msg.thread, msg.seq) {
@@ -394,6 +492,8 @@ impl Machine {
             return;
         }
         self.latest_batch.insert(ws.to_string(), id);
+        // A follow of another hub's, displaced: its hub stops following.
+        self.displace(Some(ws));
         self.clear();
         // Asked for: read now, paused or not.
         self.paused = false;
@@ -404,7 +504,305 @@ impl Machine {
             received: 0,
             started: 0,
             idle: 0,
+            follow: None,
+            next_n: 0,
+            ended: false,
+            quiet: 0,
         });
+    }
+
+    /// `ws`'s hub follows turn `turn` of `thread` as batch `id` (its first part comes next):
+    /// as a `replace` of `id` with no message yet, its messages coming with their parts.
+    pub fn follow(&mut self, ws: &str, thread: &str, turn: u64, id: u64) {
+        self.replace(ws, id, 0);
+        let Some(b) = self.batch.as_mut().filter(|b| b.id == id && b.ws == ws) else {
+            return;
+        };
+        b.follow = Some((thread.to_string(), turn));
+        self.followed
+            .push_back((ws.to_string(), thread.to_string(), turn));
+        while self.followed.len() > FOLLOWED_MAX {
+            self.followed.pop_front();
+        }
+    }
+
+    /// `ws`'s hub says follow `batch` is over: nothing more of it comes. A message of it still
+    /// open (a hub never leaves one) ends cut short.
+    pub fn follow_end(&mut self, ws: &str, batch: u64) {
+        let Some(b) = self
+            .batch
+            .as_mut()
+            .filter(|b| b.id == batch && b.ws == ws && b.follow.is_some() && !b.ended)
+        else {
+            return;
+        };
+        b.ended = true;
+        self.close_open(|m, _| m.ws == ws && m.batch == Some(batch), true);
+    }
+
+    /// Whether a follow of `ws`'s hub is under way (see the module documentation): begun, not
+    /// over, or over with some of it still waiting or being said.
+    pub fn following(&self, ws: &str) -> bool {
+        let Some(b) = self
+            .batch
+            .as_ref()
+            .filter(|b| b.ws == ws && b.follow.is_some())
+        else {
+            return false;
+        };
+        !b.ended || self.has_follow_messages(b.id)
+    }
+
+    /// Whether text or the cut-short notice of follow `batch` waits or is being said.
+    fn has_follow_messages(&self, batch: u64) -> bool {
+        let of = |e: &Entry| match e {
+            Entry::Msg(m) => m.batch == Some(batch) && m.part.is_some(),
+            Entry::Notice { follow, .. } => *follow == Some(batch),
+        };
+        self.current.as_ref().is_some_and(|c| of(&c.entry)) || self.queue.iter().any(of)
+    }
+
+    /// Whether a part of message `n` of follow `batch` would be its first words: the follow's
+    /// first message, none of it come yet (its first chunk is cut short: `twr_core::speech::chunk`).
+    pub fn part_is_first(&self, ws: &str, batch: u64, n: u32) -> bool {
+        if n != 0 {
+            return false;
+        }
+        let here = |m: &Msg| m.ws == ws && m.batch == Some(batch) && m.part == Some(n);
+        let queued = self
+            .queue
+            .iter()
+            .any(|e| matches!(e, Entry::Msg(m) if here(m) && !m.chunks.is_empty()));
+        let current = self
+            .current
+            .as_ref()
+            .is_some_and(|c| matches!(&c.entry, Entry::Msg(m) if here(m) && !m.chunks.is_empty()));
+        !queued && !current
+    }
+
+    /// A part of message `n` of follow `batch` of `ws`'s hub: its `chunks` added (the message
+    /// begun with its first part, after the follow's others), `end` closes it (`truncated`: cut
+    /// short, said so), `drop` ends it now. A part of a follow stopped, replaced or skipped
+    /// past is dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn part(
+        &mut self,
+        ws: &str,
+        batch: u64,
+        n: u32,
+        seq: u64,
+        chunks: Vec<String>,
+        end: bool,
+        truncated: bool,
+        drop: bool,
+    ) {
+        let Some(b) = self
+            .batch
+            .as_mut()
+            .filter(|b| b.id == batch && b.ws == ws && b.follow.is_some() && !b.ended)
+        else {
+            tracing::debug!(batch, n, "dropping a part of an inactive follow");
+            return;
+        };
+        b.idle = 0;
+        b.quiet = 0;
+        let here = |m: &Msg| m.ws == ws && m.batch == Some(batch) && m.part == Some(n);
+        let current = self.current.as_ref().and_then(|c| match &c.entry {
+            Entry::Msg(m) if here(m) => Some(m),
+            _ => None,
+        });
+        let waiting = self
+            .queue
+            .iter()
+            .take(self.batch_queued)
+            .enumerate()
+            .find_map(|(i, entry)| match entry {
+                Entry::Msg(m) if here(m) => Some((i, m)),
+                _ => None,
+            });
+        let existing = current.or(waiting.map(|(_, m)| m));
+        if existing.map_or(u64::from(n) < b.next_n, |m| !m.open && !drop) {
+            // Already ended, skipped or dropped.
+            return;
+        }
+        let new = existing.is_none();
+        let current = current.is_some();
+        let waiting = waiting.map(|(i, _)| i);
+        let empty_final = end && chunks.is_empty() && !truncated;
+        if !(drop || new && empty_final) && self.follow_buffer_full(new, &chunks) {
+            self.cut_follow(ws, batch);
+            return;
+        }
+        if current {
+            if drop {
+                self.current = None;
+                self.advance();
+                return;
+            }
+            let c = self.current.as_mut().expect("current");
+            let Entry::Msg(m) = &mut c.entry else {
+                unreachable!()
+            };
+            m.seq = seq;
+            m.chunks.extend(chunks.iter().cloned());
+            if c.lang.is_none() {
+                c.lang = twr_core::speech::language(&m.chunks.join(" "));
+            }
+            c.idle = 0;
+            let lang = c.lang;
+            c.utterances.extend(chunks);
+            c.langs.resize(c.utterances.len(), lang);
+            if end {
+                m.open = false;
+                if truncated {
+                    m.truncated = true;
+                    c.utterances.push(CUT_SHORT.into());
+                    c.langs.push(None);
+                }
+            }
+            if !m.open && c.chunk >= c.utterances.len() {
+                self.current = None;
+                self.advance();
+            }
+            return;
+        }
+        if let Some(i) = waiting {
+            let Some(Entry::Msg(m)) = self.queue.get_mut(i) else {
+                unreachable!()
+            };
+            if !drop {
+                m.seq = seq;
+                m.chunks.extend(chunks);
+                if end {
+                    m.open = false;
+                    m.truncated |= truncated;
+                }
+            }
+            if drop || !m.open {
+                self.waiting_idle.remove(&(batch, n));
+            } else {
+                self.waiting_idle.insert((batch, n), 0);
+            }
+            if drop || (!m.open && m.chunks.is_empty() && !m.truncated) {
+                self.queue.remove(i);
+                self.batch_queued -= 1;
+            }
+            self.advance();
+            return;
+        }
+        // A new message of the follow.
+        let b = self.batch.as_mut().expect("active follow");
+        b.next_n = u64::from(n) + 1;
+        if drop || empty_final {
+            self.advance();
+            return;
+        }
+        b.count += 1;
+        b.received += 1;
+        let thread_turn = b.follow.clone();
+        let (thread, turn) = thread_turn.expect("a follow");
+        let msg = Msg {
+            batch: Some(batch),
+            truncated: end && truncated,
+            turn: Some(turn),
+            open: !end,
+            part: Some(n),
+            ..Msg::new(ws, &thread, seq, chunks, Origin::Request)
+        };
+        if msg.open {
+            self.waiting_idle.insert((batch, n), 0);
+        }
+        self.queue.insert(self.batch_queued, Entry::Msg(msg));
+        self.batch_queued += 1;
+        self.advance();
+    }
+
+    /// Whether another part would exceed the limits for the current follow.
+    fn follow_buffer_full(&self, new: bool, chunks: &[String]) -> bool {
+        let retained = self
+            .queue
+            .iter()
+            .take(self.batch_queued)
+            .chain(self.current.iter().map(|c| &c.entry))
+            .filter_map(|e| match e {
+                Entry::Msg(m) if m.part.is_some() => Some(m),
+                _ => None,
+            });
+        if new && retained.clone().count() >= FOLLOW_BUFFER_MESSAGES {
+            return true;
+        }
+        let bytes: usize = retained
+            .flat_map(|m| &m.chunks)
+            .chain(chunks)
+            .map(String::len)
+            .sum();
+        bytes > FOLLOW_BUFFER_BYTES
+    }
+
+    /// Keeps accepted text in order and puts one notice after it. The hub stops sending
+    /// this follow once it receives the state update.
+    fn cut_follow(&mut self, ws: &str, batch: u64) {
+        self.displace(None);
+        self.batch.as_mut().expect("active follow").ended = true;
+        self.queue.insert(
+            self.batch_queued,
+            Entry::Notice {
+                ws: ws.to_string(),
+                key: None,
+                follow: Some(batch),
+                text: CUT_SHORT.to_string(),
+            },
+        );
+        self.batch_queued += 1;
+        self.close_open(|m, _| m.ws == ws && m.batch == Some(batch), false);
+    }
+
+    /// Ends the open messages `which` picks. The backlog limit supplies a single notice
+    /// of its own; other callers mark each unfinished message cut short.
+    fn close_open(&mut self, which: impl Fn(&Msg, u32) -> bool, truncated: bool) {
+        let mut ended_current = false;
+        if let Some(c) = self.current.as_mut() {
+            if let Entry::Msg(m) = &mut c.entry {
+                if m.open && which(m, c.idle) {
+                    m.open = false;
+                    if truncated {
+                        m.truncated = true;
+                        c.utterances.push(CUT_SHORT.into());
+                        c.langs.resize(c.utterances.len(), None);
+                    }
+                    ended_current = c.chunk >= c.utterances.len();
+                }
+            }
+        }
+        if ended_current {
+            self.current = None;
+        }
+        let mut remaining_batch = self.batch_queued;
+        let mut i = 0;
+        self.queue.retain_mut(|e| {
+            let mut keep = true;
+            if let Entry::Msg(m) = e {
+                if let (Some(b), Some(n)) = (m.batch, m.part) {
+                    let ticks = self.waiting_idle.get(&(b, n)).copied().unwrap_or(0);
+                    if m.open && which(m, ticks) {
+                        m.open = false;
+                        // A never-spoken placeholder can disappear at detach or follow end.
+                        // An item timeout still explains a stall during the follow.
+                        m.truncated |=
+                            truncated && (!m.chunks.is_empty() || ticks >= FOLLOW_IDLE_TICKS);
+                        self.waiting_idle.remove(&(b, n));
+                    }
+                    keep = m.open || !m.chunks.is_empty() || m.truncated;
+                }
+            }
+            if !keep && i < self.batch_queued {
+                remaining_batch -= 1;
+            }
+            i += 1;
+            keep
+        });
+        self.batch_queued = remaining_batch;
+        self.advance();
     }
 
     /// A second went by (the speaker ticks every second; the machine keeps no clock): a batch
@@ -413,6 +811,38 @@ impl Machine {
     /// together; the ones missing are ones this speaker could not read (a newer hub's), which
     /// would otherwise hold live reading forever.
     pub fn tick(&mut self) {
+        // Followed messages that stopped getting parts.
+        if let Some(c) = self.current.as_mut() {
+            if matches!(&c.entry, Entry::Msg(m) if m.open) {
+                c.idle += 1;
+            }
+        }
+        for t in self.waiting_idle.values_mut() {
+            *t += 1;
+        }
+        let stale = self.current.as_ref().is_some_and(|c| {
+            c.idle >= FOLLOW_IDLE_TICKS && matches!(&c.entry, Entry::Msg(m) if m.open)
+        }) || self.waiting_idle.values().any(|t| *t >= FOLLOW_IDLE_TICKS);
+        if stale {
+            self.close_open(|_, idle| idle >= FOLLOW_IDLE_TICKS, true);
+        }
+        // A follow whose end never comes stops counting as under way.
+        let quiet = self
+            .batch
+            .as_ref()
+            .filter(|b| b.follow.is_some() && !b.ended)
+            .is_some_and(|b| !self.has_follow_messages(b.id));
+        if let Some(b) = self.batch.as_mut().filter(|b| b.follow.is_some()) {
+            if quiet {
+                b.quiet += 1;
+                if b.quiet >= FOLLOW_GONE_TICKS {
+                    tracing::debug!(id = b.id, "a follow's end never came");
+                    b.ended = true;
+                }
+            } else {
+                b.quiet = 0;
+            }
+        }
         let Some(b) = self.batch.as_mut().filter(|b| b.received < b.count) else {
             return;
         };
@@ -446,9 +876,12 @@ impl Machine {
     pub fn detached(&mut self, ws: &str) {
         if let Some(b) = self.batch.as_mut().filter(|b| b.ws == ws) {
             b.count = b.received;
+            // A follow of it: nothing more of it comes.
+            b.ended = true;
         }
         self.live.remove(ws);
         self.latest_batch.remove(ws);
+        self.stopped_follow.remove(ws);
         let mut kept = VecDeque::new();
         let mut kept_batch = 0;
         let mut forget = Vec::new();
@@ -473,6 +906,8 @@ impl Machine {
         }
         self.queue = kept;
         self.batch_queued = kept_batch;
+        // A follow of it: no more parts can come.
+        self.close_open(|m, _| m.ws == ws, true);
         for (thread, seq) in forget {
             // A place held back behind a message let go would let the watermark pass it when
             // the next one is handled: the hub sends them again from the watermark, and they
@@ -498,9 +933,39 @@ impl Machine {
         self.batch = None;
     }
 
+    /// [`Machine::stop`] the user asked of this speaker itself (`s`, `stop` on its control
+    /// input), not its hub: a follow under way whose end has not come is told to its hub
+    /// ([`SpeechStateParams::stopped_follow`]), which sends nothing more of it.
+    pub fn stop_here(&mut self) {
+        self.displace(None);
+        self.stop();
+    }
+
+    /// [`Machine::stop`] `ws`'s hub asked for: a follow of another hub's under way is told to
+    /// that hub, as a stop here is; `ws`'s own knows it stopped its follow.
+    pub fn stop_from(&mut self, ws: &str) {
+        self.displace(Some(ws));
+        self.stop();
+    }
+
+    /// The batch is about to be dropped by `by`'s hub (none: by this speaker): a follow whose
+    /// end has not come, of another hub than `by`, is recorded for its hub
+    /// ([`SpeechStateParams::stopped_follow`]), which then sends nothing more of it. Its own
+    /// hub knows it replaced or stopped it.
+    fn displace(&mut self, by: Option<&str>) {
+        if let Some(b) = self
+            .batch
+            .as_ref()
+            .filter(|b| b.follow.is_some() && !b.ended && by != Some(b.ws.as_str()))
+        {
+            self.stopped_follow.insert(b.ws.clone(), b.id);
+        }
+    }
+
     /// Ends the current entry and drops the queue.
     fn clear(&mut self) {
         self.current = None;
+        self.waiting_idle.clear();
         let dropped: Vec<Entry> = self.queue.drain(..).collect();
         for e in &dropped {
             self.handled(e);
@@ -543,7 +1008,7 @@ impl Machine {
         }
         let is_live = |e: &Entry| match e {
             Entry::Msg(m) => m.ws == ws && m.origin != Origin::Request,
-            Entry::Notice { ws: w, .. } => w == ws,
+            Entry::Notice { ws: w, follow, .. } => w == ws && follow.is_none(),
         };
         if self.current.as_ref().is_some_and(|c| is_live(&c.entry)) {
             self.current = None;
@@ -582,6 +1047,7 @@ impl Machine {
         self.queue.push_back(Entry::Notice {
             ws: ws.to_string(),
             key: None,
+            follow: None,
             text,
         });
         self.advance();
@@ -599,6 +1065,7 @@ impl Machine {
                 ws: w,
                 key: Some(k),
                 text,
+                ..
             } if w == ws && k == key => Some(text),
             _ => None,
         });
@@ -609,6 +1076,7 @@ impl Machine {
         self.queue.push_back(Entry::Notice {
             ws: ws.to_string(),
             key: Some(key.to_string()),
+            follow: None,
             text,
         });
         self.advance();
@@ -666,13 +1134,17 @@ impl Machine {
                 self.error = None;
                 let c = self.current.as_mut().expect("current");
                 c.chunk += 1;
-                if c.chunk >= c.utterances.len() {
+                // An open message waits for more of it.
+                let open = matches!(&c.entry, Entry::Msg(m) if m.open);
+                if c.chunk >= c.utterances.len() && !open {
                     self.current = None;
                     self.advance();
                 }
             }
             Err(e) => {
                 self.error = Some(e);
+                // Nothing more of a follow is said: its hub stops following.
+                self.displace(None);
                 self.stop();
             }
         }
@@ -688,9 +1160,22 @@ impl Machine {
         if self.batch_queued == 0 && self.batch.as_ref().is_some_and(|b| b.received < b.count) {
             return;
         }
+        // A followed message waits for its first words (and its language, see the module
+        // documentation).
+        if matches!(self.queue.front(), Some(Entry::Msg(m)) if m.open && !self.ready(m)) {
+            return;
+        }
         let Some(entry) = self.queue.pop_front() else {
             return;
         };
+        if let Entry::Msg(Msg {
+            batch: Some(b),
+            part: Some(n),
+            ..
+        }) = &entry
+        {
+            self.waiting_idle.remove(&(*b, *n));
+        }
         let in_batch = self.batch_queued > 0;
         if in_batch {
             self.batch_queued -= 1;
@@ -701,31 +1186,35 @@ impl Machine {
         let mut batch = None;
         if in_batch {
             if let Some(b) = &mut self.batch {
-                if b.started == 0 && b.count > 1 {
+                if b.started == 0 && b.count > 1 && b.follow.is_none() {
                     utterances.push(format!("Reading {} messages.", b.count));
                 }
-                b.started += 1;
-                batch = Some((b.started, b.count));
+                if matches!(entry, Entry::Msg(_)) {
+                    b.started += 1;
+                    batch = Some((b.started, b.count));
+                }
             }
         }
         if several_live {
             utterances.push(format!("{}:", entry.ws()));
         }
+        let mut lang = None;
         match &entry {
             Entry::Msg(m) => {
                 let secs = estimate_secs(&m.chunks, self.prefs.rate);
-                if secs > LONG_SECS {
+                // An open message's length is not known yet.
+                if secs > LONG_SECS && !m.open {
                     utterances.push(format!(
                         "long message, about {} minutes.",
                         secs.div_ceil(60)
                     ));
                 }
-                let lang = twr_core::speech::language(&m.chunks.join(" "));
+                lang = twr_core::speech::language(&m.chunks.join(" "));
                 langs.resize(utterances.len(), None);
                 utterances.extend(m.chunks.iter().cloned());
                 langs.resize(utterances.len(), lang);
-                if m.truncated {
-                    utterances.push("message cut short; the rest is on screen.".into());
+                if m.truncated && !m.open {
+                    utterances.push(CUT_SHORT.into());
                 }
                 if m.origin != Origin::Request {
                     // Handled from its start: a restart mid-message never repeats it.
@@ -745,7 +1234,22 @@ impl Machine {
             langs,
             chunk: 0,
             batch,
+            lang,
+            idle: 0,
         });
+    }
+
+    /// Whether an open message may start: it has words, and its language is known, or need
+    /// not be (no voice per language), or it has [`LANG_WAIT_CHARS`].
+    fn ready(&self, m: &Msg) -> bool {
+        if m.chunks.is_empty() {
+            return false;
+        }
+        if self.prefs.voices.is_empty() {
+            return true;
+        }
+        let text = m.chunks.join(" ");
+        text.chars().count() >= LANG_WAIT_CHARS || twr_core::speech::language(&text).is_some()
     }
 
     /// What the speaker reports to `ws`'s hub (`speech.state`): what it plays only when that is
@@ -757,7 +1261,8 @@ impl Machine {
                 Entry::Msg(m) => Some(Playing {
                     thread: m.thread.clone(),
                     seq: m.seq,
-                    chunk: c.chunk as u32 + 1,
+                    // An open message waiting for more: at its last chunk.
+                    chunk: (c.chunk as u32 + 1).min(c.utterances.len().max(1) as u32),
                     of: c.utterances.len() as u32,
                 }),
                 Entry::Notice { .. } => None,
@@ -772,6 +1277,8 @@ impl Machine {
             voice: self.prefs.voice.clone(),
             rate: self.prefs.rate,
             error: self.error.clone(),
+            following: self.following(ws),
+            stopped_follow: self.stopped_follow.get(ws).copied(),
         }
     }
 }
@@ -792,6 +1299,14 @@ pub struct Player {
     pub machine: Machine,
     engine: Box<dyn Engine>,
     active: Option<Active>,
+    /// The chunk the engine was told of last ([`Engine::prepare`]): `(play, chunk)`.
+    prepared: Option<(u64, usize)>,
+    /// The engine is known to be silent: nothing was said yet, or the last chunk was said to
+    /// its end, or the last stop ([`Engine::after_stop`]) confirmed it. False while a chunk is
+    /// said, after one failed, and after a stop that could not confirm it. An engine made of
+    /// others (`auto`) also says when one it said with before was not confirmed
+    /// ([`Engine::unconfirmed`]): a chunk of the other said to its end is no sign of that one.
+    quiet: bool,
 }
 
 impl std::fmt::Debug for Player {
@@ -805,11 +1320,24 @@ impl std::fmt::Debug for Player {
 
 impl Player {
     /// Ends what is being said, as quitting does: the chunk's future dropped, then whatever
-    /// the engine still has silenced ([`Engine::after_stop`]: `spd-say -C`).
-    pub async fn silence(&mut self) {
-        if self.active.take().is_some() {
-            self.engine.after_stop().await;
-        }
+    /// the engine still has silenced ([`Engine::after_stop`]: `spd-say -C`), also what an
+    /// earlier stop could not confirm, or a chunk that failed may have left, on every engine
+    /// that may still speak (`auto`: the system's too after a chunk of twr's voices); and in
+    /// every case, what the programs of the chunks said or stopped left is waited for until
+    /// it is gone ([`Engine::settled`]: a chunk said to its end had its group killed, which
+    /// may not be empty yet). `Ok` once the engine is known to be silent (with nothing said
+    /// since it last was, no stop is run); an error when that could not be confirmed.
+    pub async fn silence(&mut self) -> anyhow::Result<()> {
+        self.active = None;
+        let stopped = if self.quiet && !self.engine.unconfirmed() {
+            Ok(())
+        } else {
+            self.engine.after_stop().await
+        };
+        let settled = self.engine.settled().await;
+        let r = stopped.and(settled);
+        self.quiet = r.is_ok();
+        r
     }
 
     /// A player of `engine` speaking with `prefs`.
@@ -818,6 +1346,8 @@ impl Player {
             machine: Machine::new(prefs),
             engine,
             active: None,
+            prepared: None,
+            quiet: true,
         }
     }
 
@@ -846,19 +1376,32 @@ impl Player {
             };
             if !keep {
                 self.active = None;
-                self.engine.after_stop().await;
+                let r = self.engine.after_stop().await;
+                if let Err(e) = &r {
+                    tracing::debug!("{e:#}");
+                }
+                self.quiet = r.is_ok();
             }
         }
         if self.active.is_none() && !paused {
             if let Some((key, text)) = self.machine.current() {
                 let future = self.engine.speak(text, &self.machine.current_prefs());
+                self.quiet = false;
                 self.active = Some(Active {
                     key,
                     future,
                     native_paused: false,
                 });
-                if let Some((next, prefs)) = self.machine.upcoming() {
-                    self.engine.prepare(next, &prefs);
+            }
+        }
+        // The next chunk, made while this one plays: also one that came after it started (a
+        // followed message's next part).
+        if let Some(key) = self.active.as_ref().map(|a| a.key) {
+            let next = (key.play, key.chunk + 1);
+            if self.prepared != Some(next) {
+                if let Some((text, prefs)) = self.machine.upcoming() {
+                    self.engine.prepare(text, &prefs);
+                    self.prepared = Some(next);
                 }
             }
         }
@@ -873,6 +1416,9 @@ impl Player {
         let result = (&mut a.future).await;
         let key = a.key;
         self.active = None;
+        // Said to its end: nothing of it is left. One that failed (`spd-say` killed by someone
+        // else) may have left speech-dispatcher speaking: a quit silences it.
+        self.quiet = result.is_ok();
         self.machine
             .chunk_done(key, result.map_err(|e| format!("{e:#}")));
     }
@@ -886,15 +1432,13 @@ mod tests {
     use std::time::Duration;
 
     fn msg(ws: &str, seq: u64, chunks: &[&str], origin: Origin) -> Msg {
-        Msg {
-            ws: ws.into(),
-            thread: "T".into(),
+        Msg::new(
+            ws,
+            "T",
             seq,
-            chunks: chunks.iter().map(|c| c.to_string()).collect(),
+            chunks.iter().map(|c| c.to_string()).collect(),
             origin,
-            batch: None,
-            truncated: false,
-        }
+        )
     }
 
     fn live(ws: &str, seq: u64, chunks: &[&str]) -> Msg {
@@ -1449,6 +1993,502 @@ mod tests {
         assert!(!m.live("b"));
         m.push(live("a", 2, &["again"]));
         assert_eq!(drain(&mut m), vec!["again"]);
+    }
+
+    fn chunks(c: &[&str]) -> Vec<String> {
+        c.iter().map(|c| c.to_string()).collect()
+    }
+
+    /// A part of message `n` of follow 5 of `w`.
+    fn part(m: &mut Machine, n: u32, c: &[&str], end: bool) {
+        m.part("w", 5, n, 10 + n as u64, chunks(c), end, false, false);
+    }
+
+    /// Says what the machine has now, chunk by chunk (an open message waits after it).
+    fn say_now(m: &mut Machine) -> Vec<String> {
+        drain(m)
+    }
+
+    /// A followed message is said as its parts come, waits once it said what came, and ends
+    /// with its last; the follow's next message follows; the live copy of the turn's text is
+    /// not read again, and no watermark moves.
+    #[test]
+    fn a_follow_is_said_as_it_comes() {
+        let mut m = Machine::new(Prefs::default());
+        m.set_live("w", true);
+        m.push(live("w", 3, &["before"]));
+        marks(&mut m);
+        m.follow("w", "T", 2, 5);
+        assert!(m.current().is_none(), "stopped: nothing to say yet");
+        assert_eq!(marks(&mut m), vec![]);
+        part(&mut m, 0, &["One."], false);
+        assert_eq!(say_now(&mut m), vec!["One."]);
+        assert!(m.busy(), "waits for more");
+        assert!(m.state_for("w").playing.is_some(), "still reading it");
+        part(&mut m, 0, &["Two.", "Three."], false);
+        // A live message meanwhile waits behind the follow.
+        m.push(live("w", 4, &["live after"]));
+        assert_eq!(say_now(&mut m), vec!["Two.", "Three."]);
+        part(&mut m, 0, &[], true);
+        // Its turn's text, live: read already.
+        m.push(Msg {
+            turn: Some(2),
+            ..live("w", 12, &["One. Two. Three."])
+        });
+        // The follow's next message is not here yet: what waited behind it goes on, and it
+        // comes after.
+        part(&mut m, 1, &["Second message."], true);
+        assert_eq!(say_now(&mut m), vec!["live after", "Second message."]);
+        assert!(!m.busy());
+        assert!(
+            marks(&mut m).iter().all(|e| *e != wm(10) && *e != wm(11)),
+            "a follow moves no watermark"
+        );
+    }
+
+    /// A follow displaced by another hub (its request, its follow, its stop) or by an engine
+    /// failure is told to its own hub (`stopped_follow`), as a stop on the speaker is; its own
+    /// hub's request or stop, which it knows of, is not.
+    #[test]
+    fn a_follow_displaced_by_another_hub_is_told_to_its_hub() {
+        let stopped = |m: &Machine, ws: &str| m.state_for(ws).stopped_follow;
+        // Another hub's request.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["a1", "a2"], false);
+        m.replace("b", 1, 1);
+        assert_eq!((stopped(&m, "w"), stopped(&m, "b")), (Some(5), None));
+        assert!(!m.following("w"));
+        // Another hub's follow, then its stop.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        m.follow("b", "U", 1, 1);
+        assert_eq!(stopped(&m, "w"), Some(5));
+        m.stop_from("w");
+        assert_eq!(stopped(&m, "b"), Some(1), "a's stop ended b's follow");
+        // Its own hub's request or stop: not told.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        m.replace("w", 6, 1);
+        m.follow("w", "T", 3, 7);
+        m.stop_from("w");
+        assert_eq!(stopped(&m, "w"), None);
+        // One whose end came: nothing to tell.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["a1"], true);
+        m.follow_end("w", 5);
+        m.replace("b", 1, 1);
+        assert_eq!(stopped(&m, "w"), None);
+        // An engine failure.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["a1"], false);
+        let (key, _) = m.current().unwrap();
+        m.chunk_done(key, Err("broken".into()));
+        assert_eq!(stopped(&m, "w"), Some(5));
+    }
+
+    /// Stop drops the follow's later parts; skip ends its message (later parts of it are
+    /// dropped) and goes on with the next; a message taken back ends at once.
+    #[test]
+    fn stop_skip_and_drop_act_on_a_follow() {
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["a1", "a2"], false);
+        m.stop();
+        part(&mut m, 0, &["a3"], true);
+        part(&mut m, 1, &["b"], true);
+        assert!(!m.busy(), "stopped: nothing more of it");
+
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["a1", "a2"], false);
+        assert_eq!(m.current().unwrap().1, "a1");
+        m.skip();
+        part(&mut m, 0, &["a3"], true);
+        part(&mut m, 1, &["b"], true);
+        assert_eq!(say_now(&mut m), vec!["b"]);
+
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["a1", "a2"], false);
+        m.part("w", 5, 0, 10, vec![], true, false, true);
+        assert!(!m.busy(), "taken back: what was not said is dropped");
+
+        // A part of an older follow, after a newer one: dropped.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        m.follow("w", "T", 3, 6);
+        part(&mut m, 0, &["old"], true);
+        m.part("w", 6, 0, 20, chunks(&["new"]), true, false, false);
+        assert_eq!(say_now(&mut m), vec!["new"]);
+    }
+
+    /// With a voice per language, a followed message starts once its language is known (or it
+    /// is long enough, or ended): it is said in one voice from its first words.
+    #[test]
+    fn a_follow_starts_in_its_language() {
+        let mut prefs = Prefs::default();
+        prefs.voices.insert("es".into(), "kokoro/em_santa".into());
+        let mut m = Machine::new(prefs);
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["Listo."], false);
+        assert!(m.current().is_none(), "too short to tell");
+        part(
+            &mut m,
+            0,
+            &["Ya revisé el módulo y pasan las pruebas."],
+            false,
+        );
+        assert_eq!(m.current().unwrap().1, "Listo.");
+        assert_eq!(m.current_prefs().voice.as_deref(), Some("kokoro/em_santa"));
+        let (k, _) = m.current().unwrap();
+        m.chunk_done(k, Ok(()));
+        assert_eq!(m.current_prefs().voice.as_deref(), Some("kokoro/em_santa"));
+        // Ended before its language was known: said anyway.
+        let mut prefs = Prefs::default();
+        prefs.voices.insert("es".into(), "kokoro/em_santa".into());
+        let mut m = Machine::new(prefs);
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["Ok."], false);
+        assert!(m.current().is_none());
+        part(&mut m, 0, &[], true);
+        assert_eq!(say_now(&mut m), vec!["Ok."]);
+    }
+
+    #[test]
+    fn a_current_follow_ends_in_its_language_then_uses_the_default_for_the_notice() {
+        let mut prefs = Prefs {
+            voice: Some("default-voice".into()),
+            ..Default::default()
+        };
+        prefs.voices.insert("es".into(), "spanish-voice".into());
+        let mut m = Machine::new(prefs);
+        m.follow("w", "T", 2, 5);
+        part(
+            &mut m,
+            0,
+            &["Ya revisé el módulo y pasan las pruebas."],
+            false,
+        );
+        assert_eq!(
+            say_now(&mut m),
+            ["Ya revisé el módulo y pasan las pruebas."]
+        );
+
+        m.part(
+            "w",
+            5,
+            0,
+            20,
+            chunks(&["Y eso es todo."]),
+            true,
+            true,
+            false,
+        );
+        let (key, text) = m.current().unwrap();
+        assert_eq!(text, "Y eso es todo.");
+        assert_eq!(m.current_prefs().voice.as_deref(), Some("spanish-voice"));
+        m.chunk_done(key, Ok(()));
+        assert_eq!(m.current().unwrap().1, CUT_SHORT);
+        assert_eq!(m.current_prefs().voice.as_deref(), Some("default-voice"));
+    }
+
+    #[test]
+    fn a_truncated_batch_message_still_announces_the_cut_if_it_has_no_words() {
+        let mut m = Machine::new(Prefs::default());
+        m.replace("w", 5, 1);
+        m.push(Msg {
+            batch: Some(5),
+            truncated: true,
+            ..Msg::new("w", "T", 20, Vec::new(), Origin::Request)
+        });
+        assert_eq!(say_now(&mut m), [CUT_SHORT]);
+    }
+
+    #[test]
+    fn an_empty_follow_placeholder_is_dropped_when_the_follow_ends() {
+        for detach in [false, true] {
+            let mut m = Machine::new(Prefs::default());
+            m.follow("w", "T", 2, 5);
+            part(&mut m, 0, &[], false);
+            part(&mut m, 1, &["Other answer."], false);
+            assert!(m.current().is_none());
+            if detach {
+                m.detached("w");
+            } else {
+                m.follow_end("w", 5);
+            }
+            assert_eq!(say_now(&mut m), ["Other answer.", CUT_SHORT]);
+            assert!(m.waiting_idle.is_empty());
+        }
+    }
+
+    #[test]
+    fn waiting_for_the_first_part_does_not_start_an_item_timeout() {
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        for _ in 0..=FOLLOW_IDLE_TICKS {
+            m.tick();
+        }
+        assert!(m.following("w"));
+        assert!(say_now(&mut m).is_empty());
+        part(&mut m, 0, &["The whole answer."], true);
+        m.follow_end("w", 5);
+        assert_eq!(say_now(&mut m), ["The whole answer."]);
+    }
+
+    #[test]
+    fn a_paused_follow_stops_at_its_message_limit() {
+        let mut m = Machine::new(Prefs::default());
+        m.set_live("w", true);
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["Prefix."], false);
+        assert_eq!(say_now(&mut m), ["Prefix."]);
+        m.pause();
+        m.push(live("w", 9, &["Live after."]));
+        let accepted: Vec<_> = (1..FOLLOW_BUFFER_MESSAGES)
+            .map(|n| format!("Message {n}."))
+            .collect();
+        for (i, text) in accepted.iter().enumerate() {
+            part(&mut m, (i + 1) as u32, &[text], true);
+        }
+        assert_eq!(m.state_for("w").stopped_follow, None);
+        // A burst of finals can arrive before the hub hears we stopped.
+        for n in FOLLOW_BUFFER_MESSAGES..8192 {
+            part(&mut m, n as u32, &["Rejected."], true);
+        }
+        part(&mut m, 0, &["Late suffix."], true);
+        m.follow_end("w", 5);
+        assert_eq!(m.queued(), FOLLOW_BUFFER_MESSAGES + 1);
+        assert_eq!(m.state_for("w").stopped_follow, Some(5));
+        assert!(m.following("w"), "the accepted text is still waiting");
+        assert!(m.waiting_idle.is_empty());
+        m.resume();
+        let mut expected = accepted;
+        expected.extend([CUT_SHORT.to_string(), "Live after.".to_string()]);
+        assert_eq!(say_now(&mut m), expected);
+        assert!(!m.following("w"));
+    }
+
+    #[test]
+    fn follow_byte_limit_counts_current_and_queued_parts() {
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        let quarter = "é".repeat(FOLLOW_BUFFER_BYTES / 8);
+        part(&mut m, 0, &[&quarter], false);
+        assert_eq!(say_now(&mut m), [quarter.as_str()]);
+        for n in 1..=3 {
+            part(&mut m, n, &[&quarter], false);
+        }
+        assert_eq!(m.state_for("w").stopped_follow, None);
+        // The current message retains its prefix, even after that prefix was spoken.
+        part(&mut m, 2, &["x"], false);
+        part(&mut m, 0, &["Late suffix."], true);
+        assert_eq!(m.state_for("w").stopped_follow, Some(5));
+        assert!(m.waiting_idle.is_empty());
+        let accepted = vec![quarter.as_str(); 3];
+        for text in accepted {
+            let (key, current) = m.current().unwrap();
+            assert_eq!(current, text);
+            m.chunk_done(key, Ok(()));
+        }
+        assert!(m.following("w"), "the notice still belongs to the follow");
+        assert_eq!(say_now(&mut m), [CUT_SHORT]);
+        assert!(!m.following("w"));
+
+        m.follow("w", "T", 3, 6);
+        let oversized = "x".repeat(FOLLOW_BUFFER_BYTES + 1);
+        m.part("w", 6, 0, 20, vec![oversized], true, false, false);
+        assert_eq!(m.state_for("w").stopped_follow, Some(6));
+        assert_eq!(say_now(&mut m), [CUT_SHORT]);
+        assert!(!m.following("w"));
+    }
+
+    #[test]
+    fn an_idle_item_ends_with_a_notice_before_an_interleaved_item() {
+        for prefix in [&["A prefix."][..], &[]] {
+            let mut m = Machine::new(Prefs::default());
+            m.follow("w", "T", 2, 5);
+            part(&mut m, 0, prefix, false);
+            assert_eq!(say_now(&mut m), prefix);
+            part(&mut m, 1, &["B prefix."], false);
+            for _ in 0..FOLLOW_IDLE_TICKS {
+                // B keeps receiving parts while A is idle.
+                part(&mut m, 1, &[], false);
+                m.tick();
+            }
+            assert!(m.following("w"));
+            part(&mut m, 0, &["Late A suffix."], true);
+            assert_eq!(say_now(&mut m), [CUT_SHORT, "B prefix."]);
+            part(&mut m, 1, &["B suffix."], true);
+            m.follow_end("w", 5);
+            assert_eq!(say_now(&mut m), ["B suffix."]);
+            assert!(!m.following("w"));
+            assert!(m.waiting_idle.is_empty());
+        }
+    }
+
+    /// A followed message whose parts stop coming, or whose hub went away, ends cut short.
+    #[test]
+    fn a_follow_that_stops_coming_ends_cut_short() {
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["a"], false);
+        assert_eq!(say_now(&mut m), vec!["a"]);
+        for _ in 0..FOLLOW_IDLE_TICKS - 1 {
+            m.tick();
+        }
+        assert!(m.busy());
+        m.tick();
+        assert_eq!(say_now(&mut m), vec![CUT_SHORT]);
+        assert!(!m.busy());
+
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        part(&mut m, 0, &["a"], false);
+        assert_eq!(say_now(&mut m), vec!["a"]);
+        m.detached("w");
+        assert_eq!(say_now(&mut m), vec![CUT_SHORT]);
+        assert!(!m.busy());
+    }
+
+    /// A follow is under way from its `follow` to its end and the last of it said: also
+    /// between two of its messages, while nothing plays (a Codex answer split by a tool call).
+    /// A stop, another request, its hub going away, or nothing of it for long ends it.
+    #[test]
+    fn a_follow_is_under_way_until_it_ends_and_was_said() {
+        let mut m = Machine::new(Prefs::default());
+        assert!(!m.following("w"));
+        m.follow("w", "T", 2, 5);
+        assert!(m.following("w"), "from its start, before its first words");
+        assert!(m.state_for("w").following);
+        assert!(!m.state_for("other").following, "only to its own hub");
+        part(&mut m, 0, &["One."], true);
+        assert_eq!(say_now(&mut m), vec!["One."]);
+        // Message 0 said, message 1 not here yet: nothing plays, the follow goes on.
+        assert!(m.state_for("w").playing.is_none());
+        assert!(m.following("w"));
+        part(&mut m, 1, &["Two."], true);
+        m.follow_end("w", 5);
+        assert!(m.following("w"), "ended, its last message still to say");
+        assert_eq!(say_now(&mut m), vec!["Two."]);
+        assert!(!m.following("w"), "ended and said");
+        assert!(!m.state_for("w").following);
+        // Another follow's end changes nothing.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        m.follow_end("w", 4);
+        m.follow_end("x", 5);
+        assert!(m.following("w"));
+        // A message still open at the end is cut short (a hub never leaves one).
+        part(&mut m, 0, &["a"], false);
+        assert_eq!(say_now(&mut m), vec!["a"]);
+        m.follow_end("w", 5);
+        assert_eq!(say_now(&mut m), vec![CUT_SHORT]);
+        assert!(!m.following("w"));
+        // Stopped, replaced, its hub gone.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        m.stop();
+        assert!(!m.following("w"));
+        m.follow("w", "T", 3, 6);
+        m.replace("w", 7, 1);
+        assert!(!m.following("w"));
+        m.follow("w", "T", 4, 8);
+        m.detached("w");
+        assert!(!m.following("w"));
+        // A follow whose end never comes, nothing of it for long.
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        for _ in 0..FOLLOW_GONE_TICKS - 1 {
+            m.tick();
+        }
+        assert!(m.following("w"));
+        part(&mut m, 0, &["late"], true);
+        assert_eq!(say_now(&mut m), vec!["late"]);
+        for _ in 0..FOLLOW_GONE_TICKS - 1 {
+            m.tick();
+        }
+        assert!(m.following("w"), "a part starts the count again");
+        m.tick();
+        assert!(!m.following("w"));
+    }
+
+    /// A live message of the turn followed that comes after the follow began is not read: the
+    /// follow reads it. One being said when the follow comes is stopped there.
+    #[test]
+    fn a_live_copy_of_a_followed_turn_is_not_read_again() {
+        let mut m = Machine::new(Prefs::default());
+        m.set_live("w", true);
+        m.follow("w", "T", 2, 5);
+        m.push(Msg {
+            turn: Some(2),
+            ..live("w", 12, &["It works."])
+        });
+        assert!(!m.busy(), "the follow's to read");
+        assert_eq!(
+            marks(&mut m),
+            vec![wm(12)],
+            "handled: a restart doesn't say it"
+        );
+        part(&mut m, 0, &["It works."], true);
+        assert_eq!(say_now(&mut m), vec!["It works."]);
+        // Being said live as the follow comes: stopped, the follow's copy said instead.
+        let mut m = Machine::new(Prefs::default());
+        m.set_live("w", true);
+        m.push(Msg {
+            turn: Some(3),
+            ..live("w", 20, &["Done one.", "Done two."])
+        });
+        assert_eq!(m.current().unwrap().1, "Done one.");
+        m.follow("w", "T", 3, 6);
+        assert!(m.current().is_none());
+        m.part(
+            "w",
+            6,
+            0,
+            20,
+            chunks(&["Done one.", "Done two."]),
+            true,
+            false,
+            false,
+        );
+        assert_eq!(say_now(&mut m), vec!["Done one.", "Done two."]);
+        assert!(!m.busy());
+    }
+
+    /// The engine hears of a followed message's next chunk as soon as it comes, also while
+    /// the one before it is already playing.
+    #[tokio::test(start_paused = true)]
+    async fn a_part_that_comes_while_one_plays_is_made_ahead() {
+        let (e, _h) = FakeEngine::timed(Duration::from_secs(5));
+        let prepared = Arc::new(Mutex::new(Vec::new()));
+        struct Spy(FakeEngine, Arc<Mutex<Vec<String>>>);
+        impl Engine for Spy {
+            fn name(&self) -> &str {
+                "spy"
+            }
+            fn speak(&mut self, chunk: &str, prefs: &Prefs) -> crate::engine::SpeakFuture {
+                self.0.speak(chunk, prefs)
+            }
+            fn prepare(&mut self, next: &str, _prefs: &Prefs) {
+                self.1.lock().unwrap().push(next.to_string());
+            }
+        }
+        let mut p = Player::new(Box::new(Spy(e, prepared.clone())), Prefs::default());
+        p.machine.follow("w", "T", 2, 5);
+        p.machine
+            .part("w", 5, 0, 10, chunks(&["first"]), false, false, false);
+        run_for(&mut p, Duration::from_secs(1)).await;
+        assert!(prepared.lock().unwrap().is_empty());
+        p.machine
+            .part("w", 5, 0, 10, chunks(&["second"]), true, false, false);
+        p.sync().await;
+        assert_eq!(*prepared.lock().unwrap(), vec!["second"]);
+        run_for(&mut p, Duration::from_secs(60)).await;
+        assert_eq!(*prepared.lock().unwrap(), vec!["second"], "told once");
     }
 
     /// Runs the player until it has nothing more to say, or `limit` virtual time passed.

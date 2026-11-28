@@ -155,6 +155,39 @@ pub const TURN_IDS_KEPT: usize = 64;
 /// Attention ids remembered for uniqueness.
 pub const ATTN_IDS_KEPT: usize = 4096;
 
+/// The `agentMessage` items whose phase the translator keeps for their deltas, at most.
+const PHASES_KEPT: usize = 256;
+
+/// Blank completions can recover at most a 64 KiB prefix for each of 32 unfinished items.
+const AGENT_TEXT_BYTES: usize = 64 * 1024;
+const AGENT_TEXT_ITEMS: usize = 32;
+const AGENT_TEXT_EVICTIONS: usize = 256;
+
+#[derive(Default, Debug)]
+struct StreamedText {
+    turn: Option<String>,
+    generation: u64,
+    text: String,
+    truncated: bool,
+}
+
+#[derive(Debug)]
+struct EvictedAgentText {
+    turn: Option<String>,
+    generation: u64,
+}
+
+impl StreamedText {
+    fn append(&mut self, delta: &str) {
+        if !self.truncated {
+            let available = AGENT_TEXT_BYTES - self.text.len();
+            let end = delta.floor_char_boundary(available.min(delta.len()));
+            self.text.push_str(&delta[..end]);
+            self.truncated = end < delta.len();
+        }
+    }
+}
+
 /// JSON-RPC error code for server requests twr does not handle.
 const METHOD_NOT_FOUND: i64 = -32601;
 
@@ -441,6 +474,21 @@ pub struct Translator {
     context_window: Option<u64>,
     /// Item id → summary of its `item/started` (tool calls already reported).
     items: HashMap<String, String>,
+    /// `agentMessage` item id → its `phase`, from its `item/started` until its
+    /// `item/completed`: carried onto its deltas (`ext.codex.phase`, `ext.codex.item`), so a
+    /// reader knows a final answer from commentary as it streams.
+    phases: Recent<Value>,
+    /// Text streamed by unfinished items, keyed by item id with its Codex turn id.
+    agent_text: Recent<StreamedText>,
+    /// Items whose streamed prefixes were evicted, with their turn for cleanup.
+    agent_text_evicted: Recent<EvictedAgentText>,
+    /// Start generation of recent turns. A tracked turn with forgotten losses has no
+    /// trusted generation. After history overflows, untracked turns are uncertain too.
+    agent_text_turns: Recent<Option<u64>>,
+    agent_text_generation: u64,
+    agent_text_history_lost: bool,
+    /// Latest generation of a forgotten item that had no turn id.
+    agent_text_unknown_loss: Option<u64>,
     pending: Vec<Pending>,
     /// The last [`ATTN_IDS_KEPT`] attention ids raised (ids still pending are never reused
     /// either, see [`Translator::attn_id`]).
@@ -498,6 +546,13 @@ impl Translator {
             context: None,
             context_window: None,
             items: HashMap::new(),
+            phases: Recent::new(PHASES_KEPT),
+            agent_text: Recent::new(AGENT_TEXT_ITEMS),
+            agent_text_evicted: Recent::new(AGENT_TEXT_EVICTIONS),
+            agent_text_turns: Recent::new(TURN_IDS_KEPT),
+            agent_text_generation: 0,
+            agent_text_history_lost: false,
+            agent_text_unknown_loss: None,
             pending: Vec::new(),
             used_attn_ids: Recent::new(ATTN_IDS_KEPT),
             usage: crate::usage::Reads::default(),
@@ -2247,6 +2302,9 @@ impl Translator {
         match method {
             "turn/started" => {
                 if let Some(id) = p.pointer("/turn/id").and_then(Value::as_str) {
+                    self.agent_text_generation = self.agent_text_generation.saturating_add(1);
+                    self.agent_text_turns
+                        .insert_new(id.into(), Some(self.agent_text_generation));
                     if self.ready
                         && self.current.is_none()
                         && self.queued.is_empty()
@@ -2298,9 +2356,38 @@ impl Translator {
                 let delta = str_at(p, "delta");
                 if !delta.is_empty() {
                     let turn = self.turn_of(turn_id.as_deref());
+                    // Its item's phase, as its start said (none for an item not seen start).
+                    let item = str_at(p, "itemId");
+                    if !item.is_empty() {
+                        self.start_agent_text(item, turn_id.as_deref(), false);
+                        if let Some(text) = self.agent_text.map.get_mut(item) {
+                            if text.turn.is_none() {
+                                text.turn.clone_from(&turn_id);
+                            }
+                            text.append(delta);
+                        } else if turn_id.is_none() && !self.agent_text_evicted.contains_key(item) {
+                            // A later notification may supply a turn id. Preserve the fact
+                            // that this unassociated delta was dropped in the meantime.
+                            self.remember_lost_agent_text(
+                                item.into(),
+                                EvictedAgentText {
+                                    turn: None,
+                                    generation: self.agent_text_generation,
+                                },
+                            );
+                        }
+                    }
+                    let mut codex = Map::new();
+                    if let Some(ph) = self.phases.get(item) {
+                        codex.insert("phase".into(), ph.clone());
+                    }
+                    if !item.is_empty() {
+                        codex.insert("item".into(), Value::String(item.to_string()));
+                    }
                     let body = EventBody::AgentText(AgentText {
                         text: delta.into(),
                         delta: true,
+                        ext: ext_of(codex),
                         ..Default::default()
                     });
                     self.push(out, body, turn, None);
@@ -2413,6 +2500,68 @@ impl Translator {
         }
     }
 
+    fn agent_text_may_be_missing(&self, turn: Option<&str>) -> bool {
+        self.agent_text_history_lost
+            && turn
+                .and_then(|id| self.agent_text_turns.get(id).copied().flatten())
+                .is_none_or(|generation| {
+                    self.agent_text_unknown_loss
+                        .is_some_and(|loss| generation <= loss)
+                })
+    }
+
+    fn remember_lost_agent_text(&mut self, id: String, text: EvictedAgentText) {
+        if self.agent_text_evicted.map.len() == AGENT_TEXT_EVICTIONS {
+            let oldest = self.agent_text_evicted.order.front().unwrap().clone();
+            let lost = self.agent_text_evicted.remove(&oldest).unwrap();
+            self.agent_text_history_lost = true;
+            if let Some(turn) = lost.turn {
+                if let Some(generation) = self.agent_text_turns.map.get_mut(&turn) {
+                    *generation = None;
+                }
+            } else {
+                // A turn started after this item was first observed cannot own it.
+                self.agent_text_unknown_loss = Some(
+                    self.agent_text_unknown_loss
+                        .map_or(lost.generation, |old| old.max(lost.generation)),
+                );
+            }
+        }
+        self.agent_text_evicted.insert_new(id, text);
+    }
+
+    fn start_agent_text(&mut self, id: &str, turn: Option<&str>, saw_start: bool) {
+        // An item start establishes a fresh prefix even without a trusted turn start.
+        // A delta alone might be a suffix of an item whose eviction we forgot.
+        if self.agent_text.contains_key(id)
+            || self.agent_text_evicted.contains_key(id)
+            || (!saw_start && self.agent_text_may_be_missing(turn))
+        {
+            return;
+        }
+        if self.agent_text.map.len() == AGENT_TEXT_ITEMS {
+            let old = self.agent_text.order.front().unwrap().clone();
+            let evicted = self.agent_text.remove(&old).unwrap();
+            if !evicted.text.is_empty() || evicted.truncated {
+                self.remember_lost_agent_text(
+                    old,
+                    EvictedAgentText {
+                        turn: evicted.turn,
+                        generation: evicted.generation,
+                    },
+                );
+            }
+        }
+        self.agent_text.insert_new(
+            id.to_string(),
+            StreamedText {
+                turn: turn.map(String::from),
+                generation: self.agent_text_generation,
+                ..Default::default()
+            },
+        );
+    }
+
     fn on_item_started(
         &mut self,
         item: &Value,
@@ -2421,6 +2570,15 @@ impl Translator {
         out: &mut Translated,
     ) {
         self.item_tasks(item, false, line, out);
+        if str_at(item, "type") == "agentMessage" {
+            let id = str_at(item, "id");
+            if !id.is_empty() {
+                self.start_agent_text(id, turn_id.as_deref(), true);
+            }
+            if let Some(ph) = item.get("phase").filter(|x| !x.is_null() && !id.is_empty()) {
+                self.phases.insert_new(id.to_string(), ph.clone());
+            }
+        }
         if str_at(item, "type") == "contextCompaction" {
             let manual = self
                 .current
@@ -2578,6 +2736,20 @@ impl Translator {
         self.push(out, EventBody::AgentToolResult(result), turn, None);
     }
 
+    /// The phase of an `agentMessage`'s final text: its completion's, or (when the completion
+    /// gives none) the one its `item/started` gave, which its deltas carried. Commentary is never
+    /// upgraded: an item either marked `commentary` stays commentary, so a reader never takes
+    /// text it streamed as commentary for the final answer.
+    fn final_phase(&self, item: &Value, id: &str) -> Option<Value> {
+        let done = item.get("phase").filter(|x| !x.is_null());
+        let started = (!id.is_empty())
+            .then(|| self.phases.get(id))
+            .flatten()
+            .filter(|x| !x.is_null());
+        let commentary = |x: &&Value| x.as_str() == Some("commentary");
+        started.filter(commentary).or(done).or(started).cloned()
+    }
+
     fn on_item_completed(
         &mut self,
         item: &Value,
@@ -2615,10 +2787,32 @@ impl Translator {
             }
             "agentMessage" => {
                 let text = str_at(item, "text");
-                if !text.is_empty() {
+                let id = str_at(item, "id");
+                let phase = self.final_phase(item, id);
+                let streamed = self.agent_text.remove(id);
+                let missing = self.agent_text_evicted.remove(id).is_some()
+                    || self.agent_text_may_be_missing(turn_id.as_deref());
+                let (text, truncated) = if text.trim().is_empty() {
+                    streamed
+                        .as_ref()
+                        .map_or(("", missing), |s| (s.text.as_str(), s.truncated))
+                } else {
+                    (text, false)
+                };
+                // Stored transcripts omit deltas, so an empty completion still carries
+                // the item's phase for readers classifying the rest of the turn.
+                // Keep the item ID even after its phase is evicted so a live speech
+                // follower can finish the stream it already heard.
+                if !text.is_empty() || phase.is_some() || truncated {
                     let mut codex = Map::new();
-                    if let Some(ph) = item.get("phase").filter(|x| !x.is_null()) {
-                        codex.insert("phase".into(), ph.clone());
+                    if let Some(ph) = phase {
+                        codex.insert("phase".into(), ph);
+                    }
+                    if truncated {
+                        codex.insert("truncated".into(), Value::Bool(true));
+                    }
+                    if !id.is_empty() {
+                        codex.insert("item".into(), Value::String(id.to_string()));
                     }
                     let body = EventBody::AgentText(AgentText {
                         text: text.into(),
@@ -2676,6 +2870,13 @@ impl Translator {
     }
 
     fn on_turn_completed(&mut self, p: &Value, line: &str, out: &mut Translated) {
+        let turn = p.pointer("/turn/id").and_then(Value::as_str);
+        self.agent_text.retain(|s| s.turn.as_deref() != turn);
+        self.agent_text_evicted
+            .retain(|text| text.turn.as_deref() != turn);
+        if let Some(turn) = turn {
+            self.agent_text_turns.remove(turn);
+        }
         self.on_turn_completed_at(p, line, self.tokens, out);
     }
 
@@ -3005,6 +3206,17 @@ impl<V> Recent<V> {
             }
         }
         true
+    }
+
+    fn remove(&mut self, key: &str) -> Option<V> {
+        let value = self.map.remove(key)?;
+        self.order.retain(|id| id != key);
+        Some(value)
+    }
+
+    fn retain(&mut self, keep: impl Fn(&V) -> bool) {
+        self.map.retain(|_, value| keep(value));
+        self.order.retain(|key| self.map.contains_key(key));
     }
 
     #[cfg(test)]
@@ -3953,6 +4165,284 @@ fn steer_text(questions: &[String], answers: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_text_fallback_is_bounded_and_marks_truncation() {
+        let translator = || {
+            Translator::new(
+                TranslatorOptions::default(),
+                Open {
+                    method: "thread/start",
+                    params: Value::Null,
+                    mode_note: None,
+                    added_instructions: None,
+                    keep_own_mcp: false,
+                },
+            )
+        };
+        let mut t = translator();
+        let notify = |t: &mut Translator, method, params| {
+            t.translate(&json!({"method": method, "params": params}).to_string())
+        };
+        let delta = |t: &mut Translator, id: &str, text: &str| {
+            notify(
+                t,
+                "item/agentMessage/delta",
+                json!({"itemId": id, "delta": text}),
+            )
+        };
+        let item = |t: &mut Translator, method, id: &str, text: &str| {
+            notify(
+                t,
+                method,
+                json!({"item": {
+                    "type": "agentMessage", "id": id, "phase": "final_answer", "text": text,
+                }}),
+            )
+        };
+        let complete = |t: &mut Translator, id: &str, text: &str| {
+            let result = item(t, "item/completed", id, text);
+            let EventBody::AgentText(final_text) = result.events.into_iter().next().unwrap().body
+            else {
+                panic!("no final text")
+            };
+            final_text
+        };
+
+        let prefix = "x".repeat(AGENT_TEXT_BYTES - 1);
+        let mut streamed = prefix.clone();
+        streamed.push('é');
+        item(&mut t, "item/started", "long", "");
+        let result = delta(&mut t, "long", &streamed);
+        let EventBody::AgentText(emitted) = &result.events[0].body else {
+            panic!("no delta")
+        };
+        assert_eq!(emitted.text, streamed);
+        delta(&mut t, "long", "suffix");
+        let final_text = complete(&mut t, "long", " ");
+        assert_eq!(final_text.text, prefix);
+        assert_eq!(
+            final_text.ext.unwrap()["codex"],
+            json!({
+                "phase": "final_answer", "item": "long", "truncated": true
+            })
+        );
+
+        item(&mut t, "item/started", "answer", "");
+        delta(&mut t, "answer", "First sentence. Last words");
+        for i in 0..AGENT_TEXT_ITEMS {
+            notify(
+                &mut t,
+                "item/started",
+                json!({"item": {
+                    "type": "agentMessage", "id": format!("commentary-{i}"),
+                    "phase": "commentary", "text": "",
+                }}),
+            );
+        }
+        let evicted = complete(&mut t, "answer", " ");
+        assert!(evicted.text.is_empty());
+        assert_eq!(
+            evicted.ext.unwrap()["codex"],
+            json!({"phase": "final_answer", "item": "answer", "truncated": true})
+        );
+
+        let mut phase_test = translator();
+        item(&mut phase_test, "item/started", "lost-phase", "");
+        delta(&mut phase_test, "lost-phase", "First sentence. Last words");
+        for i in 0..PHASES_KEPT {
+            notify(
+                &mut phase_test,
+                "item/started",
+                json!({"item": {
+                    "type": "agentMessage", "id": format!("other-commentary-{i}"),
+                    "phase": "commentary", "text": "",
+                }}),
+            );
+        }
+        let result = notify(
+            &mut phase_test,
+            "item/completed",
+            json!({"item": {"type": "agentMessage", "id": "lost-phase", "text": ""}}),
+        );
+        let EventBody::AgentText(final_text) = &result.events[0].body else {
+            panic!("no phaseless final text")
+        };
+        assert!(final_text.text.is_empty());
+        assert_eq!(
+            final_text.ext.as_ref().unwrap()["codex"],
+            json!({"item": "lost-phase", "truncated": true})
+        );
+
+        let result = notify(
+            &mut phase_test,
+            "item/completed",
+            json!({"item": {
+                "type": "agentMessage", "id": "lost-phase", "text": "First sentence. Last words"
+            }}),
+        );
+        let EventBody::AgentText(final_text) = &result.events[0].body else {
+            panic!("no phaseless final text")
+        };
+        assert_eq!(final_text.text, "First sentence. Last words");
+        assert_eq!(
+            final_text.ext.as_ref().unwrap()["codex"],
+            json!({"item": "lost-phase"})
+        );
+
+        // The phase and text caches evict independently. A startless item can
+        // still recover its whole text from the buffer on a blank completion.
+        let mut phase_test = translator();
+        let result = delta(&mut phase_test, "startless", "Whole recovered answer");
+        let EventBody::AgentText(emitted) = &result.events[0].body else {
+            panic!("no phaseless delta")
+        };
+        assert_eq!(
+            emitted.ext.as_ref().unwrap()["codex"],
+            json!({"item": "startless"})
+        );
+        let result = notify(
+            &mut phase_test,
+            "item/completed",
+            json!({"item": {"type": "agentMessage", "id": "startless", "text": ""}}),
+        );
+        let EventBody::AgentText(final_text) = &result.events[0].body else {
+            panic!("no recovered final text")
+        };
+        assert_eq!(final_text.text, "Whole recovered answer");
+        assert_eq!(
+            final_text.ext.as_ref().unwrap()["codex"],
+            json!({"item": "startless"})
+        );
+
+        // Missing turn ids and turns that never finish cannot keep more than 32 items.
+        for i in 0..AGENT_TEXT_ITEMS + 4 {
+            let id = i.to_string();
+            item(&mut t, "item/started", &id, "");
+            delta(&mut t, &id, "prefix");
+        }
+        assert_eq!(t.agent_text.len(), AGENT_TEXT_ITEMS);
+        delta(&mut t, "0", "suffix after eviction");
+        let evicted = complete(&mut t, "0", "");
+        assert!(evicted.text.is_empty());
+        assert_eq!(
+            evicted.ext.unwrap()["codex"],
+            json!({
+                "phase": "final_answer", "item": "0", "truncated": true
+            })
+        );
+        assert_eq!(complete(&mut t, "4", "").text, "prefix");
+        let full = complete(&mut t, "1", "authoritative completion");
+        assert_eq!(full.text, "authoritative completion");
+        assert!(full.ext.unwrap()["codex"].get("truncated").is_none());
+
+        // The eviction of another item must not disable a startless item's fallback.
+        delta(&mut t, "startless", "first ");
+        delta(&mut t, "startless", "second");
+        let startless = complete(&mut t, "startless", "");
+        assert_eq!(startless.text, "first second");
+        assert!(startless.ext.unwrap()["codex"].get("truncated").is_none());
+
+        // Bound even the eviction metadata. A forgotten id still cannot turn
+        // its suffix into a final, and a subsequent turn can synthesize again.
+        notify(
+            &mut t,
+            "turn/started",
+            json!({"turn": {"id": "before-overflow"}}),
+        );
+        for i in 0..AGENT_TEXT_ITEMS + AGENT_TEXT_EVICTIONS + 1 {
+            notify(
+                &mut t,
+                "item/agentMessage/delta",
+                json!({
+                    "turnId": "before-overflow",
+                    "itemId": format!("overflow-{i}"),
+                    "delta": "prefix"
+                }),
+            );
+        }
+        assert!(t.agent_text_evicted.len() <= AGENT_TEXT_EVICTIONS);
+        assert!(t.agent_text_history_lost);
+        // Check the forgotten entry before any subsequent delta, with no phase to
+        // force emission of the blank completion.
+        assert!(!t.agent_text_evicted.contains_key("overflow-0"));
+        let forgotten = notify(
+            &mut t,
+            "item/completed",
+            json!({"turnId": "before-overflow", "item": {"type": "agentMessage", "id": "overflow-0", "text": ""}}),
+        );
+        let EventBody::AgentText(forgotten) = &forgotten.events[0].body else {
+            panic!("no record of the forgotten text")
+        };
+        assert!(forgotten.text.is_empty());
+        assert_eq!(forgotten.ext.as_ref().unwrap()["codex"]["truncated"], true);
+        for turn in ["before-overflow", "without-turn-start"] {
+            let item = json!({"type": "agentMessage", "id": format!("fresh-{turn}"), "text": ""});
+            let params = json!({"turnId": turn, "item": item});
+            notify(&mut t, "item/started", params.clone());
+            // A genuinely blank, unphased message needs no final event.
+            assert!(notify(&mut t, "item/completed", params.clone())
+                .events
+                .is_empty());
+
+            let mut params = params;
+            let id = format!("streamed-{turn}");
+            params["item"]["id"] = json!(id);
+            notify(&mut t, "item/started", params.clone());
+            notify(
+                &mut t,
+                "item/agentMessage/delta",
+                json!({"turnId": turn, "itemId": id, "delta": "whole fresh message"}),
+            );
+            let result = notify(&mut t, "item/completed", params);
+            let EventBody::AgentText(final_text) = &result.events[0].body else {
+                panic!("no final text for a fresh item")
+            };
+            assert_eq!(final_text.text, "whole fresh message");
+            assert_eq!(
+                final_text.ext.as_ref().unwrap()["codex"],
+                json!({"item": id})
+            );
+        }
+        notify(&mut t, "turn/started", json!({"turn": {"id": "next"}}));
+        // Deltas suppressed by an existing loss must not consume eviction slots or
+        // reset the status of the newer turn.
+        for i in 0..AGENT_TEXT_EVICTIONS * 2 {
+            notify(
+                &mut t,
+                "item/agentMessage/delta",
+                json!({"turnId": "before-overflow", "itemId": format!("late-{i}"), "delta": "suffix"}),
+            );
+        }
+        assert!(!t.agent_text_evicted.contains_key("late-0"));
+        notify(
+            &mut t,
+            "item/agentMessage/delta",
+            json!({"turnId": "next", "itemId": "new-startless", "delta": "whole"}),
+        );
+        let result = notify(
+            &mut t,
+            "item/completed",
+            json!({"turnId": "next", "item": {"type": "agentMessage", "id": "new-startless", "text": ""}}),
+        );
+        let EventBody::AgentText(final_text) = &result.events[0].body else {
+            panic!("no final text")
+        };
+        assert_eq!(final_text.text, "whole");
+
+        // A delta without a turn id can still be followed by a completion that has one.
+        delta(&mut t, "unassociated", "lost");
+        let result = notify(
+            &mut t,
+            "item/completed",
+            json!({"turnId": "next", "item": {"type": "agentMessage", "id": "unassociated", "text": ""}}),
+        );
+        let EventBody::AgentText(final_text) = &result.events[0].body else {
+            panic!("no record of the unassociated text")
+        };
+        assert!(final_text.text.is_empty());
+        assert_eq!(final_text.ext.as_ref().unwrap()["codex"]["truncated"], true);
+    }
 
     #[test]
     fn shell_unwrapping() {

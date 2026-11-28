@@ -93,7 +93,12 @@ pub fn request(
 /// A `speech.control` of `op` (with its `value`) on `speaker` (`None`: every speaker). The
 /// error, for the status bar, is why the hub would refuse it.
 pub fn control(op: CtlOp, value: Option<Value>, speaker: Option<String>) -> Result<Action, String> {
-    let params = SpeechControlParams { op, value, speaker };
+    let params = SpeechControlParams {
+        op,
+        value,
+        speaker,
+        attachment: None,
+    };
     if let Some(e) = params.error() {
         return Err(format!("read aloud: {e}"));
     }
@@ -336,7 +341,11 @@ pub(crate) mod tests {
     pub(crate) fn polled(speakers: Vec<SpeakerStatus>) -> Value {
         answer(
             json!({}),
-            &Ok(serde_json::to_value(SpeechStatus { speakers }).unwrap()),
+            &Ok(serde_json::to_value(SpeechStatus {
+                speakers,
+                ..Default::default()
+            })
+            .unwrap()),
         )
     }
 

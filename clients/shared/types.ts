@@ -111,11 +111,17 @@ export interface DesktopEvent {
   state?: ViewState;
   event?: HubEvent;
   connected?: boolean;
+  /**
+   * `connection` and `state` of the companion: the hub connection they are of, counted up
+   * from 1 by each one it makes (docs/desktop.md#architecture-and-extension-points).
+   */
+  generation?: number;
   error?: string;
   thread?: string;
   /** `menu-attention`: the workspace to open it in, when it is not the one shown. */
   workspace?: string;
   subscription?: string;
+  ended?: "replaced" | "error";
   sequence?: number;
   id?: string;
   data?: string;
@@ -134,6 +140,22 @@ export interface DesktopEvent {
     playing: boolean;
     paused: boolean;
     queued: number;
+    /** A followed answer is being read, also between its messages (desktop/voice.ts). */
+    following?: boolean;
+    /** The message being said, by its ids (desktop/voice.ts). */
+    reading?: { workspace: string; thread: string; seq: number };
+    /** Each registration says it is request-only (desktop/voice.ts). */
+    requestOnly?: boolean;
+    /**
+     * Set as it ends, once a hub had attached it: whether its engine is known to be silent
+     * (its `stopped` line after a clean quit, else `twr speech silence --engine --speaker`), decided
+     * before `running: false` (desktop/voice.ts).
+     */
+    silenced?: boolean;
+    /** The engine the speaker plays with, from its first line (desktop/voice.ts). */
+    engine?: string;
+    /** The speaker's instance, from its first line (`twr speech silence --speaker`). */
+    instance?: string;
     error?: string;
   };
 }
@@ -203,9 +225,14 @@ export interface DesktopAPI {
   /** Downloads the speech model (`twr voice setup`), when the status says it is `setup`. */
   voiceSetup?(): Promise<import("./voice").VoiceCaptureStatus>;
   voiceArm?(on: boolean): Promise<void>;
+  /**
+   * `options`: `createWebCapture`'s (`speculative`); the desktop app recognizes a speculative
+   * recording only with a recognizer of this computer (`localOnly`, desktop/voice.ts).
+   */
   voiceTranscribe?(
     recording: Uint8Array,
     hint: string[],
+    options?: import("./voice").TranscribeOptions,
   ): Promise<{ text: string }>;
   voiceSpeaker?(
     op: "start" | "stop" | "pause" | "resume" | "skip" | "silence",

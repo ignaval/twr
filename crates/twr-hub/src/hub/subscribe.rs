@@ -10,7 +10,7 @@
 //! before it. One too large to send ([`SNAPSHOT_MAX`]) is not sent: the subscription then
 //! delivers the items from the start, compacted when asked, as one without it does.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, watch};
@@ -62,6 +62,45 @@ impl Hub {
             .map_err(internal)?;
         Ok((thread, since, chosen, events))
     }
+    /// Phase evidence for the turns on a transcript page, including hidden deltas and
+    /// evidence moved to the archive. An explicitly requested turn counts on an empty page.
+    pub(crate) fn transcript_phased_turns(
+        &self,
+        thread: &str,
+        events: &[Event],
+        requested: Option<u64>,
+    ) -> Result<Vec<u64>, RpcError> {
+        let turns: BTreeSet<_> = events
+            .iter()
+            .filter_map(|e| e.turn)
+            .chain(requested)
+            .collect();
+        if turns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut phased = BTreeSet::new();
+        {
+            let reader = self.inner.reader();
+            for &turn in &turns {
+                if store::turn_has_phase(&reader, thread, turn).map_err(internal)? {
+                    phased.insert(turn);
+                }
+            }
+        }
+        if phased.len() != turns.len() {
+            if let Some(archive) = self.inner.archive_reader().as_ref() {
+                for turn in turns {
+                    if !phased.contains(&turn)
+                        && store::turn_has_phase(archive, thread, turn).map_err(internal)?
+                    {
+                        phased.insert(turn);
+                    }
+                }
+            }
+        }
+        Ok(phased.into_iter().collect())
+    }
+
     /// `thread.events`: events of a thread with `seq > since_seq`, those archived too
     /// (`hub::prune`). `query` may also be a deleted thread's id.
     pub fn thread_events(

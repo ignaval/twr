@@ -490,6 +490,7 @@ impl Pretty {
         }
         out.extend(self.flush(names));
         self.pending = match &ev.body {
+            EventBody::AgentText(t) if t.is_final && t.text.is_empty() => None,
             EventBody::AgentText(t) if !t.is_final => Some(Pending::Text {
                 gseq,
                 first: ev.clone(),
@@ -958,6 +959,29 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    #[test]
+    fn an_empty_final_flushes_its_deltas_without_a_line_of_its_own() {
+        let names = HashMap::new();
+        let mut pretty = Pretty::new(false);
+        assert!(pretty
+            .push(None, &delta("t1", 1, 1, "Checking."), &names)
+            .is_empty());
+        let empty = Event::new(
+            "t1",
+            2,
+            Some(1),
+            Source::Adapter("codex".into()),
+            EventBody::AgentText(AgentText {
+                is_final: true,
+                ..Default::default()
+            }),
+        );
+        let lines = pretty.push(None, &empty, &names);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].ends_with("Checking."), "{lines:?}");
+        assert!(pretty.push(None, &empty, &names).is_empty());
     }
 
     /// Streamed deltas of one turn print as one line; a final text, another turn or another

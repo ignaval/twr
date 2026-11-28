@@ -10,12 +10,15 @@
 //!   ([`engine::resolve`]); [`engine::status`] says what is there for `twr voice status`.
 //! - [`text`]: what a recognizer's output becomes: one line, without the markers whisper
 //!   writes for silence or noise.
+//! - [`serve`]: `twr voice serve --stdio`, the same recognition from a long-lived process
+//!   that keeps whisper.cpp's model loaded (its `whisper-server`), falling back to the CLI.
 //!
 //! The programs run without a shell, with fixed arguments: the recording is a private file
 //! (whisper.cpp) or the program's stdin (`command`), never an argument a user's words reach.
 //! Each runs in a process group of its own, killed whole on a timeout.
 
 pub mod engine;
+pub mod serve;
 pub mod text;
 pub mod wav;
 

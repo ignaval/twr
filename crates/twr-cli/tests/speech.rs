@@ -289,6 +289,7 @@ fn the_proxy_passes_on_speech_attach_only() {
         turn_from: twr_core::speech::TurnsRead::All,
         watermarks: Default::default(),
         catchup_secs: twr_core::speech::default_catchup(),
+        request_only: false,
     };
     send(json!({"ws": "default", "id": 3, "method": "speech.attach", "params": params}));
     let ack: Value = serde_json::from_str(&line_with(&out, "\"id\":3")).unwrap();
@@ -433,6 +434,670 @@ fn twr_speak_reads_a_live_reply_to_its_engine() {
             .ok()
             .filter(|t| t.contains("Read this aloud, please."))
     });
+    // SAFETY: the speaker is this test's child, not reaped yet.
+    unsafe {
+        libc::kill(speak.0.id() as i32, libc::SIGTERM);
+    }
+    let status = poll("the speaker to stop", || speak.0.try_wait().unwrap());
+    assert!(status.success(), "{status}");
+}
+
+/// `twr speak` killed (SIGKILL, as the desktop app's last resort) while its `command` engine
+/// says an utterance that would go on for minutes, ignoring SIGTERM: the engine's process
+/// group, in which it started a child of its own, is gone within half a second. The engine
+/// never had the speaker's stdout or stderr: they end with the speaker.
+#[test]
+fn a_killed_speaker_leaves_no_voice_behind() {
+    let bin = tempfile::tempdir().unwrap();
+    let pid = bin.path().join("synth.pid");
+    let synth = script(
+        bin.path(),
+        "synth",
+        &format!(
+            "trap '' TERM\nsleep 300 &\necho $$ > {0}.tmp && mv {0}.tmp {0}\nwait\n",
+            pid.display()
+        ),
+    );
+    let home = home_with(&format!(
+        "[speech]\nengine = \"command\"\ncommand = [{:?}]\n",
+        synth.to_str().unwrap()
+    ));
+    let home = home.path();
+    twr_speech::StateStore::in_data_dir(&Paths::with_home(home).root().data_dir)
+        .update(|s| {
+            s.live
+                .insert(twr_speech::state::live_key("local", "default"), true);
+        })
+        .unwrap();
+    let _hub = start_hub(home);
+    let mut speak = Proc(
+        command(home, &["speak", "--name", "killed speaker"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (out, err) = (
+        speak.0.stdout.take().unwrap(),
+        speak.0.stderr.take().unwrap(),
+    );
+    let notes = lines(err);
+    line_with(&notes, "default: connected; live reading on");
+    wait_for_speaker(home, "killed speaker");
+    ok(home, &["say", "Read this aloud, please."]);
+    let synth_pid: i32 = poll("the engine's pid", || {
+        std::fs::read_to_string(&pid)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+    });
+    // SAFETY: getpgid only reads.
+    let pgid = unsafe { libc::getpgid(synth_pid) };
+    assert!(pgid > 0);
+    assert_ne!(pgid, speak.0.id() as i32, "in a group of its own");
+    /// Kills the group if the test fails (it outlived the speaker): a failure leaves nothing.
+    /// Never once it passed: the group is gone then, and its id may be someone else's.
+    struct KillGroup(i32);
+    impl Drop for KillGroup {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                // SAFETY: a negative pid signals that group, still there when this fails.
+                unsafe {
+                    libc::kill(-self.0, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let _cleanup = KillGroup(pgid);
+    // SAFETY: signal 0 only checks; a negative pid names the group.
+    let group_alive = || unsafe { libc::kill(-pgid, 0) == 0 };
+    assert!(group_alive());
+    // The speaker's output, read to its end: it ends with the speaker.
+    let eof = {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut { out }, &mut std::io::sink());
+            let _ = tx.send(());
+        });
+        rx
+    };
+    // SAFETY: the speaker is this test's child, not reaped yet.
+    unsafe {
+        libc::kill(speak.0.id() as i32, libc::SIGKILL);
+    }
+    let begun = Instant::now();
+    let _ = speak.0.wait();
+    while group_alive() && begun.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let took = begun.elapsed();
+    assert!(!group_alive(), "the engine outlived its speaker");
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    eof.recv_timeout(Duration::from_secs(2))
+        .expect("the speaker's stdout ended with it");
+    // Its stderr too (the notes' reader ends).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match notes.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the speaker's stderr is held open"),
+        }
+    }
+}
+
+#[test]
+fn speech_silence_all_recovers_orphaned_speaker_records_and_names_remaining_files() {
+    let home = tempfile::tempdir().unwrap();
+    let data = Paths::with_home(home.path()).root().data_dir;
+    let first = twr_speech::engine::live_dir(&data, &format!("{:032x}", 1));
+    let second = twr_speech::engine::live_dir(&data, &format!("{:032x}", 2));
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let recovered = first.join("gone.lock");
+    std::fs::write(
+        &recovered,
+        format!("engine command\nnew\nstarted\npgid {}\n", libc::pid_t::MAX),
+    )
+    .unwrap();
+    let unresolved = second.join("unconfirmed.lock");
+    std::fs::write(&unresolved, "engine command\nnew\nstarted\n").unwrap();
+
+    let conflicting = twr(
+        home.path(),
+        &["speech", "silence", "--all", "--engine", "command"],
+    );
+    assert!(!conflicting.status.success());
+    assert!(recovered.exists());
+    let out = twr(home.path(), &["speech", "silence", "--all"]);
+    assert!(!out.status.success());
+    assert!(!first.exists());
+    assert!(unresolved.exists());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(unresolved.to_str().unwrap()));
+    std::fs::remove_file(unresolved).unwrap();
+    ok(home.path(), &["speech", "silence", "--all"]);
+}
+
+#[test]
+fn speech_silence_all_cancels_dispatcher_for_legacy_only_records() {
+    let home = tempfile::tempdir().unwrap();
+    let data = Paths::with_home(home.path()).root().data_dir;
+    let live = twr_speech::engine::live_dir(&data, &format!("{:032x}", 1));
+    std::fs::create_dir_all(&live).unwrap();
+    let pgid = libc::pid_t::MAX;
+    for (name, tail) in [("started", ""), ("unconfirmed", "unconfirmed\n")] {
+        std::fs::write(
+            live.join(format!("{name}.lock")),
+            format!("new\nstarted\npgid {pgid}\n{tail}"),
+        )
+        .unwrap();
+    }
+    let bin = tempfile::tempdir().unwrap();
+    script(
+        bin.path(),
+        "spd-say",
+        r#"printf '%s\n' "$@" >> "$0.log"
+[ "$1" = -C ]
+"#,
+    );
+
+    let out = command(home.path(), &["speech", "silence", "--all"])
+        .env("PATH", bin.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!live.exists());
+    assert_eq!(
+        std::fs::read_to_string(bin.path().join("spd-say.log")).unwrap(),
+        "-C\n"
+    );
+}
+
+/// `twr speech silence` (no hub): with `spd`, `spd-say -C` is run and waited for, however
+/// long it takes within 3 s, exit 0 once it is done; one that fails or does not finish in
+/// time is a non-zero exit saying why. Another engine plays nothing outside a speaker: done
+/// at once.
+#[test]
+fn speech_silence_waits_for_speech_dispatcher_to_stop() {
+    let bin = tempfile::tempdir().unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let spd = |body: &str| {
+        script(bin.path(), "spd-say", body);
+    };
+    let silence = |home: &Path, args: &[&str]| {
+        let begun = Instant::now();
+        let out = command(home, &[&["speech", "silence"], args].concat())
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        (out, begun.elapsed())
+    };
+    let home = home_with("[speech]\nengine = \"spd\"\n");
+    let log = bin.path().join("calls");
+    spd(&format!("sleep 0.6\necho \"$@\" >> {}\n", log.display()));
+    let (out, took) = silence(home.path(), &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(took >= Duration::from_millis(600), "{took:?}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "-C\n");
+
+    spd("echo 'cannot connect to speech-dispatcher' >&2\nexit 1\n");
+    let (out, _) = silence(home.path(), &[]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot connect to speech-dispatcher"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    spd("exec sleep 30\n");
+    let (out, took) = silence(home.path(), &[]);
+    assert!(!out.status.success());
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("did not finish"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // `say` (or a command): its groups die with the speaker; nothing is run.
+    std::fs::remove_file(&log).unwrap();
+    spd(&format!("echo \"$@\" >> {}\n", log.display()));
+    let other = home_with("[speech]\nengine = \"command\"\ncommand = [\"/bin/cat\"]\n");
+    let (out, took) = silence(other.path(), &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(!log.exists());
+    // The speaker's `--engine`, over `[speech]`.
+    let (out, _) = silence(other.path(), &["--engine", "spd"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "-C\n");
+    // The engines with nothing outside a speaker: done, nothing run, whatever `[speech]` says.
+    for engine in ["say", "avspeech", "command", "neural"] {
+        let (out, _) = silence(home.path(), &["--engine", engine]);
+        assert!(
+            out.status.success(),
+            "{engine}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "-C\n");
+    let (out, _) = silence(home.path(), &["--engine", "auto"]);
+    assert!(!out.status.success(), "a name no speaker reports");
+
+    // `spd` without `spd-say` (gone since the speaker ran): not confirmed, named or by
+    // `[speech]`.
+    std::fs::remove_file(bin.path().join("spd-say")).unwrap();
+    let bare = |home: &Path, args: &[&str]| {
+        command(home, &[&["speech", "silence"], args].concat())
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap()
+    };
+    for (home, args) in [
+        (other.path(), &["--engine", "spd"][..]),
+        (home.path(), &[][..]),
+    ] {
+        let out = bare(home, args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("spd-say not found"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn silence_checks_the_speaker_lock_even_before_any_playback() {
+    let bin = tempfile::tempdir().unwrap();
+    let recorder = script(bin.path(), "recorder", "cat > /dev/null\n");
+    let home = home_with(&format!(
+        "[speech]\nengine = \"command\"\ncommand = [{:?}]\n",
+        recorder.to_str().unwrap()
+    ));
+    let home = home.path();
+    let _hub = start_hub(home);
+    let mut speak = Proc(
+        command(home, &["speak", "--control", "stdio", "--request-only"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let stream = lines(speak.0.stdout.take().unwrap());
+    let first: Value = serde_json::from_str(&next_line(&stream, "the speaker line")).unwrap();
+    assert_eq!(first["type"], "speaker");
+    let instance = first["instance"].as_str().unwrap();
+    let dir = twr_speech::engine::live_dir(&Paths::with_home(home).root().data_dir, instance);
+    assert!(dir.join("alive").is_file());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let scoped = [
+        "speech",
+        "silence",
+        "--engine",
+        "command",
+        "--speaker",
+        instance,
+    ];
+    for args in [scoped.as_slice(), &["speech", "silence", "--all"]] {
+        let out = twr(home, args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("speaker instance still alive"));
+        assert!(dir.join("alive").is_file());
+    }
+    drop(speak.0.stdin.take());
+    let status = poll("the speaker to exit", || speak.0.try_wait().unwrap());
+    assert!(status.success(), "{status}");
+    ok(home, &scoped);
+    assert!(!dir.exists());
+}
+
+/// `twr speak --control stdio` with `spd` (a fake `spd-say` that speaks until it is killed):
+/// its first line names the engine it plays with, and a quit mid-utterance runs `spd-say -C`
+/// before its last line says whether the machine is silent: `false` when that cancel fails,
+/// `true` once it works.
+#[test]
+fn a_quit_says_whether_speech_dispatcher_was_silenced() {
+    let bin = tempfile::tempdir().unwrap();
+    let (calls, started, cancel_ok) = (
+        bin.path().join("calls"),
+        bin.path().join("started"),
+        bin.path().join("cancel-ok"),
+    );
+    script(
+        bin.path(),
+        "spd-say",
+        &format!(
+            "if [ \"$1\" = -C ]; then\n  echo cancel >> {calls}\n  [ -f {ok} ] && exit 0\n  echo 'cannot connect to speech-dispatcher' >&2\n  exit 1\nfi\ncat > /dev/null\necho x >> {started}\nexec sleep 300\n",
+            calls = calls.display(),
+            ok = cancel_ok.display(),
+            started = started.display(),
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let home = home_with("[speech]\nengine = \"spd\"\n");
+    let home = home.path();
+    twr_speech::StateStore::in_data_dir(&Paths::with_home(home).root().data_dir)
+        .update(|s| {
+            s.live
+                .insert(twr_speech::state::live_key("local", "default"), true);
+        })
+        .unwrap();
+    let _hub = start_hub(home);
+    let count = |p: &Path| {
+        std::fs::read_to_string(p)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    for (n, ok_cancel) in [(1, false), (2, true)] {
+        if ok_cancel {
+            std::fs::write(&cancel_ok, "").unwrap();
+        }
+        let mut speak = Proc(
+            command(
+                home,
+                &["speak", "--name", "spd speaker", "--control", "stdio"],
+            )
+            .env("PATH", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+        );
+        let out = lines(speak.0.stdout.take().unwrap());
+        let first: Value = serde_json::from_str(&next_line(&out, "the speaker line")).unwrap();
+        assert_eq!(first["type"], "speaker", "{first}");
+        assert_eq!(first["engine"], "spd", "{first}");
+        line_with(&out, "\"type\":\"attached\"");
+        let said = format!("Read this aloud, number {n}.");
+        ok(home, &["say", &said]);
+        poll("spd-say speaking", || (count(&started) >= n).then_some(()));
+        let cancels = count(&calls);
+        let mut stdin = speak.0.stdin.take().unwrap();
+        stdin.write_all(b"quit\n").unwrap();
+        let stopped: Value =
+            serde_json::from_str(&line_with(&out, "\"type\":\"stopped\"")).unwrap();
+        assert_eq!(
+            stopped,
+            json!({"type": "stopped", "silenced": ok_cancel}),
+            "cancel {ok_cancel}"
+        );
+        assert!(count(&calls) > cancels, "spd-say -C ran");
+        // Its last line.
+        assert!(
+            out.recv_timeout(WAIT).is_err(),
+            "nothing after the stopped line"
+        );
+        let status = poll("the speaker to quit", || speak.0.try_wait().unwrap());
+        assert!(status.success(), "{status}");
+    }
+}
+
+/// `twr speak --control stdio` killed (SIGKILL) mid-utterance with `spd`, its `spd-say` one
+/// that hands its text on late (when the machine is cancelled, as it waits): `twr speech
+/// silence --engine spd --speaker <instance>` exits 0 only once no program of that speaker is
+/// left, and its `spd-say -C` came after: nothing the dead speaker's `spd-say` would hand on
+/// comes after the cancel. Its tracking directory goes; a malformed id is refused.
+#[test]
+fn silencing_a_killed_speaker_leaves_nothing_to_speak_after_the_cancel() {
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("log");
+    let go = bin.path().join("go");
+    script(
+        bin.path(),
+        "spd-say",
+        &format!(
+            "if [ \"$1\" = -C ]; then\n  echo cancel >> {log}\n  touch {go}\n  sleep 0.3\n  exit 0\nfi\ntrap '' TERM\nread -r line\necho \"start $$\" >> {log}\nwhile [ ! -f {go} ]; do sleep 0.02; done\necho said >> {log}\n",
+            log = log.display(),
+            go = go.display(),
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let home = home_with("[speech]\nengine = \"spd\"\n");
+    let home = home.path();
+    let data = Paths::with_home(home).root().data_dir;
+    twr_speech::StateStore::in_data_dir(&data)
+        .update(|s| {
+            s.live
+                .insert(twr_speech::state::live_key("local", "default"), true);
+        })
+        .unwrap();
+    let _hub = start_hub(home);
+    let mut speak = Proc(
+        command(
+            home,
+            &[
+                "speak",
+                "--name",
+                "killed spd speaker",
+                "--control",
+                "stdio",
+            ],
+        )
+        .env("PATH", &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    let _stdin = speak.0.stdin.take().unwrap();
+    let out = lines(speak.0.stdout.take().unwrap());
+    let first: Value = serde_json::from_str(&next_line(&out, "the speaker line")).unwrap();
+    let instance = first["instance"].as_str().unwrap().to_string();
+    assert!(twr_speech::engine::valid_instance(&instance), "{first}");
+    line_with(&out, "\"type\":\"attached\"");
+    ok(home, &["say", "Read this aloud, please."]);
+    let utterance: i32 = poll("spd-say speaking", || {
+        std::fs::read_to_string(&log)
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("start ")?.parse().ok())
+    });
+    let live = twr_speech::engine::live_dir(&data, &instance);
+    assert!(live.exists(), "its utterance is tracked");
+    // SAFETY: the speaker is this test's child, not reaped yet.
+    unsafe {
+        libc::kill(speak.0.id() as i32, libc::SIGKILL);
+    }
+    let _ = speak.0.wait();
+    let refused = command(
+        home,
+        &["speech", "silence", "--engine", "spd", "--speaker", "../x"],
+    )
+    .env("PATH", &path)
+    .output()
+    .unwrap();
+    assert!(!refused.status.success());
+    let silenced = command(
+        home,
+        &[
+            "speech",
+            "silence",
+            "--engine",
+            "spd",
+            "--speaker",
+            &instance,
+        ],
+    )
+    .env("PATH", &path)
+    .output()
+    .unwrap();
+    assert!(
+        silenced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&silenced.stderr)
+    );
+    // SAFETY: signal 0 only checks.
+    assert!(
+        unsafe { libc::kill(utterance, 0) } != 0,
+        "the utterance's spd-say is gone"
+    );
+    // Time for one still alive to hand its text on.
+    std::thread::sleep(Duration::from_millis(300));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.ends_with("cancel\n"), "{calls}");
+    assert!(!calls.contains("said"), "speech after the cancel: {calls}");
+    assert!(!live.exists(), "its tracking directory is gone");
+}
+
+/// `twr speak --control stdio` says it reports disconnects (`features` of its first line),
+/// and once its hub is gone, says that workspace is detached on stdout, the line a driver
+/// drops that workspace's registration and state on.
+#[test]
+fn the_control_output_says_a_workspace_detached() {
+    let bin = tempfile::tempdir().unwrap();
+    let recorder = script(bin.path(), "recorder", "cat > /dev/null\n");
+    let home = home_with(&format!(
+        "[speech]\nengine = \"command\"\ncommand = [{:?}]\n",
+        recorder.to_str().unwrap()
+    ));
+    let home = home.path();
+    let hub = start_hub(home);
+    let mut speak = Proc(
+        command(
+            home,
+            &["speak", "--name", "detaching", "--control", "stdio"],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    let out = lines(speak.0.stdout.take().unwrap());
+    let first: Value = serde_json::from_str(&next_line(&out, "the speaker line")).unwrap();
+    assert_eq!(first["type"], "speaker", "{first}");
+    assert_eq!(first["features"], json!(["detached"]), "{first}");
+    line_with(&out, "\"type\":\"attached\"");
+    drop(hub);
+    let detached: Value = serde_json::from_str(&line_with(&out, "\"type\":\"detached\"")).unwrap();
+    assert_eq!(
+        detached,
+        json!({"type": "detached", "workspace": "default"})
+    );
+    drop(speak.0.stdin.take());
+    let status = poll("the speaker to quit", || speak.0.try_wait().unwrap());
+    assert!(status.success(), "{status}");
+}
+
+/// `speech.request` of `home`'s default hub, as a client of the user's (the test token).
+fn speech_request(home: &Path, params: Value) -> Value {
+    let socket = Paths::with_home(home).socket;
+    let token = std::fs::read_to_string(test_token()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let mut c = twr_core::client::Client::connect(&socket).await.unwrap();
+        c.hello(json!({"client": "test", "user_token": token.trim()}))
+            .await
+            .unwrap();
+        c.call("speech.request", params).await.unwrap()
+    })
+}
+
+/// `twr speak --control stdio --request-only`, live reading saved on: it attaches with it
+/// off (its `attached` and `state` lines say `request_only`), says nothing of the live reply,
+/// is not sent a request aimed at every speaker, and says what a request naming its
+/// attachment sends.
+#[test]
+fn a_request_only_speaker_says_only_what_names_it() {
+    let bin = tempfile::tempdir().unwrap();
+    let said = bin.path().join("said.txt");
+    let recorder = script(bin.path(), "recorder", "cat >> \"$1\"\n");
+    let home = home_with(&format!(
+        "[speech]\nengine = \"command\"\ncommand = [{:?}, {:?}]\n",
+        recorder.to_str().unwrap(),
+        said.to_str().unwrap()
+    ));
+    let home = home.path();
+    twr_speech::StateStore::in_data_dir(&Paths::with_home(home).root().data_dir)
+        .update(|s| {
+            s.live
+                .insert(twr_speech::state::live_key("local", "default"), true);
+        })
+        .unwrap();
+    let _hub = start_hub(home);
+    let mut speak = Proc(
+        command(
+            home,
+            &[
+                "speak",
+                "--name",
+                "asked only",
+                "--control",
+                "stdio",
+                "--request-only",
+            ],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap(),
+    );
+    let out = lines(speak.0.stdout.take().unwrap());
+    let notes = lines(speak.0.stderr.take().unwrap());
+    let attached: Value = serde_json::from_str(&line_with(&out, "\"type\":\"attached\"")).unwrap();
+    assert_eq!(attached["request_only"], true, "{attached}");
+    assert_eq!(attached["workspace"], "default");
+    let attachment = attached["attachment"].as_str().unwrap().to_string();
+    line_with(
+        &notes,
+        "default: connected; live reading off (request-only)",
+    );
+    ok(home, &["say", "Read this aloud, please."]);
+    // The reply is there (a request aimed at every speaker finds it), and reaches no speaker.
+    let r = poll("the reply", || {
+        let r = speech_request(home, json!({"last": 1}));
+        (r["count"] == 1).then_some(r)
+    });
+    assert_eq!(r["speakers"], 0, "{r}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!said.exists(), "nothing said on its own");
+    let r = speech_request(home, json!({"last": 1, "attachment": attachment}));
+    assert_eq!(r["speakers"], 1, "{r}");
+    let text = poll("the requested text", || {
+        std::fs::read_to_string(&said)
+            .ok()
+            .filter(|t| !t.is_empty())
+    });
+    assert!(!text.is_empty());
+    let state: Value = serde_json::from_str(&line_with(&out, "\"type\":\"state\"")).unwrap();
+    assert_eq!(state["request_only"], true, "{state}");
+    assert_eq!(state["live"], false, "{state}");
     // SAFETY: the speaker is this test's child, not reaped yet.
     unsafe {
         libc::kill(speak.0.id() as i32, libc::SIGTERM);

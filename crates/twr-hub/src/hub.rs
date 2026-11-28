@@ -174,6 +174,12 @@ mod shell;
 mod spawn;
 mod speech;
 pub use speech::SpeechAttachment;
+/// Items a speaker's stream holds before what is sent to it waits (tests fill it).
+#[doc(hidden)]
+pub use speech::QUEUE as SPEECH_QUEUE;
+/// How long a send to a speaker waits for room (tests wait it out).
+#[doc(hidden)]
+pub use speech::SEND_WAIT as SPEECH_SEND_WAIT;
 mod stall;
 mod subscribe;
 mod suggest;
@@ -912,6 +918,8 @@ struct Inner {
     /// [`HubOptions::ack_batch_delay`].
     ack_batch_delay: Duration,
     started_at: DateTime<Utc>,
+    /// This hub process's own identity, random at its start ([`Hub::session`]).
+    session: String,
     /// What is wrong with the configuration but does not stop the hub (`hub.info`'s
     /// `warnings`; logged): [`Config::warnings`] at start, and the warnings of the boxes added
     /// since (`Inner::warn`).
@@ -3031,6 +3039,13 @@ impl Hub {
         view
     }
 
+    /// This hub process's identity: random, made as it starts, never another hub's (`hello`'s
+    /// and `hub.info`'s `hub_session`). A client that must reach the very hub it saw (the
+    /// desktop bridge's `hub` check) compares it on the connection it sends over.
+    pub fn session(&self) -> &str {
+        &self.inner.session
+    }
+
     /// The id of the workspace this hub serves ([`HubOptions::workspace`]; `default` for
     /// none).
     pub fn workspace(&self) -> &str {
@@ -3143,6 +3158,28 @@ impl Hub {
         self.inner.workspace_name()
     }
 
+    pub(crate) fn start_optional_index_builds(&self) {
+        let db = self.inner.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let archive = crate::archive::path_of(&db);
+            for path in [&db, &archive] {
+                if path.exists() {
+                    if let Err(error) = store::build_phase_index(path) {
+                        tracing::debug!(db = %path.display(), %error, "phase index unavailable");
+                    }
+                    if let Err(error) = store::build_item_final_index(path) {
+                        tracing::debug!(db = %path.display(), %error, "item final index unavailable");
+                    }
+                }
+            }
+            if archive.exists() {
+                if let Err(error) = store::build_archive_kind_turn_index(&archive) {
+                    tracing::debug!(db = %archive.display(), %error, "archive kind index unavailable");
+                }
+            }
+        });
+    }
+
     /// `hub.info` as a user sees it ([`Hub::info_for`]).
     pub fn info(&self) -> Value {
         self.info_for(BoxView::Full)
@@ -3191,6 +3228,7 @@ impl Hub {
             "workspace": self.workspace(),
             "workspace_name": workspace_name,
             "started_at": self.inner.started_at,
+            "hub_session": self.inner.session,
             "threads": core.registry.len(),
             "control_head": core.gseq,
             "open_attention": core.attention.len(),

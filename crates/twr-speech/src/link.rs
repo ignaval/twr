@@ -685,14 +685,18 @@ async fn ssh_once(
     tx: &mpsc::Sender<LinkEvent>,
     board: &Board,
 ) -> anyhow::Result<bool> {
-    let mut child = tokio::process::Command::new(&spec.program)
-        .args(spec.args(batch))
+    let mut cmd = tokio::process::Command::new(&spec.program);
+    cmd.args(spec.args(batch))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| anyhow!("running {}: {e}", spec.program.display()))?;
+        .kill_on_drop(true);
+    let mut child = {
+        #[cfg(test)]
+        let _spawning = crate::test_support::spawn_lock();
+        cmd.spawn()
+    }
+    .map_err(|e| anyhow!("running {}: {e}", spec.program.display()))?;
     let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
     let stderr = child.stderr.take().map(|err| {
         let (tx, host) = (tx.clone(), spec.host.clone());
@@ -1126,6 +1130,7 @@ mod tests {
             turn_from: TurnsRead::All,
             watermarks: Default::default(),
             catchup_secs: 120,
+            request_only: false,
         })
     }
 

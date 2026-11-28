@@ -17,7 +17,8 @@ the server.
 
 A message is one finished text of the current orchestrator: a reply, or a text it wrote before
 a tool call ("Let me check the api thread"). Each one is read when it is complete, not while it
-streams.
+streams; only a program that asks to follow a turn hears its answer as it is written
+([below](#as-it-is-written)).
 
 Never read:
 
@@ -88,6 +89,29 @@ The words are read as written. Only markup changes:
 - control characters, invisible characters, emoji and box drawing are dropped.
 
 No model rewrites anything.
+
+Speech uses chunks of up to 300 characters. When the first sentence exceeds 80 characters,
+the first chunk can end at a clause with at least 12 characters on either side. The cut
+keeps numbers, quoted or bracketed text, code, URLs and paths together. Shorter chunks let
+local neural voices start playback sooner.
+
+### As it is written
+
+Voice mode can ask the hub to follow a turn with `speech.request` and `follow: true`.
+Codex marks final answers as it streams them. The speaker reads complete sentences or
+blocks, waiting for open markup and code blocks to close. When a final arrives, it reads only
+the remainder. If the stored text diverges from the spoken prefix, the speaker says
+"message cut short; the rest is on screen".
+
+For runtimes without phase information, the speaker reads the last final text at successful
+turn completion, provided it came after the last tool call or result. Commentary,
+maintenance turns and withdrawn turns are silent. A running follow ends with the turn.
+A new follow of a completed turn can also read qualifying finals stored after it ended.
+
+Stop ends a follow, skip drops the rest of the current message, and pause works as for
+other messages. A targeted follow affects only the speaker it reaches. With live reading
+on, follow takes over playback of that turn's reply so it is read once. See
+[the follow protocol](#following-a-turn-for-a-program) for targeting and limits.
 
 ## Live mode and on-demand reading
 
@@ -177,7 +201,68 @@ not held up: the TUI's own speaker on your laptop and `twr speak --ssh myserver`
 
 `twr speak --control stdio` is for a program that drives a speaker: controls on stdin and
 what it plays on stdout, one line each. The desktop app's voice mode runs one
-([voice.md](voice.md#where-it-plays)).
+([voice.md](voice.md#where-it-plays)). Its stdout lines:
+
+- `{"type":"speaker","device":"…","name":"…","engine":"…","instance":"…","features":["detached"]}` first,
+  as it starts. `engine` is the engine it actually plays with: `say`, `avspeech`, `spd`,
+  `command` or `neural` (`auto` is the system's engine it found, `neural` without one); a
+  driver passes it to [`twr speech silence --engine`](#silence) once the speaker is gone,
+  with `instance` (this speaker process's id, 32 lowercase hex digits) as `--speaker`.
+  For `auto` that covers every engine that may still speak: twr's voices play inside the
+  speaker and end with it, so only the system's engine can outlive it. `features`: what it says beyond these lines; `detached`, the line below. An older `twr`
+  has neither;
+- `{"type":"attached","device":"<device id>","workspace":"<workspace id>","attachment":"<attachment id>"}`
+  (keys in this order) once a workspace's hub has registered the speaker, once per
+  workspace, and again after each reconnect: from then on a request through that hub may
+  name it. The workspace id is the one that hub's `speech.status` gives as `workspace`
+  (`default` for the root's), so a program speaking through one hub waits for the line
+  naming its workspace; the `detached` line says when that workspace is gone. The attachment id is that hub's id of this registration, new each time (random,
+  never another speaker's): a request or control naming it (`attachment`, below) reaches
+  this speaker and no other. Aim at it rather than at the device id (`speaker`), which every
+  speaker of the machine shares: a request that is held up while this speaker quits and the
+  TUI's own takes over the device would otherwise play on that one. An older hub gives none
+  (the line has no `attachment`), and an older `twr` no line with it;
+- `{"type":"detached","workspace":"<workspace id>"}` once that workspace's connection ended:
+  its registration and its attachment id are gone (a request naming it fails). What the
+  speaker still says of that workspace (a request under way) keeps its `state` lines, only its
+  own message counting as `playing`, until it is over: the last one is idle, and none follows
+  until it attaches again. An older `twr` has no such line, only its `: disconnected (…)` note
+  on stderr, and says nothing more of that workspace;
+- `{"type":"state","workspace":…,"playing":…,"paused":…,"queued":…,"live":…,"following":…,"error":…}`
+  when what it plays changes. A followed answer stays `playing` while the speaker waits for
+  its next sentence. `following` is true while a follow of that workspace's hub is under way:
+  from the speaker getting it until the hub says it is over (its `follow_end`, or a stop,
+  another request, the hub gone) and what came of it was said, also before its first words and
+  between two of its messages (a Codex answer written in several, a tool call between them),
+  when `playing` is false. A program waits for `following` to go false, not `playing`, to know
+  the answer was read. An older `twr` has no `following`. Two keys follow when they apply:
+  `"reading":{"thread":"<thread id>","seq":<n>}`, the message of that workspace being said
+  (or paused in; a followed answer's message by the seq its latest piece came with), absent
+  when none is (idle, between two messages, an announcement being said), ids only; and
+  `"request_only":true` with `--request-only` (below). An older `twr` has neither;
+- `{"type":"stopped","silenced":true}` last, as it quits (`quit`, the end of its input,
+  SIGTERM, SIGINT, SIGHUP; also while it stands by), once it ran its engine's stop for what
+  it may still play (`spd-say -C` for `spd`, also after an earlier stop or a sentence that
+  failed). With `auto`, each engine it played with counts on its own: an `spd` stop that
+  failed is tried again at the quit even when twr's voices said the sentences since (one of
+  theirs said to its end, or stopped, says nothing of speech-dispatcher), and `true` needs
+  every engine that may still speak confirmed, and every sentence it stopped or saw end
+  confirmed gone by its guard (its process group empty), whatever the engine
+  ([below](#engines-and-settings)). `"silenced":false` when that stop failed, its program was
+  missing, a sentence's guard did not confirm its group empty in time (or ever said it could
+  not), or it did not finish within 3 seconds: the voice may still be speaking,
+  though the speaker exits 0. A program that listens next waits for `true` (or runs
+  `twr speech silence`). An older `twr` has no such line.
+
+#### Request-only
+
+`twr speak --request-only` plays requests and follows that name it by attachment, device
+or speaker name. For each attachment and reconnect, live reading stays off. It receives
+no feed, catch-up or announcements, ignores live controls and leaves the saved live setting
+and watermarks alone. `--announce` is incompatible with this mode.
+
+The `attached` and `state` lines include `"request_only":true`. An older hub refuses the
+attachment with `unknown field`. Update twr and restart that hub to use this mode.
 
 To keep a speaker running whenever you're logged in, `twr speak --ssh myserver --print-service`
 prints a LaunchAgent (macOS) or a systemd user unit (Linux) to install yourself. twr installs
@@ -238,6 +323,59 @@ command = []             # engine = "command": a program and its arguments, no s
 | `avspeech` | macOS | AVSpeechSynthesizer in-process: pauses mid-sentence, volume. Not yet run on a real Mac; opt in with `engine = "avspeech"` |
 | `spd` | Linux (the default when `spd-say` is installed) | speech-dispatcher's `spd-say`, the text on its stdin. The voice depends on its output module, often espeak-ng. Install speech-dispatcher from your distribution |
 | `command` | anywhere | your program, run without a shell, each sentence (up to 300 characters) on its stdin; stopping ends its process group. For Piper, espeak-ng, or a hosted voice through your own script |
+
+A guard starts each `say`, `spd-say` or `command` utterance in its own process group.
+The guard alone signals that group while it still owns the unreaped child. After reaping
+it, the guard uses signal 0 to check whether the group is gone. This prevents cleanup
+from signalling a different process group that reused the ID. Keep `command` players
+inside the group so the guard can stop them.
+
+A stop or loss of the speaker's connection to its guard triggers group cleanup, even if
+the speaker was killed. For `spd`, the guard runs `spd-say -C` after stopping its child so
+that child cannot submit more speech after cancellation. AVSpeech and twr's neural
+voices play in the speaker process. A stopped or ended utterance stays unconfirmed if
+its guard cannot verify that its group is gone or that its dispatcher cancel succeeded.
+
+#### Silence
+
+A driver that needs quiet before listening waits for `"silenced":true` on the speaker's
+`stopped` line. After an unclean exit or a missing `stopped` line, it can run
+`twr speech silence --engine <engine> --speaker <instance>` with the engine and instance
+from the first `--control stdio` line. The desktop app runs this fallback for a speaker
+that was attached and treats an unavailable engine, failure or a five-second timeout
+as unconfirmed.
+
+Each instance has a directory under `<data dir>/speech-live`. The speaker holds the
+`alive` lock until it exits. Each external utterance has a separate record locked by
+its guard during playback. Free records are removed once they confirm that playback
+ended or never started. Held or unreadable records keep silence unconfirmed. Legacy
+speaker directories may lack the `alive` file.
+
+After the speaker exits, scoped silence waits up to two seconds for guards and uses
+the rest of its three-second budget for any required dispatcher cancel. Free records
+with a valid, gone process group can be recovered for the named engine. For `spd` this
+also requires a successful `spd-say -C` from `PATH`. Legacy records without an engine
+require the same cancel and a directory with no evidence of a different engine.
+Unresolved records for any engine cause a nonzero exit. With no `--speaker`, the
+command skips record checks. With no `--engine`, it uses `[speech]`, including `spd`
+for `auto` on Linux when `spd-say` is available. The cancel affects all speech-dispatcher
+clients on the machine.
+
+Tracking retains unresolved records and refuses new playback when it cannot publish
+a record or reaches 16 records for one speaker or 512 across speakers. Held records
+count toward both limits. Admission can also fail after waiting 250 ms for its lock.
+
+Run `twr speech silence --all` to recover eligible records across speakers, including
+ones whose IDs were lost. It runs one dispatcher cancel for all eligible dispatcher
+records and reports the paths and reasons of any unresolved records. Try again after
+active speakers and guards have stopped.
+
+Speaker IDs are the 32-digit lowercase hexadecimal names in `<data dir>/speech-live`.
+The data directory is `$TWR_HOME/data` if set, otherwise `$XDG_DATA_HOME/twr` or
+`~/.local/share/twr` by default. Before removing a reported record by hand, verify that
+its speaker, guard and all playback processes have exited and that any dispatcher queue
+they left has been cancelled. If you cannot establish this while the machine is running,
+reboot and confirm the old playback and dispatcher queue are gone.
 
 ### macOS's voices
 
@@ -348,7 +486,43 @@ shell's `eval` or `sh -c "...$line..."`: the text is the orchestrator's, and the
 writes what its agents read.
 
 `twr speech feed` without `--text` speaks the speaker protocol `twr speak --ssh` uses
-([SKILL.md](../SKILL.md), `speech.*`).
+([SKILL.md](../SKILL.md), `speech.*`). A followed answer's pieces are printed as they come.
+
+### Following a turn, for a program
+
+`speech.request` with `follow: true` reads a turn's answer. Set `turn` explicitly, use
+`seq` to select the turn of an event, or omit both to select the running or latest turn.
+A future turn has up to two minutes to start.
+
+- `after` is an optional non-negative event sequence. An item begun at or before it
+  waits for its final and is read whole if the final is later than `after`. Earlier
+  finals and copies of items already finalized are skipped. This applies to running
+  and completed turns. Support is advertised as `"follow-after"` in `speech.status`.
+- `attachment` targets one registration from the speaker's `attached` line. If the
+  registration is gone or replaced during delivery, the request returns `not_found`.
+  `speech.control` accepts the same target. Support is advertised as `"attachment"`.
+
+A running turn returns `following: true`. Its `streaming` field is true for Codex.
+A completed turn returns `following: false` and the `count` of stored answers sent,
+up to 64 messages and 256 KiB of UTF-8 text. Omitted answers trigger a cut-short
+notice. Both responses report `turn`. A hub with follow support advertises `"follow"`
+and its workspace in `speech.status`. Older hubs reject unsupported fields with
+`unknown field`, so callers can request a stored message by `seq` instead.
+
+A running follow sends `follow {thread, turn, batch}` to take over playback, then
+`part {batch, n, seq, text, end}` for each piece. A part can be `truncated` or can
+carry `drop` to discard a withdrawn answer. The hub sends `follow_end {batch}` when
+the follow ends, including after backpressure clears for speakers that fell behind.
+A later request or stop supersedes the follow for the speakers it reaches. A speaker
+that ends the follow locally reports its batch in `stopped_follow` on `speech.state`.
+Older speakers skip follow items.
+
+The hub buffers up to 32 answer items and reads further tagged answers whole when
+their finals arrive. Each follow lasts at most one hour. The speaker keeps up to
+64 follow messages and 256 KiB of UTF-8 text. If the playback backlog exceeds those
+limits, it plays the buffered text, announces the cut, and ignores later parts.
+An item that goes 120 seconds without a part also ends with the cut-short notice.
+Clients can wait for `following` to go false or send a targeted `stop` at their own deadline.
 
 ## Who can make it speak
 

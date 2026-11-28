@@ -43,6 +43,28 @@ try {
   browser = await chromium.launch({
     executablePath: process.env.TWR_CHROMIUM_PATH,
   });
+  {
+    const page = await browser.newPage();
+    await page.goto(`${url}?short&fast-history&replace-before-ack`);
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.conversationScrollQA?.subscribeAttempts()),
+      )
+      .toBe(2);
+    await page.evaluate(() => {
+      window.conversationScrollQA.reply(
+        "Live after replacement",
+        "2026-11-17T12:01:00Z",
+      );
+    });
+    await expect(
+      page.getByText("Live after replacement", { exact: true }),
+    ).toBeVisible();
+    console.log(
+      "PASS transcript retries a replacement received before its ack",
+    );
+    await page.close();
+  }
   const frames = (page) =>
     page.evaluate(
       () =>

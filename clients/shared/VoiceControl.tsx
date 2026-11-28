@@ -53,7 +53,8 @@ function voiceCapture(host: DesktopAPI): VoiceCapture | undefined {
   if (host.nativeVoice) return createNativeCapture(host.nativeVoice);
   if (host.voiceTranscribe && host.voiceStatus && navigator.mediaDevices)
     return createWebCapture(
-      async (wav, hint) => (await host.voiceTranscribe!(wav, hint)).text,
+      async (wav, hint, options) =>
+        (await host.voiceTranscribe!(wav, hint, options)).text,
       () => host.voiceStatus!(),
     );
   return undefined;

@@ -56,8 +56,10 @@ export function blocksOf(events: HubEvent[]): Block[] {
           }
           streaming.text += data.text || "";
         } else if (data.final && streaming && streaming.turn === event.turn) {
-          streaming.seq = event.seq;
-          streaming.text = data.text || streaming.text;
+          if (data.text) {
+            streaming.seq = event.seq;
+            streaming.text = data.text;
+          }
           streaming.pending = false;
           streaming = undefined;
         } else {

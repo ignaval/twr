@@ -49,6 +49,19 @@ impl Kind {
     }
 }
 
+/// `--local-only` (`twr voice transcribe`, `local_only` of `twr voice serve`): an error, and
+/// nothing run, unless `kind` keeps the audio on this machine.
+pub fn require_local(kind: &Kind) -> anyhow::Result<()> {
+    if kind.local() {
+        return Ok(());
+    }
+    bail!(
+        "the recognizer is not local ([voice] engine = \"{}\" runs your program, which may send \
+         the audio anywhere): local only was asked, so this recording was not given to it",
+        kind.name()
+    )
+}
+
 /// What `twr voice status` says.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Status {
@@ -285,8 +298,13 @@ pub fn hint_words(hint: &[String]) -> Vec<String> {
 }
 
 /// Audio after the end of a recording whisper is shown: whisper was trained on its whole
-/// 30-second window, and a window cut close to the speech misheard its last words.
-const WINDOW_PAD_SECONDS: f32 = 3.0;
+/// 30-second window, and a window cut close to the speech misheard its last words. The
+/// clients cut the pause that ends an utterance to 0.3 s; with 3 s here (what came after
+/// speech had been the 2 s pause and 3 s), 20 Spanish commands lost a third more words (30%
+/// of words wrong instead of 19%, repeated words and made-up endings), and English ones did
+/// no better. With 5 s they were back to 19-24% (English 3-4%, from 4-9%), and as fast on
+/// four CPU threads (a median 0.27 s, from 0.34 s with the untrimmed pause).
+const WINDOW_PAD_SECONDS: f32 = 5.0;
 
 /// The part of whisper's 30-second window (`-ac`, in its 1500 positions, 50 a second) a
 /// recording of `seconds` needs, when `language` is set: most commands are a few seconds, and
@@ -302,6 +320,23 @@ pub fn audio_context(seconds: f32, language: &str) -> Option<u32> {
     (n < 1500).then_some(n)
 }
 
+/// The threads whisper.cpp computes with: this machine's, at most 8.
+pub(crate) fn threads() -> Option<usize> {
+    std::thread::available_parallelism()
+        .ok()
+        .map(|n| n.get().clamp(1, 8))
+}
+
+/// What whisper is told to expect (its initial prompt), for `hint` already [`hint_words`]:
+/// `api, docs.`; `None` for no words.
+pub(crate) fn prompt(hint: &[String]) -> Option<String> {
+    (!hint.is_empty()).then(|| format!("{}.", hint.join(", ")))
+}
+
+/// Recordings this quiet (their loudest sample, 0.0 to 1.0) are silence: no recognizer is run
+/// (whisper makes words up for it).
+pub(crate) const SILENCE_PEAK: f32 = 0.004;
+
 /// The text `recording` (checked by [`crate::wav::check`]) says, recognized by `kind` within
 /// `timeout`, expecting the words of `hint` ([`hint_words`]): one line, empty when nothing
 /// was said ([`crate::text::clean`]).
@@ -314,7 +349,7 @@ pub async fn transcribe(
     let hint = hint_words(hint);
     let rec = crate::wav::check(recording)?;
     // Silence: no recognizer is run (whisper makes words up for it).
-    if rec.peak < 0.004 {
+    if rec.peak < SILENCE_PEAK {
         return Ok(String::new());
     }
     let raw = match kind {
@@ -338,17 +373,14 @@ pub async fn transcribe(
                 "-nt".into(),
                 "-np".into(),
             ];
-            if let Some(n) = std::thread::available_parallelism()
-                .ok()
-                .map(|n| n.get().clamp(1, 8))
-            {
+            if let Some(n) = threads() {
                 args.extend(["-t".into(), n.to_string()]);
             }
             if let Some(n) = audio_context(rec.seconds, language) {
                 args.extend(["-ac".into(), n.to_string()]);
             }
-            if !hint.is_empty() {
-                args.extend(["--prompt".into(), format!("{}.", hint.join(", "))]);
+            if let Some(p) = prompt(&hint) {
+                args.extend(["--prompt".into(), p]);
             }
             args.extend(["-f".into(), file.to_string_lossy().into_owned()]);
             run(program, &args, None, &[], timeout).await?
@@ -377,7 +409,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 /// The process group of a recognizer: killed whole when dropped before it was reaped.
-struct Group(Option<i32>);
+pub(crate) struct Group(pub(crate) Option<i32>);
 
 impl Drop for Group {
     fn drop(&mut self) {
@@ -688,11 +720,12 @@ mod tests {
 
     #[test]
     fn a_set_language_fits_the_window_to_the_recording() {
-        assert_eq!(audio_context(1.0, "en"), Some(256));
-        assert_eq!(audio_context(5.0, "es"), Some(448));
-        assert_eq!(audio_context(20.0, "en"), Some(1152));
+        assert_eq!(audio_context(1.0, "en"), Some(320));
+        assert_eq!(audio_context(5.0, "es"), Some(512));
+        assert_eq!(audio_context(20.0, "en"), Some(1280));
+        assert_eq!(audio_context(24.0, "en"), Some(1472));
         // Close to whisper's 30 seconds, and with the language guessed: the whole window.
-        assert_eq!(audio_context(27.0, "en"), None);
+        assert_eq!(audio_context(25.0, "en"), None);
         assert_eq!(audio_context(5.0, "auto"), None);
         assert_eq!(audio_context(f32::NAN, "en"), None);
     }
@@ -733,9 +766,9 @@ mod tests {
         );
         let at = args.iter().position(|a| *a == "--prompt").unwrap();
         assert_eq!(args[at + 1], "api, docs.", "only plain words, once each");
-        // One second of speech: four seconds of whisper's window, in 64s.
+        // One second of speech: six seconds of whisper's window, in 64s.
         let at = args.iter().position(|a| *a == "-ac").unwrap();
-        assert_eq!(args[at + 1], "256");
+        assert_eq!(args[at + 1], "320");
         assert_eq!(args[args.len() - 2], "-f");
         assert!(
             !Path::new(args[args.len() - 1]).exists(),
