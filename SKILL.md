@@ -137,7 +137,7 @@ gateway passes it to its companion over stdin, never argv or environment variabl
 
 The orchestrator may call only: `hello`, `hub.info`, `hub.glance`, `box.agents` (no `refresh`), `config.show`, `config.set` (in a turn of the user's latest message; see below), `thread.new`, `thread.list`, `thread.activity`, `usage.get`, `usage.threads`, `account.list`, `thread.get`,
 `thread.send`, `thread.send_cancel`, `thread.stop`, `thread.set_mode`, `thread.set_model`, `thread.rename`, `thread.delete`,
-`trash.list`, `thread.park`, `thread.resume`, `thread.events`, `thread.transcript`, `conversation.search`, `thread.event_context`, `thread.spawn`, `thread.spawn_status`,
+`trash.list`, `thread.park`, `thread.resume`, `thread.events`, `thread.transcript`, `thread.first_final`, `conversation.search`, `thread.event_context`, `thread.spawn`, `thread.spawn_status`,
 `thread.subscribe`, `attention.list`, `attention.respond`, `attention.annotate`, `control.read`,
 `control.subscribe`, `decisions.list`, `blob.get`, `report.write`, `context.read`, `context.set`,
 `project.files`, `project.read`, `project.search`, `memory.list`, `memory.read`, `memory.save`,
@@ -183,7 +183,7 @@ ancestors: the user's terminal never descends from one. (On macOS the arguments 
 `ps`, without boundaries: words with a `/` are taken for paths.) On macOS (`ps`) start times are wall-clock
 times, so a parent that looks younger than its child is still its parent; the chain is read a
 second time instead and must show the same parents. `hello` and `hub.info` say `identity: agent:<thread name>` and, in `why`, why the connection counts as an agent's (the process, and what of its ancestry made it one). An agent may call
-only `hello`, `hub.info`, `hub.glance`, `box.agents` (no `refresh`), `thread.list`, `thread.activity`, `usage.get`, `usage.threads`, `thread.get`, `thread.events`, `thread.transcript`, `conversation.search`, `thread.event_context`,
+only `hello`, `hub.info`, `hub.glance`, `box.agents` (no `refresh`), `thread.list`, `thread.activity`, `usage.get`, `usage.threads`, `thread.get`, `thread.events`, `thread.transcript`, `thread.first_final`, `conversation.search`, `thread.event_context`,
 `thread.subscribe`, `attention.list`, `control.read`, `control.subscribe`, `decisions.list`,
 `blob.get`, `context.read`, `trash.list`, `orchestrator.show`, `job.list` and `job.log` (every thread's
 jobs), and, for its own thread only and from a process twr started for it (its runtime or
@@ -542,6 +542,7 @@ MCP tool text:
 | `thread.spawn` | `{operation_id, request: <thread.new params>, prompt?}` | `{operation_id, status: pending/complete/error, thread?, error?, warning?}` (`warning`: `thread.new`'s) | Durable retry key (1–128 bytes). Same key and request return the same operation; conflicting request is `conflict`. Creation plus first queued prompt commit atomically. |
 | `thread.spawn_status` | `{operation_id}` | same operation result; for the orchestrator, a complete operation whose thread runs on `local` adds `machine_load` (the `hub.info` load's summary) while that machine is busy or saturated | `not_found` for an unknown operation. After restart, committed creation is recovered; unfinished git creation is failed explicitly. |
 | `thread.transcript` | `{thread, turn?, since_seq?, limit?}` | `{thread, turn, since_seq, events, last_seq, next, more, phased_turns}` | Semantic rows filtered before paging (a turn's `turn.withdrawn` and `turn.interrupted` among them), default latest turn, limit default/max 500. Keep `turn` with `since_seq` for scoped continuation. `phased_turns` lists turn numbers for events on this page and for the explicitly requested turn, when any `agent.text` in that turn has a non-null `ext.codex.phase`. This includes deltas and finals in the live store and archive, even outside the returned page. |
+| `thread.first_final` | `{thread, turn, item}` | `{seq}` | The seq of the earliest nonblank `final_answer` final (after hydrating capped previews) for that exact turn and runtime item, in the live store or archive, including a final recorded after a later turn began; `null` if there is none. `item` is at most 256 characters. Older hubs answer unknown method. |
 | `thread.events` | `{thread, since_seq?, limit?}` | `{thread, events: [event], last_seq, next, more}`: archived events too (`archive.db`, see The log below), merged by seq; `thread` may also be a deleted thread's id | |
 | `thread.subscribe` | `{thread, since_seq?}` | ack `{thread, since_seq, head}`, then `thread` stream items | `conflict` (too many subscriptions: see Framing) |
 | `control.read` | `{since?, limit?}` | `{items: [{stream, gseq, event}], head, next, more}` | |
