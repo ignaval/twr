@@ -2816,82 +2816,36 @@ async fn commanded_turn_follow_reads_all_completed_answers_once() {
 }
 
 #[tokio::test]
-async fn running_whole_turn_follow_drains_late_finals_after_the_next_turn_starts() {
+async fn a_late_final_is_only_read_by_a_follow_requested_after_completion() {
     let th = start().await;
     let h = &th.hub;
     thread_of(h, "c1", "codex");
     turn(h, "c1", 1, TurnFrom::User, None);
 
     let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
-    let response = th
-        .call(
+    let follow = || {
+        th.call(
             "speech.request",
             json!({"thread": "c1", "turn": 1, "follow": true}),
         )
-        .await
-        .unwrap();
-    assert_eq!(response["following"], true);
+    };
+    assert_eq!(follow().await.unwrap()["following"], true);
     let batch = follow_batch(&next_follow(&mut link).await);
-    codex(h, "c1", 1, "Before the end.", "final_answer", "A", true);
-    part_said(&mut link, 0, "Before the end.").await;
-    codex(h, "c1", 1, "Streamed prefix. ", "final_answer", "B", false);
-    assert_eq!(
-        part(&next_follow(&mut link).await),
-        (1, "Streamed prefix. ", false, false, false)
-    );
-    end(h, "c1", 1);
-    turn(h, "c1", 2, TurnFrom::User, None);
-    codex(h, "c1", 2, "From turn 2.", "final_answer", "late", true);
-    // Let the follower reach the live end of the subscription before appending late finals.
-    assert!(timeout(Duration::from_millis(50), next_follow(&mut link))
-        .await
-        .is_err());
 
-    codex(h, "c1", 1, "Before the end.", "final_answer", "A", true);
-    codex(
-        h,
-        "c1",
-        1,
-        "Late commentary.",
-        "commentary",
-        "progress",
-        true,
-    );
-    codex(
-        h,
-        "c1",
-        1,
-        "Streamed prefix. Tail.",
-        "final_answer",
-        "B",
-        true,
-    );
-    part_said(&mut link, 1, "Tail.").await;
-    codex(
-        h,
-        "c1",
-        1,
-        "Late distinct answer.",
-        "final_answer",
-        "late",
-        true,
-    );
-    part_said(&mut link, 2, "Late distinct answer.").await;
-    codex(
-        h,
-        "c1",
-        1,
-        "Duplicate late answer.",
-        "final_answer",
-        "late",
-        true,
-    );
-    assert_eq!(
-        timeout(Duration::from_secs(3), follow_ended(&mut link))
-            .await
-            .unwrap(),
-        batch
-    );
+    let first = codex(h, "c1", 1, "Before the end.", "final_answer", "A", true);
+    part_said(&mut link, 0, "Before the end.").await;
+    end(h, "c1", 1);
+    let late = codex(h, "c1", 1, "After the end.", "final_answer", "B", true);
+    assert_eq!(follow_ended(&mut link).await, batch);
+
+    let response = follow().await.unwrap();
+    assert_eq!(response["following"], false);
+    assert_eq!(response["count"], 2);
+    replaced(&mut link, 2).await;
+    for (answer, text) in [(first, "Before the end."), (late, "After the end.")] {
+        let item = said(&mut link, text, MsgKind::Reply, Origin::Request).await;
+        assert!(matches!(item, SpeechItem::Msg { seq, turn: Some(1), .. } if seq == answer.seq));
+    }
     drop(link);
     th.stop().await;
 }
@@ -4471,6 +4425,48 @@ async fn a_text_before_the_turns_last_tool_is_never_its_reply() {
     assert_eq!(follow(3).await.unwrap()["count"], 1);
     replaced(&mut link, 1).await;
     assert_eq!(msg(&next_follow(&mut link).await).2, "All green.");
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_running_whole_turn_follow_reads_the_canonical_unphased_final_at_turn_end() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let follow = || {
+        th.call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 1, "follow": true}),
+        )
+    };
+    let response = follow().await.unwrap();
+    assert_eq!(response["following"], true);
+    assert_eq!(response["streaming"], false);
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    say(h, "c1", 1, "I'll run the tests.", None);
+    tool(h, "c1", 1, false);
+    let final_text = "All tests passed.";
+    let answer = say(h, "c1", 1, final_text, None);
+    end(h, "c1", 1);
+    timeout(Duration::from_millis(500), async {
+        let item = next_follow(&mut link).await;
+        assert_eq!(part(&item), (0, final_text, true, false, false));
+        assert!(matches!(item, SpeechItem::Part { seq, .. } if seq == answer.seq));
+        assert_eq!(follow_ended(&mut link).await, batch);
+    })
+    .await
+    .expect("the follow ends with its reply as soon as the turn completes");
+
+    let response = follow().await.unwrap();
+    assert_eq!(response["following"], false);
+    assert_eq!(response["count"], 1);
+    replaced(&mut link, 1).await;
+    let item = said(&mut link, final_text, MsgKind::Message, Origin::Request).await;
+    assert!(matches!(item, SpeechItem::Msg { seq, turn: Some(1), .. } if seq == answer.seq));
     drop(link);
     th.stop().await;
 }

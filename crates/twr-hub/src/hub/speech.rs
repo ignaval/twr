@@ -1181,8 +1181,6 @@ fn message(
 
 /// Further items can still be read in full when their finals arrive.
 const FOLLOW_ITEMS_MAX: usize = 32;
-/// A completed whole-turn follow can still receive finals tagged with its turn.
-const FOLLOW_FINAL_GRACE: Duration = Duration::from_secs(1);
 /// Bound the ID-only state separately from buffered text.
 const FOLLOW_FINISHED_MAX: usize = 512;
 const FOLLOW_ITEM_ID_MAX: usize = 256;
@@ -1242,10 +1240,9 @@ enum Next {
 /// - **What is not read:** a turn that is not a conversation turn ([`speakable_turn`]), or the
 ///   user took back (`turn.withdrawn`: what was not said yet of it is dropped).
 /// - **Until:** the turn's end (or its thread's crash, stop, or a later turn's start), at most
-///   [`FOLLOW_MAX_SECS`]; [`FOLLOW_START_SECS`] for a turn that had not started. A completed
-///   whole-turn follow waits up to [`FOLLOW_FINAL_GRACE`] for late finals before `follow_end`.
-///   A speaker sent a request or a `stop` since gets nothing more of it ([`Outbox::follows`]).
-///   With none left, it ends at once ([`Speakers::moved`]).
+///   [`FOLLOW_MAX_SECS`]; [`FOLLOW_START_SECS`] for a turn that had not started; then
+///   `follow_end`. A speaker sent a request or a `stop` since gets nothing more of it
+///   ([`Outbox::follows`]); with none left, it ends at once ([`Speakers::moved`]).
 struct Follower {
     hub: Hub,
     thread: String,
@@ -1341,9 +1338,6 @@ impl Follower {
             } else {
                 self.start_by.min(self.deadline)
             };
-            if self.completed && tokio::time::Instant::now() >= until {
-                break;
-            }
             if let Some(at) = resubscribe {
                 // Its wait as any other: a request or a stop ends it now (checked above once
                 // woken), its deadline as it would have ended.
@@ -1351,9 +1345,6 @@ impl Follower {
                     () = tokio::time::sleep_until(at) => {}
                     () = &mut moved => continue,
                     () = tokio::time::sleep_until(until) => {
-                        if self.completed {
-                            break;
-                        }
                         tracing::debug!(thread = %self.thread, turn = self.turn, "a follow timed out");
                         return !self.started || self.end_answers(false).await;
                     }
@@ -1383,7 +1374,6 @@ impl Follower {
                     retry = (retry * 2).min(RETRY_MAX);
                     continue;
                 }
-                Err(_) if self.completed => break,
                 Err(_) => {
                     tracing::debug!(thread = %self.thread, turn = self.turn, "a follow timed out");
                     return !self.started || self.end_answers(false).await;
@@ -1403,7 +1393,7 @@ impl Follower {
         if ev.turn != Some(self.turn) {
             // A later turn begun, or the thread stopped, without this one's end: not
             // completed (`completed` stays false).
-            if !self.completed && self.started && ev.turn.is_some_and(|t| t > self.turn) {
+            if self.started && ev.turn.is_some_and(|t| t > self.turn) {
                 return Next::Finish;
             }
             return match ev.body {
@@ -1416,12 +1406,6 @@ impl Follower {
                 }
                 _ => Next::Go,
             };
-        }
-        if self.completed
-            && !matches!(&ev.body, EventBody::AgentText(t) if t.is_final)
-            && !matches!(ev.body, EventBody::TurnWithdrawn(_))
-        {
-            return Next::Go;
         }
         if let EventBody::AgentText(t) = &ev.body {
             self.phased |= codex_phase(t).is_some();
@@ -1442,14 +1426,7 @@ impl Follower {
             }
             EventBody::TurnEnded(e) => {
                 self.completed = e.result == TurnResult::Completed;
-                if self.completed && self.cutoff.is_none() {
-                    self.deadline = self
-                        .deadline
-                        .min(tokio::time::Instant::now() + FOLLOW_FINAL_GRACE);
-                    Next::Go
-                } else {
-                    Next::Finish
-                }
+                Next::Finish
             }
             // Interrupted (a message sent now): its end comes, not completed.
             EventBody::TurnInterrupted(_) => Next::Finish,
@@ -1477,7 +1454,7 @@ impl Follower {
                     self.on_answer(ev, t, false).await
                 }
                 None => {
-                    if !self.completed && !self.phased && readable_final(&self.hub, ev) {
+                    if !self.phased && readable_final(&self.hub, ev) {
                         self.held = Some(Arc::clone(ev));
                     }
                     Next::Go

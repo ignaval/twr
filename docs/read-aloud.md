@@ -123,6 +123,10 @@ How early depends on the runtime:
 | Codex | Codex says when it starts a text whether it is commentary or the final answer (`phase`), and twr carries that onto each streamed piece: the final answer is read from its first sentence on; commentary never. A final answer whose pieces carry no phase (an older twr adapter on a runner) is read whole once stored |
 | Claude Code, ACP agents, Grok Build, others | which text is the reply is known only at the turn's end (the last one; the ones before are commentary): it is read whole then, as before, and only when the turn completed and no tool came after it. A turn interrupted, failed or cut off (its thread stopped) may have stopped at a text written before a tool, which is no answer, as is a text a tool call or result came after ("I'll run the tests", the tool, nothing after): nothing of it is read, as followed or asked for once it ended |
 
+A running follow ends when the turn ends. A follow requested after completion can also read
+finals stored after the turn ended, provided they are tagged with that turn and qualify as
+its answer.
+
 Everything else stays as it is: stop, pause, skip and live mode act on a followed answer as on
 any message (stopped, nothing more of that turn is read, also stopped on the speaker itself:
 `s`, or `stop` on its control input, and its hub sends nothing more of it; skipped, the rest of
