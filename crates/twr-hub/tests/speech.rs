@@ -2716,6 +2716,161 @@ async fn a_turn_that_ended_reads_its_answer_and_old_requests_are_unchanged() {
 }
 
 #[tokio::test]
+async fn commanded_turn_follow_reads_stored_answers_then_streams_while_running() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    codex(h, "c1", 2, "Checking.", "commentary", "progress", true);
+    codex(h, "c1", 2, "First answer.", "final_answer", "A", true);
+    codex(h, "c1", 2, "Second answer.", "final_answer", "B", true);
+    codex(h, "c1", 2, "Already underway. ", "final_answer", "C", false);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let response = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 2, "follow": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response,
+        json!({"count": 0, "speakers": 1, "thread": "c1", "turn": 2, "following": true, "streaming": true})
+    );
+    let begin = next_follow(&mut link).await;
+    assert!(matches!(begin, SpeechItem::Follow { turn: 2, .. }));
+    let batch = follow_batch(&begin);
+    part_said(&mut link, 0, "First answer.").await;
+    part_said(&mut link, 1, "Second answer.").await;
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (2, "Already underway. ", false, false, false)
+    );
+
+    codex(h, "c1", 1, "Late from turn 1.", "final_answer", "C", true);
+    codex(h, "c1", 2, "More progress. ", "commentary", "live", false);
+    codex(h, "c1", 2, "More progress.", "commentary", "live", true);
+    codex(h, "c1", 2, "First answer.", "final_answer", "A", true);
+    codex(h, "c1", 2, "Live sentence. ", "final_answer", "C", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (2, "Live sentence. ", false, false, false)
+    );
+    let last = codex(
+        h,
+        "c1",
+        2,
+        "Already underway. Live sentence. Done.",
+        "final_answer",
+        "C",
+        true,
+    );
+    part_said(&mut link, 2, "Done.").await;
+    end(h, "c1", 2);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    nothing_more_followed(&th, &mut link, last.seq).await;
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn commanded_turn_follow_reads_all_completed_answers_once() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    codex(h, "c1", 1, "Another turn.", "final_answer", "A", true);
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    let first = codex(h, "c1", 2, "First answer.", "final_answer", "A", true);
+    codex(h, "c1", 2, "Checking.", "commentary", "progress", true);
+    let second = codex(h, "c1", 2, "Second answer.", "final_answer", "B", true);
+    codex(h, "c1", 2, "First answer.", "final_answer", "A", true);
+    end(h, "c1", 2);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let response = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 2, "follow": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response,
+        json!({"count": 2, "speakers": 1, "thread": "c1", "turn": 2, "following": false, "streaming": false})
+    );
+    replaced(&mut link, 2).await;
+    for (answer, text) in [(first, "First answer."), (second, "Second answer.")] {
+        let item = said(&mut link, text, MsgKind::Reply, Origin::Request).await;
+        assert!(
+            matches!(item, SpeechItem::Msg { seq, turn: Some(2), truncated: false, .. }
+            if seq == answer.seq)
+        );
+    }
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn commanded_turn_follow_includes_late_finals_tagged_with_that_turn() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let first = codex(h, "c1", 1, "Before the end.", "final_answer", "A", true);
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    codex(h, "c1", 2, "From turn 2.", "final_answer", "B", true);
+    codex(
+        h,
+        "c1",
+        1,
+        "Late commentary.",
+        "commentary",
+        "progress",
+        true,
+    );
+    let late = codex(
+        h,
+        "c1",
+        1,
+        "After turn 2 started.",
+        "final_answer",
+        "B",
+        true,
+    );
+    codex(h, "c1", 1, "Before the end.", "final_answer", "A", true);
+    codex(h, "c1", 2, "Still turn 2.", "final_answer", "C", true);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let response = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 1, "follow": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (response["count"].as_u64(), response["following"].as_bool()),
+        (Some(2), Some(false))
+    );
+    replaced(&mut link, 2).await;
+    for (answer, text) in [(first, "Before the end."), (late, "After turn 2 started.")] {
+        let item = said(&mut link, text, MsgKind::Reply, Origin::Request).await;
+        assert!(
+            matches!(item, SpeechItem::Msg { seq, turn: Some(1), truncated: false, .. }
+            if seq == answer.seq)
+        );
+    }
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
 async fn follow_after_reads_straddling_items_whole_in_running_and_ended_turns() {
     let th = start().await;
     let h = &th.hub;
@@ -3190,6 +3345,44 @@ async fn completed_follow_marks_a_codex_final_cut_short_by_the_adapter() {
             if *seq == stored.seq && text == "A short prefix"),
         "{item:?}"
     );
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn running_follow_marks_a_held_codex_final_cut_short_by_the_adapter() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    th.call(
+        "speech.request",
+        json!({"thread": "c1", "turn": 1, "follow": true}),
+    )
+    .await
+    .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    // With no phase on the final, the follower holds it until the turn completes.
+    let stored = on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            text: "A short prefix".into(),
+            is_final: true,
+            ext: Some(JsonMap::from_iter([(
+                "codex".into(),
+                json!({"item": "A", "truncated": true}),
+            )])),
+            ..Default::default()
+        }),
+    );
+    end(h, "c1", 1);
+    let item = next_follow(&mut link).await;
+    assert_eq!(part(&item), (0, "A short prefix", true, true, false));
+    assert!(matches!(item, SpeechItem::Part { seq, .. } if seq == stored.seq));
+    assert_eq!(follow_ended(&mut link).await, batch);
     drop(link);
     th.stop().await;
 }
@@ -4411,7 +4604,7 @@ async fn a_completed_follow_also_limits_utf8_bytes() {
     end(h, "c1", 1);
 
     for (request, count) in [
-        (json!({"thread": "c1", "follow": true}), 4),
+        (json!({"thread": "c1", "turn": 1, "follow": true}), 4),
         (json!({"thread": "c1", "last": 5}), 5),
     ] {
         let response = th.call("speech.request", request).await.unwrap();
@@ -4491,6 +4684,62 @@ async fn a_buffered_prefix_does_not_open_a_speaker_item() {
         true,
     );
     part_said(&mut link, 1, "Unfinished no longer.").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn running_follow_reads_the_final_after_a_silent_prefix_reaches_the_cap() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    th.call(
+        "speech.request",
+        json!({"thread": "c1", "turn": 1, "follow": true}),
+    )
+    .await
+    .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    let blanks = " ".repeat(1024);
+    for _ in 0..=twr_core::speech::TEXT_MAX / blanks.len() {
+        codex(h, "c1", 1, &blanks, "final_answer", "A", false);
+    }
+    codex(h, "c1", 1, "Other answer.", "final_answer", "B", true);
+    part_said(&mut link, 0, "Other answer.").await;
+
+    codex(h, "c1", 1, "", "final_answer", "A", true);
+    codex(h, "c1", 1, "Later draft. ", "final_answer", "A", false);
+    on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            text: "The readable final.".into(),
+            is_final: true,
+            ext: Some(JsonMap::from_iter([("codex".into(), json!({"item": "A"}))])),
+            ..Default::default()
+        }),
+    );
+    part_said(&mut link, 1, "The readable final.").await;
+    codex(h, "c1", 1, "Duplicate.", "final_answer", "A", true);
+
+    // An itemless stream also waits for its final, even if more deltas arrive.
+    for _ in 0..=twr_core::speech::TEXT_MAX / blanks.len() {
+        codex(h, "c1", 1, &blanks, "final_answer", "", false);
+    }
+    codex(h, "c1", 1, "Later draft. ", "final_answer", "", false);
+    let full = format!(
+        "{}The itemless final.",
+        " ".repeat(twr_core::speech::TEXT_MAX + 1)
+    );
+    codex(h, "c1", 1, &full, "final_answer", "", true);
+    part_said(&mut link, 2, "The itemless final.").await;
+
     end(h, "c1", 1);
     assert_eq!(follow_ended(&mut link).await, batch);
     drop(link);

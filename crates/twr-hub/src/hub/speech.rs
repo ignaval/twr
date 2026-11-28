@@ -1198,7 +1198,7 @@ struct Answer {
     text: Streamed,
     /// Bytes of it sent.
     sent: usize,
-    /// Nothing more of it is sent (past [`TEXT_MAX`]).
+    /// No more deltas are read. A silent capped item still waits for its final.
     done: bool,
 }
 
@@ -1583,6 +1583,12 @@ impl Follower {
         }
         let piece = cur.text.push(&t.text);
         let last = cur.text.exhausted();
+        if last && piece.is_none() && cur.n.is_none() {
+            // Keep a marker for the final, which may have lost its phase in the adapter.
+            cur.text = Streamed::new();
+            cur.done = true;
+            return Next::Go;
+        }
         let Some(piece) = piece.or_else(|| last.then(String::new)) else {
             return Next::Go;
         };
@@ -1660,7 +1666,16 @@ impl Follower {
             self.answer_key(item, match_unlabelled).and_then(|key| {
                 // With several drafts and no matching ID, read a nonblank final
                 // whole. Each draft can still be completed by its own final.
-                let answer = self.answers.remove(&key);
+                let answer = self.answers.remove(&key).and_then(|cur| {
+                    // A silent capped stream needs a readable final. For a named
+                    // item, a blank final can be followed by a readable copy.
+                    if blank && key.is_some() && cur.done && cur.n.is_none() {
+                        self.answers.insert(key.clone(), cur);
+                        None
+                    } else {
+                        Some(cur)
+                    }
+                });
                 let readable = !blank
                     || answer
                         .as_ref()
@@ -1678,7 +1693,7 @@ impl Follower {
             })
         };
         let (n, text, cut) = match answer {
-            Some(mut cur) if !cur.done => {
+            Some(mut cur) if !cur.done || cur.n.is_none() => {
                 // Codex can lose its copy of the prefix and still send a blank final
                 // for this item. Finish with the prefix this follower actually saw.
                 let buffered;
@@ -1802,7 +1817,14 @@ impl Follower {
                 let n = self.next_n;
                 self.next_n += 1;
                 return self
-                    .send_part(n, h.seq, text, true, cut || !whole, false)
+                    .send_part(
+                        n,
+                        h.seq,
+                        text,
+                        true,
+                        cut || !whole || codex_truncated(t),
+                        false,
+                    )
                     .await;
             }
         }
