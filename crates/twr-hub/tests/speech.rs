@@ -2338,6 +2338,44 @@ async fn interleaved_codex_items_keep_their_own_spoken_prefixes_and_ends() {
 }
 
 #[tokio::test]
+async fn an_itemless_final_is_read_whole_between_two_named_drafts() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    for (n, id, text) in [(0, "A", "First. "), (1, "B", "Second. ")] {
+        codex(h, "c1", 1, text, "final_answer", id, false);
+        assert_eq!(
+            part(&next_follow(&mut link).await),
+            (n, text, false, false, false)
+        );
+    }
+    say(h, "c1", 1, "Standalone.", Some("final_answer"));
+    part_said(&mut link, 2, "Standalone.").await;
+    codex(h, "c1", 1, "First. First tail.", "final_answer", "A", true);
+    part_said(&mut link, 0, "First tail.").await;
+    codex(
+        h,
+        "c1",
+        1,
+        "Second. Second tail.",
+        "final_answer",
+        "B",
+        true,
+    );
+    part_said(&mut link, 1, "Second tail.").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
 async fn blank_codex_finals_read_buffered_text_even_after_adapter_eviction() {
     let th = start().await;
     let h = &th.hub;
@@ -2846,6 +2884,128 @@ async fn itemless_commentary_does_not_end_a_cutoff_deferred_answer() {
     replaced(&mut link, 2).await;
     assert_eq!(msg(&next_follow(&mut link).await).2, whole);
     assert_eq!(msg(&next_follow(&mut link).await).2, "Fresh answer. Tail.");
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_named_final_closes_an_itemless_cutoff_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let cutoff = codex(h, "c1", 1, "Old prefix. ", "final_answer", "", false).seq;
+    th.call(
+        "speech.request",
+        json!({"thread": "c1", "follow": true, "after": cutoff}),
+    )
+    .await
+    .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    codex(h, "c1", 1, "Old suffix. ", "final_answer", "", false);
+    codex(
+        h,
+        "c1",
+        1,
+        "Old prefix. Old suffix.",
+        "final_answer",
+        "A",
+        true,
+    );
+    part_said(&mut link, 0, "Old prefix. Old suffix.").await;
+
+    codex(h, "c1", 1, "Fresh answer. ", "final_answer", "", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (1, "Fresh answer. ", false, false, false)
+    );
+    say(h, "c1", 1, "Fresh answer. Tail.", Some("final_answer"));
+    part_said(&mut link, 1, "Tail.").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn completed_follow_checks_earlier_readable_finals_outside_its_window() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+
+    let first = codex(h, "c1", 1, "Original.", "final_answer", "A", true);
+    let long = format!("{}{}", " ".repeat(600), "Original answer. ".repeat(300));
+    let capped = codex(h, "c1", 1, &long, "final_answer", "B", true);
+    assert!(matches!(&capped.body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+    for _ in 0..1280 {
+        say(h, "c1", 1, "Commentary.", Some("commentary"));
+    }
+    codex(h, "c1", 1, "Duplicate A.", "final_answer", "A", true);
+    codex(h, "c1", 1, "Duplicate B.", "final_answer", "B", true);
+    codex(h, "c1", 1, "Fresh.", "final_answer", "C", true);
+    end(h, "c1", 1);
+
+    // The original A is older than the hot window. B's original is in the archive.
+    let archive = twr_hub::archive::open(&twr_hub::archive::path_of(&th.db)).unwrap();
+    archive
+        .execute("ATTACH DATABASE ?1 AS hot", [th.db.to_str().unwrap()])
+        .unwrap();
+    archive
+        .execute(
+            "INSERT INTO events SELECT * FROM hot.events WHERE id = ?1",
+            [&capped.id],
+        )
+        .unwrap();
+    archive
+        .execute("DELETE FROM hot.events WHERE id = ?1", [&capped.id])
+        .unwrap();
+    drop(archive);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    assert!(first.seq < capped.seq);
+    let response = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "follow": true, "turn": 1, "after": capped.seq}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "Fresh.");
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn running_follow_hydrates_blank_capped_finals_in_log_deduplication() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    // IDs too large for the in-memory cache use the prior-final lookup.
+    let item = "A".repeat(257);
+    let long = format!("{}{}", " ".repeat(600), "Original answer. ".repeat(300));
+    let stored = codex(h, "c1", 1, &long, "final_answer", &item, true);
+    assert!(matches!(&stored.body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+    part_said(&mut link, 0, &long).await;
+    codex(h, "c1", 1, "Duplicate.", "final_answer", &item, true);
+
+    let other = "B".repeat(257);
+    codex(h, "c1", 1, &" ".repeat(5000), "final_answer", &other, true);
+    codex(h, "c1", 1, "Fresh.", "final_answer", &other, true);
+    part_said(&mut link, 1, "Fresh.").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
     drop(link);
     th.stop().await;
 }
@@ -3579,6 +3739,50 @@ async fn a_blank_final_closes_only_its_matching_streamed_answer() {
     }
     end(h, "c1", 1);
     follow_ended(&mut link).await;
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn blank_capped_previews_are_hydrated_before_reading_an_unphased_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "claude");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let follow = || th.call("speech.request", json!({"thread": "c1", "follow": true}));
+    follow().await.unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    say(h, "c1", 1, "Prior final.", None);
+    let long = format!("{}{}", " ".repeat(600), "Readable final. ".repeat(300));
+    let final_ = say(h, "c1", 1, &long, None);
+    let blank = say(h, "c1", 1, &" ".repeat(5000), None);
+    for ev in [&final_, &blank] {
+        assert!(matches!(&ev.body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+        assert!(!blobs_of(ev).is_empty());
+    }
+    end(h, "c1", 1);
+
+    part_said(&mut link, 0, &long).await;
+    assert_eq!(follow_ended(&mut link).await, batch);
+    assert_eq!(follow().await.unwrap()["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, long);
+    for request in [
+        json!({"thread": "c1", "seq": final_.seq}),
+        json!({"thread": "c1", "last": 1}),
+    ] {
+        assert_eq!(
+            th.call("speech.request", request).await.unwrap()["count"],
+            1
+        );
+        replaced(&mut link, 1).await;
+        assert_eq!(msg(&next_follow(&mut link).await).2, long);
+    }
+    assert!(th
+        .call("speech.request", json!({"thread": "c1", "seq": blank.seq}))
+        .await
+        .is_err());
     drop(link);
     th.stop().await;
 }

@@ -406,8 +406,15 @@ know the machine is quiet before it listens runs `twr speech silence --engine <e
 --speaker <instance>` on the speaker's machine, with the `engine` and `instance` the
 speaker's first `--control stdio` line named, once the speaker is gone. It signals nothing:
 
-1. it waits for the speaker's guards and reads their outcomes: the speaker tracks them in `<data dir>/speech-live/<instance>/`, one file per
-   sentence, which only the sentence's guard holds locked (`flock`, exclusive), as long as it
+1. it checks `<data dir>/speech-live/<instance>/alive`. The speaker takes an exclusive
+   `flock` before announcing its instance ID on the first `--control stdio` line and
+   holds it until exit. The descriptor is close-on-exec, so guards and their programs
+   cannot keep the speaker's lock alive. A held lock leaves silence unconfirmed even
+   when the speaker has no sentence records. Silence and the speaker-directory sweep
+   leave a live speaker's directory in place. Silence can proceed once the lock is free
+   or the directory is absent. Older speakers may have a directory without an `alive` file.
+   It then waits for the speaker's guards and reads their outcomes. The speaker tracks them
+   in the same directory, one file per sentence, which only the sentence's guard holds locked (`flock`, exclusive), as long as it
    lives (the program and what it starts, speech-dispatcher included, never get the lock).
    The file is a log of one-line records. Only complete lines count. The speaker
    records the engine name and `new` (under another name, renamed once it is written and locked, so it is
@@ -418,7 +425,8 @@ speaker's first `--control stdio` line named, once the speaker is gone. It signa
    or `new` (no guard started a program for it) is over
    and removed; one that says anything else (`unconfirmed`, `started` from a guard killed
    before it could say or that could not write its outcome, or nothing that reads as a
-   record, an empty file included) starts out unconfirmed. For a free `started` or
+   record, an empty file included) starts out unconfirmed. A held or unreadable
+   temporary `*.new` file also leaves silence unconfirmed. For a free `started` or
    `unconfirmed` entry with a recorded process group ID, silence checks the group with
    signal 0, which delivers nothing. Only a response of `ESRCH` (no such group) confirms
    that the group is gone. A still-present or reused group ID keeps the entry unconfirmed.
@@ -458,7 +466,8 @@ without an engine name, it requires evidence of `spd` in the same speaker direct
 with no evidence of another engine. If you independently know that an older speaker
 used `spd`, use `--engine spd --speaker <instance>` for its legacy records.
 `--all` exits non-zero and prints the paths and reasons for records that remain,
-including held records. Re-run it once the active speakers and their guards have stopped.
+including held records and held `alive` locks. Re-run it once the active speakers and their
+guards have stopped.
 
 To list speaker IDs, run `ls -1 "<data dir>/speech-live"` with the actual data directory
 substituted. Each 32-digit lowercase hexadecimal directory name is a speaker ID.

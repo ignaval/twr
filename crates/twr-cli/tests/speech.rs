@@ -688,6 +688,52 @@ fn speech_silence_waits_for_speech_dispatcher_to_stop() {
     }
 }
 
+#[test]
+fn silence_checks_the_speaker_lock_even_before_any_playback() {
+    let bin = tempfile::tempdir().unwrap();
+    let recorder = script(bin.path(), "recorder", "cat > /dev/null\n");
+    let home = home_with(&format!(
+        "[speech]\nengine = \"command\"\ncommand = [{:?}]\n",
+        recorder.to_str().unwrap()
+    ));
+    let home = home.path();
+    let _hub = start_hub(home);
+    let mut speak = Proc(
+        command(home, &["speak", "--control", "stdio", "--request-only"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let stream = lines(speak.0.stdout.take().unwrap());
+    let first: Value = serde_json::from_str(&next_line(&stream, "the speaker line")).unwrap();
+    assert_eq!(first["type"], "speaker");
+    let instance = first["instance"].as_str().unwrap();
+    let dir = twr_speech::engine::live_dir(&Paths::with_home(home).root().data_dir, instance);
+    assert!(dir.join("alive").is_file());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let scoped = [
+        "speech",
+        "silence",
+        "--engine",
+        "command",
+        "--speaker",
+        instance,
+    ];
+    for args in [scoped.as_slice(), &["speech", "silence", "--all"]] {
+        let out = twr(home, args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("speaker instance still alive"));
+        assert!(dir.join("alive").is_file());
+    }
+    drop(speak.0.stdin.take());
+    let status = poll("the speaker to exit", || speak.0.try_wait().unwrap());
+    assert!(status.success(), "{status}");
+    ok(home, &scoped);
+    assert!(!dir.exists());
+}
+
 /// `twr speak --control stdio` with `spd` (a fake `spd-say` that speaks until it is killed):
 /// its first line names the engine it plays with, and a quit mid-utterance runs `spd-say -C`
 /// before its last line says whether the machine is silent: `false` when that cancel fails,

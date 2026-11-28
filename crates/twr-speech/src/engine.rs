@@ -331,8 +331,8 @@ pub fn valid_instance(s: &str) -> bool {
 /// This process's instance id ([`track`]).
 static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// The tracking directory of this process's utterances, once [`track`] set it.
-static TRACKED: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// This process keeps its tracking directory locked until exit.
+static TRACKED: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);
 
 /// The guards of the programs this process stopped (or saw end) whose outcome is not known
 /// yet: waited for by [`settle`], checked again by each start.
@@ -384,20 +384,115 @@ const ADMISSION_WAIT: Duration = Duration::from_millis(250);
 /// `[speech] command`) in [`live_dir`] of `data_dir`, and returns this process's instance id
 /// (random, the same on every call). A speaker calls it as it starts and names the id (`twr
 /// speak --control stdio`'s first line), so that once it is gone `twr speech silence
-/// --speaker <id>` can check its utterances. Startup cleans up finished records. An
-/// utterance that can't be tracked, including when tracking is full, is not played.
-pub fn track(data_dir: &Path) -> &'static str {
+/// --speaker <id>` can check its utterances. Startup locks the instance before returning
+/// its id and cleans up other speakers' finished records. An utterance that can't be tracked,
+/// including when tracking is full, is not played.
+pub fn track(data_dir: &Path) -> anyhow::Result<&'static str> {
     let id = INSTANCE.get_or_init(|| uuid::Uuid::new_v4().simple().to_string());
     let dir = live_dir(data_dir, id);
+    let mut tracked = TRACKED.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((existing, _)) = tracked.as_ref() {
+        anyhow::ensure!(
+            existing == &dir,
+            "speaker already tracking in {}",
+            existing.display()
+        );
+        return Ok(id);
+    }
+    let alive = lock_speaker(&dir)
+        .with_context(|| format!("locking speaker instance {}", dir.display()))?;
     if let Some(parent) = dir.parent() {
         sweep(parent, &dir);
     }
-    *TRACKED.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
-    id
+    *tracked = Some((dir, alive));
+    Ok(id)
 }
 
 fn tracked() -> Option<PathBuf> {
-    TRACKED.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    TRACKED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|(dir, _)| dir.clone())
+}
+
+/// Publish `alive` only once it is locked. A sweep may remove the free temporary
+/// file before we lock it. In that case the rename fails and we start over.
+fn lock_speaker(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::io::ErrorKind::NotFound;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    for _ in 0..4 {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let temp = dir.join(format!("{}.new", uuid::Uuid::new_v4().simple()));
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&temp)
+        {
+            Err(e) if e.kind() == NotFound => continue,
+            result => result?,
+        };
+        // SAFETY: an open descriptor of ours.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            remove_if_present(&temp)?;
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                continue;
+            }
+            return Err(error);
+        }
+        match std::fs::rename(&temp, dir.join("alive")) {
+            Ok(()) => return Ok(file),
+            Err(e) if e.kind() == NotFound => continue,
+            Err(e) => {
+                let _ = remove_if_present(&temp);
+                return Err(e);
+            }
+        }
+    }
+    Err(std::io::Error::other(
+        "speaker lock was removed during startup",
+    ))
+}
+
+/// Check that an announced speaker has exited. Older speakers had no `alive` file.
+fn exited_speaker(dir: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    use std::io::ErrorKind::{NotFound, WouldBlock};
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join("alive");
+    let check = || -> std::io::Result<_> {
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("expected a regular file"));
+        }
+        // SAFETY: an open descriptor of ours.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Some(file))
+    };
+    match check() {
+        Err(e) if e.kind() == WouldBlock => bail!(
+            "{}: speaker instance still alive, silence unconfirmed",
+            path.display()
+        ),
+        result => {
+            result.with_context(|| format!("checking {}: silence unconfirmed", path.display()))
+        }
+    }
 }
 
 /// Clean up other speakers' finished records. If a directory can't be read, leave it alone.
@@ -406,6 +501,9 @@ fn sweep(parent: &Path, own: &Path) {
         return;
     };
     for other in all.into_iter().filter(|p| p != own) {
+        if exited_speaker(&other).is_err() {
+            continue;
+        }
         let Ok(names) = read_names(&other) else {
             continue;
         };
@@ -418,9 +516,15 @@ fn sweep(parent: &Path, own: &Path) {
 }
 
 fn clean_dir(dir: &Path) {
+    let Ok(alive) = exited_speaker(dir) else {
+        return;
+    };
     // Files from an earlier, unreleased tracker. Neither is an utterance record.
     for name in ["overflow", "generation"] {
         let _ = std::fs::remove_file(dir.join(name));
+    }
+    if alive.is_some() {
+        let _ = std::fs::remove_file(dir.join("alive"));
     }
     let _ = std::fs::remove_dir(dir);
 }
@@ -482,13 +586,21 @@ fn entries(names: &[PathBuf]) -> Vec<PathBuf> {
 /// [`Live::create`]) that are free: their speaker died before it could hand them to a guard,
 /// so nothing was played for them. One that can't be looked at is left.
 fn remove_strays(names: &[PathBuf]) {
+    use std::os::unix::fs::OpenOptionsExt;
     let strays = names
         .iter()
         .filter(|p| p.extension() == Some(OsStr::new("new")));
     for stray in strays {
-        let Ok(file) = std::fs::File::open(stray) else {
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(stray)
+        else {
             continue;
         };
+        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+            continue;
+        }
         // SAFETY: an open descriptor of ours.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
             // Under the lock: a speaker that made it and had not locked it yet fails to, or
@@ -496,6 +608,14 @@ fn remove_strays(names: &[PathBuf]) {
             let _ = std::fs::remove_file(stray);
         }
     }
+}
+
+/// Temporary records still present or unreadable after [`remove_strays`].
+fn remaining_strays(names: &[PathBuf]) -> impl Iterator<Item = &PathBuf> {
+    names.iter().filter(|p| {
+        p.extension() == Some(OsStr::new("new"))
+            && !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// What an entry says of its utterance ([`look`], [`live_dir`]).
@@ -1053,8 +1173,9 @@ fn check_unconfirmed() -> anyhow::Result<()> {
 /// left, within `limit`, without signalling anything: each entry is waited for until its
 /// guard is gone (its lock free), then read ([`look`]): `confirmed` (or never started), it is
 /// removed; anything else is unconfirmed and kept. The directory is removed once empty.
-/// `Ok` once every entry is over, including when the directory is absent. Errors are
-/// returned for unresolved entries, guards still running at `limit`, and unreadable directories.
+/// `Ok` once the speaker has exited and every entry is over, including when the directory
+/// is absent. A live speaker, unresolved entries, guards still running at `limit`, and
+/// unreadable directories keep silence unconfirmed.
 pub async fn quiet_dir(dir: &Path, limit: Duration) -> anyhow::Result<()> {
     scan_quiet_dir(dir, limit, None).await
 }
@@ -1075,7 +1196,9 @@ async fn scan_quiet_dir(
             dir.display()
         ),
     };
+    exited_speaker(dir)?;
     remove_strays(&names);
+    let strays = remaining_strays(&names).count();
     let candidates = entries(&names);
     let mut scoped = Vec::with_capacity(candidates.len());
     if let Some((engine, _)) = &recover {
@@ -1128,6 +1251,11 @@ async fn scan_quiet_dir(
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if strays > 0 {
+        bail!(
+            "{strays} of the speaker's temporary records held or unreadable: silence unconfirmed"
+        );
     }
     let left = waiting.len() + unconfirmed;
     if left == 0 {
@@ -1704,6 +1832,9 @@ async fn silence_engine_in(
     if !ENGINE_NAMES.contains(&name) {
         bail!("speech engine {name:?}: one of {}", ENGINE_NAMES.join(", "));
     }
+    if let Some(dir) = live {
+        exited_speaker(dir)?;
+    }
     let begun = tokio::time::Instant::now();
     let mut recover = Vec::new();
     let quiet = match live {
@@ -1777,6 +1908,10 @@ async fn silence_all_in(
                 continue;
             }
         };
+        if let Err(e) = exited_speaker(&dir) {
+            remaining.push(format!("{e:#}"));
+            continue;
+        }
         let names = match read_names(&dir) {
             Ok(names) => names,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1786,17 +1921,11 @@ async fn silence_all_in(
             }
         };
         remove_strays(&names);
-        for path in names
-            .iter()
-            .filter(|p| p.extension() == Some(OsStr::new("new")))
-        {
-            match std::fs::symlink_metadata(path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => remaining.push(format!(
-                    "{}: temporary record held or unreadable",
-                    path.display()
-                )),
-            }
+        for path in remaining_strays(&names) {
+            remaining.push(format!(
+                "{}: temporary record held or unreadable",
+                path.display()
+            ));
         }
         let records: Vec<_> = entries(&names)
             .into_iter()
@@ -2917,7 +3046,32 @@ echo next > "$0.log"
     }
 
     #[tokio::test]
-    async fn sweeps_leave_idle_speakers_quiet_and_ignore_old_tracking_metadata() {
+    async fn an_idle_live_speaker_is_unconfirmed_and_its_directory_is_kept() {
+        let data = tempfile::tempdir().unwrap();
+        let idle = live_dir(data.path(), &format!("{:032x}", 1));
+        let other = live_dir(data.path(), &format!("{:032x}", 2));
+        let alive = lock_speaker(&idle).unwrap();
+        // SAFETY: an open descriptor of ours.
+        let flags = unsafe { libc::fcntl(alive.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        assert_eq!(read_names(&idle).unwrap(), [idle.join("alive")]);
+
+        let err = silence_engine_in("command", Some(&idle), None, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("speaker instance still alive"));
+        let err = silence_all(data.path()).await.unwrap_err();
+        assert!(err.to_string().contains("speaker instance still alive"));
+        sweep(idle.parent().unwrap(), &other);
+        assert!(idle.join("alive").is_file());
+
+        drop(alive);
+        quiet_dir(&idle, Duration::ZERO).await.unwrap();
+        assert!(!idle.exists());
+    }
+
+    #[tokio::test]
+    async fn sweeps_ignore_old_tracking_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let idle = live_dir(dir.path(), &format!("{:032x}", 1));
         let other = live_dir(dir.path(), &format!("{:032x}", 2));
@@ -3714,7 +3868,12 @@ touch {}
             unsafe { libc::flock(making.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
-        quiet_dir(&live, Duration::from_millis(50)).await.unwrap();
+        let err = quiet_dir(&live, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("temporary records held or unreadable"));
         assert!(!stray.exists(), "a free stray is removed");
         assert!(live.join("4567.new").exists(), "one being made is kept");
         drop(making);
@@ -3730,6 +3889,18 @@ touch {}
             !live.exists(),
             "removed, once free, by another speaker's start"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_temporary_record_leaves_silence_unconfirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let unreadable = dir.path().join("bad.new");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &unreadable).unwrap();
+        let err = quiet_dir(dir.path(), Duration::ZERO).await.unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("temporary records held or unreadable"));
+        assert!(unreadable.symlink_metadata().is_ok());
     }
 
     /// The guard gets its descriptors by number, where they are: nothing is moved onto a

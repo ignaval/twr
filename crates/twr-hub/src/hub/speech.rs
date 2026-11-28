@@ -1133,6 +1133,22 @@ fn hydrated(hub: &Hub, ev: &Event) -> (Event, bool) {
     }
 }
 
+/// Ordinary previews already show whether the text has anything to read. A
+/// blank capped preview needs its blob before it can be discarded.
+fn readable_final(hub: &Hub, ev: &Event) -> bool {
+    let EventBody::AgentText(t) = &ev.body else {
+        return false;
+    };
+    !t.text.trim().is_empty()
+        || (t
+            .extra
+            .get(twr_core::blob::CAPPED_KEY)
+            .and_then(Value::as_array)
+            .is_some_and(|fields| fields.iter().any(|f| f.as_str() == Some("text")))
+            && matches!(hydrated(hub, ev).0.body, EventBody::AgentText(full)
+                if !full.text.trim().is_empty()))
+}
+
 /// The `msg` of final text `ev`: its whole text (hydrated) up to [`TEXT_MAX`].
 fn message(
     hub: &Hub,
@@ -1242,6 +1258,8 @@ struct Follower {
     cutoff: Option<u64>,
     /// Cutoff verdicts for tagged items and the current itemless answer, if any.
     cutoff_items: HashMap<Option<String>, bool>,
+    /// An itemless answer ended by a final that supplied its first item ID.
+    itemless_end: Option<u64>,
     /// Each answer still buffering text.
     answers: HashMap<Option<String>, Answer>,
     /// Items already ended in speech but still awaiting a phased final in the log.
@@ -1432,7 +1450,7 @@ impl Follower {
                     if codex_phase(t).is_none() && codex_item(t).is_none() {
                         self.cutoff_items.remove(&None);
                     }
-                    if !t.text.trim().is_empty() {
+                    if !self.phased && readable_final(&self.hub, ev) {
                         self.held = Some(Arc::clone(ev));
                     }
                     Next::Go
@@ -1460,7 +1478,7 @@ impl Follower {
         }
         let before = self
             .hub
-            .answer_started_by(ev, text, self.turn, cutoff)
+            .answer_started_by(ev, text, self.turn, cutoff, self.itemless_end)
             .unwrap_or_else(|e| {
                 tracing::warn!(thread = %self.thread, seq = ev.seq, error = %e, "cannot check when an answer began; waiting for its final");
                 true
@@ -1498,17 +1516,9 @@ impl Follower {
         }
         // The completed-ID cache is bounded. Check older events for a duplicate once
         // the cache fills, without losing newly arrived finals.
-        let inner = &self.hub.inner;
-        let check = |db: &rusqlite::Connection| {
-            store::has_answer_final(db, &self.thread, self.turn, self.after, seq, item)
-        };
-        let hot = check(&inner.reader());
-        let prior = hot.and_then(|hot| {
-            if hot {
-                return Ok(true);
-            }
-            inner.archive_reader().as_ref().map_or(Ok(false), check)
-        });
+        let prior = self
+            .hub
+            .earlier_answer_final(&self.thread, self.turn, self.after, seq, item);
         prior.unwrap_or_else(|e| {
             tracing::warn!(thread = %self.thread, seq, error = %e, "cannot check for an earlier answer final");
             false
@@ -1617,6 +1627,11 @@ impl Follower {
             }
             return Next::Go;
         }
+        if phased && !blank && !oversized {
+            if let Some(id) = item {
+                self.close_deferred_itemless(ev, t, id);
+            }
+        }
         if self.cutoff.is_some_and(|cutoff| ev.seq <= cutoff) {
             // Remember readable finals from the live portion so later copies stay silent.
             if let Some(id) = item.filter(|_| phased && !blank && !oversized) {
@@ -1647,24 +1662,25 @@ impl Follower {
             };
             let match_unlabelled =
                 match_unlabelled && !(can_relabel && self.before_cutoff(ev, t, &key));
-            let Some(key) = self.answer_key(item, match_unlabelled) else {
-                return Next::Go;
-            };
-            let answer = self.answers.remove(&key);
-            let readable = !blank
-                || answer
-                    .as_ref()
-                    .is_some_and(|cur| cur.n.is_some() || !cur.text.text().trim().is_empty());
-            if let Some(id) = key.filter(|_| readable) {
-                if phased && (!blank || self.finished.len() < FOLLOW_FINISHED_MAX) {
-                    self.mark_finished(id);
-                } else {
-                    // A blank or phaseless final can close a draft. Keep its ID
-                    // until a readable phased final is available in the event log.
-                    self.pending_finals.insert(id);
+            self.answer_key(item, match_unlabelled).and_then(|key| {
+                // With several drafts and no matching ID, read a nonblank final
+                // whole. Each draft can still be completed by its own final.
+                let answer = self.answers.remove(&key);
+                let readable = !blank
+                    || answer
+                        .as_ref()
+                        .is_some_and(|cur| cur.n.is_some() || !cur.text.text().trim().is_empty());
+                if let Some(id) = key.filter(|_| readable) {
+                    if phased && (!blank || self.finished.len() < FOLLOW_FINISHED_MAX) {
+                        self.mark_finished(id);
+                    } else {
+                        // A blank or phaseless final can close a draft. Keep its ID
+                        // until a readable phased final is available in the event log.
+                        self.pending_finals.insert(id);
+                    }
                 }
-            }
-            answer
+                answer
+            })
         };
         let (n, text, cut) = match answer {
             Some(mut cur) if !cur.done => {
@@ -1705,6 +1721,37 @@ impl Follower {
             Next::Go
         } else {
             Next::Quit
+        }
+    }
+
+    /// A final can supply the first ID for an itemless answer we left for its final.
+    fn close_deferred_itemless(&mut self, ev: &Event, text: &AgentText, id: &str) {
+        let Some(cutoff) = self.cutoff else {
+            return;
+        };
+        if self.cutoff_items.get(&None) == Some(&false)
+            || self.answers.contains_key(&Some(id.to_owned()))
+            || self.deferred.contains(id)
+        {
+            return;
+        }
+        let before = ev.seq.saturating_sub(1);
+        let deferred = self.cutoff_items.get(&None).copied().unwrap_or_else(|| {
+            self.hub
+                .itemless_started_by(ev, text, self.turn, cutoff.min(before), self.itemless_end)
+                .unwrap_or(true)
+        });
+        if deferred {
+            if self
+                .hub
+                .answer_started_by(ev, text, self.turn, before, None)
+                .is_ok_and(|started| !started)
+            {
+                self.itemless_end = Some(ev.seq);
+                self.cutoff_items.remove(&None);
+            }
+        } else if ev.seq > cutoff {
+            self.cutoff_items.insert(None, false);
         }
     }
 
@@ -2268,6 +2315,7 @@ impl Hub {
                 next_n: 0,
                 cutoff: p.after,
                 cutoff_items: HashMap::new(),
+                itemless_end: None,
                 answers: HashMap::new(),
                 pending_finals: HashSet::new(),
                 deferred: HashSet::new(),
@@ -2327,20 +2375,34 @@ impl Hub {
             texts.sort_by_key(|e| std::cmp::Reverse(e.seq));
             texts.truncate(limit);
         }
+        let older = texts.last().filter(|_| texts.len() == limit).map(|e| e.seq);
         texts.reverse();
         let mut answers: Vec<_> = if phased {
             let mut seen = HashSet::new();
-            texts
-                .into_iter()
-                .filter(|ev| {
-                    matches!(&ev.body, EventBody::AgentText(t)
-                        if phase_kind(t) == Some(MsgKind::Reply)
-                            && codex_item(t).is_none_or(|id| seen.insert(id.to_owned())))
-                })
-                .collect()
+            let mut answers = Vec::new();
+            for ev in texts {
+                let EventBody::AgentText(t) = &ev.body else {
+                    continue;
+                };
+                if phase_kind(t) != Some(MsgKind::Reply) || !readable_final(self, &ev) {
+                    continue;
+                }
+                if let Some(id) = codex_item(t) {
+                    if !seen.insert(id.to_owned()) {
+                        continue;
+                    }
+                    if let Some(before) = older {
+                        if self.earlier_answer_final(thread, turn, 0, before, id)? {
+                            continue;
+                        }
+                    }
+                }
+                answers.push(ev);
+            }
+            answers
         } else if self.turn_completed(thread, turn)? {
-            // Its last text, unless a tool came after it (it was written before that tool).
-            let last = texts.pop();
+            // Its last readable text, unless a tool came after it.
+            let last = texts.into_iter().rev().find(|ev| readable_final(self, ev));
             let tool = ["agent.tool_call", "agent.tool_result"]
                 .into_iter()
                 .map(|kind| self.turn_last_of_kind(thread, turn, kind))
@@ -2361,6 +2423,57 @@ impl Hub {
         Ok(answers)
     }
 
+    /// Look beyond the in-memory final window in both stores. Only blank previews
+    /// marked as capped need blob reads, and only one page is kept at a time.
+    fn earlier_answer_final(
+        &self,
+        thread: &str,
+        turn: u64,
+        after: u64,
+        before: u64,
+        item: &str,
+    ) -> anyhow::Result<bool> {
+        let known = |db: &rusqlite::Connection| {
+            store::has_answer_final(db, thread, turn, after, before, item)
+        };
+        let hot = known(&self.inner.reader())?;
+        if hot
+            || self
+                .inner
+                .archive_reader()
+                .as_ref()
+                .map(known)
+                .transpose()?
+                .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+        for archived in [false, true] {
+            let mut before = before;
+            loop {
+                let page = |db: &rusqlite::Connection| {
+                    store::capped_answer_finals(db, thread, turn, after, before, item, PAGE)
+                };
+                let events = if archived {
+                    match self.inner.archive_reader().as_ref() {
+                        Some(db) => page(db)?,
+                        None => break,
+                    }
+                } else {
+                    page(&self.inner.reader())?
+                };
+                if events.iter().any(|ev| readable_final(self, ev)) {
+                    return Ok(true);
+                }
+                if events.len() < PAGE {
+                    break;
+                }
+                before = events.last().expect("full page").seq;
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether this text's item began at or before the request cutoff.
     fn answer_started_by(
         &self,
@@ -2368,25 +2481,35 @@ impl Hub {
         text: &AgentText,
         turn: u64,
         cutoff: u64,
+        itemless_end: Option<u64>,
     ) -> anyhow::Result<bool> {
         if ev.seq <= cutoff {
             return Ok(true);
         }
-        let hot = self.inner.reader();
-        if let Some(id) = codex_item(text) {
-            let check = |db: &rusqlite::Connection| {
-                store::item_started_by(db, &ev.thread, turn, cutoff, id)
-            };
-            let hot_match = check(&hot)?;
-            drop(hot);
-            return if hot_match {
-                Ok(true)
-            } else {
-                self.inner
-                    .archive_reader()
-                    .as_ref()
-                    .map_or(Ok(false), check)
-            };
+        let Some(id) = codex_item(text) else {
+            return self.itemless_started_by(ev, text, turn, cutoff, itemless_end);
+        };
+        let check =
+            |db: &rusqlite::Connection| store::item_started_by(db, &ev.thread, turn, cutoff, id);
+        if check(&self.inner.reader())? {
+            return Ok(true);
+        }
+        self.inner
+            .archive_reader()
+            .as_ref()
+            .map_or(Ok(false), check)
+    }
+
+    fn itemless_started_by(
+        &self,
+        ev: &Event,
+        text: &AgentText,
+        turn: u64,
+        cutoff: u64,
+        itemless_end: Option<u64>,
+    ) -> anyhow::Result<bool> {
+        if itemless_end.is_some_and(|seq| seq >= cutoff) {
+            return Ok(false);
         }
         let bounds = |db: &rusqlite::Connection| {
             store::itemless_text_bounds(
@@ -2398,14 +2521,14 @@ impl Hub {
                 codex_phase(text).and_then(Value::as_str),
             )
         };
-        let (mut final_seq, mut delta_seq) = bounds(&hot)?;
-        drop(hot);
+        let (mut final_seq, mut delta_seq) = bounds(&self.inner.reader())?;
         if let Some(archive) = self.inner.archive_reader().as_ref() {
             let (archived_final, archived_delta) = bounds(archive)?;
             final_seq = final_seq.max(archived_final);
             delta_seq = delta_seq.max(archived_delta);
         }
-        Ok(delta_seq > final_seq)
+        Ok(delta_seq > final_seq
+            && delta_seq.is_some_and(|seq| itemless_end.is_none_or(|end| seq as u64 > end)))
     }
 
     /// The latest event of `kind` of turn `turn` of `thread`: `twr.db`'s, else the archive's
@@ -2513,10 +2636,10 @@ impl Hub {
             before = Some(last.seq);
             let full = page.len() == PAGE;
             for ev in page {
-                let (Some(turn), EventBody::AgentText(t)) = (ev.turn, &ev.body) else {
+                let Some(turn) = ev.turn else {
                     continue;
                 };
-                if t.text.trim().is_empty() {
+                if !readable_final(self, &ev) {
                     continue;
                 }
                 let readable = *turns
@@ -2578,7 +2701,7 @@ impl Hub {
             };
             found.ok_or_else(|| bad(format!("the message at {seq} is still being written")))?
         };
-        if matches!(&ev.body, EventBody::AgentText(t) if t.text.trim().is_empty()) {
+        if !readable_final(self, &ev) {
             return Err(bad(format!("event {seq} of {thread} is no message")));
         }
         if !turn_readable(self, thread, turn, false) {
@@ -2781,6 +2904,7 @@ mod tests {
             next_n: 0,
             cutoff: None,
             cutoff_items: HashMap::new(),
+            itemless_end: None,
             answers: HashMap::new(),
             pending_finals: HashSet::new(),
             deferred: HashSet::new(),
@@ -2873,6 +2997,7 @@ mod tests {
             next_n: 0,
             cutoff: None,
             cutoff_items: HashMap::new(),
+            itemless_end: None,
             answers: HashMap::new(),
             pending_finals: HashSet::new(),
             deferred: HashSet::new(),
@@ -3155,6 +3280,7 @@ mod tests {
             next_n: 0,
             cutoff: None,
             cutoff_items: HashMap::new(),
+            itemless_end: None,
             answers: HashMap::new(),
             pending_finals: HashSet::new(),
             deferred: HashSet::new(),

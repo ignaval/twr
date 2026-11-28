@@ -808,7 +808,7 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
     }
     // Its utterances' programs tracked from the first: `twr speech silence --speaker` (its
     // first line's `instance`) makes sure none is left once it is gone.
-    let instance = twr_speech::engine::track(&root.data_dir);
+    let instance = twr_speech::engine::track(&root.data_dir)?;
     let engine = twr_speech::from_config(&config.speech, engine_override, &root.data_dir)?;
     let (mut sigint, mut sigterm, mut sighup) = (
         signal(SignalKind::interrupt()).context("handling SIGINT")?,

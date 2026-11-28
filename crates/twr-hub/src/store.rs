@@ -2688,6 +2688,25 @@ macro_rules! nonblank_agent_text {
     };
 }
 
+// A blank preview can hide the non-whitespace part of a capped text.
+macro_rules! capped_agent_text {
+    () => {
+        "EXISTS (SELECT 1 FROM json_each(data, '$._capped') WHERE value = 'text')"
+    };
+}
+
+macro_rules! candidate_agent_text {
+    () => {
+        concat!(
+            "(",
+            nonblank_agent_text!(),
+            " OR ",
+            capped_agent_text!(),
+            ")"
+        )
+    };
+}
+
 /// [`last_final_text`] (`final` survives capping: only long strings move to blobs).
 const LAST_FINAL_TEXT: &str = concat!(
     "SELECT ",
@@ -2723,7 +2742,7 @@ const FINALS_BEFORE: &str = concat!(
     event_cols!(),
     " FROM events WHERE thread = ?1 AND seq < ?2 AND +kind = 'agent.text' AND turn IS NOT NULL
      AND json_extract(data, '$.final') = 1 AND ",
-    nonblank_agent_text!(),
+    candidate_agent_text!(),
     "
      ORDER BY seq DESC LIMIT ?3"
 );
@@ -2735,7 +2754,7 @@ const TURN_FINALS: &str = concat!(
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
      AND CASE WHEN json_valid(data) THEN json_extract(data, '$.final') = 1 AND ",
-    nonblank_agent_text!(),
+    candidate_agent_text!(),
     "
      END ORDER BY +seq DESC LIMIT ?3"
 );
@@ -2964,6 +2983,17 @@ pub fn itemless_text_bounds(
     )?)
 }
 
+// The same scope for the ordinary preview check and the blank capped candidates.
+macro_rules! earlier_answer_finals {
+    () => {
+        " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
+          AND seq > ?3 AND seq < ?4 AND CASE WHEN json_valid(data) THEN
+              json_extract(data, '$.final') = 1
+              AND json_extract(data, '$.ext.codex.phase') = 'final_answer'
+              AND json_extract(data, '$.ext.codex.item') = ?5 AND "
+    };
+}
+
 /// Whether this item had a readable phased final earlier in the followed portion of the turn.
 pub fn has_answer_final(
     conn: &Connection,
@@ -2974,12 +3004,8 @@ pub fn has_answer_final(
     item: &str,
 ) -> anyhow::Result<bool> {
     let sql = concat!(
-        "SELECT EXISTS (
-            SELECT 1 FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
-            AND seq > ?3 AND seq < ?4 AND CASE WHEN json_valid(data) THEN
-                json_extract(data, '$.final') = 1
-                AND json_extract(data, '$.ext.codex.phase') = 'final_answer'
-                AND json_extract(data, '$.ext.codex.item') = ?5 AND ",
+        "SELECT EXISTS (SELECT 1",
+        earlier_answer_finals!(),
         nonblank_agent_text!(),
         " END)"
     );
@@ -2988,6 +3014,41 @@ pub fn has_answer_final(
         params![thread, to_i64(turn)?, to_i64(after)?, to_i64(before)?, item],
         |row| row.get(0),
     )?)
+}
+
+/// Earlier phased finals of the item whose blank previews require a blob lookup.
+pub fn capped_answer_finals(
+    conn: &Connection,
+    thread: &str,
+    turn: u64,
+    after: u64,
+    before: u64,
+    item: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<Event>> {
+    let sql = concat!(
+        "SELECT ",
+        event_cols!(),
+        earlier_answer_finals!(),
+        "NOT (",
+        nonblank_agent_text!(),
+        ") AND ",
+        capped_agent_text!(),
+        " END ORDER BY +seq DESC LIMIT ?6"
+    );
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map(
+        params![
+            thread,
+            to_i64(turn)?,
+            to_i64(after)?,
+            to_i64(before)?,
+            item,
+            limit as i64
+        ],
+        row_to_raw,
+    )?;
+    rows.map(|r| r?.into_event()).collect()
 }
 
 /// Whether any text of this turn, including a delta or empty final, carries a Codex phase.
