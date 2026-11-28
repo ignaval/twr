@@ -4167,16 +4167,19 @@ mod tests {
 
     #[test]
     fn streamed_text_fallback_is_bounded_and_marks_truncation() {
-        let mut t = Translator::new(
-            TranslatorOptions::default(),
-            Open {
-                method: "thread/start",
-                params: Value::Null,
-                mode_note: None,
-                added_instructions: None,
-                keep_own_mcp: false,
-            },
-        );
+        let translator = || {
+            Translator::new(
+                TranslatorOptions::default(),
+                Open {
+                    method: "thread/start",
+                    params: Value::Null,
+                    mode_note: None,
+                    added_instructions: None,
+                    keep_own_mcp: false,
+                },
+            )
+        };
+        let mut t = translator();
         let notify = |t: &mut Translator, method, params| {
             t.translate(&json!({"method": method, "params": params}).to_string())
         };
@@ -4241,6 +4244,33 @@ mod tests {
         assert_eq!(
             evicted.ext.unwrap()["codex"],
             json!({"phase": "final_answer", "item": "answer", "truncated": true})
+        );
+
+        let mut phase_test = translator();
+        item(&mut phase_test, "item/started", "lost-phase", "");
+        delta(&mut phase_test, "lost-phase", "First sentence. Last words");
+        for i in 0..PHASES_KEPT {
+            notify(
+                &mut phase_test,
+                "item/started",
+                json!({"item": {
+                    "type": "agentMessage", "id": format!("other-commentary-{i}"),
+                    "phase": "commentary", "text": "",
+                }}),
+            );
+        }
+        let result = notify(
+            &mut phase_test,
+            "item/completed",
+            json!({"item": {"type": "agentMessage", "id": "lost-phase", "text": ""}}),
+        );
+        let EventBody::AgentText(final_text) = &result.events[0].body else {
+            panic!("no phaseless final text")
+        };
+        assert!(final_text.text.is_empty());
+        assert_eq!(
+            final_text.ext.as_ref().unwrap()["codex"],
+            json!({"item": "lost-phase", "truncated": true})
         );
 
         // Missing turn ids and turns that never finish cannot keep more than 32 items.

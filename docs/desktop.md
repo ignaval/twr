@@ -722,11 +722,11 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   cancel meanwhile) adds `"once":true` at that top level, beside `id`, `method` and `params`
   (not inside `params`). It is sent on one hub connection at most and never again, not even
   when the hub proved it never executed it (a hub stopping, replaced by another): if that one
-  attempt fails, the reply is `{"id":N,"error":…}` whose `error` starts with `not sent: ` when the
-  companion knows the hub did not execute it (no connection could be made, or the hub closed it
-  before taking the request), so the client may decide itself whether to send it again;
-  otherwise the usual error, which says the request may have been done. An answer of the hub's
-  (`rpc_error`) is passed on as for any request. Without `once` (or with `false`), a request
+  attempt fails, the reply is `{"id":N,"error":…}`. The error starts with `not sent: `
+  only if the bridge's guarded write accepted no bytes, so the client can decide whether to
+  retry. Once writing starts, a connection-level refusal such as a stopping hub returns the
+  hub's error message. A lost reply can mean the hub already acted. A response to the request
+  itself (`rpc_error`) is passed on as for any request. Without `once` (or with `false`), a request
   behaves as before; an older companion ignores the field.
   A request may also name the hub it is for, `"hub":"<session>"` at that same top level (the
   `hub` of the `connection` and `state` lines the client acted on, below). Each hub process

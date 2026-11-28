@@ -864,9 +864,8 @@ fn reply(id: u64, result: Result<Value>) -> Value {
 /// reply was lost, or a mutation the hub proved it never executed (it closed the connection
 /// first: [`twr_core::client::HubClosed::resendable`], as a hub that is stopping does), is sent
 /// again on a new connection (then `c`); an uncertain mutation never is. A `once` request is
-/// never sent again, whatever happened: when the first attempt fails and the hub is known not
-/// to have executed it, the error says `not sent` ([`unsent`]); else it is the usual one (it
-/// may have been done). With `hub`, a new connection is used only when it reached that hub
+/// never sent again. Once its guarded write has started, a refusal is returned as an error
+/// from the hub. With `hub`, a new connection is used only when it reached that hub
 /// ([`same_hub`]).
 async fn deliver(
     c: &mut Rpc,
@@ -884,10 +883,15 @@ async fn deliver(
     };
     send.check()?;
     if once {
-        let not_done = error
-            .downcast_ref::<twr_core::client::HubClosed>()
-            .is_some_and(|closed| !closed.maybe_done);
-        return Err(if not_done { unsent(error) } else { error });
+        if send.write_started() {
+            if let Some(refusal) = error
+                .downcast_ref::<twr_core::client::HubClosed>()
+                .and_then(|closed| closed.said.as_ref())
+            {
+                return Err(anyhow::anyhow!("{}", refusal.message));
+            }
+        }
+        return Err(error);
     }
     let resend = error
         .downcast_ref::<twr_core::client::HubClosed>()
@@ -947,7 +951,7 @@ fn same_hub(rpc: &Rpc, hub: Option<&str>) -> Result<()> {
     }
 }
 
-/// Mark a request the hub did not get or provably did not execute.
+/// Mark a request whose write did not start.
 fn unsent(error: anyhow::Error) -> anyhow::Error {
     if format!("{error:#}").starts_with("not sent: ") {
         error
@@ -1263,7 +1267,7 @@ mod tests {
 
     /// A hub on `listener` whose first connection, past its `hello`, closes as a stopping hub
     /// does (request 0, `stopping`) at the next request, which it never executes; later
-    /// connections answer every request as the user's. What each connection executed.
+    /// connections answer every request as the user's. The requests each connection read.
     fn stopping_hub(listener: UnixListener) -> Arc<std::sync::Mutex<Vec<Vec<String>>>> {
         let got: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Default::default();
         let log = got.clone();
@@ -1281,6 +1285,7 @@ mod tests {
                     let (read, mut write) = stream.into_split();
                     let mut read = tokio::io::BufReader::new(read);
                     while let Ok(Some(request)) = read_frame::<_, Request>(&mut read).await {
+                        log.lock().unwrap()[n].push(request.method.clone());
                         if stopping && request.method != "hello" {
                             let gone = twr_core::proto::RpcError::new(
                                 twr_core::proto::codes::STOPPING,
@@ -1289,7 +1294,6 @@ mod tests {
                             let _ = write_frame(&mut write, &Response::err(0, gone)).await;
                             return;
                         }
-                        log.lock().unwrap()[n].push(request.method);
                         let answer = Response::ok(request.id, json!({"identity": "user:test"}));
                         if write_frame(&mut write, &answer).await.is_err() {
                             break;
@@ -1715,8 +1719,8 @@ mod tests {
     }
 
     /// A request on a connection whose hub was stopping, and that never executed it: sent
-    /// again on a new connection (a replacement hub) unless it is `once`, which fails with
-    /// `not sent` and never reaches another connection.
+    /// again on a new connection (a replacement hub) unless it is `once`, which gets the hub's
+    /// refusal and never reaches another connection.
     #[tokio::test]
     async fn a_once_request_is_never_sent_again() {
         for once in [true, false] {
@@ -1738,16 +1742,13 @@ mod tests {
             let got = got.lock().unwrap().clone();
             if once {
                 let e = format!("{:#}", result.unwrap_err());
-                assert!(e.contains("not sent"), "{e}");
-                assert_eq!(got, [vec!["hello".to_string()]], "no other connection");
+                assert_eq!(e, "the hub is stopping");
+                assert_eq!(got, [vec!["hello", "say"]], "no other connection");
             } else {
                 result.unwrap();
                 assert_eq!(
                     got,
-                    [
-                        vec!["hello".to_string()],
-                        vec!["hello".into(), "say".into()]
-                    ],
+                    [vec!["hello", "say"], vec!["hello", "say"]],
                     "sent again on a new connection"
                 );
             }

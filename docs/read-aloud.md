@@ -429,7 +429,9 @@ speaker's first `--control stdio` line named, once the speaker is gone. It signa
    Tracking retains unresolved records until they are confirmed or recovered. It
    refuses new playback at 16 records for one speaker or 512 across speakers in the
    data directory, including records held by live guards. The error points to
-   `twr speech silence --engine <engine> --speaker <id>` to clear recoverable records.
+   `twr speech silence --all` to clear recoverable records and find those that need
+   attention. Admission can also refuse a sentence if another process holds the tracking
+   lock for more than 250 ms.
    A sentence whose file can't be made is not played (its error says why), so a speaker that
    played something has its files;
 2. then it stops what that engine may still be playing outside a speaker: for `spd`,
@@ -448,6 +450,26 @@ the engine `[speech]` names (`spd`, or `auto` on Linux with `spd-say` installed,
 `spd` without `spd-say` is not confirmed). It needs no hub. `spd-say -C` cancels every
 program's speech on the machine (another speaker's, a screen reader's), so a driver runs it
 only for a speaker that may have played something.
+
+Run `twr speech silence --all` to recover records across speakers, including instances
+whose IDs were lost after a restart. It checks free records for gone process groups and
+runs one dispatcher cancel if any eligible dispatcher records need it. For records
+without an engine name, it requires evidence of `spd` in the same speaker directory
+with no evidence of another engine. If you independently know that an older speaker
+used `spd`, use `--engine spd --speaker <instance>` for its legacy records.
+`--all` exits non-zero and prints the paths and reasons for records that remain,
+including held records. Re-run it once the active speakers and their guards have stopped.
+
+To list speaker IDs, run `ls -1 "<data dir>/speech-live"` with the actual data directory
+substituted. Each 32-digit lowercase hexadecimal directory name is a speaker ID.
+The data directory is `$TWR_HOME/data` if set, otherwise `$XDG_DATA_HOME/twr` or
+`~/.local/share/twr` by default. Deleting a record by hand discards the evidence used to
+confirm silence. Remove only the specific reported file, and only after independently
+confirming that its speaker and guard have exited, the original playback and any child
+processes are gone, and any speech-dispatcher queue they could have left has been
+cancelled. A reused process group ID cannot establish those facts. If you cannot
+establish them while the machine is running, reboot and confirm the old playback and
+dispatcher queue are gone before removing the record.
 
 The desktop app's voice mode (`DesktopVoice`) decides `silenced` before it says its speaker
 ended (`running: false`), and listens only once that is true:
@@ -601,8 +623,9 @@ A turn never read aloud is refused as a message of it is (`… is not read aloud
 can follow lists `"follow"` in `speech.status`'s `features` (and names its `workspace`, the
 id the speaker's `attached` line gives); an older one refuses the `follow`
 field (`unknown field`), and the program then asks for the stored answer by `seq` as before.
-Requests without `follow` are answered as before. While following, the hub tracks up
-to 32 answer items in a turn. If more arrive, it finishes the items it already tracks.
+Requests without `follow` are answered as before. While following, the hub can buffer
+up to 32 answer items at a time. If another tagged answer arrives while the buffers are
+full, the hub reads that item whole when its final text arrives.
 
 The speaker gets a follow as items of its stream: `{"item":"follow","thread","turn","batch"}`
 as the hub takes the request, before anything else the hub sends that speaker after it (stop,

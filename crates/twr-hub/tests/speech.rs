@@ -2366,10 +2366,34 @@ async fn blank_codex_finals_read_buffered_text_even_after_adapter_eviction() {
     );
     codex(h, "c1", 1, "Done", "final_answer", "B", false);
     codex(h, "c1", 1, "All set", "final_answer", "C", false);
-    for (item, truncated, expected) in [
-        ("A", true, (0, "Last words", true, true, false)),
-        ("B", true, (1, "Done", true, true, false)),
-        ("C", false, (2, "All set", true, false, false)),
+    // A lost its phase in the adapter. Only an exact item match can close it.
+    on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            is_final: true,
+            ext: Some(JsonMap::from_iter([(
+                "codex".into(),
+                json!({"item": "unknown", "truncated": true}),
+            )])),
+            ..Default::default()
+        }),
+    );
+    codex(h, "c1", 1, "", "commentary", "A", true);
+    for (ext, expected) in [
+        (
+            json!({"item": "A", "truncated": true}),
+            (0, "Last words", true, false, false),
+        ),
+        (
+            json!({"phase": "final_answer", "item": "B", "truncated": true}),
+            (1, "Done", true, false, false),
+        ),
+        (
+            json!({"phase": "final_answer", "item": "C"}),
+            (2, "All set", true, false, false),
+        ),
     ] {
         on(
             h,
@@ -2377,10 +2401,7 @@ async fn blank_codex_finals_read_buffered_text_even_after_adapter_eviction() {
             1,
             EventBody::AgentText(AgentText {
                 is_final: true,
-                ext: Some(JsonMap::from_iter([(
-                    "codex".into(),
-                    json!({"phase": "final_answer", "item": item, "truncated": truncated}),
-                )])),
+                ext: Some(JsonMap::from_iter([("codex".into(), ext)])),
                 ..Default::default()
             }),
         );
@@ -2416,39 +2437,62 @@ async fn a_follow_bounds_item_state_without_forgetting_what_it_read() {
             h,
             "c1",
             1,
-            "Complete.",
+            "Buffered",
+            "final_answer",
+            &n.to_string(),
+            false,
+        );
+    }
+    // With 32 open streams, a new item plays from its final in full.
+    codex(h, "c1", 1, "At the limit. ", "final_answer", "B", false);
+    codex(h, "c1", 1, "At the limit.", "final_answer", "B", true);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (1, "At the limit.", true, false, false)
+    );
+    for n in 1..32 {
+        codex(
+            h,
+            "c1",
+            1,
+            "Buffered.",
             "final_answer",
             &n.to_string(),
             true,
         );
         assert_eq!(
             part(&next_follow(&mut link).await),
-            (n, "Complete.", true, false, false)
+            (n + 1, "Buffered.", true, false, false)
         );
     }
-    codex(h, "c1", 1, "At the limit. ", "final_answer", "B", false);
-    assert_eq!(
-        part(&next_follow(&mut link).await),
-        (32, "At the limit. ", false, false, false)
-    );
-    // Only the oldest tombstone ("1") is gone. The other finals are still
-    // suppressed and A keeps its spoken offset.
-    for n in 2..32 {
+    // Itemless blanks leave the completed IDs and A's offset alone.
+    for _ in 0..40 {
+        on(
+            h,
+            "c1",
+            1,
+            EventBody::AgentText(AgentText {
+                is_final: true,
+                ext: Some(JsonMap::from_iter([(
+                    "codex".into(),
+                    json!({"phase": "final_answer"}),
+                )])),
+                ..Default::default()
+            }),
+        );
+    }
+    codex(h, "c1", 1, "At the limit.", "final_answer", "B", true);
+    for n in 1..32 {
         codex(
             h,
             "c1",
             1,
-            "Complete.",
+            "Buffered.",
             "final_answer",
             &n.to_string(),
             true,
         );
     }
-    codex(h, "c1", 1, "At the limit.", "final_answer", "B", true);
-    assert_eq!(
-        part(&next_follow(&mut link).await),
-        (32, "", true, false, false)
-    );
     codex(h, "c1", 1, "One. Last words", "final_answer", "A", true);
     assert_eq!(
         part(&next_follow(&mut link).await),
@@ -2695,6 +2739,25 @@ async fn a_followed_answer_ends_truncated_at_text_max() {
         "Here it is. ".len() + "\n\n".len() + text.len(),
         twr_core::speech::TEXT_MAX
     );
+    // The eventual final of the capped stream is still suppressed after many
+    // other items finish, including after the completed-ID cache fills.
+    for n in 1..=514 {
+        codex(
+            h,
+            "c1",
+            1,
+            "Complete.",
+            "final_answer",
+            &n.to_string(),
+            true,
+        );
+        assert_eq!(
+            part(&next_follow(&mut link).await),
+            (n, "Complete.", true, false, false)
+        );
+    }
+    codex(h, "c1", 1, "Complete. ", "final_answer", "514", false);
+    codex(h, "c1", 1, "Complete.", "final_answer", "514", true);
     full.push_str("```\n\nDone.");
     codex(h, "c1", 1, "```\n\nDone. ", "final_answer", "m1", false);
     let fin = codex(h, "c1", 1, &full, "final_answer", "m1", true);

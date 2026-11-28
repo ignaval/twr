@@ -546,6 +546,38 @@ fn a_killed_speaker_leaves_no_voice_behind() {
     }
 }
 
+#[test]
+fn speech_silence_all_recovers_orphaned_speaker_records_and_names_remaining_files() {
+    let home = tempfile::tempdir().unwrap();
+    let data = Paths::with_home(home.path()).root().data_dir;
+    let first = twr_speech::engine::live_dir(&data, &format!("{:032x}", 1));
+    let second = twr_speech::engine::live_dir(&data, &format!("{:032x}", 2));
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let recovered = first.join("gone.lock");
+    std::fs::write(
+        &recovered,
+        format!("engine command\nnew\nstarted\npgid {}\n", libc::pid_t::MAX),
+    )
+    .unwrap();
+    let unresolved = second.join("unconfirmed.lock");
+    std::fs::write(&unresolved, "engine command\nnew\nstarted\n").unwrap();
+
+    let conflicting = twr(
+        home.path(),
+        &["speech", "silence", "--all", "--engine", "command"],
+    );
+    assert!(!conflicting.status.success());
+    assert!(recovered.exists());
+    let out = twr(home.path(), &["speech", "silence", "--all"]);
+    assert!(!out.status.success());
+    assert!(!first.exists());
+    assert!(unresolved.exists());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(unresolved.to_str().unwrap()));
+    std::fs::remove_file(unresolved).unwrap();
+    ok(home.path(), &["speech", "silence", "--all"]);
+}
+
 /// `twr speech silence` (no hub): with `spd`, `spd-say -C` is run and waited for, however
 /// long it takes within 3 s, exit 0 once it is done; one that fails or does not finish in
 /// time is a non-zero exit saying why. Another engine plays nothing outside a speaker: done

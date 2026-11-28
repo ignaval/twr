@@ -69,7 +69,7 @@
 //! Nothing any `speech.*` method does is recorded in the event log. Users only: the
 //! orchestrator gets `unauthorized` (and the server lets neither it nor agents call them).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1162,8 +1162,10 @@ fn message(
     })
 }
 
-/// Keep enough state to recognize late finals, including those of items already ended.
+/// Further items can still be read in full when their finals arrive.
 const FOLLOW_ITEMS_MAX: usize = 32;
+/// Bound the ID-only state separately from buffered text.
+const FOLLOW_FINISHED_MAX: usize = 512;
 const FOLLOW_ITEM_ID_MAX: usize = 256;
 
 /// An answer message a [`Follower`] reads as it streams.
@@ -1177,12 +1179,6 @@ struct Answer {
     sent: usize,
     /// Nothing more of it is sent (past [`TEXT_MAX`]).
     done: bool,
-}
-
-enum AnswerState {
-    Open(Answer),
-    /// Sequence where the item ended, so the oldest finished item can be forgotten first.
-    Finished(u64),
 }
 
 impl Answer {
@@ -1242,8 +1238,12 @@ struct Follower {
     batch: u64,
     /// The next message's `n`.
     next_n: u32,
-    /// Each answer's stream, or a tombstone after its final.
-    answers: HashMap<Option<String>, AnswerState>,
+    /// Each answer still buffering text.
+    answers: HashMap<Option<String>, Answer>,
+    /// Items already ended in speech but still awaiting a phased final in the log.
+    pending_finals: HashSet<String>,
+    /// Cache of phased finals already processed. The event log covers overflow.
+    finished: HashSet<String>,
     /// The turn's last final text of no phase: its reply, at the turn's end.
     held: Option<Arc<Event>>,
     /// A text of the turn said what it is (`ext.codex.phase`): no unphased text is its reply.
@@ -1406,8 +1406,16 @@ impl Follower {
                 }
             }
             EventBody::AgentText(t) if t.is_final => match phase_kind(t) {
-                Some(MsgKind::Reply) => self.on_answer(ev, t).await,
+                Some(MsgKind::Reply) => self.on_answer(ev, t, true).await,
                 Some(_) => Next::Go,
+                None if codex_phase(t).is_none()
+                    && codex_item(t).is_some_and(|id| {
+                        id.len() <= FOLLOW_ITEM_ID_MAX
+                            && self.answers.contains_key(&Some(id.to_owned()))
+                    }) =>
+                {
+                    self.on_answer(ev, t, false).await
+                }
                 None if t.text.trim().is_empty() => Next::Go,
                 None => {
                     self.held = Some(Arc::clone(ev));
@@ -1424,65 +1432,77 @@ impl Follower {
         }
     }
 
-    /// Find the item's stream, allowing an unlabelled fragment to continue an
-    /// unambiguous stream. At the bound, forget the oldest finished item before
-    /// refusing a new one. Keep open streams and their spoken offsets.
-    fn answer_key(&mut self, t: &AgentText, match_unlabelled: bool) -> Option<Option<String>> {
-        let item = codex_item(t);
-        if item.is_some_and(|id| id.len() > FOLLOW_ITEM_ID_MAX) {
-            return None;
-        }
+    /// Find a stream, allowing undifferentiated fragments to continue an unambiguous stream.
+    fn answer_key(&mut self, item: Option<&str>, match_unlabelled: bool) -> Option<Option<String>> {
         let key = item.map(str::to_owned);
-        if self.answers.contains_key(&key) {
+        if self.answers.contains_key(&key) || !match_unlabelled {
             return Some(key);
         }
-        if match_unlabelled {
-            if key.is_none() {
-                let mut open = self
-                    .answers
-                    .iter()
-                    .filter(|(_, answer)| matches!(answer, AnswerState::Open(_)));
-                if let Some((only, _)) = open.next() {
-                    return open.next().is_none().then(|| only.clone());
-                }
-            } else if let Some(answer) = self.answers.remove(&None) {
-                self.answers.insert(key.clone(), answer);
-                return Some(key);
+        if key.is_none() {
+            let mut open = self.answers.keys();
+            if let Some(only) = open.next() {
+                return open.next().is_none().then(|| only.clone());
             }
-        }
-        if self.answers.len() == FOLLOW_ITEMS_MAX {
-            let oldest = self
-                .answers
-                .iter()
-                .filter_map(|(key, state)| match state {
-                    AnswerState::Finished(seq) => Some((seq, key)),
-                    AnswerState::Open(_) => None,
-                })
-                .min_by_key(|(seq, _)| *seq)
-                .map(|(_, key)| key.clone())?;
-            self.answers.remove(&oldest);
+        } else if let Some(answer) = self.answers.remove(&None) {
+            self.answers.insert(key.clone(), answer);
         }
         Some(key)
     }
 
+    fn finished_before(&self, item: &str, seq: u64) -> bool {
+        if self.finished.contains(item) {
+            return true;
+        }
+        if self.finished.len() < FOLLOW_FINISHED_MAX && item.len() <= FOLLOW_ITEM_ID_MAX {
+            return false;
+        }
+        // The completed-ID cache is bounded. Check older events for a duplicate once
+        // the cache fills, without losing newly arrived finals.
+        let inner = &self.hub.inner;
+        let check = |db: &rusqlite::Connection| {
+            store::has_answer_final(db, &self.thread, self.turn, self.after, seq, item)
+        };
+        let hot = check(&inner.reader());
+        let prior = hot.and_then(|hot| {
+            if hot {
+                return Ok(true);
+            }
+            inner.archive_reader().as_ref().map_or(Ok(false), check)
+        });
+        prior.unwrap_or_else(|e| {
+            tracing::warn!(thread = %self.thread, seq, error = %e, "cannot check for an earlier answer final");
+            false
+        })
+    }
+
     /// A delta of the final answer.
     async fn on_delta(&mut self, ev: &Event, t: &AgentText) -> Next {
-        let Some(key) = self.answer_key(t, true) else {
+        let item = codex_item(t);
+        if item.is_some_and(|id| {
+            id.len() > FOLLOW_ITEM_ID_MAX
+                || self.pending_finals.contains(id)
+                || self.finished_before(id, ev.seq)
+        }) {
+            return Next::Go;
+        }
+        let Some(key) = self.answer_key(item, true) else {
             return Next::Go;
         };
-        let labelled = key.is_some();
-        let state = self.answers.entry(key).or_insert_with(|| {
-            AnswerState::Open(Answer {
-                n: None,
-                seq: ev.seq,
-                text: Streamed::new(),
-                sent: 0,
-                done: false,
-            })
+        // If buffering is full, wait for the new item's final and read that whole.
+        // Reserve space for every open item's ID in case it ends before its phased final.
+        if !self.answers.contains_key(&key)
+            && (self.answers.len() >= FOLLOW_ITEMS_MAX
+                || self.pending_finals.len() + self.answers.len() >= FOLLOW_FINISHED_MAX)
+        {
+            return Next::Go;
+        }
+        let cur = self.answers.entry(key.clone()).or_insert_with(|| Answer {
+            n: None,
+            seq: ev.seq,
+            text: Streamed::new(),
+            sent: 0,
+            done: false,
         });
-        let AnswerState::Open(cur) = state else {
-            return Next::Go;
-        };
         if cur.done {
             return Next::Go;
         }
@@ -1500,8 +1520,9 @@ impl Follower {
         let cut = cut || last;
         cur.done = cut;
         let seq = cur.seq;
-        if labelled && cut {
-            *state = AnswerState::Finished(ev.seq);
+        if let Some(item) = key.filter(|_| cut) {
+            self.answers.remove(&Some(item.clone()));
+            self.pending_finals.insert(item);
         }
         if self.send_part(n, seq, text, cut, cut, false).await {
             Next::Go
@@ -1511,7 +1532,21 @@ impl Follower {
     }
 
     /// A final text of the final answer: what was not read of its item, and its end.
-    async fn on_answer(&mut self, ev: &Event, t: &AgentText) -> Next {
+    async fn on_answer(&mut self, ev: &Event, t: &AgentText, phased: bool) -> Next {
+        let item = codex_item(t);
+        let oversized = item.is_some_and(|id| id.len() > FOLLOW_ITEM_ID_MAX);
+        if let Some(id) = item {
+            if self.pending_finals.remove(id) {
+                // Only phased finals are routed here once the stream is gone.
+                if self.finished.len() < FOLLOW_FINISHED_MAX {
+                    self.finished.insert(id.to_owned());
+                }
+                return Next::Go;
+            }
+            if phased && self.finished_before(id, ev.seq) {
+                return Next::Go;
+            }
+        }
         let (full, whole) = hydrated(&self.hub, ev);
         let text = match &full.body {
             EventBody::AgentText(f) => f,
@@ -1524,20 +1559,26 @@ impl Follower {
                 .and_then(|ext| ext.get("codex")?.get("truncated")?.as_bool())
                 == Some(true);
         let blank = text.text.trim().is_empty();
-        let Some(key) = self.answer_key(t, !blank) else {
-            return Next::Go;
+        let answer = if oversized {
+            None
+        } else {
+            let Some(key) = self.answer_key(item, phased && !blank) else {
+                return Next::Go;
+            };
+            let answer = self.answers.remove(&key);
+            if let Some(id) = key {
+                if !phased {
+                    // A phaseless completion can only close an exact match. Keep
+                    // its ID until a phased final can also be found in the log.
+                    self.pending_finals.insert(id);
+                } else if self.finished.len() < FOLLOW_FINISHED_MAX {
+                    self.finished.insert(id);
+                }
+            }
+            answer
         };
-        let answer = self.answers.remove(&key);
-        if let Some(AnswerState::Finished(seq)) = answer {
-            // A duplicate final does not refresh the tombstone's age.
-            self.answers.insert(key, AnswerState::Finished(seq));
-            return Next::Go;
-        }
-        if key.is_some() {
-            self.answers.insert(key, AnswerState::Finished(ev.seq));
-        }
         let (n, text, cut) = match answer {
-            Some(AnswerState::Open(mut cur)) if !cur.done => {
+            Some(mut cur) if !cur.done => {
                 // Codex can lose its copy of the prefix and still send a blank final
                 // for this item. Finish with the prefix this follower actually saw.
                 let buffered;
@@ -1554,7 +1595,7 @@ impl Follower {
                     }
                     Some(rest) => {
                         let (text, capped) = cur.cap(rest);
-                        (n, text, cut || capped)
+                        (n, text, (if blank { !whole } else { cut }) || capped)
                     }
                     // It changed from what was read: nothing more of it.
                     None => (n, String::new(), true),
@@ -1584,10 +1625,8 @@ impl Follower {
         let mut open: Vec<_> = self
             .answers
             .drain()
-            .filter_map(|(_, state)| match state {
-                AnswerState::Open(cur) if !cur.done && cur.n.is_some() => Some(cur),
-                _ => None,
-            })
+            .map(|(_, cur)| cur)
+            .filter(|cur| !cur.done && cur.n.is_some())
             .collect();
         open.sort_unstable_by_key(|cur| cur.n);
         for cur in open {
@@ -2120,6 +2159,8 @@ impl Hub {
                 batch,
                 next_n: 0,
                 answers: HashMap::new(),
+                pending_finals: HashSet::new(),
+                finished: HashSet::new(),
                 held: None,
                 phased: false,
                 completed: false,
@@ -2569,6 +2610,8 @@ mod tests {
             batch: 1,
             next_n: 0,
             answers: HashMap::new(),
+            pending_finals: HashSet::new(),
+            finished: HashSet::new(),
             held: None,
             phased: false,
             completed: false,
@@ -2656,6 +2699,8 @@ mod tests {
             batch: 1,
             next_n: 0,
             answers: HashMap::new(),
+            pending_finals: HashSet::new(),
+            finished: HashSet::new(),
             held: None,
             phased: false,
             completed: false,
@@ -2933,6 +2978,8 @@ mod tests {
             batch: 1,
             next_n: 0,
             answers: HashMap::new(),
+            pending_finals: HashSet::new(),
+            finished: HashSet::new(),
             held: None,
             phased: false,
             completed: false,

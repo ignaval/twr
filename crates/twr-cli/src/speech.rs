@@ -905,9 +905,13 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
 pub async fn silence(
     engine: Option<&str>,
     speaker: Option<&str>,
+    all: bool,
     paths: &Paths,
 ) -> anyhow::Result<()> {
     let root = paths.root();
+    if all {
+        return twr_speech::engine::silence_all(&root.data_dir).await;
+    }
     let live = match speaker {
         Some(id) if twr_speech::engine::valid_instance(id) => {
             Some(twr_speech::engine::live_dir(&root.data_dir, id))

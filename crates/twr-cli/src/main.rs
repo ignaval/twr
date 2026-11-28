@@ -1232,6 +1232,9 @@ enum SpeechCmd {
         /// programs is left when the engine is cancelled.
         #[arg(long, value_name = "INSTANCE")]
         speaker: Option<String>,
+        /// Recover free records across all speakers and report remaining paths.
+        #[arg(long, conflicts_with_all = ["engine", "speaker"])]
+        all: bool,
     },
 }
 
@@ -2263,9 +2266,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         // The root's `[speech]`, as a speaker's: no hub.
         Some(Cmd::Speech {
-            cmd: SpeechCmd::Silence { engine, speaker },
+            cmd:
+                SpeechCmd::Silence {
+                    engine,
+                    speaker,
+                    all,
+                },
         }) => {
-            speech::silence(engine.as_deref(), speaker.as_deref(), &paths).await?;
+            speech::silence(engine.as_deref(), speaker.as_deref(), all, &paths).await?;
             return Ok(ExitCode::SUCCESS);
         }
         // Workspaces are the root's: these work from any workspace, existing or not.

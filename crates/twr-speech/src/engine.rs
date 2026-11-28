@@ -378,6 +378,7 @@ struct DispatcherUtterance {
 /// become unresolved without the speaker's involvement.
 const MAX_PER_SPEAKER: usize = 16;
 const MAX_TRACKED: usize = 32 * MAX_PER_SPEAKER;
+const ADMISSION_WAIT: Duration = Duration::from_millis(250);
 
 /// From now on, tracks the programs of every utterance this process runs (`say`, `spd-say`,
 /// `[speech] command`) in [`live_dir`] of `data_dir`, and returns this process's instance id
@@ -581,7 +582,7 @@ impl Live {
     /// Reserve capacity and publish the locked entry in one critical section across
     /// speakers. The parent directory is stable even when empty speaker directories
     /// are removed. Recovery and cleanup only remove entries and need no admission lock.
-    fn admit(dir: &Path, engine: &str) -> std::io::Result<Live> {
+    async fn admit(dir: &Path, engine: &str) -> std::io::Result<Live> {
         use std::io::{Error, ErrorKind};
         use std::os::unix::fs::DirBuilderExt;
         let parent = dir.parent().ok_or(ErrorKind::InvalidInput)?;
@@ -590,19 +591,28 @@ impl Live {
             .mode(0o700)
             .create(parent)?;
         let lock = std::fs::File::open(parent)?;
+        let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
         loop {
             // SAFETY: an open descriptor of ours, held until the entry is published.
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 break;
             }
             let error = Error::last_os_error();
-            if error.kind() != ErrorKind::Interrupted {
+            if !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
                 return Err(error);
             }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::new(
+                    ErrorKind::TimedOut,
+                    "speech tracking admission lock is busy",
+                ));
+            }
+            tokio::time::sleep_until(deadline.min(now + Duration::from_millis(10))).await;
         }
         let full = |limit, scope| {
             Error::other(format!(
-                "speech tracking is full ({limit} entries {scope}); run `twr speech silence --engine <engine> --speaker <id>` to clear recoverable records"
+                "speech tracking is full ({limit} entries {scope}); run `twr speech silence --all` to recover records and list entries that need attention"
             ))
         };
         let mut total = occupied(dir)?;
@@ -1358,7 +1368,7 @@ async fn run_program_in(
     live: Option<&Path>,
 ) -> anyhow::Result<()> {
     let entry = match live.zip(engine) {
-        Some((dir, engine)) => Some(Live::admit(dir, engine).map_err(|e| {
+        Some((dir, engine)) => Some(Live::admit(dir, engine).await.map_err(|e| {
             anyhow!(
                 "{label}: not played: its program can't be tracked in {}: {e}",
                 dir.display()
@@ -1719,6 +1729,147 @@ async fn silence_engine_in(
         clean_dir(dir);
     }
     Ok(cancelled)
+}
+
+/// Recovers free tracking entries across all speakers in this data directory. A free
+/// entry with a known engine and a gone group can be recovered after any required
+/// dispatcher cancel. Returns the paths and reasons of entries still unresolved.
+pub async fn silence_all(data_dir: &Path) -> anyhow::Result<()> {
+    silence_all_in(
+        &data_dir.join("speech-live"),
+        std::env::var_os("PATH").as_deref(),
+        SILENCE_MAX,
+    )
+    .await
+}
+
+async fn silence_all_in(
+    parent: &Path,
+    path: Option<&OsStr>,
+    limit: Duration,
+) -> anyhow::Result<()> {
+    let dirs = match std::fs::read_dir(parent) {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", parent.display())),
+    };
+    let mut remaining = Vec::new();
+    let mut dispatcher = Vec::new();
+    let remove = |path: &Path, remaining: &mut Vec<String>| {
+        if let Err(e) = remove_if_present(path) {
+            remaining.push(format!("{}: could not remove record: {e}", path.display()));
+        }
+    };
+    for dir in dirs {
+        let dir = match dir {
+            Ok(dir) => dir,
+            Err(e) => {
+                remaining.push(format!("{}: {e}", parent.display()));
+                continue;
+            }
+        };
+        let dir = match dir.file_type() {
+            Ok(kind) if kind.is_dir() => dir.path(),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                remaining.push(format!("{}: {e}", dir.path().display()));
+                continue;
+            }
+        };
+        let names = match read_names(&dir) {
+            Ok(names) => names,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                remaining.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
+        remove_strays(&names);
+        for path in names
+            .iter()
+            .filter(|p| p.extension() == Some(OsStr::new("new")))
+        {
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => remaining.push(format!(
+                    "{}: temporary record held or unreadable",
+                    path.display()
+                )),
+            }
+        }
+        let records: Vec<_> = entries(&names)
+            .into_iter()
+            .map(|record| {
+                let engine = entry_engine(&record);
+                (record, engine)
+            })
+            .collect();
+        // With no explicit --engine, require evidence of a dispatcher in the
+        // directory before treating its engine-less records as dispatcher entries.
+        let legacy_spd = records
+            .iter()
+            .any(|(_, e)| matches!(e, Ok(Some(name)) if name == "spd"))
+            && records.iter().all(|(_, e)| match e {
+                Ok(name) => name.as_deref().is_none_or(|name| name == "spd"),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            });
+        for (record, engine) in records {
+            let why = match inspect_entry(&record, false) {
+                Look::Over => {
+                    remove(&record, &mut remaining);
+                    continue;
+                }
+                Look::Held => "guard holds the record",
+                Look::Unconfirmed(None) => "missing a valid process group or unreadable record",
+                Look::Unconfirmed(Some(pgid)) if !guard::group_gone(pgid, Duration::ZERO) => {
+                    "process group still exists or could not be checked"
+                }
+                Look::Unconfirmed(Some(_)) => match engine {
+                    Ok(Some(name)) if name == "spd" => {
+                        dispatcher.push(record);
+                        continue;
+                    }
+                    Ok(None) if legacy_spd => {
+                        dispatcher.push(record);
+                        continue;
+                    }
+                    Ok(Some(name)) if ENGINE_NAMES.contains(&name.as_str()) => {
+                        remove(&record, &mut remaining);
+                        continue;
+                    }
+                    _ => "speech engine could not be identified",
+                },
+            };
+            remaining.push(format!("{}: {why}", record.display()));
+        }
+        clean_dir(&dir);
+    }
+    if !dispatcher.is_empty() {
+        let cancelled = match which("spd-say", path) {
+            Some(program) => silence_spd(&program, limit).await,
+            None => Err(anyhow!("spd-say not found on PATH")),
+        };
+        for record in dispatcher {
+            match &cancelled {
+                Ok(()) => {
+                    remove(&record, &mut remaining);
+                    if let Some(dir) = record.parent() {
+                        clean_dir(dir);
+                    }
+                }
+                Err(e) => remaining.push(format!(
+                    "{}: dispatcher cancel failed: {e:#}",
+                    record.display()
+                )),
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        remaining.sort_unstable();
+        bail!("speech tracking records remain:\n{}", remaining.join("\n"));
+    }
+    Ok(())
 }
 
 /// [`silence_engine`] for the engine `[speech]` names (`twr speech silence` without
@@ -2781,7 +2932,7 @@ echo next > "$0.log"
             "the idle speaker's empty directory was removed"
         );
         quiet_dir(&idle, Duration::ZERO).await.unwrap();
-        let entry = Live::admit(&idle, "command").unwrap();
+        let entry = Live::admit(&idle, "command").await.unwrap();
         let record = entry.path.clone();
         sweep(parent, &other);
         assert_eq!(look(&record), Look::Held);
@@ -3284,8 +3435,8 @@ echo next > "$0.log"
             .unwrap();
     }
 
-    #[test]
-    fn a_directory_that_cannot_be_read_is_left_as_it_is() {
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_read_is_left_as_it_is() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("other");
@@ -3298,7 +3449,7 @@ echo next > "$0.log"
         std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o300)).unwrap();
         assert!(read_names(&live).is_err());
         sweep(dir.path(), &dir.path().join("me"));
-        let admission = Live::admit(&dir.path().join("me"), "command");
+        let admission = Live::admit(&dir.path().join("me"), "command").await;
         std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(admission.is_err(), "couldn't establish available capacity");
         assert!(entry.path.exists());
@@ -3599,12 +3750,135 @@ touch {}
         assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_tracking_lock_refuses_playback_within_the_admission_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("speaker");
+        let program = recorder(dir.path(), "say");
+        let lock = std::fs::File::open(dir.path()).unwrap();
+        // SAFETY: test-owned descriptor and lock.
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let started = tokio::time::Instant::now();
+        let error = run_program_in(
+            "say",
+            &program,
+            &[],
+            "hello",
+            &[],
+            Some("command"),
+            Some(&live),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("not played"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("tracking admission lock is busy"),
+            "{error}"
+        );
+        assert_eq!(started.elapsed(), ADMISSION_WAIT);
+        assert!(!live.exists());
+        assert_eq!(read(&program, "args"), "");
+        drop(lock);
+        Live::admit(&live, "command").await.unwrap().discard();
+    }
+
+    #[tokio::test]
+    async fn bulk_silence_recovers_free_records_and_reports_remaining_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("speech-live");
+        let first = live_dir(dir.path(), &format!("{:032x}", 1));
+        let second = live_dir(dir.path(), &format!("{:032x}", 2));
+        let third = live_dir(dir.path(), &format!("{:032x}", 3));
+        for speaker in [&first, &second, &third] {
+            std::fs::create_dir_all(speaker).unwrap();
+        }
+        let pgid = libc::pid_t::MAX;
+        assert!(guard::group_gone(pgid, Duration::ZERO));
+        let command = first.join("command.lock");
+        let spd = second.join("spd.lock");
+        let spd_legacy = second.join("legacy.lock");
+        let unknown_legacy = third.join("legacy.lock");
+        let unknown_group = first.join("no-pgid.lock");
+        let unreadable = first.join("unreadable.lock");
+        let still_running = first.join("still-running.lock");
+        // SAFETY: reads the test process's group ID, which exists throughout the test.
+        let own_pgid = unsafe { libc::getpgrp() };
+        for (record, content) in [
+            (
+                &command,
+                format!("engine command\nnew\nstarted\npgid {pgid}\n"),
+            ),
+            (
+                &spd,
+                format!("engine spd\nnew\nstarted\npgid {pgid}\nunconfirmed\n"),
+            ),
+            (&spd_legacy, format!("new\nstarted\npgid {pgid}\n")),
+            (&unknown_legacy, format!("new\nstarted\npgid {pgid}\n")),
+            (&unknown_group, "engine say\nnew\nstarted\n".to_owned()),
+            (
+                &still_running,
+                format!("engine command\nnew\nstarted\npgid {own_pgid}\n"),
+            ),
+        ] {
+            std::fs::write(record, content).unwrap();
+        }
+        std::fs::write(&unreadable, b"engine say\nnew\n\xff").unwrap();
+        let held = Live::create(&first, "command").unwrap();
+        let dispatcher = dir.path().join("spd-say");
+        let path = Some(dir.path().as_os_str());
+        crate::test_support::install(&dispatcher, "#!/bin/sh\nexit 1\n");
+        let error = silence_all_in(&parent, path, SILENCE_MAX)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !command.exists(),
+            "command recovery does not depend on dispatcher"
+        );
+        for record in [
+            &held.path,
+            &spd,
+            &spd_legacy,
+            &unknown_legacy,
+            &unknown_group,
+            &unreadable,
+            &still_running,
+        ] {
+            assert!(record.exists(), "{}", record.display());
+            assert!(error.contains(record.to_str().unwrap()), "{error}");
+        }
+        assert!(error.contains("dispatcher cancel failed"), "{error}");
+        crate::test_support::install(
+            &dispatcher,
+            "#!/bin/sh\n[ \"$1\" = -C ] || exit 2\necho cancel >> \"$0.log\"\n",
+        );
+        held.discard();
+        let error = silence_all_in(&parent, path, SILENCE_MAX)
+            .await
+            .unwrap_err()
+            .to_string();
+        for record in [&unknown_legacy, &unknown_group, &unreadable, &still_running] {
+            assert!(record.exists(), "{}", record.display());
+            assert!(error.contains(record.to_str().unwrap()), "{error}");
+        }
+        assert!(!second.exists(), "both dispatcher records were recovered");
+        assert_eq!(
+            std::fs::read_to_string(dispatcher.with_extension("log")).unwrap(),
+            "cancel\n"
+        );
+    }
+
     #[tokio::test]
     async fn a_full_speaker_refuses_playback_without_adding_or_losing_records() {
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("speaker");
         let p = recorder(dir.path(), "say");
-        let held = Live::admit(&live, "command").unwrap();
+        let held = Live::admit(&live, "command").await.unwrap();
         for i in 1..MAX_PER_SPEAKER {
             std::fs::write(
                 live.join(format!("{i}.lock")),
@@ -3616,7 +3890,7 @@ touch {}
             .await
             .unwrap_err();
         assert!(e.to_string().contains("not played"), "{e}");
-        assert!(e.to_string().contains("twr speech silence"), "{e}");
+        assert!(e.to_string().contains("twr speech silence --all"), "{e}");
         assert_eq!(read(&p, "args"), "", "the program ran");
         assert_eq!(read_names(&live).unwrap().len(), MAX_PER_SPEAKER);
         held.discard();
@@ -3626,28 +3900,28 @@ touch {}
                 .unwrap()
         );
         assert!(!live.exists());
-        Live::admit(&live, "command").unwrap().discard();
+        Live::admit(&live, "command").await.unwrap().discard();
     }
 
-    #[test]
-    fn speakers_compete_for_the_last_global_record_without_losing_evidence() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speakers_compete_for_the_last_global_record_without_losing_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let existing = dir.path().join("existing");
         std::fs::create_dir(&existing).unwrap();
         for i in 0..MAX_TRACKED - 1 {
             std::fs::write(existing.join(format!("{i}.lock")), "new\nstarted\n").unwrap();
         }
-        let start = std::sync::Barrier::new(2);
-        let results = std::thread::scope(|threads| {
-            let compete = |id| {
-                let live = dir.path().join(id);
-                start.wait();
-                Live::admit(&live, "command")
-            };
-            let first = threads.spawn(move || compete("first"));
-            let second = threads.spawn(move || compete("second"));
-            [first.join().unwrap(), second.join().unwrap()]
-        });
+        let start = Arc::new(tokio::sync::Barrier::new(2));
+        let compete = |id| {
+            let live = dir.path().join(id);
+            let start = Arc::clone(&start);
+            tokio::spawn(async move {
+                start.wait().await;
+                Live::admit(&live, "command").await
+            })
+        };
+        let (first, second) = tokio::join!(compete("first"), compete("second"));
+        let results = [first.unwrap(), second.unwrap()];
         let mut errors = 0;
         for result in &results {
             if let Err(error) = result {
@@ -3660,7 +3934,7 @@ touch {}
         }
         assert_eq!(errors, 1);
         let other = dir.path().join("refused");
-        assert!(Live::admit(&other, "command").is_err());
+        assert!(Live::admit(&other, "command").await.is_err());
         assert!(!other.exists());
         sweep(dir.path(), &other);
         assert_eq!(read_names(&existing).unwrap().len(), MAX_TRACKED - 1);

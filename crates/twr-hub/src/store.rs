@@ -2910,6 +2910,28 @@ pub fn turn_finals(
     rows.map(|r| r?.into_event()).collect()
 }
 
+/// Whether this item had a phased answer final earlier in the followed portion of the turn.
+pub fn has_answer_final(
+    conn: &Connection,
+    thread: &str,
+    turn: u64,
+    after: u64,
+    before: u64,
+    item: &str,
+) -> anyhow::Result<bool> {
+    let sql = "SELECT EXISTS (
+        SELECT 1 FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
+        AND seq > ?3 AND seq < ?4 AND json_extract(data, '$.final') = 1
+        AND json_extract(data, '$.ext.codex.phase') = 'final_answer'
+        AND json_extract(data, '$.ext.codex.item') = ?5
+    )";
+    let mut stmt = conn.prepare_cached(sql)?;
+    Ok(stmt.query_row(
+        params![thread, to_i64(turn)?, to_i64(after)?, to_i64(before)?, item],
+        |row| row.get(0),
+    )?)
+}
+
 /// Whether any text of this turn, including a delta or empty final, carries a Codex phase.
 pub fn turn_has_phase(conn: &Connection, thread: &str, turn: u64) -> anyhow::Result<bool> {
     let turn = to_i64(turn)?;

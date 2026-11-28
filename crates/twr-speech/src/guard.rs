@@ -22,8 +22,9 @@
 //!
 //! An entry is a log of records, one line each, only ever appended ([`record`]): `new` (the
 //! speaker's, as it made it), `started`, `pgid <id>` if recorded, then `confirmed` or
-//! `unconfirmed`. A write that fails midway leaves a line without its end. The last complete
-//! status line determines the outcome ([`last_record`]).
+//! `unconfirmed`. A write that fails midway leaves a line without its end. After a failed
+//! group ID write the guard invalidates any fragment before starting the outcome on a fresh
+//! line. The last complete status line determines the outcome ([`last_record`]).
 //!
 //! What it does:
 //!
@@ -254,9 +255,7 @@ fn run(a: Args) -> ! {
         }
     };
     let pgid = format!("pgid {}\n", program.pid);
-    if let Some(entry) = a.entry {
-        let _ = record(entry, &pgid);
-    }
+    let pgid_in_entry = a.entry.is_none_or(|entry| record(entry, &pgid).is_ok());
     if !a.cancel.is_empty() {
         tell(ctl, &pgid);
     }
@@ -294,8 +293,8 @@ fn run(a: Args) -> ! {
     }
     let outcome = if confirmed { CONFIRMED } else { UNCONFIRMED };
     if let Some(entry) = a.entry {
-        // Not recorded: it still says `started`, which is not confirmed either.
-        let _ = record(entry, outcome);
+        // If this fails, the entry stays unconfirmed.
+        let _ = record_outcome(entry, outcome, pgid_in_entry);
     }
     // The speaker may advance as soon as it sees the exit.
     if let Some(raw) = status {
@@ -615,9 +614,19 @@ fn tell(ctl: RawFd, line: &str) {
     }
 }
 
-/// Appends record `what` (one line) to the entry `fd`: `Ok` once it is there whole. A write
-/// that fails midway leaves the line without its end, which counts for nothing
-/// ([`last_record`]): what came before still stands.
+/// After a failed group ID write, put the outcome on a fresh line. A space
+/// invalidates any digits left in the partial group ID before terminating it.
+fn record_outcome(fd: RawFd, outcome: &str, pgid_in_entry: bool) -> std::io::Result<()> {
+    if pgid_in_entry {
+        record(fd, outcome)
+    } else {
+        record(fd, &format!(" \n{outcome}"))
+    }
+}
+
+/// Appends `what` to the entry `fd`, returning `Ok` once it is there whole. A
+/// write that fails midway may leave an incomplete line, which counts for nothing
+/// ([`last_record`]).
 fn record(fd: RawFd, what: &str) -> std::io::Result<()> {
     let err = std::io::Error::last_os_error;
     // SAFETY: reads and sets the status flags of a descriptor of ours.
@@ -737,6 +746,21 @@ mod tests {
         );
         assert_eq!(recorded_pgid("new\nstarted\npgid 42"), None);
         assert_eq!(recorded_pgid("new\nstarted\npgid -42\n"), None);
+    }
+
+    #[test]
+    fn an_outcome_survives_a_torn_pgid_without_authorizing_recovery_of_the_fragment() {
+        for (fragment, outcome) in [("pgid 42", UNCONFIRMED), ("pgi", CONFIRMED)] {
+            let mut file = tempfile::tempfile().unwrap();
+            write!(file, "{NEW}{STARTED}{fragment}").unwrap();
+            record_outcome(file.as_raw_fd(), outcome, false).unwrap();
+            use std::io::{Read, Seek};
+            file.rewind().unwrap();
+            let mut log = String::new();
+            file.read_to_string(&mut log).unwrap();
+            assert_eq!(last_record(&log), Some(outcome.trim_end()));
+            assert_eq!(recorded_pgid(&log), None);
+        }
     }
 
     /// Every signal of the guard's goes through [`Unreaped::kill_group`] (a group whose leader
