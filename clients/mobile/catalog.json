@@ -4345,6 +4345,13 @@
         "type": "boolean",
         "description": "Also say when something needs you (\"api needs your permission\"), as `\"attention\"` in `[speech] read` does",
         "advanced": false
+      },
+      {
+        "key": "request-only",
+        "label": "request only",
+        "type": "boolean",
+        "description": "Say only what a request or follow naming this speaker sends (by its name, device or attachment): live reading off from the start and on every attach, whatever was saved (`/read on`, a `live` control: ignored), and nothing caught up or announced (docs/read-aloud.md#request-only)",
+        "advanced": false
       }
     ],
     "cli": [
@@ -4402,6 +4409,12 @@
       {
         "key": "announce",
         "flag": "--announce",
+        "many": false,
+        "separator": false
+      },
+      {
+        "key": "request-only",
+        "flag": "--request-only",
         "many": false,
         "separator": false
       }
@@ -4468,6 +4481,66 @@
       {
         "key": "all-workspaces",
         "flag": "--all-workspaces",
+        "many": false,
+        "separator": false
+      }
+    ]
+  },
+  {
+    "id": "cli:speech silence",
+    "title": "twr speech silence",
+    "description": "Stop what the engine a speaker played with may still be playing outside it, for a program whose `twr speak` was killed: with `--speaker`, first it waits until the guard of every utterance of that speaker confirmed its program gone (it signals nothing); then, with speech-dispatcher (`spd`), `spd-say -C`, waited for. Within 3 seconds; exits 0 once silent, non-zero with why when it could not be confirmed (docs/read-aloud.md#silence)",
+    "group": "CLI · speech",
+    "fields": [
+      {
+        "key": "engine",
+        "label": "engine",
+        "type": "select",
+        "description": "The engine the speaker played with (`engine` of its `--control stdio` first line); without it, `[speech] engine`'s [possible values: say, avspeech, spd, command, neural]",
+        "advanced": false,
+        "options": [
+          "say",
+          "avspeech",
+          "spd",
+          "command",
+          "neural"
+        ]
+      },
+      {
+        "key": "speaker",
+        "label": "speaker",
+        "type": "text",
+        "description": "The speaker (`instance` of its `--control stdio` first line): none of its programs is left when the engine is cancelled",
+        "advanced": false
+      },
+      {
+        "key": "all",
+        "label": "all",
+        "type": "boolean",
+        "description": "Recover free records across all speakers and report remaining paths",
+        "advanced": false
+      }
+    ],
+    "cli": [
+      "speech",
+      "silence"
+    ],
+    "cliFields": [
+      {
+        "key": "engine",
+        "flag": "--engine",
+        "many": false,
+        "separator": false
+      },
+      {
+        "key": "speaker",
+        "flag": "--speaker",
+        "many": false,
+        "separator": false
+      },
+      {
+        "key": "all",
+        "flag": "--all",
         "many": false,
         "separator": false
       }
@@ -5172,6 +5245,46 @@
       {
         "key": "by",
         "flag": "--by",
+        "many": false,
+        "separator": false
+      }
+    ]
+  },
+  {
+    "id": "cli:voice serve",
+    "title": "twr voice serve",
+    "description": "`transcribe` for a program that recognizes many recordings (the desktop apps): JSON lines on stdin and stdout, the model kept loaded by whisper.cpp's `whisper-server` (docs/voice.md#a-recognizer-kept-warm). Ends at the end of stdin",
+    "group": "CLI · voice",
+    "fields": [
+      {
+        "key": "stdio",
+        "label": "stdio",
+        "type": "boolean",
+        "description": "Requests on stdin, answers on stdout (the only way it serves)",
+        "advanced": false
+      },
+      {
+        "key": "no-server",
+        "label": "no server",
+        "type": "boolean",
+        "description": "Never start whisper-server: whisper.cpp's CLI for each recording, as `transcribe` (also `TWR_VOICE_NO_SERVER=1`)",
+        "advanced": false
+      }
+    ],
+    "cli": [
+      "voice",
+      "serve"
+    ],
+    "cliFields": [
+      {
+        "key": "stdio",
+        "flag": "--stdio",
+        "many": false,
+        "separator": false
+      },
+      {
+        "key": "no-server",
+        "flag": "--no-server",
         "many": false,
         "separator": false
       }
