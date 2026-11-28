@@ -1599,6 +1599,9 @@ async fn run_program_in(
             use std::os::unix::process::ExitStatusExt;
             std::process::ExitStatus::from_raw(raw)
         }
+        Ended::Failed(libc::ECANCELED) => {
+            bail!("{label}: not played: stopped before its program started");
+        }
         Ended::Failed(errno) => {
             let e = std::io::Error::from_raw_os_error(errno);
             return Err(match e.kind() {
@@ -3838,12 +3841,14 @@ read -r line
     }
 
     /// Runs this binary's guard for `program` with `args` and a new entry in `live`, as
-    /// [`Watched::spawn`] does ([`guard_invocation`]), with `setup` run in it before its exec:
-    /// all it said on its socket (once it ended), how it ended, and the entry's path.
+    /// [`Watched::spawn`] does ([`guard_invocation`]). The caller can prepare the speaker's
+    /// socket before spawn and set up the guard before exec. Returns all the guard said on
+    /// its socket, how it ended, and the entry's path.
     fn guard_run(
         program: &Path,
         args: &[&str],
         live: &Path,
+        prepare_control: impl FnOnce(&std::os::unix::net::UnixStream),
         setup: impl Fn() + Send + Sync + 'static,
     ) -> (String, std::process::ExitStatus, PathBuf) {
         use std::os::unix::process::CommandExt;
@@ -3871,6 +3876,7 @@ read -r line
                 Ok(())
             });
         }
+        prepare_control(&ours);
         let mut child = {
             let _spawning = spawn_lock();
             cmd.spawn().unwrap()
@@ -3885,6 +3891,42 @@ read -r line
     }
 
     const COMMAND_ENTRY: &str = "engine command\nnew\n";
+
+    #[test]
+    fn a_guard_with_a_pending_stop_or_eof_starts_nothing() {
+        use std::net::Shutdown;
+
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let marker = dir.path().join("ran");
+        for stop in [true, false] {
+            let (said, status, path) = guard_run(
+                Path::new("/bin/sh"),
+                &["-c", "echo ran > \"$1\"", "synth", marker.to_str().unwrap()],
+                &live,
+                |mut socket| {
+                    if stop {
+                        socket.write_all(b"stop\n").unwrap();
+                    } else {
+                        socket.shutdown(Shutdown::Write).unwrap();
+                    }
+                },
+                || {},
+            );
+            assert_eq!(
+                said,
+                format!("failed {}\n{}", libc::ECANCELED, guard::CONFIRMED)
+            );
+            assert_eq!(status.code(), Some(127), "{status}");
+            assert!(!marker.exists(), "the program ran");
+            let record = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                record,
+                format!("{COMMAND_ENTRY}{}{}", guard::STARTED, guard::CONFIRMED)
+            );
+            assert_eq!(look(&path), Look::Over);
+        }
+    }
 
     /// A file size limit of `bytes` for the process it runs in (and its children).
     fn file_size_limit(bytes: u64) -> impl Fn() + Send + Sync + 'static {
@@ -3922,6 +3964,7 @@ touch {}
             &synth,
             &[],
             &live,
+            |_| {},
             file_size_limit(COMMAND_ENTRY.len() as u64),
         );
         assert!(said.starts_with("unrecorded "), "{said:?}");
@@ -3950,6 +3993,7 @@ touch {}
                 Path::new("/bin/sh"),
                 &["-c", "exit 0"],
                 &live,
+                |_| {},
                 file_size_limit(limit),
             );
             assert_eq!(said, "exited 0\nconfirmed\n", "{limit}");
@@ -3966,13 +4010,18 @@ touch {}
     fn a_guard_waits_for_its_program_whatever_sigchld_it_inherited() {
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("live");
-        let (said, status, path) =
-            guard_run(Path::new("/bin/sh"), &["-c", "exit 3"], &live, || {
+        let (said, status, path) = guard_run(
+            Path::new("/bin/sh"),
+            &["-c", "exit 3"],
+            &live,
+            |_| {},
+            || {
                 // SAFETY: sets this (forked) process's disposition, kept across its exec.
                 unsafe {
                     libc::signal(libc::SIGCHLD, libc::SIG_IGN);
                 }
-            });
+            },
+        );
         assert_eq!(said, format!("exited {}\nconfirmed\n", 3 << 8));
         assert_eq!(status.code(), Some(3));
         assert_eq!(look(&path), Look::Over);

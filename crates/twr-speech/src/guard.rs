@@ -31,9 +31,11 @@
 //! 1. With an entry, it records `started` in it, whole, before anything starts: when it can't
 //!    (the disk full, a file size limit), the program is not started: `unrecorded <errno>`
 //!    on the socket, `confirmed` (nothing runs, and the entry still says `new`), exit 125.
-//!    Then it starts the program in a new process group of the program's own (its id the
-//!    program's pid), outside the guard's. A program it can't start: `failed <errno>` on the
-//!    socket, `confirmed` (nothing runs), exit 127.
+//!    Before each attempt to start the program, it checks the control socket for a stop or
+//!    the speaker's disappearance. A stop there skips the program and its cancel, reporting
+//!    `failed <ECANCELED>` and `confirmed`. Otherwise it starts the program in its own process
+//!    group (its id the program's pid), outside the guard's. A program it can't start:
+//!    `failed <errno>` on the socket, `confirmed` (nothing runs), exit 127.
 //! 2. It waits for the first of: the program's end, a line on the socket (the speaker's
 //!    `stop`), the socket's end without one (the speaker is gone, however it ended: SIGKILL
 //!    too).
@@ -242,7 +244,7 @@ fn run(a: Args) -> ! {
     }
     let mut cmd = Command::new(&a.program);
     cmd.args(&a.args);
-    let mut program = match Unreaped::spawn(&mut cmd) {
+    let mut program = match Unreaped::spawn(&mut cmd, Some(ctl)) {
         Ok(p) => p,
         Err(e) => {
             tell(ctl, &format!("failed {}\n", e.raw_os_error().unwrap_or(0)));
@@ -332,8 +334,9 @@ impl Unreaped {
     /// [`TEST_ENV`] out of its environment. Its watcher (a thread) is made first: one that
     /// can't be is an error before anything runs. "Text file busy" (ETXTBSY: a program written
     /// just now, whose write descriptor a process forked meanwhile holds until its own exec)
-    /// passes in a moment: tried again a few times.
-    fn spawn(cmd: &mut Command) -> std::io::Result<Unreaped> {
+    /// passes in a moment: tried again a few times. With `ctl`, a pending stop or EOF
+    /// cancels the attempt before it starts a child.
+    fn spawn(cmd: &mut Command, ctl: Option<RawFd>) -> std::io::Result<Unreaped> {
         cmd.process_group(0).env_remove(TEST_ENV);
         // SAFETY: `signal` is async-signal-safe and touches only the child's dispositions.
         unsafe {
@@ -372,6 +375,9 @@ impl Unreaped {
         })?;
         let mut tries = 0;
         let child = loop {
+            if ctl.is_some_and(stop_requested) {
+                return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
+            }
             match cmd.spawn() {
                 Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
                     tries += 1;
@@ -488,19 +494,8 @@ impl Unreaped {
             if ready[0] && self.watch(Some(Duration::ZERO)) {
                 return false;
             }
-            if ready[1] {
-                let mut b = [0u8; 64];
-                // SAFETY: reads into a buffer of ours.
-                let n = unsafe { libc::read(ctl, b.as_mut_ptr().cast(), b.len()) };
-                let again = n == -1
-                    && matches!(
-                        std::io::Error::last_os_error().raw_os_error(),
-                        Some(libc::EINTR) | Some(libc::EAGAIN)
-                    );
-                if !again {
-                    // A line (`stop`), the end of file (the speaker gone), or an error.
-                    return true;
-                }
+            if ready[1] && stop_requested(ctl) {
+                return true;
             }
         }
     }
@@ -520,6 +515,24 @@ impl Unreaped {
                 continue;
             }
             return None;
+        }
+    }
+}
+
+/// Checks for a stop without waiting. The speaker only sends `stop\n`, so a partial write
+/// also counts. EOF means the speaker is gone, and a broken control socket stops playback.
+fn stop_requested(ctl: RawFd) -> bool {
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: reads into a buffer of ours. MSG_DONTWAIT applies to this read only.
+        let n = unsafe { libc::recv(ctl, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        if n >= 0 {
+            return true;
+        }
+        match std::io::Error::last_os_error().kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => return false,
+            _ => return true,
         }
     }
 }
@@ -573,7 +586,7 @@ pub(crate) fn group_gone(pgid: libc::pid_t, limit: Duration) -> bool {
 fn cancel(argv: &[OsString]) -> bool {
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
-    let Ok(mut c) = Unreaped::spawn(&mut cmd) else {
+    let Ok(mut c) = Unreaped::spawn(&mut cmd, None) else {
         return false;
     };
     let in_time = c.wait_exit(CANCEL_WAIT, false);
@@ -686,6 +699,37 @@ fn exit_like(raw: Option<i32>) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_queued_during_spawn_is_handled_afterward() {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("5");
+        let (speaker, guard) = UnixStream::pair().unwrap();
+        let from = speaker.as_raw_fd();
+        let ctl = guard.as_raw_fd();
+        // Queue the stop after the guard's check and before spawn returns.
+        // SAFETY: the child only writes a fixed message to its inherited socket.
+        unsafe {
+            cmd.pre_exec(move || {
+                let stop = b"stop\n";
+                if libc::write(from, stop.as_ptr().cast(), stop.len()) == stop.len() as isize {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+        let mut child = {
+            let _spawning = crate::test_support::spawn_lock();
+            Unreaped::spawn(&mut cmd, Some(ctl)).unwrap()
+        };
+        let stopped = child.wait_or_stop(ctl);
+        child.kill_group();
+        child.wait_exit(LEADER_WAIT, true);
+        let raw = child.reap();
+        assert!(stopped, "the stop sent during launch was missed");
+        assert_eq!(raw, Some(libc::SIGKILL));
+    }
 
     #[test]
     fn its_arguments_are_parsed_or_refused() {
