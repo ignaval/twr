@@ -50,6 +50,11 @@ fn positive_deadline<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Call {
+    fn forwards_to_hub(&self) -> bool {
+        self.method == "desktop.subscribe"
+            || (!self.method.starts_with("desktop.") && self.method != "notify.looking")
+    }
+
     fn deadline(&self, received: Instant) -> Option<Instant> {
         self.deadline_ms
             .map(|ms| received + Duration::from_millis(ms.get().min(MAX_DEADLINE_MS)))
@@ -664,10 +669,11 @@ async fn run_call(
     let default_send = PendingSend::default();
     let send = pending.as_ref().map_or(&default_send, |p| &*p.send);
     let once = call.once || deadline.is_some();
+    let forwards = call.forwards_to_hub();
     let result: Result<Value> = async {
         send.check()?;
         if std::env::var_os("TWR_BRIDGE_READ_ONLY").is_some() {
-            anyhow::ensure!(matches!(call.method.as_str(), "hub.info" | "attention.list" | "thread.list"), "not sent: inbox connections only read workspace summaries");
+            anyhow::ensure!(matches!(call.method.as_str(), "hub.info" | "attention.list" | "thread.list"), "inbox connections only read workspace summaries");
         }
         if call.method == "desktop.cli_plan" {
             let args: Vec<String> = serde_json::from_value(call.params["args"].clone())?;
@@ -833,19 +839,14 @@ async fn run_call(
     }.await;
     // Remove the id before checking the final mark: an accepted cancellation wins even
     // when the attempt ended before it could write (e.g. a failed hello).
+    let wrote = send.write_started();
     let send = pending.as_ref().map(|p| p.send.clone());
     drop(pending);
     let result = send
         .as_deref()
         .map_or(Ok(()), PendingSend::check)
         .and(result)
-        .map_err(|e| {
-            if send.as_deref().is_some_and(|send| !send.write_started()) {
-                unsent(e)
-            } else {
-                e
-            }
-        });
+        .map_err(|e| if forwards && !wrote { unsent(e) } else { e });
     drop(slot);
     let _ = tx.send(reply(call.id, result)).await;
 }
@@ -1098,7 +1099,7 @@ async fn read_calls(
                     call.subscribe_sequence = subscribe_sequence;
                 }
                 if call.method == "desktop.cancel" {
-                    let result = pending.cancel(&call.params).map_err(unsent);
+                    let result = pending.cancel(&call.params);
                     let _ = cancel_tx.try_send(reply(call.id, result));
                     continue;
                 }
@@ -1114,10 +1115,8 @@ async fn read_calls(
                     );
                     continue;
                 };
-                let forwards = call.method == "desktop.subscribe"
-                    || (!call.method.starts_with("desktop.") && call.method != "notify.looking");
                 let deadline = call.deadline(received);
-                let request = if forwards {
+                let request = if call.forwards_to_hub() {
                     match pending.register(call.id, deadline) {
                         Ok(request) => Some(request),
                         Err(e) => {
@@ -1157,6 +1156,48 @@ mod tests {
     use super::*;
     use tokio::{net::UnixListener, task::JoinHandle};
     use twr_core::proto::{read_frame, write_frame, Request, Response};
+
+    #[tokio::test]
+    async fn bridge_local_errors_do_not_promise_a_request_was_unsent() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("missing.sock");
+        let (mut input, stdin) = tokio::io::duplex(1024);
+        let (tx, mut replies) = mpsc::channel(4);
+        let (cancel_tx, mut cancellations) = mpsc::channel(4);
+        let reader = tokio::spawn(read_calls(
+            BufReader::new(stdin).lines(),
+            socket,
+            Arc::new(Paths::with_home(dir.path())),
+            tx,
+            cancel_tx,
+            Default::default(),
+            Default::default(),
+            watch::channel(false).0,
+            watch::channel(()).0,
+        ));
+        for request in [
+            json!({"id":1,"method":"desktop.config.save","deadline_ms":1000}),
+            json!({"id":2,"method":"desktop.cancel"}),
+            json!({"id":3,"method":"hub.info","hub":"local-error-test"}),
+        ] {
+            input
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let cancel = message(&mut cancellations).await;
+        assert_eq!(cancel["id"], 2);
+        assert!(!cancel["error"].as_str().unwrap().starts_with("not sent: "));
+        let mut results = [message(&mut replies).await, message(&mut replies).await];
+        results.sort_unstable_by_key(|reply| reply["id"].as_u64());
+        assert_eq!(results[0]["error"], "Configuration text required");
+        assert!(results[1]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("not sent: "));
+        drop(input);
+        reader.await.unwrap().unwrap();
+    }
 
     /// A hub on `listener` that answers every request as the user's and keeps each connection
     /// open: the methods it was asked, in order.

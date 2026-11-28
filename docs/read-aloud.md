@@ -422,21 +422,14 @@ speaker's first `--control stdio` line named, once the speaker is gone. It signa
    `unconfirmed` entry with a recorded process group ID, silence checks the group with
    signal 0, which delivers nothing. Only a response of `ESRCH` (no such group) confirms
    that the group is gone. A still-present or reused group ID keeps the entry unconfirmed.
-   Recovery and removal apply to entries for the named engine. Legacy entries without an
-   engine remain in place and still count if unconfirmed.
-   Silence takes a shared lock. Concurrent checks can read the same entry without treating
-   each other as its guard. At most 16 unconfirmed files are kept per speaker, and
-   those of 32 speakers during the speaker's tracking cleanup. When pruning removes
-   unresolved records, an overflow marker or the parent `discarded-speakers` ledger
-   preserves that loss. A full or torn ledger is replaced atomically with a fresh
-   generation. Speakers with a creation record for that generation are checked against
-   its own list of discarded IDs. Earlier speakers and speakers missing that proof
-   stay unconfirmed, including when their tracking directory has been pruned.
-   To clear the parent ledger manually, stop all speakers using that data directory
-   and delete `speech-live/discarded-speakers` only after independently confirming
-   that every utterance whose records could have been discarded has stopped, including
-   any queued speech in the dispatcher. Per-speaker overflow markers continue to
-   apply.
+   Silence recovers only entries for the named engine. Unresolved entries for every
+   engine still keep the speaker unconfirmed. Legacy entries without an engine require
+   a successful dispatcher cancel and a directory with no evidence of another engine.
+   Silence takes a shared lock so concurrent checks can read the same entry.
+   Tracking retains unresolved records until they are confirmed or recovered. It
+   refuses new playback at 16 records for one speaker or 512 across speakers in the
+   data directory, including records held by live guards. The error points to
+   `twr speech silence --engine <engine> --speaker <id>` to clear recoverable records.
    A sentence whose file can't be made is not played (its error says why), so a speaker that
    played something has its files;
 2. then it stops what that engine may still be playing outside a speaker: for `spd`,

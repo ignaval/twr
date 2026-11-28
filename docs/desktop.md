@@ -748,8 +748,9 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   without returning it to the pool, releases the call slot, and sends one error reply.
   Its error is `delivery unknown: deadline exceeded` if writing started, or
   `not sent: deadline exceeded` if no bytes of the request were written.
-  Rejections before writing the request to a hub use the prefix `not sent: `. A full
-  call pool returns `not sent: too many pending operations`. A duplicate pending
+  For forwarded calls, rejections before writing the request to the hub use the
+  prefix `not sent: `. Bridge-local method errors use their ordinary error text.
+  A full call pool returns `not sent: too many pending operations`. A duplicate pending
   request ID returns `not sent: a request with this ID is still pending`.
   The bridge-local `desktop.cancel` takes `{"id":N}` in `params`, where N is the ID
   of a pending request being forwarded to the hub. Its result is `{"cancelled":true}`

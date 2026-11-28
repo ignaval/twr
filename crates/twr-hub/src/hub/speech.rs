@@ -1179,6 +1179,12 @@ struct Answer {
     done: bool,
 }
 
+enum AnswerState {
+    Open(Answer),
+    /// Sequence where the item ended, so the oldest finished item can be forgotten first.
+    Finished(u64),
+}
+
 impl Answer {
     /// The text that fits in this answer's remaining budget, and whether it was cut.
     fn cap(&mut self, text: String) -> (String, bool) {
@@ -1236,8 +1242,8 @@ struct Follower {
     batch: u64,
     /// The next message's `n`.
     next_n: u32,
-    /// Each answer's stream, or a tombstone after its final. Never evicted during the turn.
-    answers: HashMap<Option<String>, Option<Answer>>,
+    /// Each answer's stream, or a tombstone after its final.
+    answers: HashMap<Option<String>, AnswerState>,
     /// The turn's last final text of no phase: its reply, at the turn's end.
     held: Option<Arc<Event>>,
     /// A text of the turn said what it is (`ext.codex.phase`): no unphased text is its reply.
@@ -1419,8 +1425,8 @@ impl Follower {
     }
 
     /// Find the item's stream, allowing an unlabelled fragment to continue an
-    /// unambiguous stream. Refuse new items at the bound so a late final cannot
-    /// replay text from an evicted stream.
+    /// unambiguous stream. At the bound, forget the oldest finished item before
+    /// refusing a new one. Keep open streams and their spoken offsets.
     fn answer_key(&mut self, t: &AgentText, match_unlabelled: bool) -> Option<Option<String>> {
         let item = codex_item(t);
         if item.is_some_and(|id| id.len() > FOLLOW_ITEM_ID_MAX) {
@@ -1432,7 +1438,10 @@ impl Follower {
         }
         if match_unlabelled {
             if key.is_none() {
-                let mut open = self.answers.iter().filter(|(_, answer)| answer.is_some());
+                let mut open = self
+                    .answers
+                    .iter()
+                    .filter(|(_, answer)| matches!(answer, AnswerState::Open(_)));
                 if let Some((only, _)) = open.next() {
                     return open.next().is_none().then(|| only.clone());
                 }
@@ -1441,7 +1450,19 @@ impl Follower {
                 return Some(key);
             }
         }
-        (self.answers.len() < FOLLOW_ITEMS_MAX).then_some(key)
+        if self.answers.len() == FOLLOW_ITEMS_MAX {
+            let oldest = self
+                .answers
+                .iter()
+                .filter_map(|(key, state)| match state {
+                    AnswerState::Finished(seq) => Some((seq, key)),
+                    AnswerState::Open(_) => None,
+                })
+                .min_by_key(|(seq, _)| *seq)
+                .map(|(_, key)| key.clone())?;
+            self.answers.remove(&oldest);
+        }
+        Some(key)
     }
 
     /// A delta of the final answer.
@@ -1449,8 +1470,9 @@ impl Follower {
         let Some(key) = self.answer_key(t, true) else {
             return Next::Go;
         };
-        let cur = self.answers.entry(key).or_insert_with(|| {
-            Some(Answer {
+        let labelled = key.is_some();
+        let state = self.answers.entry(key).or_insert_with(|| {
+            AnswerState::Open(Answer {
                 n: None,
                 seq: ev.seq,
                 text: Streamed::new(),
@@ -1458,9 +1480,12 @@ impl Follower {
                 done: false,
             })
         });
-        let Some(cur) = cur.as_mut().filter(|cur| !cur.done) else {
+        let AnswerState::Open(cur) = state else {
             return Next::Go;
         };
+        if cur.done {
+            return Next::Go;
+        }
         let piece = cur.text.push(&t.text);
         let last = cur.text.exhausted();
         let Some(piece) = piece.or_else(|| last.then(String::new)) else {
@@ -1475,6 +1500,9 @@ impl Follower {
         let cut = cut || last;
         cur.done = cut;
         let seq = cur.seq;
+        if labelled && cut {
+            *state = AnswerState::Finished(ev.seq);
+        }
         if self.send_part(n, seq, text, cut, cut, false).await {
             Next::Go
         } else {
@@ -1486,33 +1514,55 @@ impl Follower {
     async fn on_answer(&mut self, ev: &Event, t: &AgentText) -> Next {
         let (full, whole) = hydrated(&self.hub, ev);
         let text = match &full.body {
-            EventBody::AgentText(f) => &f.text,
-            _ => &t.text,
+            EventBody::AgentText(f) => f,
+            _ => t,
         };
-        let blank = text.trim().is_empty();
+        let cut = !whole
+            || text
+                .ext
+                .as_ref()
+                .and_then(|ext| ext.get("codex")?.get("truncated")?.as_bool())
+                == Some(true);
+        let blank = text.text.trim().is_empty();
         let Some(key) = self.answer_key(t, !blank) else {
             return Next::Go;
         };
         let answer = self.answers.remove(&key);
+        if let Some(AnswerState::Finished(seq)) = answer {
+            // A duplicate final does not refresh the tombstone's age.
+            self.answers.insert(key, AnswerState::Finished(seq));
+            return Next::Go;
+        }
         if key.is_some() {
-            self.answers.insert(key, None);
+            self.answers.insert(key, AnswerState::Finished(ev.seq));
         }
         let (n, text, cut) = match answer {
-            Some(Some(mut cur)) if !cur.done => {
+            Some(AnswerState::Open(mut cur)) if !cur.done => {
+                // Codex can lose its copy of the prefix and still send a blank final
+                // for this item. Finish with the prefix this follower actually saw.
+                let buffered;
+                let full = if blank {
+                    buffered = cur.text.text().to_owned();
+                    &buffered
+                } else {
+                    &text.text
+                };
                 let n = cur.n;
-                match cur.text.finish(if blank { "" } else { text }) {
-                    Some(_) if blank && n.is_none() => return Next::Go,
+                match cur.text.finish(full) {
+                    Some(rest) if blank && n.is_none() && rest.trim().is_empty() => {
+                        return Next::Go
+                    }
                     Some(rest) => {
-                        let (text, cut) = cur.cap(rest);
-                        (n, text, cut || !whole)
+                        let (text, capped) = cur.cap(rest);
+                        (n, text, cut || capped)
                     }
                     // It changed from what was read: nothing more of it.
                     None => (n, String::new(), true),
                 }
             }
             None if !blank => {
-                let (text, cut) = cap_text(text, TEXT_MAX);
-                (None, text, cut || !whole)
+                let (text, capped) = cap_text(&text.text, TEXT_MAX);
+                (None, text, cut || capped)
             }
             _ => return Next::Go,
         };
@@ -1534,7 +1584,10 @@ impl Follower {
         let mut open: Vec<_> = self
             .answers
             .drain()
-            .filter_map(|(_, cur)| cur.filter(|cur| !cur.done && cur.n.is_some()))
+            .filter_map(|(_, state)| match state {
+                AnswerState::Open(cur) if !cur.done && cur.n.is_some() => Some(cur),
+                _ => None,
+            })
             .collect();
         open.sort_unstable_by_key(|cur| cur.n);
         for cur in open {

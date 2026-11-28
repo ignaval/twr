@@ -2799,6 +2799,8 @@ impl Translator {
                 };
                 // Stored transcripts omit deltas, so an empty completion still carries
                 // the item's phase for readers classifying the rest of the turn.
+                // Preserve the item ID and truncation when the buffer was evicted:
+                // a live speech follower may still have received that item's deltas.
                 if !text.is_empty() || phase.is_some() || truncated {
                     let mut codex = Map::new();
                     let phased = phase.is_some();
@@ -4220,6 +4222,25 @@ mod tests {
             json!({
                 "phase": "final_answer", "item": "long", "truncated": true
             })
+        );
+
+        item(&mut t, "item/started", "answer", "");
+        delta(&mut t, "answer", "First sentence. Last words");
+        for i in 0..AGENT_TEXT_ITEMS {
+            notify(
+                &mut t,
+                "item/started",
+                json!({"item": {
+                    "type": "agentMessage", "id": format!("commentary-{i}"),
+                    "phase": "commentary", "text": "",
+                }}),
+            );
+        }
+        let evicted = complete(&mut t, "answer", " ");
+        assert!(evicted.text.is_empty());
+        assert_eq!(
+            evicted.ext.unwrap()["codex"],
+            json!({"phase": "final_answer", "item": "answer", "truncated": true})
         );
 
         // Missing turn ids and turns that never finish cannot keep more than 32 items.

@@ -3553,7 +3553,7 @@ fi"#,
         script(
             &rig.bin,
             "whisper-server",
-            "echo $$ > \"$0.pid\"; printf '%s\\n' \"$@\" > \"$0.args\"; trap '' TERM; exec sleep 300",
+            "echo $$ > \"$0.pid\"; trap '' TERM; printf '%s\\n' \"$@\" > \"$0.args\"; exec sleep 300",
         );
         let warm = Warm::new(Options::default());
         let key = Key {

@@ -1041,34 +1041,41 @@ async fn requests_at_once_do_not_interleave() {
     let mut att = h
         .speech_attach(speaker("mac"), &Caller::user("speak"))
         .unwrap();
-    let asks: Vec<_> = (0..30u32)
-        .map(|i| {
-            let hub = th.hub.clone();
-            tokio::spawn(async move {
-                let p = SpeechRequestParams {
-                    last: Some(REQUEST_MAX - i % 5),
-                    ..Default::default()
-                };
-                hub.speech_request(&p, &Caller::user("tui")).await.unwrap()
-            })
-        })
-        .collect();
+    let mut asks = tokio::task::JoinSet::new();
+    for i in 0..30u32 {
+        let hub = th.hub.clone();
+        asks.spawn(async move {
+            let p = SpeechRequestParams {
+                last: Some(REQUEST_MAX - i % 5),
+                ..Default::default()
+            };
+            hub.speech_request(&p, &Caller::user("tui")).await.unwrap()
+        });
+    }
     for n in 51..=60 {
         exchange(h, ORCH, n, &format!("live {n}"));
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut batches: Vec<u64> = Vec::new();
     let mut live = 0;
+    let mut sent = 0;
     loop {
         // Every request answered and the live ones read: what is left comes at once.
-        let done = live >= 10 && asks.iter().all(|a| a.is_finished());
-        let item = if done {
+        let item = if live >= 10 && asks.is_empty() {
             match timeout(Duration::from_millis(300), att.next()).await {
                 Ok(item) => item.unwrap(),
                 Err(_) => break,
             }
         } else {
-            taken(&mut att).await
+            // The last request may finish after its last item was read. Wake for
+            // replies as well as queue items so this cannot wait for an extra item.
+            tokio::select! {
+                item = taken(&mut att) => item,
+                Some(reply) = asks.join_next(), if !asks.is_empty() => {
+                    sent += reply.unwrap().speakers as usize;
+                    continue;
+                }
+            }
         };
         match item {
             SpeechItem::Ctl {
@@ -1099,11 +1106,6 @@ async fn requests_at_once_do_not_interleave() {
             } => live += 1,
             item => panic!("{item:?}"),
         }
-    }
-    let mut sent = 0;
-    for a in asks {
-        let r = timeout(WAIT, a).await.unwrap().unwrap();
-        sent += r.speakers as usize;
     }
     assert_eq!(sent, batches.len(), "each request that reached it says so");
     // The last one taken reached it: the next request is the next batch.
@@ -2307,6 +2309,83 @@ async fn interleaved_codex_items_keep_their_own_spoken_prefixes_and_ends() {
     codex(h, "c1", 1, "One. The tail", "final_answer", "A", true);
     codex(h, "c1", 1, "Never read this. ", "commentary", "C", false);
     codex(h, "c1", 1, "Never read this.", "commentary", "C", true);
+    codex(
+        h,
+        "c1",
+        1,
+        "Three. Unfinished words",
+        "final_answer",
+        "D",
+        false,
+    );
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (2, "Three. ", false, false, false)
+    );
+    codex(h, "c1", 1, "Four.", "final_answer", "E", true);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (3, "Four.", true, false, false)
+    );
+    end(h, "c1", 1);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (2, "", true, true, false)
+    );
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn blank_codex_finals_read_buffered_text_even_after_adapter_eviction() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call(
+        "speech.request",
+        json!({"thread": "c1", "follow": true, "speaker": "dev1"}),
+    )
+    .await
+    .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    codex(
+        h,
+        "c1",
+        1,
+        "First sentence. Last words",
+        "final_answer",
+        "A",
+        false,
+    );
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "First sentence. ", false, false, false)
+    );
+    codex(h, "c1", 1, "Done", "final_answer", "B", false);
+    codex(h, "c1", 1, "All set", "final_answer", "C", false);
+    for (item, truncated, expected) in [
+        ("A", true, (0, "Last words", true, true, false)),
+        ("B", true, (1, "Done", true, true, false)),
+        ("C", false, (2, "All set", true, false, false)),
+    ] {
+        on(
+            h,
+            "c1",
+            1,
+            EventBody::AgentText(AgentText {
+                is_final: true,
+                ext: Some(JsonMap::from_iter([(
+                    "codex".into(),
+                    json!({"phase": "final_answer", "item": item, "truncated": truncated}),
+                )])),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(part(&next_follow(&mut link).await), expected);
+    }
     end(h, "c1", 1);
     assert_eq!(follow_ended(&mut link).await, batch);
     drop(link);
@@ -2347,8 +2426,29 @@ async fn a_follow_bounds_item_state_without_forgetting_what_it_read() {
             (n, "Complete.", true, false, false)
         );
     }
-    codex(h, "c1", 1, "Over the limit. ", "final_answer", "B", false);
-    codex(h, "c1", 1, "Over the limit.", "final_answer", "B", true);
+    codex(h, "c1", 1, "At the limit. ", "final_answer", "B", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (32, "At the limit. ", false, false, false)
+    );
+    // Only the oldest tombstone ("1") is gone. The other finals are still
+    // suppressed and A keeps its spoken offset.
+    for n in 2..32 {
+        codex(
+            h,
+            "c1",
+            1,
+            "Complete.",
+            "final_answer",
+            &n.to_string(),
+            true,
+        );
+    }
+    codex(h, "c1", 1, "At the limit.", "final_answer", "B", true);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (32, "", true, false, false)
+    );
     codex(h, "c1", 1, "One. Last words", "final_answer", "A", true);
     assert_eq!(
         part(&next_follow(&mut link).await),
@@ -3020,7 +3120,7 @@ async fn a_blank_final_closes_only_its_matching_streamed_answer() {
     codex(h, "c1", 1, "", "final_answer", "m1", true);
     assert_eq!(
         part(&next_follow(&mut link).await),
-        (0, "", true, true, false)
+        (0, "", true, false, false)
     );
     // A final after a gap, with the translated delta text, sends the unsaid tail.
     codex(h, "c1", 1, "Two. ", "final_answer", "m2", false);
