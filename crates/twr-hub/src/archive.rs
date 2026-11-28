@@ -62,7 +62,7 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
     }
     if version < ARCHIVE_SCHEMA_VERSION {
         conn.execute_batch(&format!(
-            "BEGIN; {ARCHIVE_SCHEMA} {} {} {} PRAGMA user_version = {ARCHIVE_SCHEMA_VERSION}; COMMIT;",
+            "BEGIN IMMEDIATE; {ARCHIVE_SCHEMA} {} {} {} PRAGMA user_version = {ARCHIVE_SCHEMA_VERSION}; COMMIT;",
             crate::store::KIND_TURN_INDEX,
             crate::store::PHASE_INDEX,
             crate::store::ITEM_FINAL_INDEX

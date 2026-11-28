@@ -105,7 +105,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use twr_core::blob::{blob_ref, has_capped, hydrate_with, BlobStore};
 use twr_core::event::{AttentionReason, DecisionSite, EventBody, Grade, TurnFrom};
 use twr_core::{Event, Source};
@@ -505,7 +505,7 @@ fn try_build_optional_index(
     let until = std::time::Instant::now() + budget;
     conn.progress_handler(1000, Some(move || std::time::Instant::now() >= until))?;
     let result = (|| -> rusqlite::Result<()> {
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if old.is_some() {
             // Keep the old index intact if the replacement is interrupted.
             tx.execute_batch(&format!("DROP INDEX IF EXISTS {name};"))?;
@@ -549,14 +549,17 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
             |r| r.get(0),
         )?;
         if old || !checkpoints {
-            conn.execute_batch(&format!("BEGIN; {SCHEMA_9} {SCHEMA_9_PRUNE} COMMIT;"))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(&format!("{SCHEMA_9} {SCHEMA_9_PRUNE}"))?;
+            tx.commit()?;
         }
         conn.execute_batch(RUNNER_BOXES)?;
         return Ok(());
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if version == 0 {
         tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(PHASE_INDEX)?;
         tx.execute_batch(ITEM_FINAL_INDEX)?;
     }
     // 1 → 2: `pending_prompts.said_after`. Rows queued before it stay NULL: their turns carry
@@ -865,7 +868,9 @@ impl Store {
     /// database whose account data was recorded before the fence (the hub's replay finds it,
     /// [`account_dependent`]). Appends raise it themselves.
     pub fn fence_accounts(&mut self) -> anyhow::Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         fence_accounts(&tx)?;
         tx.commit()?;
         Ok(())
@@ -950,7 +955,10 @@ impl Store {
         batch: AppendBatch<'_>,
         data: &[String],
     ) -> anyhow::Result<BatchCommit> {
-        let tx = conn.transaction()?;
+        // Take the WAL writer lock before reading (the account fence or control head).
+        // A background index commit can invalidate a deferred transaction's snapshot,
+        // and SQLite cannot wait out SQLITE_BUSY_SNAPSHOT.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Every statement here runs on most commits: prepared once per connection.
         let exec = |sql: &str, p: &[&dyn rusqlite::ToSql]| tx.prepare_cached(sql)?.execute(p);
         for (r, bytes) in batch.blobs {
@@ -1313,7 +1321,9 @@ impl Store {
     /// Forgets the watermarks of `keys` (`(box, thread)`), in one transaction. Returns how
     /// many there were.
     pub fn forget_runner_acks_of(&mut self, keys: &[(String, String)]) -> anyhow::Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut n = 0;
         {
             let mut st = tx.prepare("DELETE FROM runner_acks WHERE box = ?1 AND thread = ?2")?;
@@ -1384,7 +1394,9 @@ impl Store {
     /// generation `generation` with `forgotten` set, in one transaction (see the module docs).
     /// Returns how many watermarks there were.
     pub fn forget_runner_box(&mut self, box_name: &str, generation: &str) -> anyhow::Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = tx.execute("DELETE FROM runner_acks WHERE box = ?1", [box_name])?;
         tx.execute(
             "INSERT INTO runner_boxes (box, generation, forgotten) VALUES (?1, ?2, 1)
@@ -2363,7 +2375,7 @@ pub fn checkpoint_state(conn: &Connection, id: i64) -> anyhow::Result<Option<Vec
 /// [`CHECKPOINT_BUILDS_KEPT`] builds whose newest checkpoint is newest, in one transaction.
 /// Returns its id.
 pub fn insert_checkpoint(conn: &Connection, c: &NewCheckpoint<'_>) -> anyhow::Result<i64> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO checkpoints
              (format, build, config, gseq, last_event, created, checksum, state)
@@ -3575,6 +3587,69 @@ mod tests {
             .unwrap(),
             "events_kind_turn"
         );
+    }
+
+    #[test]
+    fn optional_index_cannot_commit_during_an_account_append() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use twr_core::event::AccountRemoved;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let mut store = Store::open(&db).unwrap();
+        store.fence_accounts().unwrap();
+        store
+            .conn()
+            .execute_batch("DROP INDEX IF EXISTS events_codex_phase_turn")
+            .unwrap();
+
+        let (send, received) = std::sync::mpsc::channel();
+        let mut send = Some(send);
+        let build_path = db.clone();
+        store
+            .conn
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                // The account fence has already read user_version when this INSERT
+                // is prepared. Force the index build into the gap before it runs.
+                let AuthAction::Insert {
+                    table_name: "events",
+                } = ctx.action
+                else {
+                    return Authorization::Allow;
+                };
+                if let Some(send) = send.take() {
+                    send.send(try_build_optional_index(
+                        &build_path,
+                        "events_codex_phase_turn",
+                        PHASE_INDEX,
+                        Some(codex_phase_row!()),
+                        INDEX_BUILD_BUDGET,
+                    ))
+                    .unwrap();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let removed = ev(
+            "hub",
+            1,
+            EventBody::AccountRemoved(AccountRemoved {
+                runtime: "codex".into(),
+                account: "home".into(),
+                native: true,
+                ..Default::default()
+            }),
+        );
+        store.append(&removed, true, Default::default()).unwrap();
+        let error = received.try_recv().unwrap().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::DatabaseBusy
+        ));
+        build_phase_index(&db).unwrap();
+        assert!(connect_as_is(&db).unwrap().prepare(TURN_HAS_PHASE).is_ok());
     }
 
     #[test]
