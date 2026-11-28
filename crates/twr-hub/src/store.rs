@@ -2713,30 +2713,12 @@ const FIRST_OF_KIND: &str = concat!(
      WHERE kind = ?1 AND thread = ?2 ORDER BY +seq LIMIT 1)"
 );
 
-// SQLite's default trim strips only spaces. Match the Unicode White_Space set used by Rust.
-macro_rules! nonblank_agent_text {
-    () => {
-        "trim(json_extract(data, '$.text'), char(9,10,11,12,13,32,133,160,5760,
-         8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) != ''"
-    };
-}
-
-// A blank preview can hide the non-whitespace part of a capped text.
-macro_rules! capped_agent_text {
-    () => {
-        "EXISTS (SELECT 1 FROM json_each(data, '$._capped') WHERE value = 'text')"
-    };
-}
-
+// Match Rust's Unicode whitespace, and leave blank capped previews for hydration.
 macro_rules! candidate_agent_text {
     () => {
-        concat!(
-            "(",
-            nonblank_agent_text!(),
-            " OR ",
-            capped_agent_text!(),
-            ")"
-        )
+        "(trim(json_extract(data, '$.text'), char(9,10,11,12,13,32,133,160,5760,
+         8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) != ''
+         OR EXISTS (SELECT 1 FROM json_each(data, '$._capped') WHERE value = 'text'))"
     };
 }
 
@@ -2805,10 +2787,10 @@ macro_rules! item_finals {
             codex_item_key!(),
             ") = ?5 AND CASE WHEN json_valid(data) THEN ",
             candidate_agent_text!(),
-            " AND (NOT ?6 OR json_extract(data, '$.ext.codex.phase') = 'final_answer')
+            " AND json_extract(data, '$.ext.codex.phase') = 'final_answer'
               END ORDER BY ",
             $order,
-            " LIMIT ?7"
+            " LIMIT ?6"
         )
     };
 }
@@ -2817,20 +2799,21 @@ const ITEM_FINALS: &str = item_finals!("INDEXED BY events_item_final", "seq");
 // On a legacy store, prefer the turn's text rows over the thread's whole log.
 const ITEM_FINALS_LEGACY: &str = item_finals!("", "+seq");
 
-/// [`turn_has_phase`], independent of the page of final texts read for the answer.
-const TURN_HAS_PHASE: &str = concat!(
-    "SELECT EXISTS (SELECT 1 FROM events INDEXED BY events_codex_phase_turn
-     WHERE thread = ?1 AND turn = ?2 AND ",
-    codex_phase_row!(),
-    ")"
-);
+macro_rules! turn_has_phase_query {
+    ($index:literal) => {
+        concat!(
+            "SELECT EXISTS (SELECT 1 FROM events",
+            $index,
+            " WHERE thread = ?1 AND turn = ?2 AND ",
+            codex_phase_row!(),
+            ")"
+        )
+    };
+}
 
-// For stores and archives where the optional phase index is unavailable.
-const TURN_HAS_PHASE_UNINDEXED: &str = concat!(
-    "SELECT EXISTS (SELECT 1 FROM events WHERE thread = ?1 AND turn = ?2 AND ",
-    codex_phase_row!(),
-    ")"
-);
+const TURN_HAS_PHASE: &str = turn_has_phase_query!(" INDEXED BY events_codex_phase_turn");
+// Also works on stores and archives without the optional phase index.
+const TURN_HAS_PHASE_UNINDEXED: &str = turn_has_phase_query!("");
 
 /// [`next_final_text`].
 const NEXT_FINAL_TEXT: &str = concat!(
@@ -2994,18 +2977,6 @@ pub fn speakable_finals(
     rows.map(|r| r?.into_event()).collect()
 }
 
-/// The final `agent.text`s of turn `turn` of `thread`, newest first, at most `limit`, as
-/// stored (possibly capped): wherever they are in the log (a late text of the turn after a
-/// later turn's included), what a follow of a turn that ended reads (`hub::speech`).
-pub fn turn_finals(
-    conn: &Connection,
-    thread: &str,
-    turn: u64,
-    limit: usize,
-) -> anyhow::Result<Vec<Event>> {
-    turn_final_page(conn, thread, turn, 1..=i64::MAX as u64, false, limit)
-}
-
 /// Candidate finals, newest first, with phase and sequence filters applied before the limit.
 pub fn turn_final_page(
     conn: &Connection,
@@ -3083,7 +3054,7 @@ pub fn itemless_text_bounds(
     )?)
 }
 
-/// Candidate finals for the exact item, oldest first. The caller checks blank capped
+/// Candidate final answers for the exact item, oldest first. The caller checks blank capped
 /// previews after hydration. Older databases can use the kind/turn or thread/seq index
 /// while the item index is built.
 pub fn item_final_page(
@@ -3092,7 +3063,6 @@ pub fn item_final_page(
     turn: u64,
     item: &str,
     seqs: std::ops::RangeInclusive<u64>,
-    answer_only: bool,
     limit: usize,
 ) -> anyhow::Result<Vec<Event>> {
     let mut stmt = conn
@@ -3105,7 +3075,6 @@ pub fn item_final_page(
             to_i64(*seqs.start())?,
             to_i64(*seqs.end())?,
             item,
-            answer_only,
             limit as i64
         ],
         row_to_raw,
@@ -3479,14 +3448,14 @@ mod tests {
             assert_eq!(bounds(12), (None, Some(10)));
             assert_eq!(bounds(13), (Some(12), Some(10)));
             assert_eq!(bounds(14), (Some(12), Some(10)));
-            assert!(item_final_page(conn, "t1", 1, "A", 1..=15, true, 10)
+            assert!(item_final_page(conn, "t1", 1, "A", 1..=15, 10)
                 .unwrap()
                 .is_empty());
             assert_eq!(
-                item_final_page(conn, "t1", 1, "A", 1..=16, true, 10).unwrap()[0].seq,
+                item_final_page(conn, "t1", 1, "A", 1..=16, 10).unwrap()[0].seq,
                 16
             );
-            let finals = turn_finals(conn, "t1", 1, 10).unwrap();
+            let finals = turn_final_page(conn, "t1", 1, 1..=i64::MAX as u64, false, 10).unwrap();
             assert_eq!(finals.iter().map(|ev| ev.seq).collect::<Vec<_>>(), [16, 11]);
         }
     }
@@ -3501,7 +3470,7 @@ mod tests {
             .prepare(&format!("EXPLAIN QUERY PLAN {ITEM_FINALS}"))
             .unwrap();
         let lines: Vec<String> = plan
-            .query_map(params!["t1", 2, 1, 100, "A", false, 64], |row| row.get(3))
+            .query_map(params!["t1", 2, 1, 100, "A", 64], |row| row.get(3))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
@@ -4002,7 +3971,10 @@ mod tests {
         assert_eq!(seq(last_final_text(c, "t1", 3).unwrap()), Some(8));
         assert_eq!(seq(last_final_text(c, "t1", 4).unwrap()), None);
         assert_eq!(seq(latest_final_text(c, "t1").unwrap()), Some(8));
-        assert_eq!(seqs(turn_finals(c, "t1", 3, 9).unwrap()), [8, 7]);
+        assert_eq!(
+            seqs(turn_final_page(c, "t1", 3, 1..=i64::MAX as u64, false, 9).unwrap()),
+            [8, 7]
+        );
         assert_eq!(seqs(speakable_finals(c, "t1", None, 9).unwrap()), [8, 7, 2]);
         assert_eq!(seq(latest_final_text(c, "t2").unwrap()), Some(1));
         assert_eq!(seq(latest_final_text(c, "t3").unwrap()), None);

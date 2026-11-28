@@ -1079,18 +1079,7 @@ fn start_readable(hub: &Hub, start: &Event, mine_only: bool) -> bool {
 /// then the archive), hydrated, says a conversation turn, and the user did not take it back.
 /// One that cannot be read is not.
 fn turn_readable(hub: &Hub, thread: &str, turn: u64, mine_only: bool) -> bool {
-    let start = {
-        let hot = store::turn_start(&hub.inner.reader(), thread, turn);
-        match hot {
-            Ok(Some(e)) => Ok(Some(e)),
-            Ok(None) => match hub.inner.archive_reader().as_ref() {
-                Some(a) => store::turn_start(a, thread, turn),
-                None => Ok(None),
-            },
-            Err(e) => Err(e),
-        }
-    };
-    let start = match start {
+    let start = match hub.turn_start(thread, turn) {
         Ok(Some(e)) => e,
         Ok(None) => return false,
         Err(e) => {
@@ -1214,35 +1203,22 @@ impl Answer {
 /// What a [`Follower`] does after an event.
 enum Next {
     Go,
-    /// The turn is over: send what it holds and end.
+    /// The turn ended successfully. An unphased reply may be ready to read.
+    Complete,
+    /// The turn ended without completing. Close any open streamed answers.
     Finish,
     /// End now (the turn is not read, or no speaker is left).
     Quit,
 }
 
-/// A follow (`speech.request` with `follow`): reads the answer of turn `turn` of `thread`
-/// to `targets` as it is written (`docs/read-aloud.md`, "As it is written"). Items that
-/// began by the optional cutoff are read whole when their final arrives past it:
+/// Streams phased Codex answers and uses their finals to finish each item without
+/// repeating its spoken prefix. An item begun by the cutoff waits for its final.
 ///
-/// - **Answer only.** A delta Codex marks `final_answer` (`ext.codex.phase`, from its item's
-///   start) is read as it comes, cut where it reads by itself ([`Streamed`]); commentary, and
-///   a delta of no phase, never. Its final text sends what was not read yet (none of it again),
-///   and ends the message; a final text that does not go on from what was read sends nothing
-///   more of it (`truncated`). A final answer that streamed nothing (no phase on its deltas)
-///   is sent whole as it is stored.
-/// - **Other runtimes** say what a text is only with the turn's end: the turn's last final
-///   text is its reply, sent whole at the end; texts before it are commentary. Only of a turn
-///   that completed (`turn.ended` with `completed`): one interrupted, failed or cut off (its
-///   thread stopped, a later turn begun without its end) may have stopped at a text written
-///   before a tool, no answer. Nor when a tool call or result came after it: it was written
-///   before that tool. And never once any text of the turn said what it is (a phase): its
-///   answer is the phased one.
-/// - **What is not read:** a turn that is not a conversation turn ([`speakable_turn`]), or the
-///   user took back (`turn.withdrawn`: what was not said yet of it is dropped).
-/// - **Until:** the turn's end (or its thread's crash, stop, or a later turn's start), at most
-///   [`FOLLOW_MAX_SECS`]; [`FOLLOW_START_SECS`] for a turn that had not started; then
-///   `follow_end`. A speaker sent a request or a `stop` since gets nothing more of it
-///   ([`Outbox::follows`]); with none left, it ends at once ([`Speakers::moved`]).
+/// Without phase evidence, only a successful turn's last final after its last tool
+/// can be the reply. A withdrawn turn discards pending audio.
+///
+/// Stop at turn end, on the start or follow deadline, or when every target has
+/// stopped following. Each target uses its outbox generation to reject stale parts.
 struct Follower {
     hub: Hub,
     thread: String,
@@ -1280,8 +1256,6 @@ struct Follower {
     held: Option<Arc<Event>>,
     /// A text of the turn said what it is (`ext.codex.phase`): no unphased text is its reply.
     phased: bool,
-    /// The turn ended completed (`turn.ended` with `completed`, not interrupted).
-    completed: bool,
     /// Its `turn.started` was seen (or stored before the request).
     started: bool,
     /// Where its subscription started: after this seq (subscribed again from here, until an
@@ -1324,7 +1298,7 @@ impl Follower {
         // After a subscription error, when to subscribe again: the failed one is never read
         // again, whatever wakes this meanwhile.
         let mut resubscribe: Option<tokio::time::Instant> = None;
-        loop {
+        let completed = loop {
             // Made before the check, so a stop that comes after it still wakes this.
             let notify = Arc::clone(&self.moved);
             let moved = notify.notified();
@@ -1356,8 +1330,7 @@ impl Follower {
                         resubscribe = None;
                         continue;
                     }
-                    // What it has is said, and its end.
-                    Err(_) => break,
+                    Err(_) => break false,
                 }
             }
             let next = tokio::select! {
@@ -1382,17 +1355,16 @@ impl Follower {
             last = last.max(ev.seq);
             match self.on_event(&ev).await {
                 Next::Go => {}
-                Next::Finish => break,
+                Next::Complete => break true,
+                Next::Finish => break false,
                 Next::Quit => return !self.targets.is_empty(),
             }
-        }
-        self.finish().await
+        };
+        self.finish(completed).await
     }
 
     async fn on_event(&mut self, ev: &Arc<Event>) -> Next {
         if ev.turn != Some(self.turn) {
-            // A later turn begun, or the thread stopped, without this one's end: not
-            // completed (`completed` stays false).
             if self.started && ev.turn.is_some_and(|t| t > self.turn) {
                 return Next::Finish;
             }
@@ -1424,12 +1396,8 @@ impl Follower {
                 self.end_answers(true).await;
                 Next::Quit
             }
-            EventBody::TurnEnded(e) => {
-                self.completed = e.result == TurnResult::Completed;
-                Next::Finish
-            }
-            // Interrupted (a message sent now): its end comes, not completed.
-            EventBody::TurnInterrupted(_) => Next::Finish,
+            EventBody::TurnEnded(e) if e.result == TurnResult::Completed => Next::Complete,
+            EventBody::TurnEnded(_) | EventBody::TurnInterrupted(_) => Next::Finish,
             EventBody::AgentText(t)
                 if t.delta && !t.is_final && phase_kind(t) == Some(MsgKind::Reply) =>
             {
@@ -1807,12 +1775,12 @@ impl Follower {
     /// The turn is over: the answer streaming ends, and a reply held is sent whole, if it is
     /// one (see [`Follower`]: a completed turn none of whose texts had a phase). `false` once
     /// no speaker is left.
-    async fn finish(&mut self) -> bool {
+    async fn finish(&mut self, completed: bool) -> bool {
         if !self.end_answers(false).await {
             return false;
         }
         let reply = self.held.take().filter(|ev| {
-            self.completed && !self.phased && self.cutoff.is_none_or(|cutoff| ev.seq > cutoff)
+            completed && !self.phased && self.cutoff.is_none_or(|cutoff| ev.seq > cutoff)
         });
         if let Some(h) = reply {
             let (full, whole) = hydrated(&self.hub, &h);
@@ -2373,7 +2341,6 @@ impl Hub {
                 finished: HashSet::new(),
                 held: None,
                 phased: false,
-                completed: false,
                 started: start.is_some(),
                 after,
             };
@@ -2539,7 +2506,7 @@ impl Hub {
             let mut start = *seqs.start();
             while start <= end {
                 let page = |db: &rusqlite::Connection| {
-                    store::item_final_page(db, thread, turn, item, start..=end, true, PAGE)
+                    store::item_final_page(db, thread, turn, item, start..=end, PAGE)
                 };
                 let events = if archived {
                     match self.inner.archive_reader().as_ref() {
@@ -3019,7 +2986,6 @@ mod tests {
             finished: HashSet::new(),
             held: None,
             phased: false,
-            completed: false,
             started: true,
             after,
         };
@@ -3059,85 +3025,33 @@ mod tests {
     /// it subscribes again when its wait is over, reads the turn, and ends with `follow_end`.
     #[tokio::test]
     async fn a_follow_woken_while_it_waits_to_subscribe_again_still_ends() {
-        use twr_core::config::Config;
-        use twr_core::event::{Source, ThreadCreated, TurnEnded, TurnStarted};
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("twr.db");
-        let mut o = crate::HubOptions::new(&db, Config::default());
-        o.wake_after = Some(Duration::ZERO);
-        o.stall_after = Some(Duration::ZERO);
-        let hub = Hub::open(o).await.unwrap();
-        let on = |turn: Option<u64>, body: EventBody| {
-            hub.append("c1", turn, Source::Hub, body, None).unwrap()
-        };
-        on(
-            None,
-            EventBody::ThreadCreated(ThreadCreated {
-                name: "c1".into(),
-                box_name: "local".into(),
-                runtime: "claude".into(),
-                ..Default::default()
-            }),
-        );
-        let start = on(
-            Some(1),
-            EventBody::TurnStarted(TurnStarted {
-                prompt: "one".into(),
-                ..Default::default()
-            }),
-        );
-        let (out, _tx, mut rx) = outbox();
-        let gen = out.supersede(1).unwrap();
-        let mut sub = hub.subscribe_thread("c1", 0).unwrap();
-        let after = start.seq - 1;
-        sub.start_after(after);
-        let moved: Arc<tokio::sync::Notify> = Arc::default();
-        let now = tokio::time::Instant::now();
-        let follower = Follower {
-            hub: hub.clone(),
-            thread: "c1".into(),
-            turn: 1,
-            deadline: now + Duration::from_secs(FOLLOW_MAX_SECS),
-            start_by: now + Duration::from_secs(FOLLOW_START_SECS),
-            targets: vec![(out, gen)],
-            moved: Arc::clone(&moved),
-            batch: 1,
-            next_n: 0,
-            cutoff: None,
-            cutoff_items: HashMap::new(),
-            itemless_end: None,
-            answers: HashMap::new(),
-            silent_finals: HashMap::new(),
-            pending_finals: HashSet::new(),
-            deferred: HashSet::new(),
-            finished: HashSet::new(),
-            held: None,
-            phased: false,
-            completed: false,
-            started: true,
-            after,
-        };
-        let c = rusqlite::Connection::open(&db).unwrap();
-        c.busy_timeout(Duration::from_secs(5)).unwrap();
-        c.execute_batch("ALTER TABLE events RENAME TO events_hidden")
-            .unwrap();
+        use twr_core::event::{Source, TurnEnded};
+        let FailingFollow {
+            _dir,
+            hub,
+            db,
+            follower,
+            sub,
+            _tx,
+            mut rx,
+            ..
+        } = failing_follower(Duration::from_secs(FOLLOW_MAX_SECS)).await;
+        let moved = Arc::clone(&follower.moved);
+        let on = |body| hub.append("c1", Some(1), Source::Hub, body, None).unwrap();
         let task = tokio::spawn(follower.run(sub, Running::new(Arc::default())));
         // Woken twice while it waits, the thread still out of reach the first time.
         tokio::time::sleep(RETRY_FIRST / 4).await;
         moved.notify_waiters();
         tokio::time::sleep(RETRY_FIRST / 4).await;
-        c.execute_batch("ALTER TABLE events_hidden RENAME TO events")
+        db.execute_batch("ALTER TABLE events_hidden RENAME TO events")
             .unwrap();
         moved.notify_waiters();
-        on(
-            Some(1),
-            EventBody::AgentText(AgentText {
-                text: "Done.".into(),
-                is_final: true,
-                ..Default::default()
-            }),
-        );
-        on(Some(1), EventBody::TurnEnded(TurnEnded::default()));
+        on(EventBody::AgentText(AgentText {
+            text: "Done.".into(),
+            is_final: true,
+            ..Default::default()
+        }));
+        on(EventBody::TurnEnded(TurnEnded::default()));
         let item = tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
             .unwrap()
@@ -3397,7 +3311,6 @@ mod tests {
             finished: HashSet::new(),
             held: None,
             phased: false,
-            completed: false,
             started: true,
             after,
         };

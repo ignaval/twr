@@ -717,74 +717,44 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   `ClientFold` snapshots and gap-free subscriptions. Snapshot fold mismatches fall back
   to replay. Missing blobs leave a visibly incomplete, non-actionable request, rather than
   repeatedly breaking the entire stream. A mutation is retried only when the hub protocol proves it was not executed; uncertain outcomes are never blindly replayed.
-  A request the companion reads on its stdin is one JSON line, `{"id":N,"method":"…",
-  "params":{…}}`; one that must never reach the hub twice (Dilo's `say`, which a client may
-  cancel meanwhile) adds `"once":true` at that top level, beside `id`, `method` and `params`
-  (not inside `params`). It is sent on one hub connection at most and never again, not even
-  when the hub proved it never executed it (a hub stopping, replaced by another): if that one
-  attempt fails, the reply is `{"id":N,"error":…}`. The error starts with `not sent: `
-  only if the bridge's guarded write accepted no bytes, so the client can decide whether to
-  retry. Once writing starts, a connection-level refusal such as a stopping hub returns the
-  hub's error message. A lost reply can mean the hub already acted. A response to the request
-  itself (`rpc_error`) is passed on as for any request. Without `once` (or with `false`), a request
-  behaves as before; an older companion ignores the field.
-  A request may also name the hub it is for, `"hub":"<session>"` at that same top level (the
-  `hub` of the `connection` and `state` lines the client acted on, below). Each hub process
-  has its own session, random at its start (`hello`'s and `hub.info`'s `hub_session`), and a
-  connection reaches one hub process for as long as it lasts: the companion writes such a
-  request only over a connection whose own `hello` named that session (an idle one of another
-  hub is skipped). When the hub answering the socket now is another (the one the client saw
-  exited, and a new one took its socket), nothing is written to it and the reply is
-  `{"id":N,"error":"not sent: hub changed (…)"}`, so a voice command cancelled meanwhile never
-  reaches a hub the client did not see. A request without `hub` goes to whichever hub answers,
-  as before; an older companion ignores the field (and an older hub names no session, so a
-  request naming one is not sent to it). The companion's idle hub connections are dropped
-  each time its control connection comes up or is lost, and one whose hydration failed is
-  not reused.
-  A forwarded request may add `"deadline_ms":N` at the same top level. N must be a
-  positive integer in milliseconds and is capped at 600,000. The bridge measures from
-  receipt of the request line, including connection setup, and makes one delivery attempt.
-  If the hub has not replied by the deadline, the bridge closes the request's connection
-  without returning it to the pool, releases the call slot, and sends one error reply.
-  Its error is `delivery unknown: deadline exceeded` if writing started, or
-  `not sent: deadline exceeded` if no bytes of the request were written.
-  For forwarded calls, rejections before writing the request to the hub use the
-  prefix `not sent: `. Bridge-local method errors use their ordinary error text.
-  A full call pool returns `not sent: too many pending operations`. A duplicate pending
-  request ID returns `not sent: a request with this ID is still pending`.
-  The bridge-local `desktop.cancel` takes `{"id":N}` in `params`, where N is the ID
-  of a pending request being forwarded to the hub. Its result is `{"cancelled":true}`
-  if the request is still pending and unsent, or `{"cancelled":false}` for an unknown,
-  finished, or already written request. After acquiring a connection and checking its
-  hub session, the bridge checks cancellation immediately before writing, on each
-  attempt. An accepted cancellation leaves the request unwritten and the original
-  reply's error is `not sent: request cancelled`. Once writing starts, the bridge
-  waits for the reply subject to the request's deadline, and the client decides how to
-  handle the reply.
-  Its transcript stream, `desktop.subscribe {thread, since?, subscription}` (the desktop and
-  mobile apps', one at a time): `{"type":"thread","thread","subscription","event"}` per event
-  after `since`. The ack is `{"ok":true,"head":N}`, `head` the thread's last seq as the hub's
-  subscription opened, in the same operation (the events after `since` up to `head` are
-  replayed, the rest is live; absent from an older bridge or hub). Each subscription ends with
-  exactly one terminal message, its last: `{"type":"thread","thread","subscription",
-  "ended":"replaced"}` when a later-arriving `desktop.subscribe` takes over. If the
-  newer subscription commits first, the older one can receive `replaced` before its
-  ack. A client that sees its current subscription replaced subscribes again. The
-  other terminal message is `{…,"ended":"error","error":"…"}` when its hub connection failed,
-  then `{"type":"transcript-error","thread","subscription","error"}` for older clients.
-  Neither has an `event`.
-  Each connection the companion makes to the hub for the control stream is a generation,
-  counted up from 1: `{"type":"connection","connected":true,"generation":N,"hub":"<session>"}`
-  once connection N is up, `{"type":"state","generation":N,"hub":"<session>","state":…}` for
-  each state projected from it (the first is its snapshot; `hub`: the session of the hub that
-  connection reached, absent for an older hub), and `{"type":"connection","connected":false,"generation":N,
-  "error":…}` once it is lost (N: the last connection up, 0 if none was; also after an attempt
-  that failed before connecting). A `state` line is written only while its connection is up:
-  never after a later connection's `connected: true` (an update still pending as the link
-  dropped, when `desktop.ensure_hub` brings an immediate reconnect, is dropped, not passed off
-  as the new connection's first state), nor after its own `connected: false`. A client that
-  waits for a connection's first state takes the first `state` whose `generation` is that of
-  the `connected: true` it saw last; an older companion sends no `generation`.
+  The companion reads one JSON request per stdin line with `id`, `method` and `params`.
+  Optional fields go alongside them.
+
+  | Field | Forwarding rule |
+  |---|---|
+  | `once: true` | Use at most one hub connection for the call, even if the hub proves it never executed the request. Once writing starts, a connection-level refusal preserves the hub's error. A lost reply leaves execution uncertain. |
+  | `hub: "<session>"` | Send only on a connection whose `hello` reported this `hub_session`. Use the session from the `connection` or `state` line the request acts on. A changed or missing session returns `not sent: hub changed (…)` before writing. |
+  | `deadline_ms: N` | Make one delivery attempt within a positive integer number of milliseconds, capped at 600,000. The deadline starts at receipt and includes connection setup and reply hydration. On expiry the bridge releases the call slot and discards the connection. The error is `not sent: deadline exceeded` before writing or `delivery unknown: deadline exceeded` once writing starts. |
+
+  A forwarded-call error starts with `not sent: ` when no request bytes were accepted.
+  This includes a full call pool (`not sent: too many pending operations`) and duplicate
+  pending IDs (`not sent: a request with this ID is still pending`). Request-level hub
+  errors retain `rpc_error`. Bridge-local methods use their usual error text. Older
+  companions ignore `once` and `hub`. The bridge clears its idle RPC pool when the control
+  connection comes up or is lost, and discards connections whose reply hydration failed.
+
+  `desktop.cancel` takes the forwarded call's ID in `params.id`. It returns
+  `{"cancelled":true}` for a pending call whose write has yet to start, and the original call
+  returns `not sent: request cancelled`. An unknown, finished or already written call
+  returns `{"cancelled":false}`. The bridge checks cancellation before each write, after
+  acquiring the connection and verifying the hub session.
+
+  `desktop.subscribe {thread, since?, subscription}` streams one visible transcript.
+  Its `{"ok":true,"head":N}` reply gives the hub head at subscription time, when supported.
+  Events after `since` through `head` are replayed, followed by live events. Each event
+  line has `type: "thread"`, `thread`, `subscription` and `event`. The last line for the
+  subscription has `ended: "replaced"` when a later-arriving subscription takes over, or
+  `ended: "error"` and `error` on failure. Failure also emits `transcript-error` for older
+  clients. Replacement can arrive before the ack. If it names the client's current
+  subscription, the client subscribes again.
+
+  Control streams use a monotonically increasing `generation`, starting at 1. A
+  `connection` line with `connected: true` opens a generation. Its first `state` line is
+  the snapshot, followed by updates until the `connected: false` line. A disconnect
+  reports the last connected generation (0 before any connection) and `error`. Connected
+  and state lines carry `hub` when the hub reports a session. Clients waiting for a
+  snapshot match the generation of the last `connected: true` line. Older companions
+  omit `generation`.
 - `twr-core::slash`, `routine`, `card_order`, `config_edit`, `blob::hydrate_item` and `paths::project_param`:
   behavior shared by TUI and graphical clients. Rendering is separate from reducers.
 - `clients/desktop`: window lifecycle, isolated and validated IPC, terminal processes,

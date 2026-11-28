@@ -138,12 +138,14 @@ mod tests {
         for conn in [&reader, &writer] {
             assert!(conn.prepare(indexed).is_err());
             assert_eq!(
-                crate::store::item_final_page(conn, "t1", 2, "A", 1..=9, false, 1).unwrap()[0].seq,
+                crate::store::item_final_page(conn, "t1", 2, "A", 1..=9, 1).unwrap()[0].seq,
                 1
             );
             assert!(crate::store::turn_has_phase(conn, "t1", 2).unwrap());
             assert_eq!(
-                crate::store::turn_finals(conn, "t1", 2, 1).unwrap()[0].seq,
+                crate::store::turn_final_page(conn, "t1", 2, 1..=i64::MAX as u64, false, 1)
+                    .unwrap()[0]
+                    .seq,
                 1
             );
         }

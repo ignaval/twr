@@ -119,6 +119,16 @@ impl PendingCalls {
     }
 }
 
+impl PendingCall {
+    /// Unregister before the final check so an accepted cancellation wins the race
+    /// with a failure before writing.
+    fn finish(self) -> Result<()> {
+        let send = Arc::clone(&self.send);
+        drop(self);
+        send.check()
+    }
+}
+
 impl Drop for PendingCall {
     fn drop(&mut self) {
         self.calls.0.lock().unwrap().remove(&self.id);
@@ -488,24 +498,9 @@ fn stream_ended(thread: &str, subscription: &str, why: &str, error: Option<&str>
     v
 }
 
-/// `desktop.subscribe {thread, since?, subscription}`: one visible transcript at a time.
-///
-/// - **Its stream.** `{"type":"thread","thread","subscription","event"}` per event of the
-///   thread after `since` (hydrated, presented), the stored ones first, then each as it is
-///   logged.
-/// - **The ack:** `{"ok":true,"head":N}`, `head` the thread's last seq as the hub's
-///   subscription opened, in the same operation that opened it: the stream replays the events
-///   after `since` up to `head`, everything after `head` is live. (A hub too old to say has
-///   no `head`, nor then has the ack.)
-/// - **Its end.** Exactly one terminal message ends each subscription, nothing of it after:
-///   `{"type":"thread","thread","subscription","ended":"replaced"}` once another
-///   later-arriving `desktop.subscribe` takes over. If it commits first, this terminal
-///   message can precede the older subscription's ack. A client that sees its current
-///   subscription replaced subscribes again. The other terminal message is
-///   `{"type":"thread","thread","subscription","ended":"error","error":"…"}` when its hub
-///   connection failed, followed for older clients by
-///   `{"type":"transcript-error","thread","subscription","error"}` as before. (These have no
-///   `event`: an older client that reads only `event`s passes over them.)
+/// Open a transcript stream and install it by stdin arrival order. Reserve stdout
+/// capacity before taking the active-stream lock so a slow reader cannot block
+/// replacement or hold a call slot.
 async fn subscribe(
     call: Call,
     socket: &std::path::Path,
@@ -555,12 +550,7 @@ async fn subscribe(
     }
     .await;
     let wrote = send.write_started();
-    let send = pending.as_ref().map(|p| p.send.clone());
-    drop(pending);
-    let prepared = send
-        .as_deref()
-        .map_or(Ok(()), PendingSend::check)
-        .and(prepared);
+    let prepared = pending.map_or(Ok(()), PendingCall::finish).and(prepared);
     let (thread, subscription, mut sub, mut hydrate, mut permits) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -837,14 +827,9 @@ async fn run_call(
         if reusable { RPC_POOL.put(c); }
         Ok(result)
     }.await;
-    // Remove the id before checking the final mark: an accepted cancellation wins even
-    // when the attempt ended before it could write (e.g. a failed hello).
     let wrote = send.write_started();
-    let send = pending.as_ref().map(|p| p.send.clone());
-    drop(pending);
-    let result = send
-        .as_deref()
-        .map_or(Ok(()), PendingSend::check)
+    let result = pending
+        .map_or(Ok(()), PendingCall::finish)
         .and(result)
         .map_err(|e| if forwards && !wrote { unsent(e) } else { e });
     drop(slot);

@@ -1192,22 +1192,12 @@ fn check_unconfirmed() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Makes sure no program of the utterances tracked in `dir` (a speaker's [`live_dir`]) is
-/// left, within `limit`, without signalling anything: each entry is waited for until its
-/// guard is gone (its lock free), then read ([`look`]): `confirmed` (or never started), it is
-/// removed; anything else is unconfirmed and kept. The directory is removed once empty.
-/// `Ok` once the speaker has exited and every entry is over, including when the directory
-/// is absent. A live speaker, unresolved entries, guards still running at `limit`, and
-/// unreadable directories keep silence unconfirmed.
-pub async fn quiet_dir(dir: &Path, limit: Duration) -> anyhow::Result<()> {
-    scan_quiet_dir(dir, limit, None).await
-}
-
-/// Also collects entries eligible for removal after the caller's dispatcher cancel.
+/// Wait for the speaker's guard locks and keep any unresolved records.
 async fn scan_quiet_dir(
     dir: &Path,
     limit: Duration,
-    mut recover: Option<(&str, &mut Vec<PathBuf>)>,
+    engine: &str,
+    recover: &mut Vec<PathBuf>,
 ) -> anyhow::Result<()> {
     let until = tokio::time::Instant::now() + limit;
     exited_speaker(dir)?;
@@ -1224,32 +1214,28 @@ async fn scan_quiet_dir(
     let strays = remaining_strays(&names).count();
     let candidates = entries(&names);
     let mut scoped = Vec::with_capacity(candidates.len());
-    if let Some((engine, _)) = &recover {
-        let mut legacy = Vec::new();
-        let mut ambiguous = false;
-        for path in candidates {
-            match entry_engine(&path) {
-                Ok(Some(name)) if name == *engine => scoped.push((path, true, true)),
-                Ok(Some(_)) => {
-                    ambiguous = true;
-                    scoped.push((path, false, false));
-                }
-                Ok(None) => legacy.push(path),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    ambiguous = true;
-                    scoped.push((path, false, true));
-                }
+    let mut legacy = Vec::new();
+    let mut ambiguous = false;
+    for path in candidates {
+        match entry_engine(&path) {
+            Ok(Some(name)) if name == engine => scoped.push((path, true, true)),
+            Ok(Some(_)) => {
+                ambiguous = true;
+                scoped.push((path, false, false));
+            }
+            Ok(None) => legacy.push(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                ambiguous = true;
+                scoped.push((path, false, true));
             }
         }
-        scoped.extend(
-            legacy
-                .into_iter()
-                .map(|path| (path, *engine == "spd" && !ambiguous, true)),
-        );
-    } else {
-        scoped.extend(candidates.into_iter().map(|path| (path, false, true)));
     }
+    scoped.extend(
+        legacy
+            .into_iter()
+            .map(|path| (path, engine == "spd" && !ambiguous, true)),
+    );
     let mut waiting: Vec<_> = scoped.iter().collect();
     let mut unconfirmed = 0;
     loop {
@@ -1258,13 +1244,12 @@ async fn scan_quiet_dir(
                 Look::Held => true,
                 Look::Over => false,
                 Look::Unconfirmed(pgid) => {
-                    match (&mut recover, pgid) {
-                        (Some((_, paths)), Some(pgid))
-                            if *can_recover && guard::group_gone(pgid, Duration::ZERO) =>
-                        {
-                            paths.push(path.clone());
-                        }
-                        _ => unconfirmed += 1,
+                    if *can_recover
+                        && pgid.is_some_and(|pgid| guard::group_gone(pgid, Duration::ZERO))
+                    {
+                        recover.push(path.clone());
+                    } else {
+                        unconfirmed += 1;
                     }
                     false
                 }
@@ -1833,29 +1818,14 @@ impl Engine for SpdEngine {
 pub const SILENCE_MAX: Duration = Duration::from_secs(3);
 
 /// The engines a speaker reports it plays with ([`Engine::name`], the `engine` of `twr speak
-/// --control stdio`'s first line), as [`silence_engine`] takes them.
+/// --control stdio`'s first line), as [`silence_engine_of`] takes them.
 pub const ENGINE_NAMES: [&str; 5] = ["say", "avspeech", "spd", "command", "neural"];
 
-/// Stops what the engine named `name` (one of [`ENGINE_NAMES`]: the one a speaker said it
-/// played with) may still be playing on this machine outside a speaker process (`twr speech
-/// silence --engine`), for a driver whose speaker ended without stopping cleanly (killed):
-/// `spd` has speech-dispatcher, which plays the text and outlives `spd-say`, cancel what it
-/// has (`spd-say -C` of `PATH`), and waits for that; one that is missing, fails or does not
-/// finish within [`SILENCE_MAX`] is an error (not confirmed). The others play in a speaker's
-/// process groups, which their guards kill the moment the speaker is gone ([`crate::guard`]),
-/// or in the speaker's own process (AVSpeech, twr's voices): nothing to do. `Ok(true)`:
-/// something was told to stop.
-pub async fn silence_engine(name: &str) -> anyhow::Result<bool> {
-    silence_engine_of(name, None).await
-}
-
-/// [`silence_engine`] for the speaker whose tracking directory is `live` ([`live_dir`] of
-/// its `instance`; `twr speech silence --speaker`): first waits for the speaker's guards,
-/// then runs the named engine's cancel if needed. A free entry for that engine with a
-/// recorded process group can be recovered if a signal-0 check finds the group gone and
-/// the cancel succeeds. Unresolved entries for other engines keep the speaker unconfirmed
-/// and are left in place. A legacy entry can be recovered only by a successful dispatcher
-/// cancel and only if this directory has no evidence of another engine.
+/// Confirm silence for the named engine, optionally checking a stopped speaker's records.
+/// Only speech-dispatcher can outlive playback in the speaker or its process groups, so
+/// `spd` also requires a successful dispatcher cancel. Unresolved records for other engines
+/// still prevent confirmation. Legacy records require a dispatcher cancel and no evidence
+/// of another engine in the directory.
 pub async fn silence_engine_of(name: &str, live: Option<&Path>) -> anyhow::Result<bool> {
     silence_engine_in(name, live, std::env::var_os("PATH").as_deref(), SILENCE_MAX).await
 }
@@ -1876,7 +1846,7 @@ async fn silence_engine_in(
     let begun = tokio::time::Instant::now();
     let mut recover = Vec::new();
     let quiet = match live {
-        Some(dir) => scan_quiet_dir(dir, limit * 2 / 3, Some((name, &mut recover))).await,
+        Some(dir) => scan_quiet_dir(dir, limit * 2 / 3, name, &mut recover).await,
         None => Ok(()),
     };
     let cancelled = match name {
@@ -2047,14 +2017,7 @@ async fn silence_all_in(
     Ok(())
 }
 
-/// [`silence_engine`] for the engine `[speech]` names (`twr speech silence` without
-/// `--engine`): `spd` is `spd`'s, and so is `auto` on Linux when `spd-say` is installed (it
-/// plays the system's voices with it); any other engine has nothing to do.
-pub async fn silence(cfg: &SpeechConfig) -> anyhow::Result<bool> {
-    silence_of(cfg, None).await
-}
-
-/// [`silence`] for the speaker whose tracking directory is `live` ([`silence_engine_of`]).
+/// Confirm silence for the engine selected by `[speech]`, optionally for one speaker.
 pub async fn silence_of(cfg: &SpeechConfig, live: Option<&Path>) -> anyhow::Result<bool> {
     let path = std::env::var_os("PATH");
     let name = match cfg.engine {
@@ -2503,6 +2466,10 @@ mod tests {
 
     /// A text that looks like options goes to stdin, never into the arguments.
     const SNEAKY: &str = "-o /tmp/x --help; rm -rf ~";
+
+    async fn quiet_dir(dir: &Path, limit: Duration) -> anyhow::Result<()> {
+        scan_quiet_dir(dir, limit, "command", &mut Vec::new()).await
+    }
 
     #[tokio::test]
     async fn say_gets_its_text_on_stdin_and_only_fixed_arguments() {
@@ -3465,7 +3432,11 @@ read -r line
         run_program_in("spd-say", &spd, &[], "hello", &[], Some("spd"), Some(&live))
             .await
             .unwrap();
-        quiet_dir(&live, Duration::from_millis(500)).await.unwrap();
+        let mut recover = Vec::new();
+        scan_quiet_dir(&live, Duration::from_millis(500), "spd", &mut recover)
+            .await
+            .unwrap();
+        assert!(recover.is_empty());
         // The speaker gone mid-utterance: the guard runs `spd-say -C`, which starts one.
         let entry = Live::create(&live, "spd").unwrap();
         let cancel = [spd.as_os_str(), OsStr::new("-C")];
@@ -3485,7 +3456,10 @@ read -r line
             .unwrap();
         logged(&spd, "cancel").await;
         let begun = std::time::Instant::now();
-        quiet_dir(&live, Duration::from_secs(3)).await.unwrap();
+        scan_quiet_dir(&live, Duration::from_secs(3), "spd", &mut recover)
+            .await
+            .unwrap();
+        assert!(recover.is_empty());
         assert!(
             begun.elapsed() < Duration::from_millis(500),
             "{:?}",
@@ -4610,10 +4584,10 @@ touch {}
             command: vec![slow.display().to_string()],
             ..SpeechConfig::default()
         };
-        assert!(!silence(&cfg).await.unwrap());
+        assert!(!silence_of(&cfg, None).await.unwrap());
     }
 
-    /// `silence_engine` targets the engine named: `spd`'s `spd-say -C` of `PATH`, an error
+    /// `silence_engine_of` targets the engine named: `spd`'s `spd-say -C` of `PATH`, an error
     /// when it is missing, fails or is slow; nothing for the others, an unknown name an error.
     #[tokio::test]
     async fn silencing_a_named_engine_confirms_or_says_why_not() {
