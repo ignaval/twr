@@ -944,7 +944,7 @@ impl Feed {
                 }
                 true
             }
-            EventBody::AgentText(t) if t.is_final && !t.text.trim().is_empty() => {
+            EventBody::AgentText(t) if t.is_final && readable_final(&self.hub, &ev) => {
                 self.on_final(f, ev.clone(), t).await
             }
             _ => true,
@@ -1173,7 +1173,7 @@ fn message(
         ts: ev.ts.to_rfc3339_opts(SecondsFormat::Millis, true),
         kind,
         text,
-        truncated: cut || !whole,
+        truncated: cut || !whole || codex_truncated(t),
         origin,
         batch,
     })
@@ -1639,12 +1639,7 @@ impl Follower {
             }
             return Next::Go;
         }
-        let cut = !whole
-            || text
-                .ext
-                .as_ref()
-                .and_then(|ext| ext.get("codex")?.get("truncated")?.as_bool())
-                == Some(true);
+        let cut = !whole || codex_truncated(text);
         let answer = if oversized {
             None
         } else {
@@ -1875,6 +1870,14 @@ fn codex_item(t: &AgentText) -> Option<&str> {
         .get("item")?
         .as_str()
         .filter(|id| !id.is_empty())
+}
+
+/// Whether Codex reconstructed only a prefix of the final from its streamed deltas.
+fn codex_truncated(t: &AgentText) -> bool {
+    t.ext
+        .as_ref()
+        .and_then(|ext| ext.get("codex")?.get("truncated")?.as_bool())
+        == Some(true)
 }
 
 /// Refuses the orchestrator.
@@ -2434,7 +2437,12 @@ impl Hub {
                         first
                     } else {
                         let first = self.first_answer_final(thread, turn, item, 1..=ev.seq)?;
-                        if first_finals.len() < limit && follow_item_id_fits(item) {
+                        if follow_item_id_fits(item) {
+                            // Keep admitting items as we scan older pages. Duplicates whose
+                            // first final is before the cutoff can fill the whole cache.
+                            if first_finals.len() == limit {
+                                first_finals.clear();
+                            }
                             first_finals.insert(item.to_owned(), first);
                         }
                         first

@@ -649,6 +649,29 @@ async fn a_watermark_resumes_exactly() {
     th.stop().await;
 }
 
+#[tokio::test]
+async fn a_feed_reads_blank_capped_previews_in_catchup_and_live() {
+    let th = start().await;
+    let h = &th.hub;
+    let watermark = head(h, ORCH);
+    let caught_up = format!("{}An answer while away.", " ".repeat(5000));
+    let stored = exchange(h, ORCH, 1, &caught_up);
+    assert!(matches!(&stored.body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+    let p = SpeechAttachParams {
+        watermarks: BTreeMap::from([(ORCH.to_string(), watermark)]),
+        ..speaker("mac")
+    };
+    let (_, mut link) = attach(&th, &p).await.unwrap();
+    said(&mut link, &caught_up, MsgKind::Message, Origin::Catchup).await;
+
+    let live = format!("{}An answer while attached.", " ".repeat(5000));
+    let stored = exchange(h, ORCH, 2, &live);
+    assert!(matches!(&stored.body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+    said(&mut link, &live, MsgKind::Message, Origin::Live).await;
+    drop(link);
+    th.stop().await;
+}
+
 /// After a watermark, what was said longer than `catchup_secs` ago is counted in one
 /// `missed` (with the newest one's seq), before what came since, which is read.
 #[tokio::test]
@@ -3087,6 +3110,86 @@ async fn completed_follow_windows_only_canonical_readable_answers() {
     assert_eq!(response["count"], 1);
     replaced(&mut link, 1).await;
     assert_eq!(msg(&next_follow(&mut link).await).2, "Fresh.");
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn completed_follow_after_skips_duplicates_beyond_the_item_cache() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let ids: Vec<_> = (0..FOLLOW_BUFFER_MESSAGES + 2)
+        .map(|i| format!("item-{i}"))
+        .collect();
+    for id in &ids {
+        codex(h, "c1", 1, "Already heard.", "final_answer", id, true);
+    }
+    let cutoff = head(h, "c1");
+    let fresh = codex(h, "c1", 1, "Fresh.", "final_answer", "fresh", true);
+    // The newest copies fill the cache before the scan reaches this item's copies.
+    for _ in 0..160 {
+        codex(h, "c1", 1, "Duplicate.", "final_answer", &ids[0], true);
+    }
+    for id in &ids[1..] {
+        codex(h, "c1", 1, "Duplicate.", "final_answer", id, true);
+    }
+    end(h, "c1", 1);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let response = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "follow": true, "after": cutoff}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response["count"], 1);
+    replaced(&mut link, 1).await;
+    assert!(matches!(next_follow(&mut link).await,
+        SpeechItem::Msg { seq, truncated: false, .. } if seq == fresh.seq));
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn completed_follow_marks_a_codex_final_cut_short_by_the_adapter() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let stored = on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            text: "A short prefix".into(),
+            is_final: true,
+            ext: Some(JsonMap::from_iter([(
+                "codex".into(),
+                json!({"phase": "final_answer", "item": "A", "truncated": true}),
+            )])),
+            ..Default::default()
+        }),
+    );
+    assert!(blobs_of(&stored).is_empty());
+    end(h, "c1", 1);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let response = th
+        .call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    assert_eq!(response["count"], 1);
+    replaced(&mut link, 1).await;
+    let item = next_follow(&mut link).await;
+    assert!(
+        matches!(&item,
+        SpeechItem::Msg { seq, text, truncated: true, .. }
+            if *seq == stored.seq && text == "A short prefix"),
+        "{item:?}"
+    );
     drop(link);
     th.stop().await;
 }
