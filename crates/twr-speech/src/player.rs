@@ -47,7 +47,9 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use twr_core::speech::{Origin, Playing, SpeechStateParams, estimate_secs};
+use twr_core::speech::{
+    estimate_secs, Origin, Playing, SpeechStateParams, FOLLOW_BUFFER_BYTES, FOLLOW_BUFFER_MESSAGES,
+};
 
 use crate::engine::{Engine, Prefs, SpeakFuture};
 
@@ -64,12 +66,6 @@ pub const BATCH_IDLE_TICKS: u32 = 10;
 /// How many [`Machine::tick`]s a followed message may go without a part before it ends, cut
 /// short.
 pub const FOLLOW_IDLE_TICKS: u32 = 120;
-
-/// Follow messages retained by the speaker, including the current one.
-const FOLLOW_BUFFER_MESSAGES: usize = 64;
-
-/// UTF-8 bytes of follow utterances retained by the speaker, including the current message.
-const FOLLOW_BUFFER_BYTES: usize = 256 * 1024;
 
 /// A followed message starts with this many characters even when its language is not known
 /// yet.
@@ -439,7 +435,7 @@ impl Machine {
                 return;
             };
             b.idle = 0;
-            if msg.chunks.is_empty() {
+            if msg.chunks.is_empty() && !msg.truncated {
                 // Nothing to say: the batch is one shorter (and may be all here now, which
                 // lets what waits behind it go on).
                 b.count -= 1;
@@ -655,14 +651,15 @@ impl Machine {
             c.idle = 0;
             let lang = c.lang;
             c.utterances.extend(chunks);
+            c.langs.resize(c.utterances.len(), lang);
             if end {
                 m.open = false;
                 if truncated {
                     m.truncated = true;
                     c.utterances.push(CUT_SHORT.into());
+                    c.langs.push(None);
                 }
             }
-            c.langs.resize(c.utterances.len(), lang);
             if !m.open && c.chunk >= c.utterances.len() {
                 self.current = None;
                 self.advance();
@@ -789,7 +786,10 @@ impl Machine {
                     let ticks = self.waiting_idle.get(&(b, n)).copied().unwrap_or(0);
                     if m.open && which(m, ticks) {
                         m.open = false;
-                        m.truncated |= truncated;
+                        // A never-spoken placeholder can disappear at detach or follow end.
+                        // An item timeout still explains a stall during the follow.
+                        m.truncated |=
+                            truncated && (!m.chunks.is_empty() || ticks >= FOLLOW_IDLE_TICKS);
                         self.waiting_idle.remove(&(b, n));
                     }
                     keep = m.open || !m.chunks.is_empty() || m.truncated;
@@ -2155,6 +2155,88 @@ mod tests {
         assert!(m.current().is_none());
         part(&mut m, 0, &[], true);
         assert_eq!(say_now(&mut m), vec!["Ok."]);
+    }
+
+    #[test]
+    fn a_current_follow_ends_in_its_language_then_uses_the_default_for_the_notice() {
+        let mut prefs = Prefs {
+            voice: Some("default-voice".into()),
+            ..Default::default()
+        };
+        prefs.voices.insert("es".into(), "spanish-voice".into());
+        let mut m = Machine::new(prefs);
+        m.follow("w", "T", 2, 5);
+        part(
+            &mut m,
+            0,
+            &["Ya revisé el módulo y pasan las pruebas."],
+            false,
+        );
+        assert_eq!(
+            say_now(&mut m),
+            ["Ya revisé el módulo y pasan las pruebas."]
+        );
+
+        m.part(
+            "w",
+            5,
+            0,
+            20,
+            chunks(&["Y eso es todo."]),
+            true,
+            true,
+            false,
+        );
+        let (key, text) = m.current().unwrap();
+        assert_eq!(text, "Y eso es todo.");
+        assert_eq!(m.current_prefs().voice.as_deref(), Some("spanish-voice"));
+        m.chunk_done(key, Ok(()));
+        assert_eq!(m.current().unwrap().1, CUT_SHORT);
+        assert_eq!(m.current_prefs().voice.as_deref(), Some("default-voice"));
+    }
+
+    #[test]
+    fn a_truncated_batch_message_still_announces_the_cut_if_it_has_no_words() {
+        let mut m = Machine::new(Prefs::default());
+        m.replace("w", 5, 1);
+        m.push(Msg {
+            batch: Some(5),
+            truncated: true,
+            ..Msg::new("w", "T", 20, Vec::new(), Origin::Request)
+        });
+        assert_eq!(say_now(&mut m), [CUT_SHORT]);
+    }
+
+    #[test]
+    fn an_empty_follow_placeholder_is_dropped_when_the_follow_ends() {
+        for detach in [false, true] {
+            let mut m = Machine::new(Prefs::default());
+            m.follow("w", "T", 2, 5);
+            part(&mut m, 0, &[], false);
+            part(&mut m, 1, &["Other answer."], false);
+            assert!(m.current().is_none());
+            if detach {
+                m.detached("w");
+            } else {
+                m.follow_end("w", 5);
+            }
+            assert_eq!(say_now(&mut m), ["Other answer.", CUT_SHORT]);
+            assert!(m.waiting_idle.is_empty());
+        }
+    }
+
+    #[test]
+    fn waiting_for_the_first_part_does_not_start_an_item_timeout() {
+        let mut m = Machine::new(Prefs::default());
+        m.follow("w", "T", 2, 5);
+        for _ in 0..=FOLLOW_IDLE_TICKS {
+            m.tick();
+        }
+        assert!(m.following("w"));
+        assert!(say_now(&mut m).is_empty());
+        part(&mut m, 0, &["The whole answer."], true);
+        m.follow_end("w", 5);
+        assert_eq!(say_now(&mut m), ["The whole answer."]);
     }
 
     #[test]

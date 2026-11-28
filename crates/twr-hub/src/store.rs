@@ -106,7 +106,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use twr_core::blob::{blob_ref, BlobStore};
+use twr_core::blob::{blob_ref, has_capped, hydrate_with, BlobStore};
 use twr_core::event::{AttentionReason, DecisionSite, EventBody, Grade, TurnFrom};
 use twr_core::{Event, Source};
 
@@ -2746,9 +2746,9 @@ const LAST_FINAL_TEXT: &str = concat!(
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
      AND json_extract(data, '$.final') = 1 AND ",
-    nonblank_agent_text!(),
+    candidate_agent_text!(),
     "
-     ORDER BY +seq DESC LIMIT 1"
+     ORDER BY +seq DESC"
 );
 
 /// [`latest_final_text`]. Ordered by `turn` first, which `events_kind_turn` gives walking
@@ -2760,9 +2760,9 @@ const LATEST_FINAL_TEXT: &str = concat!(
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1
      AND json_extract(data, '$.final') = 1 AND ",
-    nonblank_agent_text!(),
+    candidate_agent_text!(),
     "
-     ORDER BY turn DESC, seq DESC LIMIT 1"
+     ORDER BY turn DESC, seq DESC"
 );
 
 /// [`speakable_finals`]: the thread's events walked backwards by `seq` from `?2` (the
@@ -2934,25 +2934,46 @@ pub fn first_of_kind(conn: &Connection, thread: &str, kind: &str) -> anyhow::Res
     row.map(|r| r.into_event()).transpose()
 }
 
-/// The latest final `agent.text` of turn `turn` of `thread`, as stored (possibly capped).
+/// The latest nonblank final text of this turn. Hydrates only blank-looking previews.
 pub fn last_final_text(
     conn: &Connection,
     thread: &str,
     turn: u64,
 ) -> anyhow::Result<Option<Event>> {
-    let mut st = conn.prepare_cached(LAST_FINAL_TEXT)?;
-    let row = st
-        .query_row(params![thread, to_i64(turn)?], row_to_raw)
-        .optional()?;
-    row.map(|r| r.into_event()).transpose()
+    first_nonblank_final(conn, LAST_FINAL_TEXT, params![thread, to_i64(turn)?])
 }
 
-/// The latest final `agent.text` of `thread` in any turn (that of its newest turn that has
-/// one: turns follow the log), as stored (possibly capped).
+/// The latest nonblank final text of the thread, ordered by turn then sequence.
+/// Hydrates only blank-looking previews.
 pub fn latest_final_text(conn: &Connection, thread: &str) -> anyhow::Result<Option<Event>> {
-    let mut st = conn.prepare_cached(LATEST_FINAL_TEXT)?;
-    let row = st.query_row(params![thread], row_to_raw).optional()?;
-    row.map(|r| r.into_event()).transpose()
+    first_nonblank_final(conn, LATEST_FINAL_TEXT, params![thread])
+}
+
+fn first_nonblank_final(
+    conn: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+) -> anyhow::Result<Option<Event>> {
+    fn nonblank(ev: &Event) -> bool {
+        matches!(&ev.body, EventBody::AgentText(t) if !t.text.trim().is_empty())
+    }
+
+    let mut st = conn.prepare_cached(sql)?;
+    let rows = st.query_map(args, row_to_raw)?;
+    for row in rows {
+        let ev = row?.into_event()?;
+        if nonblank(&ev) {
+            return Ok(Some(ev));
+        }
+        match try_hydrated(conn, &ev) {
+            Ok(Some((full, _))) if nonblank(&full) => return Ok(Some(full)),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(event = %ev.id, error = %format!("{e:#}"), "cannot hydrate a capped final");
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The final `agent.text`s of `thread` in a turn, newest first, those with `seq < before_seq`
@@ -3304,6 +3325,25 @@ pub fn latest_of_kind_anywhere(
     ))?;
     let rows = st.query_map(params![kind, limit as i64], row_to_raw)?;
     rows.map(|r| r?.into_event()).collect()
+}
+
+/// Restore an event's capped fields from this database. Returns whether every field came
+/// back (one whose blob no longer matches its preview stays capped). Missing or unreadable
+/// blobs are errors.
+pub(crate) fn try_hydrated(conn: &Connection, ev: &Event) -> anyhow::Result<Option<(Event, bool)>> {
+    // Most events have nothing moved: told without building their `data` (a hub start asks
+    // this of every control event of the log).
+    if !ev.body.maybe_capped() {
+        return Ok(None);
+    }
+    let mut data = ev.body.data()?;
+    if !has_capped(&data) {
+        return Ok(None);
+    }
+    hydrate_with(&mut data, &mut |r: &str| get_blob(conn, r), false)?;
+    let whole = !has_capped(&data);
+    let body = EventBody::from_kind_data(ev.kind(), data)?;
+    Ok(Some((Event { body, ..ev.clone() }, whole)))
 }
 
 /// [`BlobStore`] over the hub database (its own connection).
@@ -4070,7 +4110,13 @@ mod tests {
                 plan.contains("USING INDEX events_kind_turn (kind=? AND thread=?"),
                 "{sql}:\n{plan}"
             );
-            assert!(!plan.contains("SCAN "), "{sql}:\n{plan}");
+            assert!(
+                !plan
+                    .lines()
+                    .any(|line| line.starts_with("SCAN ")
+                        && !line.contains("json_each VIRTUAL TABLE")),
+                "{sql}:\n{plan}"
+            );
             assert!(!plan.contains("(thread=?)"), "{sql}:\n{plan}");
             // The latest reply in any turn is read off the index's turn order: only the
             // texts of the newest turns are read and sorted (by `seq`, within a turn), never

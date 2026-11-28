@@ -36,6 +36,12 @@ pub const CHUNK_MAX: usize = 300;
 /// message then `truncated`).
 pub const TEXT_MAX: usize = 64 * 1024;
 
+/// Messages retained for one follow, including any currently playing.
+pub const FOLLOW_BUFFER_MESSAGES: usize = 64;
+
+/// UTF-8 text bytes retained for one follow.
+pub const FOLLOW_BUFFER_BYTES: usize = 256 * 1024;
+
 /// The most messages `speech.request` reads.
 pub const REQUEST_MAX: u32 = 50;
 

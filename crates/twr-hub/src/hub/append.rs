@@ -9,7 +9,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde_json::{Map, Value};
-use twr_core::blob::{cap_for_log, has_capped, hydrate_with, BlobStore, CapError};
+use twr_core::blob::{cap_for_log, BlobStore, CapError};
 use twr_core::event::*;
 
 use super::{
@@ -117,7 +117,7 @@ struct Prepared {
 /// The event with its payload hydrated from `conn`'s blobs, when it has capped fields (`None`
 /// otherwise, or when hydration fails, which is logged).
 pub(super) fn hydrated_from_store(conn: &Connection, ev: &Event) -> Option<Event> {
-    match try_hydrated(conn, ev) {
+    match store::try_hydrated(conn, ev) {
         Ok(full) => full.map(|(ev, _)| ev),
         Err(e) => {
             tracing::warn!(event = %ev.id, error = %format!("{e:#}"), "cannot hydrate a capped event");
@@ -126,30 +126,11 @@ pub(super) fn hydrated_from_store(conn: &Connection, ev: &Event) -> Option<Event
     }
 }
 
-/// [`hydrated_from_store`], failing when the event has capped fields that cannot be hydrated
-/// (a blob missing or unreadable), with whether every field came back (one whose blob no longer
-/// matches its preview stays capped).
-fn try_hydrated(conn: &Connection, ev: &Event) -> anyhow::Result<Option<(Event, bool)>> {
-    // Most events have nothing moved: told without building their `data` (a hub start asks
-    // this of every control event of the log).
-    if !ev.body.maybe_capped() {
-        return Ok(None);
-    }
-    let mut data = ev.body.data()?;
-    if !has_capped(&data) {
-        return Ok(None);
-    }
-    hydrate_with(&mut data, &mut |r: &str| store::get_blob(conn, r), false)?;
-    let whole = !has_capped(&data);
-    let body = EventBody::from_kind_data(ev.kind(), data)?;
-    Ok(Some((Event { body, ..ev.clone() }, whole)))
-}
-
 /// The event with its payload hydrated whole from `conn`'s blobs, when it has capped fields
 /// (`None` otherwise); failing when any field cannot be restored (a blob missing, unreadable,
 /// or no longer matching its preview): what a checkpoint's fold needs (`hub::checkpoint`).
 pub(super) fn hydrated_whole(conn: &Connection, ev: &Event) -> anyhow::Result<Option<Event>> {
-    match try_hydrated(conn, ev)? {
+    match store::try_hydrated(conn, ev)? {
         Some((ev, true)) => Ok(Some(ev)),
         Some((_, false)) => anyhow::bail!("some of its fields stay capped"),
         None => Ok(None),
@@ -831,7 +812,7 @@ mod tests {
                 let done = core.append_batch(inner, batch).unwrap();
                 // Both were capped in the log.
                 for ev in &done.events {
-                    assert!(has_capped(&ev.body.data().unwrap()));
+                    assert!(twr_core::blob::has_capped(&ev.body.data().unwrap()));
                 }
             }
             assert_eq!(summaries(&hub), vec![Some(10_000), Some(10_000)]);

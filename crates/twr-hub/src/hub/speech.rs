@@ -84,7 +84,8 @@ use twr_core::speech::{
     announcement, cap_text, clean, name_error, speakable_turn, turn_is_users, CtlOp, MsgKind,
     Origin, ReadKind, SpeakerStatus, SpeechAttachAck, SpeechAttachParams, SpeechControlParams,
     SpeechControlResult, SpeechItem, SpeechReadParams, SpeechRequestResult, SpeechStateParams,
-    SpeechStatus, Streamed, TurnsRead, FOLLOW_MAX_SECS, FOLLOW_START_SECS, REQUEST_MAX, TEXT_MAX,
+    SpeechStatus, Streamed, TurnsRead, FOLLOW_BUFFER_BYTES, FOLLOW_BUFFER_MESSAGES,
+    FOLLOW_MAX_SECS, FOLLOW_START_SECS, REQUEST_MAX, TEXT_MAX,
 };
 
 use super::{internal, rpc, Caller, ControlSubscription, Hub, ThreadSubscription};
@@ -1861,8 +1862,7 @@ impl Follower {
 }
 
 /// The last `room` of `finals` (a batch's messages, in order): what one batch sends a speaker
-/// fits in its queue with the `replace` before it. A turn's answer that long (only a runtime
-/// that writes over a thousand replies in one turn) is read from where it ends.
+/// fits in its queue with the `replace` before it.
 fn fit_batch(finals: &[Event], room: usize) -> &[Event] {
     &finals[finals.len().saturating_sub(room)..]
 }
@@ -2168,7 +2168,7 @@ impl Hub {
         };
         let (targets, batch) =
             self.speech_targets(p.speaker.as_deref(), p.attachment.as_deref())?;
-        let (count, speakers) = self.send_batch(&finals, &targets, batch).await;
+        let (count, speakers) = self.send_batch(&finals, &targets, batch, false).await;
         still_there(p.attachment.as_deref(), &targets, speakers)?;
         Ok(SpeechRequestResult {
             count,
@@ -2185,21 +2185,40 @@ impl Hub {
         finals: &[Event],
         targets: &[Arc<Outbox>],
         batch: u64,
+        completed_follow: bool,
     ) -> (u32, u32) {
         // Kept within a speaker's queue, its `replace` with them, before any follow is
         // ended for it: a batch that could never be sent would end the follow it replaces
         // here and leave the speaker waiting for that follow's end.
         let finals = fit_batch(finals, QUEUE - 1);
-        let msgs: Vec<SpeechItem> = finals
-            .iter()
-            .filter_map(|ev| {
-                let kind = match &ev.body {
-                    EventBody::AgentText(t) => phase_kind(t).unwrap_or(MsgKind::Message),
-                    _ => MsgKind::Message,
-                };
-                message(self, ev, kind, Origin::Request, Some(batch))
-            })
-            .collect();
+        let mut msgs = Vec::new();
+        let mut bytes = 0;
+        let mut overflow = false;
+        for ev in finals.iter().rev() {
+            let kind = match &ev.body {
+                EventBody::AgentText(t) => phase_kind(t).unwrap_or(MsgKind::Message),
+                _ => MsgKind::Message,
+            };
+            let Some(msg) = message(self, ev, kind, Origin::Request, Some(batch)) else {
+                continue;
+            };
+            if let (true, SpeechItem::Msg { text, .. }) = (completed_follow, &msg) {
+                bytes += text.len();
+                if msgs.len() == FOLLOW_BUFFER_MESSAGES || bytes > FOLLOW_BUFFER_BYTES {
+                    overflow = true;
+                    break;
+                }
+            }
+            msgs.push(msg);
+        }
+        // Completed follows replay the newest window. Use the batch's existing
+        // truncation flag to announce any omitted text after playback.
+        if overflow {
+            if let Some(SpeechItem::Msg { truncated, .. }) = msgs.first_mut() {
+                *truncated = true;
+            }
+        }
+        msgs.reverse();
         let count = msgs.len() as u32;
         let mut items = vec![SpeechItem::Ctl {
             op: CtlOp::Replace,
@@ -2258,7 +2277,7 @@ impl Hub {
             let answers = self
                 .turn_answers(&thread, turn, p.after)
                 .map_err(internal)?;
-            let (count, speakers) = self.send_batch(&answers, &targets, batch).await;
+            let (count, speakers) = self.send_batch(&answers, &targets, batch, true).await;
             still_there(p.attachment.as_deref(), &targets, speakers)?;
             return Ok(SpeechRequestResult {
                 count,
@@ -2369,7 +2388,12 @@ impl Hub {
             return Ok(Vec::new());
         }
 
-        let limit = if phased { PAGE * PAGES } else { 1 };
+        let limit = if phased {
+            // Look one readable answer beyond the window to detect overflow.
+            FOLLOW_BUFFER_MESSAGES + 1
+        } else {
+            1
+        };
         let start = cutoff.unwrap_or(0).saturating_add(1);
         let mut end = i64::MAX as u64;
         let mut answers = Vec::new();

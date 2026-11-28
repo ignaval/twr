@@ -4236,11 +4236,9 @@ async fn a_speaker_with_no_room_still_gets_the_follows_end() {
     th.stop().await;
 }
 
-/// A turn that ended with more replies than a speaker's queue holds, followed while the
-/// speaker follows another turn: its answer is read from where it ends, as much as the queue
-/// takes, and it replaces the follow there (the speaker is never taken for gone).
+/// A long completed follow replays a bounded batch and still replaces a running follow.
 #[tokio::test]
-async fn an_answer_longer_than_the_queue_is_read_and_replaces_the_follow() {
+async fn a_completed_follow_obeys_backlog_limits_and_replaces_a_running_follow() {
     let th = start().await;
     let h = &th.hub;
     thread_of(h, "c1", "codex");
@@ -4271,9 +4269,8 @@ async fn an_answer_longer_than_the_queue_is_read_and_replaces_the_follow() {
     let first = follow_batch(&taken(&mut att).await);
     followers(&th, 1).await;
     let r = h.speech_read(&follow(1), &user).await.unwrap();
-    let room = twr_hub::hub::SPEECH_QUEUE - 1;
+    let room = 64;
     assert_eq!((r.count as usize, r.speakers), (room, 1));
-    // The follow of turn 2 is over on the hub.
     followers(&th, 0).await;
     match taken(&mut att).await {
         SpeechItem::Ctl {
@@ -4285,12 +4282,115 @@ async fn an_answer_longer_than_the_queue_is_read_and_replaces_the_follow() {
         }
         item => panic!("expected the replace, got {item:?}"),
     }
-    let mut last = String::new();
-    for _ in 0..room {
+    for i in (replies - room + 1)..=replies {
         let item = taken(&mut att).await;
-        last = msg(&item).2.to_string();
+        assert_eq!(msg(&item).2, format!("Reply {i}."));
+        assert!(matches!(item, SpeechItem::Msg { truncated, .. } if truncated == (i == replies)));
     }
-    assert_eq!(last, format!("Reply {replies}."));
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_completed_follow_also_limits_utf8_bytes() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    // Individually these fit, but the five messages together exceed 256 KiB.
+    let answers: Vec<_> = (1..=5)
+        .map(|i| {
+            let text = format!("{i}{}", "é".repeat((twr_core::speech::TEXT_MAX - 2) / 2));
+            let ev = codex(h, "c1", 1, &text, "final_answer", &format!("m{i}"), true);
+            (ev, text)
+        })
+        .collect();
+    end(h, "c1", 1);
+
+    for (request, count) in [
+        (json!({"thread": "c1", "follow": true}), 4),
+        (json!({"thread": "c1", "last": 5}), 5),
+    ] {
+        let response = th.call("speech.request", request).await.unwrap();
+        assert_eq!(response["count"], count);
+        replaced(&mut link, count).await;
+        for (ev, expected) in answers.iter().skip(5 - count as usize) {
+            let item = next_follow(&mut link).await;
+            assert_eq!(msg(&item).2, expected);
+            assert!(matches!(item, SpeechItem::Msg { seq, truncated, .. }
+                if seq == ev.seq && truncated == (count == 4 && seq == answers[4].0.seq)));
+        }
+    }
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_nonfinal_follow_part_can_render_as_no_words() {
+    use twr_core::speech::{utterances, CodeMode, SpeakOpts};
+
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    codex(
+        h,
+        "c1",
+        1,
+        "```rust\nx();\n```\n",
+        "final_answer",
+        "A",
+        false,
+    );
+    let item = next_follow(&mut link).await;
+    let (n, text, ended, truncated, dropped) = part(&item);
+    assert_eq!((n, ended, truncated, dropped), (0, false, false, false));
+    assert!(!text.is_empty());
+    let opts = SpeakOpts {
+        code: CodeMode::Skip,
+        ..Default::default()
+    };
+    assert!(utterances(text, &opts).is_empty());
+    codex(h, "c1", 1, text, "final_answer", "A", true);
+    part_said(&mut link, 0, "").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_buffered_prefix_does_not_open_a_speaker_item() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call("speech.request", json!({"thread": "c1", "follow": true}))
+        .await
+        .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    codex(h, "c1", 1, "Unfinished", "final_answer", "A", false);
+    codex(h, "c1", 1, "Other answer.", "final_answer", "B", true);
+    part_said(&mut link, 0, "Other answer.").await;
+    codex(
+        h,
+        "c1",
+        1,
+        "Unfinished no longer.",
+        "final_answer",
+        "A",
+        true,
+    );
+    part_said(&mut link, 1, "Unfinished no longer.").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
     th.stop().await;
 }
 
