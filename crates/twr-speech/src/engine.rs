@@ -512,21 +512,13 @@ fn lock_speaker(dir: &Path) -> std::io::Result<std::fs::File> {
 /// Check that an announced speaker has exited. Older speakers had no `alive` file.
 fn exited_speaker(dir: &Path) -> anyhow::Result<Option<std::fs::File>> {
     use std::io::ErrorKind::{NotFound, WouldBlock};
-    use std::os::unix::fs::OpenOptionsExt;
     let path = dir.join("alive");
     let check = || -> std::io::Result<_> {
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-        {
+        let file = match open_tracking_record(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        if !file.metadata()?.is_file() {
-            return Err(std::io::Error::other("expected a regular file"));
-        }
         // SAFETY: an open descriptor of ours.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
             return Err(std::io::Error::last_os_error());
@@ -633,25 +625,30 @@ fn entries(names: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Opens a tracking record without following links or waiting for a FIFO writer.
+fn open_tracking_record(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    Ok(file)
+}
+
 /// Removes the entries of a directory of `names` ([`read_names`]) left half made (`*.new`,
 /// [`Live::create`]) that are free: their speaker died before it could hand them to a guard,
 /// so nothing was played for them. One that can't be looked at is left.
 fn remove_strays(names: &[PathBuf]) {
-    use std::os::unix::fs::OpenOptionsExt;
     let strays = names
         .iter()
         .filter(|p| p.extension() == Some(OsStr::new("new")));
     for stray in strays {
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(stray)
-        else {
+        let Ok(file) = open_tracking_record(stray) else {
             continue;
         };
-        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
-            continue;
-        }
         // SAFETY: an open descriptor of ours.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
             // Under the lock: a speaker that made it and had not locked it yet fails to, or
@@ -686,7 +683,7 @@ fn entry_engine(path: &Path) -> std::io::Result<Option<String>> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::FileExt;
 
-    let file = std::fs::File::open(path)?;
+    let file = open_tracking_record(path)?;
     let mut prefix = [0; 32];
     let len = file.read_at(&mut prefix, 0)?;
     let first = prefix[..len]
@@ -711,7 +708,7 @@ fn look(path: &Path) -> Look {
 
 /// A scoped silence inspects other engines' entries without removing them.
 fn inspect_entry(path: &Path, clean: bool) -> Look {
-    let mut file = match std::fs::File::open(path) {
+    let mut file = match open_tracking_record(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Look::Over,
         Err(_) => return Look::Unconfirmed(None),
@@ -1381,7 +1378,11 @@ impl Watched {
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
-        let spawned = cmd.spawn();
+        let spawned = {
+            #[cfg(test)]
+            let _spawning = crate::test_support::spawn_lock();
+            cmd.spawn()
+        };
         drop((control_fd, lock_fd));
         let guard = match spawned {
             Ok(g) => g,
@@ -2471,6 +2472,7 @@ impl Engine for FakeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{child_output, spawn_lock};
 
     /// A program at `dir/name` that records its arguments (one per line) in `name.args` and its
     /// stdin in `name.stdin`, then exits 0.
@@ -2670,10 +2672,13 @@ mod tests {
 
     /// The parent of process `pid` (`ps`).
     fn parent_of(pid: i32) -> i32 {
-        let out = std::process::Command::new("ps")
-            .args(["-o", "ppid=", "-p", &pid.to_string()])
-            .output()
-            .unwrap();
+        let out = {
+            let _spawning = spawn_lock();
+            std::process::Command::new("ps")
+                .args(["-o", "ppid=", "-p", &pid.to_string()])
+                .output()
+                .unwrap()
+        };
         String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
     }
 
@@ -2695,11 +2700,14 @@ mod tests {
             ),
         );
         let cancel = recorder(dir.path(), "cancel");
-        let mut other = std::process::Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut other = {
+            let _spawning = spawn_lock();
+            std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
         let live = dir.path().join("live");
         let entry = Live::create(&live, "command").unwrap();
         let path = entry.path.clone();
@@ -2873,15 +2881,16 @@ mod tests {
         // Isolate the synthetic dying guard from the process-wide guard list in other tests.
         const CHILD: &str = "TWR_TEST_DISPATCHER_GUARD_WAIT";
         if std::env::var_os(CHILD).is_none() {
-            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "engine::tests::dispatcher_playback_waits_past_the_scoped_silence_deadline",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .await
-                .unwrap();
+            let output = child_output(
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "engine::tests::dispatcher_playback_waits_past_the_scoped_silence_deadline",
+                    ])
+                    .env(CHILD, "1"),
+            )
+            .await
+            .unwrap();
             assert!(
                 output.status.success(),
                 "{}{}",
@@ -3106,7 +3115,10 @@ echo next > "$0.log"
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("admission lock is busy"));
-        drop(scan);
+        {
+            let _spawning = spawn_lock();
+            drop(scan);
+        }
 
         let alive = lock_speaker(&idle).unwrap();
         let error = clean_dir(&idle).unwrap_err();
@@ -3118,8 +3130,12 @@ echo next > "$0.log"
             .unwrap_err();
         assert!(error.to_string().contains("speaker instance still alive"));
 
-        drop(alive);
-        silence_all_in(parent, None, Duration::ZERO).await.unwrap();
+        {
+            let _spawning = spawn_lock();
+            drop(alive);
+        }
+        tokio::time::resume();
+        silence_all_in(parent, None, ADMISSION_WAIT).await.unwrap();
         assert!(!idle.exists());
     }
 
@@ -3143,8 +3159,11 @@ echo next > "$0.log"
         sweep(idle.parent().unwrap(), &other);
         assert!(idle.join("alive").is_file());
 
-        drop(alive);
-        quiet_dir(&idle, Duration::ZERO).await.unwrap();
+        {
+            let _spawning = spawn_lock();
+            drop(alive);
+        }
+        quiet_dir(&idle, ADMISSION_WAIT).await.unwrap();
         assert!(!idle.exists());
     }
 
@@ -3243,15 +3262,14 @@ echo next > "$0.log"
         // isolated from the other engine tests.
         const CHILD: &str = "TWR_TEST_RECOVER_DISPATCHER";
         if std::env::var_os(CHILD).is_none() {
-            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "engine::tests::a_speakers_dispatcher_cancel_recovers_its_unconfirmed_utterance",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .await
-                .unwrap();
+            let output = child_output(
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("--exact")
+                    .arg("engine::tests::a_speakers_dispatcher_cancel_recovers_its_unconfirmed_utterance")
+                    .env(CHILD, "1"),
+            )
+            .await
+            .unwrap();
             assert!(
                 output.status.success(),
                 "{}{}",
@@ -3544,11 +3562,14 @@ read -r line
         use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("live");
-        let mut other = std::process::Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut other = {
+            let _spawning = spawn_lock();
+            std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
         // Held, as its guard holds it.
         let mut entry = Live::create(&live, "command").unwrap();
         let path = entry.path.clone();
@@ -3657,18 +3678,19 @@ read -r line
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("live");
         std::fs::create_dir(&live).unwrap();
-        let out = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "engine::tests::quiet_dir_out_of_descriptors_helper",
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-                "-q",
-            ])
-            .env(FD_LIMIT_DIR, &live)
-            .output()
-            .await
-            .unwrap();
+        let out = child_output(
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "engine::tests::quiet_dir_out_of_descriptors_helper",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                    "-q",
+                ])
+                .env(FD_LIMIT_DIR, &live),
+        )
+        .await
+        .unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success(),
@@ -3849,7 +3871,10 @@ read -r line
                 Ok(())
             });
         }
-        let mut child = cmd.spawn().unwrap();
+        let mut child = {
+            let _spawning = spawn_lock();
+            cmd.spawn().unwrap()
+        };
         drop((c, l));
         let path = entry.path.clone();
         // The guard alone holds it now.
@@ -4012,6 +4037,62 @@ touch {}
         assert!(unreadable.symlink_metadata().is_ok());
     }
 
+    #[tokio::test]
+    async fn silence_leaves_nonregular_tracking_records_unresolved() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        const CHILD: &str = "TWR_TEST_NONREGULAR_TRACKING_RECORDS";
+        if std::env::var_os(CHILD).is_none() {
+            // A blocking open would also block the child's Tokio clock.
+            let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "engine::tests::silence_leaves_nonregular_tracking_records_unresolved",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(5), child_output(&mut cmd))
+                .await
+                .expect("silence blocked on a tracking record")
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let live = live_dir(data.path(), "speaker");
+        std::fs::create_dir_all(&live).unwrap();
+        let fifo = live.join("pipe.lock");
+        let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path in this test's own temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+        let target = live.join("finished");
+        std::fs::write(&target, "engine command\nnew\nconfirmed\n").unwrap();
+        let link = live.join("alias.lock");
+        symlink(&target, &link).unwrap();
+        let dir = live.join("dir.lock");
+        std::fs::create_dir(&dir).unwrap();
+
+        let scoped = silence_engine_in("command", Some(&live), None, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            scoped.to_string().contains("3 of the speaker's"),
+            "{scoped}"
+        );
+        let bulk = silence_all(data.path()).await.unwrap_err().to_string();
+        for path in [fifo, link, dir] {
+            assert!(bulk.contains(path.to_str().unwrap()), "{bulk}");
+            assert!(path.symlink_metadata().is_ok(), "kept {}", path.display());
+        }
+    }
+
     /// The guard gets its descriptors by number, where they are: nothing is moved onto a
     /// fixed one in the child, so the spawn's own report of an `exec` error still comes back.
     #[test]
@@ -4024,6 +4105,7 @@ touch {}
         };
         let (_ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let c = dup_high(theirs.as_raw_fd()).unwrap();
+        let _spawning = spawn_lock();
         let e = guard_invocation(&g, c.as_raw_fd(), None, &[], Path::new("/bin/sh"), &[])
             .spawn()
             .unwrap_err();
@@ -4063,7 +4145,11 @@ touch {}
         assert_eq!(started.elapsed(), ADMISSION_WAIT);
         assert!(!live.exists());
         assert_eq!(read(&program, "args"), "");
-        drop(lock);
+        {
+            let _spawning = spawn_lock();
+            drop(lock);
+        }
+        tokio::time::resume();
         Live::admit(&live, "command").await.unwrap().discard();
     }
 

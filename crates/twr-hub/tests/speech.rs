@@ -2816,6 +2816,87 @@ async fn commanded_turn_follow_reads_all_completed_answers_once() {
 }
 
 #[tokio::test]
+async fn running_whole_turn_follow_drains_late_finals_after_the_next_turn_starts() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    let response = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "turn": 1, "follow": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response["following"], true);
+    let batch = follow_batch(&next_follow(&mut link).await);
+    codex(h, "c1", 1, "Before the end.", "final_answer", "A", true);
+    part_said(&mut link, 0, "Before the end.").await;
+    codex(h, "c1", 1, "Streamed prefix. ", "final_answer", "B", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (1, "Streamed prefix. ", false, false, false)
+    );
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    codex(h, "c1", 2, "From turn 2.", "final_answer", "late", true);
+    // Let the follower reach the live end of the subscription before appending late finals.
+    assert!(timeout(Duration::from_millis(50), next_follow(&mut link))
+        .await
+        .is_err());
+
+    codex(h, "c1", 1, "Before the end.", "final_answer", "A", true);
+    codex(
+        h,
+        "c1",
+        1,
+        "Late commentary.",
+        "commentary",
+        "progress",
+        true,
+    );
+    codex(
+        h,
+        "c1",
+        1,
+        "Streamed prefix. Tail.",
+        "final_answer",
+        "B",
+        true,
+    );
+    part_said(&mut link, 1, "Tail.").await;
+    codex(
+        h,
+        "c1",
+        1,
+        "Late distinct answer.",
+        "final_answer",
+        "late",
+        true,
+    );
+    part_said(&mut link, 2, "Late distinct answer.").await;
+    codex(
+        h,
+        "c1",
+        1,
+        "Duplicate late answer.",
+        "final_answer",
+        "late",
+        true,
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(3), follow_ended(&mut link))
+            .await
+            .unwrap(),
+        batch
+    );
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
 async fn commanded_turn_follow_includes_late_finals_tagged_with_that_turn() {
     let th = start().await;
     let h = &th.hub;
@@ -4713,6 +4794,16 @@ async fn running_follow_reads_the_final_after_a_silent_prefix_reaches_the_cap() 
     part_said(&mut link, 0, "Other answer.").await;
 
     codex(h, "c1", 1, "", "final_answer", "A", true);
+    codex(
+        h,
+        "c1",
+        1,
+        "Independent itemless answer.",
+        "final_answer",
+        "",
+        true,
+    );
+    part_said(&mut link, 1, "Independent itemless answer.").await;
     codex(h, "c1", 1, "Later draft. ", "final_answer", "A", false);
     on(
         h,
@@ -4725,7 +4816,7 @@ async fn running_follow_reads_the_final_after_a_silent_prefix_reaches_the_cap() 
             ..Default::default()
         }),
     );
-    part_said(&mut link, 1, "The readable final.").await;
+    part_said(&mut link, 2, "The readable final.").await;
     codex(h, "c1", 1, "Duplicate.", "final_answer", "A", true);
 
     // An itemless stream also waits for its final, even if more deltas arrive.
@@ -4738,7 +4829,7 @@ async fn running_follow_reads_the_final_after_a_silent_prefix_reaches_the_cap() 
         " ".repeat(twr_core::speech::TEXT_MAX + 1)
     );
     codex(h, "c1", 1, &full, "final_answer", "", true);
-    part_said(&mut link, 2, "The itemless final.").await;
+    part_said(&mut link, 3, "The itemless final.").await;
 
     end(h, "c1", 1);
     assert_eq!(follow_ended(&mut link).await, batch);

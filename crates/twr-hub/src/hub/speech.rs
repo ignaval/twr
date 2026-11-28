@@ -1181,6 +1181,8 @@ fn message(
 
 /// Further items can still be read in full when their finals arrive.
 const FOLLOW_ITEMS_MAX: usize = 32;
+/// A completed whole-turn follow can still receive finals tagged with its turn.
+const FOLLOW_FINAL_GRACE: Duration = Duration::from_secs(1);
 /// Bound the ID-only state separately from buffered text.
 const FOLLOW_FINISHED_MAX: usize = 512;
 const FOLLOW_ITEM_ID_MAX: usize = 256;
@@ -1240,9 +1242,10 @@ enum Next {
 /// - **What is not read:** a turn that is not a conversation turn ([`speakable_turn`]), or the
 ///   user took back (`turn.withdrawn`: what was not said yet of it is dropped).
 /// - **Until:** the turn's end (or its thread's crash, stop, or a later turn's start), at most
-///   [`FOLLOW_MAX_SECS`]; [`FOLLOW_START_SECS`] for a turn that had not started; then
-///   `follow_end`. A speaker sent a request or a `stop` since gets nothing more of it
-///   ([`Outbox::follows`]); with none left, it ends at once ([`Speakers::moved`]).
+///   [`FOLLOW_MAX_SECS`]; [`FOLLOW_START_SECS`] for a turn that had not started. A completed
+///   whole-turn follow waits up to [`FOLLOW_FINAL_GRACE`] for late finals before `follow_end`.
+///   A speaker sent a request or a `stop` since gets nothing more of it ([`Outbox::follows`]).
+///   With none left, it ends at once ([`Speakers::moved`]).
 struct Follower {
     hub: Hub,
     thread: String,
@@ -1267,6 +1270,8 @@ struct Follower {
     itemless_end: Option<u64>,
     /// Each answer still buffering text.
     answers: HashMap<Option<String>, Answer>,
+    /// Silent capped drafts closed by a blank final. Only their exact ID can recover them.
+    silent_finals: HashMap<String, Answer>,
     /// Items already ended in speech but still awaiting a phased final in the log.
     pending_finals: HashSet<String>,
     /// Tagged items left for their finals after they could not start buffering.
@@ -1336,6 +1341,9 @@ impl Follower {
             } else {
                 self.start_by.min(self.deadline)
             };
+            if self.completed && tokio::time::Instant::now() >= until {
+                break;
+            }
             if let Some(at) = resubscribe {
                 // Its wait as any other: a request or a stop ends it now (checked above once
                 // woken), its deadline as it would have ended.
@@ -1343,6 +1351,9 @@ impl Follower {
                     () = tokio::time::sleep_until(at) => {}
                     () = &mut moved => continue,
                     () = tokio::time::sleep_until(until) => {
+                        if self.completed {
+                            break;
+                        }
                         tracing::debug!(thread = %self.thread, turn = self.turn, "a follow timed out");
                         return !self.started || self.end_answers(false).await;
                     }
@@ -1372,6 +1383,7 @@ impl Follower {
                     retry = (retry * 2).min(RETRY_MAX);
                     continue;
                 }
+                Err(_) if self.completed => break,
                 Err(_) => {
                     tracing::debug!(thread = %self.thread, turn = self.turn, "a follow timed out");
                     return !self.started || self.end_answers(false).await;
@@ -1391,7 +1403,7 @@ impl Follower {
         if ev.turn != Some(self.turn) {
             // A later turn begun, or the thread stopped, without this one's end: not
             // completed (`completed` stays false).
-            if ev.turn.is_some_and(|t| t > self.turn) && self.started {
+            if !self.completed && self.started && ev.turn.is_some_and(|t| t > self.turn) {
                 return Next::Finish;
             }
             return match ev.body {
@@ -1404,6 +1416,12 @@ impl Follower {
                 }
                 _ => Next::Go,
             };
+        }
+        if self.completed
+            && !matches!(&ev.body, EventBody::AgentText(t) if t.is_final)
+            && !matches!(ev.body, EventBody::TurnWithdrawn(_))
+        {
+            return Next::Go;
         }
         if let EventBody::AgentText(t) = &ev.body {
             self.phased |= codex_phase(t).is_some();
@@ -1424,7 +1442,14 @@ impl Follower {
             }
             EventBody::TurnEnded(e) => {
                 self.completed = e.result == TurnResult::Completed;
-                Next::Finish
+                if self.completed && self.cutoff.is_none() {
+                    self.deadline = self
+                        .deadline
+                        .min(tokio::time::Instant::now() + FOLLOW_FINAL_GRACE);
+                    Next::Go
+                } else {
+                    Next::Finish
+                }
             }
             // Interrupted (a message sent now): its end comes, not completed.
             EventBody::TurnInterrupted(_) => Next::Finish,
@@ -1444,13 +1469,15 @@ impl Follower {
                 Some(_) => Next::Go,
                 None if codex_phase(t).is_none()
                     && codex_item(t).is_some_and(|id| {
-                        follow_item_id_fits(id) && self.answers.contains_key(&Some(id.to_owned()))
+                        follow_item_id_fits(id)
+                            && (self.answers.contains_key(&Some(id.to_owned()))
+                                || self.silent_finals.contains_key(id))
                     }) =>
                 {
                     self.on_answer(ev, t, false).await
                 }
                 None => {
-                    if !self.phased && readable_final(&self.hub, ev) {
+                    if !self.completed && !self.phased && readable_final(&self.hub, ev) {
                         self.held = Some(Arc::clone(ev));
                     }
                     Next::Go
@@ -1534,6 +1561,7 @@ impl Follower {
         if item.is_some_and(|id| {
             !follow_item_id_fits(id)
                 || self.pending_finals.contains(id)
+                || self.silent_finals.contains_key(id)
                 || self.deferred.contains(id)
                 || self.finished_before(id, ev.seq)
         }) {
@@ -1564,7 +1592,8 @@ impl Follower {
         // Reserve space for every open item's ID in case it ends before its phased final.
         if !self.answers.contains_key(&key)
             && (self.answers.len() >= FOLLOW_ITEMS_MAX
-                || self.pending_finals.len() + self.answers.len() >= FOLLOW_FINISHED_MAX)
+                || self.pending_finals.len() + self.answers.len() + self.silent_finals.len()
+                    >= FOLLOW_FINISHED_MAX)
         {
             if let Some(id) = item {
                 self.deferred.insert(id.to_owned());
@@ -1652,7 +1681,9 @@ impl Follower {
             let match_unlabelled = phased
                 && !blank
                 && item.is_none_or(|id| {
-                    self.deferred.len() < FOLLOW_FINISHED_MAX && !self.deferred.contains(id)
+                    self.deferred.len() < FOLLOW_FINISHED_MAX
+                        && !self.deferred.contains(id)
+                        && !self.silent_finals.contains_key(id)
                 });
             let key = item.map(str::to_owned);
             // An item waiting to be read whole must leave other drafts alone.
@@ -1666,16 +1697,14 @@ impl Follower {
             self.answer_key(item, match_unlabelled).and_then(|key| {
                 // With several drafts and no matching ID, read a nonblank final
                 // whole. Each draft can still be completed by its own final.
-                let answer = self.answers.remove(&key).and_then(|cur| {
-                    // A silent capped stream needs a readable final. For a named
-                    // item, a blank final can be followed by a readable copy.
-                    if blank && key.is_some() && cur.done && cur.n.is_none() {
-                        self.answers.insert(key.clone(), cur);
+                let answer = match (self.answers.remove(&key), key.as_deref()) {
+                    (Some(cur), Some(id)) if blank && cur.done && cur.n.is_none() => {
+                        self.silent_finals.insert(id.to_owned(), cur);
                         None
-                    } else {
-                        Some(cur)
                     }
-                });
+                    (None, Some(id)) if !blank => self.silent_finals.remove(id),
+                    (answer, _) => answer,
+                };
                 let readable = !blank
                     || answer
                         .as_ref()
@@ -1741,6 +1770,7 @@ impl Follower {
         };
         if self.cutoff_items.get(&None) == Some(&false)
             || self.answers.contains_key(&Some(id.to_owned()))
+            || self.silent_finals.contains_key(id)
             || self.deferred.contains(id)
         {
             return;
@@ -2360,6 +2390,7 @@ impl Hub {
                 cutoff_items: HashMap::new(),
                 itemless_end: None,
                 answers: HashMap::new(),
+                silent_finals: HashMap::new(),
                 pending_finals: HashSet::new(),
                 deferred: HashSet::new(),
                 finished: HashSet::new(),
@@ -3005,6 +3036,7 @@ mod tests {
             cutoff_items: HashMap::new(),
             itemless_end: None,
             answers: HashMap::new(),
+            silent_finals: HashMap::new(),
             pending_finals: HashSet::new(),
             deferred: HashSet::new(),
             finished: HashSet::new(),
@@ -3098,6 +3130,7 @@ mod tests {
             cutoff_items: HashMap::new(),
             itemless_end: None,
             answers: HashMap::new(),
+            silent_finals: HashMap::new(),
             pending_finals: HashSet::new(),
             deferred: HashSet::new(),
             finished: HashSet::new(),
@@ -3381,6 +3414,7 @@ mod tests {
             cutoff_items: HashMap::new(),
             itemless_end: None,
             answers: HashMap::new(),
+            silent_finals: HashMap::new(),
             pending_finals: HashSet::new(),
             deferred: HashSet::new(),
             finished: HashSet::new(),
