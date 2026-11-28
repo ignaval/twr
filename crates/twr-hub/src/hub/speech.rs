@@ -1184,6 +1184,10 @@ const FOLLOW_ITEMS_MAX: usize = 32;
 const FOLLOW_FINISHED_MAX: usize = 512;
 const FOLLOW_ITEM_ID_MAX: usize = 256;
 
+fn follow_item_id_fits(item: &str) -> bool {
+    item.chars().nth(FOLLOW_ITEM_ID_MAX).is_none()
+}
+
 /// An answer message a [`Follower`] reads as it streams.
 struct Answer {
     /// Which of the follow's messages it is, once a part of it was sent.
@@ -1439,7 +1443,7 @@ impl Follower {
                 Some(_) => Next::Go,
                 None if codex_phase(t).is_none()
                     && codex_item(t).is_some_and(|id| {
-                        id.len() <= FOLLOW_ITEM_ID_MAX
+                        follow_item_id_fits(id)
                             && (self.answers.contains_key(&Some(id.to_owned()))
                                 || self.deferred.contains(id))
                     }) =>
@@ -1508,7 +1512,7 @@ impl Follower {
         if self.finished.contains(item) {
             return true;
         }
-        if self.finished.len() < FOLLOW_FINISHED_MAX && item.len() <= FOLLOW_ITEM_ID_MAX {
+        if self.finished.len() < FOLLOW_FINISHED_MAX && follow_item_id_fits(item) {
             return false;
         }
         // The completed-ID cache is bounded. Check older events for a duplicate once
@@ -1529,7 +1533,7 @@ impl Follower {
         }
         let item = codex_item(t);
         if item.is_some_and(|id| {
-            id.len() > FOLLOW_ITEM_ID_MAX
+            !follow_item_id_fits(id)
                 || self.pending_finals.contains(id)
                 || self.deferred.contains(id)
                 || self.finished_before(id, ev.seq)
@@ -1606,7 +1610,7 @@ impl Follower {
     /// A final text of the final answer: what was not read of its item, and its end.
     async fn on_answer(&mut self, ev: &Event, t: &AgentText, phased: bool) -> Next {
         let item = codex_item(t);
-        let oversized = item.is_some_and(|id| id.len() > FOLLOW_ITEM_ID_MAX);
+        let oversized = item.is_some_and(|id| !follow_item_id_fits(id));
         let pending = item.is_some_and(|id| self.pending_finals.contains(id));
         if !pending && item.is_some_and(|id| self.finished_before(id, ev.seq)) {
             return Next::Go;
@@ -2407,8 +2411,8 @@ impl Hub {
                     let first = if let Some(&first) = first_finals.get(item) {
                         first
                     } else {
-                        let first = self.first_item_final(thread, turn, item, 1..=ev.seq, true)?;
-                        if first_finals.len() < limit && item.len() <= FOLLOW_ITEM_ID_MAX {
+                        let first = self.first_answer_final(thread, turn, item, 1..=ev.seq)?;
+                        if first_finals.len() < limit && follow_item_id_fits(item) {
                             first_finals.insert(item.to_owned(), first);
                         }
                         first
@@ -2438,7 +2442,7 @@ impl Hub {
         Ok(answers)
     }
 
-    /// First readable final for an exact turn and item, even outside the turn's transcript.
+    /// First readable `final_answer` final for an exact turn and item, including late finals.
     pub(crate) fn thread_first_final(
         &self,
         thread: &str,
@@ -2452,24 +2456,22 @@ impl Hub {
         if turn == 0 || turn > i64::MAX as u64 {
             return Err(bad("turn must be a positive sequence number"));
         }
-        if item.is_empty() || item.chars().take(FOLLOW_ITEM_ID_MAX + 1).count() > FOLLOW_ITEM_ID_MAX
-        {
+        if item.is_empty() || !follow_item_id_fits(item) {
             return Err(bad("item must be 1 to 256 characters"));
         }
         let thread = self.resolve(thread)?;
-        self.first_item_final(&thread, turn, item, 1..=i64::MAX as u64, false)
+        self.first_answer_final(&thread, turn, item, 1..=i64::MAX as u64)
             .map_err(internal)
     }
 
     /// Read the live store first so an event being copied to the archive can't be missed.
     /// Release each reader before checking capped previews, which may open either store.
-    fn first_item_final(
+    fn first_answer_final(
         &self,
         thread: &str,
         turn: u64,
         item: &str,
         seqs: std::ops::RangeInclusive<u64>,
-        answer_only: bool,
     ) -> anyhow::Result<Option<u64>> {
         let mut first = None;
         let mut end = *seqs.end();
@@ -2477,7 +2479,7 @@ impl Hub {
             let mut start = *seqs.start();
             while start <= end {
                 let page = |db: &rusqlite::Connection| {
-                    store::item_final_page(db, thread, turn, item, start..=end, answer_only, PAGE)
+                    store::item_final_page(db, thread, turn, item, start..=end, true, PAGE)
                 };
                 let events = if archived {
                     match self.inner.archive_reader().as_ref() {
@@ -2510,12 +2512,11 @@ impl Hub {
         item: &str,
     ) -> anyhow::Result<bool> {
         Ok(self
-            .first_item_final(
+            .first_answer_final(
                 thread,
                 turn,
                 item,
                 after.saturating_add(1)..=before.saturating_sub(1),
-                true,
             )?
             .is_some())
     }

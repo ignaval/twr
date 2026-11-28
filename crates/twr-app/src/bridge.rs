@@ -1203,6 +1203,88 @@ mod tests {
         reader.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn bridge_forwards_final_lookup_and_speech_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let requests = [
+            (
+                "thread.first_final",
+                json!({"thread":"c1","turn":1,"item":"A"}),
+                json!({"seq":42}),
+            ),
+            (
+                "speech.request",
+                json!({"thread":"c1","follow":true,"turn":1,"after":42,"attachment":"a"}),
+                json!({"following":true}),
+            ),
+            (
+                "speech.status",
+                Value::Null,
+                json!({"features":["follow","attachment","follow-after"]}),
+            ),
+        ];
+        let expected = requests.clone();
+        let hub = tokio::spawn(async move {
+            for (id, (method, params, answer)) in (1..).zip(expected) {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut read = BufReader::new(read);
+                let hello = read_frame::<_, Request>(&mut read).await.unwrap().unwrap();
+                assert_eq!(hello.method, "hello");
+                let session = format!("final-lookup-test-{id}");
+                let hello = Response::ok(
+                    hello.id,
+                    json!({"identity":"user:test","hub_session":session}),
+                );
+                write_frame(&mut write, &hello).await.unwrap();
+                let request = read_frame::<_, Request>(&mut read).await.unwrap().unwrap();
+                assert_eq!(request.method, method);
+                assert_eq!(request.params, params);
+                write_frame(&mut write, &Response::ok(request.id, answer))
+                    .await
+                    .unwrap();
+            }
+        });
+        let (mut input, stdin) = tokio::io::duplex(1024);
+        let (tx, mut replies) = mpsc::channel(4);
+        let reader = tokio::spawn(read_calls(
+            BufReader::new(stdin).lines(),
+            socket,
+            Arc::new(Paths::with_home(dir.path())),
+            tx,
+            mpsc::channel(4).0,
+            Default::default(),
+            Default::default(),
+            watch::channel(false).0,
+            watch::channel(()).0,
+        ));
+        for (id, (method, params, answer)) in (1..).zip(requests) {
+            let session = format!("final-lookup-test-{id}");
+            let request = json!({"id":id,"method":method,"params":params,"hub":session});
+            input
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(
+                message(&mut replies).await,
+                json!({"id":id,"result":answer})
+            );
+        }
+        input
+            .write_all(b"{\"id\":4,\"method\":\"thread.unsupported\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            message(&mut replies).await,
+            json!({"id":4,"error":"not sent: Unsupported desktop operation: thread.unsupported","rpc_error":null})
+        );
+        drop(input);
+        reader.await.unwrap().unwrap();
+        hub.await.unwrap();
+    }
+
     /// A hub on `listener` that answers every request as the user's and keeps each connection
     /// open: the methods it was asked, in order.
     fn answering_hub(listener: UnixListener) -> mpsc::UnboundedReceiver<String> {

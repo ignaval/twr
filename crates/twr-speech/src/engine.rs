@@ -2009,6 +2009,7 @@ async fn silence_all_in(
             remaining.push(format!("{e:#}"));
         }
     }
+    drop(lock);
     if !dispatcher.is_empty() {
         let cancelled = match which("spd-say", path) {
             Some(program) => silence_spd(&program, limit).await,
@@ -2019,9 +2020,9 @@ async fn silence_all_in(
                 Ok(()) => {
                     remove(&record, &mut remaining);
                     if let Some(dir) = record.parent() {
-                        if let Err(e) = clean_dir(dir) {
-                            remaining.push(format!("{e:#}"));
-                        }
+                        // Lifetime records were handled under admission. A speaker may
+                        // have published a new one here while cancellation was in flight.
+                        let _ = std::fs::remove_dir(dir);
                     }
                 }
                 Err(e) => remaining.push(format!(
@@ -4115,6 +4116,49 @@ touch {}
             std::fs::read_to_string(dispatcher.with_extension("log")).unwrap(),
             "cancel\n"
         );
+    }
+
+    #[tokio::test]
+    async fn bulk_silence_releases_admission_during_dispatcher_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = live_dir(dir.path(), &format!("{:032x}", 1));
+        let parent = live.parent().unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        let stale = live.join("stale.lock");
+        let pgid = libc::pid_t::MAX;
+        std::fs::write(&stale, format!("engine spd\nnew\nstarted\npgid {pgid}\n")).unwrap();
+
+        let dispatcher = dir.path().join("spd-say");
+        let started = dispatcher.with_extension("started");
+        let release = dispatcher.with_extension("release");
+        crate::test_support::install(
+            &dispatcher,
+            "#!/bin/sh\n[ \"$1\" = -C ] || exit 2\n: > \"$0.started\"\nwhile [ ! -f \"$0.release\" ]; do /bin/sleep 0.01; done\n",
+        );
+        let publish_while_cancelling = async {
+            tokio::time::timeout(SILENCE_MAX, async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("dispatcher cancel started");
+            let speaker = lock_speaker(&live);
+            let utterance = Live::admit(&live, "command").await;
+            std::fs::write(&release, "").unwrap();
+            (speaker, utterance)
+        };
+        let (result, (speaker, utterance)) = tokio::join!(
+            silence_all_in(parent, Some(dir.path().as_os_str()), SILENCE_MAX),
+            publish_while_cancelling,
+        );
+        let _speaker = speaker.expect("publish a speaker while cancellation is pending");
+        let utterance = utterance.expect("admit an utterance while cancellation is pending");
+        result.unwrap();
+        assert!(!stale.exists());
+        assert!(live.join("alive").exists());
+        assert!(utterance.path.exists());
+        utterance.discard();
     }
 
     #[tokio::test]

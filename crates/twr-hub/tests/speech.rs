@@ -2943,6 +2943,18 @@ async fn first_final_finds_a_late_readable_original_in_the_log_and_archive() {
     let h = &th.hub;
     thread_of(h, "c1", "codex");
     turn(h, "c1", 1, TurnFrom::User, None);
+    codex(h, "c1", 1, "Checking.", "commentary", "A", true);
+    on(
+        h,
+        "c1",
+        1,
+        EventBody::AgentText(AgentText {
+            text: "Final without a phase.".into(),
+            is_final: true,
+            ext: Some(JsonMap::from_iter([("codex".into(), json!({"item": "A"}))])),
+            ..Default::default()
+        }),
+    );
     codex(h, "c1", 1, "A delta.", "final_answer", "A", false);
     codex(h, "c1", 1, " \t\n\u{2003}", "final_answer", "A", true);
     end(h, "c1", 1);
@@ -4599,5 +4611,52 @@ async fn a_request_only_speaker_has_no_feed() {
         "nothing of the new orchestrator"
     );
     drop(r);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn follow_streams_and_deduplicates_a_256_character_item() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let request = json!({"thread": "c1", "turn": 1, "follow": true});
+    th.call("speech.request", request.clone()).await.unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    let item = "é".repeat(256);
+    codex(h, "c1", 1, "First sentence. ", "final_answer", &item, false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "First sentence. ", false, false, false)
+    );
+    let original = codex(
+        h,
+        "c1",
+        1,
+        "First sentence. Last sentence.",
+        "final_answer",
+        &item,
+        true,
+    );
+    part_said(&mut link, 0, "Last sentence.").await;
+    codex(h, "c1", 1, "Duplicate.", "final_answer", &item, true);
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+
+    let lookup = th.call(
+        "thread.first_final",
+        json!({"thread": "c1", "turn": 1, "item": item}),
+    );
+    assert_eq!(lookup.await.unwrap(), json!({"seq": original.seq}));
+    let response = th.call("speech.request", request).await.unwrap();
+    assert_eq!(response["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(
+        msg(&next_follow(&mut link).await).2,
+        "First sentence. Last sentence."
+    );
+    drop(link);
     th.stop().await;
 }
