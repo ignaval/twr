@@ -722,7 +722,7 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   cancel meanwhile) adds `"once":true` at that top level, beside `id`, `method` and `params`
   (not inside `params`). It is sent on one hub connection at most and never again, not even
   when the hub proved it never executed it (a hub stopping, replaced by another): if that one
-  attempt fails, the reply is `{"id":N,"error":…}` whose `error` contains `not sent` when the
+  attempt fails, the reply is `{"id":N,"error":…}` whose `error` starts with `not sent: ` when the
   companion knows the hub did not execute it (no connection could be made, or the hub closed it
   before taking the request), so the client may decide itself whether to send it again;
   otherwise the usual error, which says the request may have been done. An answer of the hub's
@@ -748,13 +748,16 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   without returning it to the pool, releases the call slot, and sends one error reply.
   Its error is `delivery unknown: deadline exceeded` if writing started, or
   `not sent: deadline exceeded` if no bytes of the request were written.
+  Rejections before writing the request to a hub use the prefix `not sent: `. A full
+  call pool returns `not sent: too many pending operations`. A duplicate pending
+  request ID returns `not sent: a request with this ID is still pending`.
   The bridge-local `desktop.cancel` takes `{"id":N}` in `params`, where N is the ID
   of a pending request being forwarded to the hub. Its result is `{"cancelled":true}`
   if the request is still pending and unsent, or `{"cancelled":false}` for an unknown,
   finished, or already written request. After acquiring a connection and checking its
   hub session, the bridge checks cancellation immediately before writing, on each
   attempt. An accepted cancellation leaves the request unwritten and the original
-  reply's error contains `not sent` and `cancelled`. Once writing starts, the bridge
+  reply's error is `not sent: request cancelled`. Once writing starts, the bridge
   waits for the reply subject to the request's deadline, and the client decides how to
   handle the reply.
   Its transcript stream, `desktop.subscribe {thread, since?, subscription}` (the desktop and
@@ -763,9 +766,10 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   subscription opened, in the same operation (the events after `since` up to `head` are
   replayed, the rest is live; absent from an older bridge or hub). Each subscription ends with
   exactly one terminal message, its last: `{"type":"thread","thread","subscription",
-  "ended":"replaced"}` once a later `desktop.subscribe` reached the bridge (whichever comes
-  last wins: a client that switched threads and sees its current subscription `replaced`
-  subscribes again), or `{…,"ended":"error","error":"…"}` when its hub connection failed,
+  "ended":"replaced"}` when a later-arriving `desktop.subscribe` takes over. If the
+  newer subscription commits first, the older one can receive `replaced` before its
+  ack. A client that sees its current subscription replaced subscribes again. The
+  other terminal message is `{…,"ended":"error","error":"…"}` when its hub connection failed,
   then `{"type":"transcript-error","thread","subscription","error"}` for older clients.
   Neither has an `event`.
   Each connection the companion makes to the hub for the control stream is a generation,

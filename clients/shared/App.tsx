@@ -1259,6 +1259,15 @@ export default function App({
         }
       }
       if (
+        event.type === "thread" &&
+        event.ended === "replaced" &&
+        event.subscription === activeSubscription.current &&
+        event.thread === activeThread.current
+      ) {
+        activeSubscription.current = "";
+        setTranscriptRefresh((n) => n + 1);
+      }
+      if (
         event.type === "transcript-error" &&
         event.subscription === activeSubscription.current &&
         event.thread === activeThread.current

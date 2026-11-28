@@ -121,6 +121,7 @@ export interface DesktopEvent {
   /** `menu-attention`: the workspace to open it in, when it is not the one shown. */
   workspace?: string;
   subscription?: string;
+  ended?: "replaced" | "error";
   sequence?: number;
   id?: string;
   data?: string;

@@ -29,7 +29,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail};
+use anyhow::{anyhow, bail, Context};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use twr_core::config::{SpeechConfig, SpeechEngine};
 
@@ -390,11 +390,14 @@ const MAX_SPEAKERS: usize = 32;
 const MAX_RECOVERABLE: usize = MAX_UNCONFIRMED;
 
 /// One bounded file for pruned directories, with one 32-byte speaker id per line.
-/// A full file or a global marker means any speaker may have lost records. Coverage
-/// is permanent: a discarded record cannot be recovered or rechecked.
+/// A generation header covers speakers without proof that they started after it.
 const DISCARDED_SPEAKERS: &str = "discarded-speakers";
 const MAX_DISCARDED_BYTES: usize = 33 * 4096;
+const GENERATION_PREFIX: &str = "* ";
+const GENERATION_LINE_BYTES: usize = 35;
 const ALL_SPEAKERS_DISCARDED: &str = "*\n";
+/// Written only for a fresh instance, before it can start any tracked utterance.
+const SPEAKER_GENERATION: &str = "generation";
 
 /// From now on, tracks the programs of every utterance this process runs (`say`, `spd-say`,
 /// `[speech] command`) in [`live_dir`] of `data_dir`, and returns this process's instance id
@@ -407,9 +410,21 @@ const ALL_SPEAKERS_DISCARDED: &str = "*\n";
 /// speaker, and [`MAX_SPEAKERS`] other inactive speakers' directories. Discarded
 /// evidence is recorded in the directory or in its parent's loss file.
 pub fn track(data_dir: &Path) -> &'static str {
-    let id = INSTANCE.get_or_init(|| uuid::Uuid::new_v4().simple().to_string());
+    let mut initialized = false;
+    let id = INSTANCE.get_or_init(|| {
+        initialized = true;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let dir = live_dir(data_dir, &id);
+        if let Some(parent) = dir.parent() {
+            sweep(parent, &dir);
+            // Failure to establish proof only widens coverage. In particular, never
+            // stamp a directory on a later track() call with this same instance ID.
+            let _ = mark_speaker_generation(parent, &dir);
+        }
+        id
+    });
     let dir = live_dir(data_dir, id);
-    if let Some(parent) = dir.parent() {
+    if let Some(parent) = dir.parent().filter(|_| !initialized) {
         sweep(parent, &dir);
     }
     *TRACKED.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
@@ -439,6 +454,7 @@ fn sweep(parent: &Path, own: &Path) {
             && speaker_id(&other).is_some()
             && names.iter().all(|p| {
                 p.file_name() == Some(OsStr::new(OVERFLOW))
+                    || p.file_name() == Some(OsStr::new(SPEAKER_GENERATION))
                     || p.extension() == Some(OsStr::new("lock"))
                     || !p.exists()
             })
@@ -476,9 +492,12 @@ fn discard_inactive_speaker(parent: &Path, dir: &Path) -> std::io::Result<()> {
     let names = read_names(dir)?;
     let mut unresolved = Vec::new();
     let mut overflow = None;
+    let mut generation = None;
     for path in names {
         if path.file_name() == Some(OsStr::new(OVERFLOW)) {
             overflow = Some(path);
+        } else if path.file_name() == Some(OsStr::new(SPEAKER_GENERATION)) {
+            generation = Some(path);
         } else if path.extension() == Some(OsStr::new("lock")) {
             match look(&path) {
                 Look::Held => return Err(io::ErrorKind::WouldBlock.into()),
@@ -497,58 +516,136 @@ fn discard_inactive_speaker(parent: &Path, dir: &Path) -> std::io::Result<()> {
             remove_if_present(&path)?;
         }
     }
+    if let Some(generation) = generation {
+        remove_if_present(&generation)?;
+    }
     std::fs::remove_dir(dir)
 }
 
-/// A ledger with global coverage has no individual IDs to check.
-fn discarded_speakers(file: &std::fs::File) -> std::io::Result<Option<String>> {
-    use std::io;
-    let mut ids = String::new();
-    file.take((MAX_DISCARDED_BYTES + 1) as u64)
-        .read_to_string(&mut ids)?;
-    if ids == ALL_SPEAKERS_DISCARDED {
-        return Ok(None);
+#[derive(Default)]
+struct DiscardedSpeakers {
+    generation: Option<String>,
+    ids: String,
+}
+
+impl DiscardedSpeakers {
+    /// A legacy wildcard, a full legacy ledger, or a torn ledger covers all
+    /// speakers until a writer publishes a fresh generation.
+    fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        use std::io::ErrorKind;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(Self::default())),
+            Err(e) => return Err(e),
+        };
+        let mut text = String::new();
+        match file
+            .take((MAX_DISCARDED_BYTES + GENERATION_LINE_BYTES + 1) as u64)
+            .read_to_string(&mut text)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::InvalidData => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        if text == ALL_SPEAKERS_DISCARDED {
+            return Ok(None);
+        }
+        let (generation, ids) = if let Some(header) = text.strip_prefix(GENERATION_PREFIX) {
+            match header.split_once('\n') {
+                Some((generation, ids)) if valid_instance(generation) => {
+                    (Some(generation.to_owned()), ids)
+                }
+                _ => return Ok(None),
+            }
+        } else {
+            (None, text.as_str())
+        };
+        if ids.len() > MAX_DISCARDED_BYTES
+            || (ids.len() == MAX_DISCARDED_BYTES && generation.is_none())
+            || (!ids.is_empty() && !ids.ends_with('\n'))
+            || !ids.split_terminator('\n').all(valid_instance)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            generation,
+            ids: ids.to_owned(),
+        }))
     }
-    if ids.len() > MAX_DISCARDED_BYTES
-        || (!ids.is_empty() && !ids.ends_with('\n'))
-        || !ids.split_terminator('\n').all(valid_instance)
-    {
-        return Err(io::ErrorKind::InvalidData.into());
+
+    fn contains(&self, id: &str) -> bool {
+        self.ids.lines().any(|old| old == id)
     }
-    Ok((ids.len() < MAX_DISCARDED_BYTES).then_some(ids))
+}
+
+/// Capture the generation before creating this fresh speaker's directory. If a
+/// concurrent prune rotates the ledger, this older proof cannot match it.
+fn mark_speaker_generation(parent: &Path, dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let path = parent.join(DISCARDED_SPEAKERS);
+    let generation = match DiscardedSpeakers::read(&path)? {
+        Some(ledger) => ledger.generation,
+        None => {
+            let directory = lock_discarded_speakers(parent)?;
+            // Recheck under the lock: another startup may have repaired it.
+            match DiscardedSpeakers::read(&path)? {
+                Some(ledger) => ledger.generation,
+                None => Some(rotate_discarded_speakers(&path, &directory)?),
+            }
+        }
+    };
+    if let Some(generation) = generation {
+        std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+        twr_core::workspaces::write_atomic(&dir.join(SPEAKER_GENERATION), &generation)?;
+        std::fs::File::open(dir)?.sync_all()?;
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn lock_discarded_speakers(parent: &Path) -> std::io::Result<std::fs::File> {
+    let directory = std::fs::File::open(parent)?;
+    // SAFETY: an open descriptor of ours. Lock the directory, whose inode stays
+    // the same even when a rollover replaces the ledger. Other sweeps can retry.
+    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(directory)
+}
+
+/// Publish global coverage durably before allowing any local evidence to be removed.
+fn rotate_discarded_speakers(path: &Path, directory: &std::fs::File) -> std::io::Result<String> {
+    let generation = uuid::Uuid::new_v4().simple().to_string();
+    twr_core::workspaces::write_atomic(path, &format!("{GENERATION_PREFIX}{generation}\n"))?;
+    directory.sync_all()?;
+    Ok(generation)
 }
 
 fn record_discarded_speaker(parent: &Path, id: &str) -> std::io::Result<()> {
-    use std::io::ErrorKind;
     use std::os::unix::fs::OpenOptionsExt;
     let path = parent.join(DISCARDED_SPEAKERS);
-    let mut file = std::fs::File::options()
-        .read(true)
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(&path)?;
-    // SAFETY: an open descriptor of ours. Other sweeps must retry on a later startup.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    match discarded_speakers(&file) {
-        Ok(Some(ids)) if !ids.lines().any(|old| old == id) => {
-            file.write_all(format!("{id}\n").as_bytes())?;
+    let directory = lock_discarded_speakers(parent)?;
+    match DiscardedSpeakers::read(&path)? {
+        Some(ledger) if ledger.contains(id) => std::fs::File::open(&path)?.sync_all()?,
+        Some(ledger)
+            if ledger.ids.len() < MAX_DISCARDED_BYTES
+                && (ledger.generation.is_some() || ledger.ids.len() + 33 < MAX_DISCARDED_BYTES) =>
+        {
+            let mut file = std::fs::File::options()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .open(&path)?;
+            writeln!(file, "{id}")?;
+            file.sync_all()?;
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::InvalidData => {
-            // A torn tail may be the only evidence for an ID. Atomically publish
-            // global coverage before allowing a prune. The rename changes the
-            // locked inode, but any writer on the old inode can only publish the
-            // same global marker, and writers opening the new one never append.
-            twr_core::workspaces::write_atomic(&path, ALL_SPEAKERS_DISCARDED)?;
-            return std::fs::File::open(parent)?.sync_all();
+        _ => {
+            // The previous IDs and this prune are covered by the global header.
+            rotate_discarded_speakers(&path, &directory)?;
+            return Ok(());
         }
-        Err(e) => return Err(e),
     }
-    file.sync_all()?;
-    std::fs::File::open(parent)?.sync_all()
+    directory.sync_all()
 }
 
 fn remove_if_present(path: &Path) -> std::io::Result<()> {
@@ -1265,19 +1362,27 @@ fn check_overflow(dir: &Path) -> anyhow::Result<()> {
     // Check the parent after the directory marker. A sweep must publish the loss there
     // before it can remove the marker or the directory.
     if let Some((parent, id)) = dir.parent().zip(speaker_id(dir)) {
-        let file = std::fs::File::open(parent.join(DISCARDED_SPEAKERS));
-        let ids = match file.and_then(|file| discarded_speakers(&file)) {
-            Ok(ids) => ids,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            // A reader can see a partial append or a torn ledger before a sweep
-            // repairs it. Either way, it has to assume global coverage.
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
-            Err(e) => bail!(
-                "checking discarded speakers in {}: {e}: the speaker's utterances are not confirmed gone",
+        let ledger = DiscardedSpeakers::read(&parent.join(DISCARDED_SPEAKERS)).with_context(|| {
+            format!(
+                "checking discarded speakers in {}: the speaker's utterances are not confirmed gone",
                 parent.display()
-            ),
-        };
-        if ids.is_none_or(|ids| ids.lines().any(|lost| lost == id)) {
+            )
+        })?;
+        let lost = ledger.is_none_or(|ledger| {
+            ledger.contains(id)
+                || ledger.generation.is_some_and(|generation| {
+                    std::fs::File::open(dir.join(SPEAKER_GENERATION))
+                        .and_then(|file| {
+                            let mut proof = String::new();
+                            file.take(33).read_to_string(&mut proof)?;
+                            Ok(proof)
+                        })
+                        .ok()
+                        .as_deref()
+                        != Some(generation.as_str())
+                })
+        });
+        if lost {
             bail!("the speaker's utterances are not confirmed gone: unresolved records were discarded");
         }
     }
@@ -2999,54 +3104,106 @@ echo next > "$0.log"
         assert!(!silence_engine_in("say", Some(&unrelated), None, limit)
             .await
             .unwrap());
-
-        // Once full, the ledger records all possible IDs without growing.
-        let full: String = (0..MAX_DISCARDED_BYTES / 33)
-            .map(|i| format!("{i:032x}\n"))
-            .collect();
-        std::fs::write(parent.join(DISCARDED_SPEAKERS), full).unwrap();
-        let unseen = speaker(MAX_DISCARDED_BYTES / 33);
-        record_discarded_speaker(parent, speaker_id(&unseen).unwrap()).unwrap();
-        assert_eq!(
-            std::fs::metadata(parent.join(DISCARDED_SPEAKERS))
-                .unwrap()
-                .len(),
-            MAX_DISCARDED_BYTES as u64
-        );
-        assert!(quiet_dir(&unseen, limit).await.is_err());
     }
 
-    #[test]
-    fn pruning_repairs_a_torn_discarded_speaker_ledger_with_global_coverage() {
+    #[tokio::test]
+    async fn a_full_ledger_rotates_without_exempting_earlier_speakers() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path();
         let ledger = parent.join(DISCARDED_SPEAKERS);
         let speaker = |i| parent.join(format!("{i:032x}"));
-        let pruned = speaker(2);
-        let torn = format!("{:032x}\n{:031x}", 0, 1);
-        std::fs::write(&ledger, &torn).unwrap();
-        std::fs::create_dir(&pruned).unwrap();
-        std::fs::File::create(pruned.join(OVERFLOW)).unwrap();
+        let full: String = (0..MAX_DISCARDED_BYTES / 33)
+            .map(|i| format!("{i:032x}\n"))
+            .collect();
+        let old = speaker(0);
+        let unproven = speaker(4096);
+        std::fs::create_dir(&unproven).unwrap();
+        std::fs::write(&ledger, &full).unwrap();
+        assert!(check_overflow(&unproven).is_err());
+        record_discarded_speaker(parent, speaker_id(&unproven).unwrap()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&ledger).unwrap().len(),
+            GENERATION_LINE_BYTES as u64
+        );
+        assert!(check_overflow(&old).is_err());
+        assert!(check_overflow(&unproven).is_err());
+        assert!(mark_speaker_generation(parent, &unproven).is_err());
 
-        assert!(check_overflow(&speaker(3)).is_err());
-        discard_inactive_speaker(parent, &pruned).unwrap();
-        assert!(!pruned.exists());
-        assert_eq!(
-            std::fs::read_to_string(&ledger).unwrap(),
-            ALL_SPEAKERS_DISCARDED
-        );
-        for i in 0..4 {
-            let speaker = speaker(i);
-            let error = check_overflow(&speaker).unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("unresolved records were discarded"));
-            record_discarded_speaker(parent, speaker_id(&speaker).unwrap()).unwrap();
+        let fresh = speaker(4097);
+        mark_speaker_generation(parent, &fresh).unwrap();
+        for _ in 0..2 {
+            quiet_dir(&fresh, Duration::ZERO).await.unwrap();
         }
-        assert_eq!(
-            std::fs::read_to_string(&ledger).unwrap(),
-            ALL_SPEAKERS_DISCARDED
-        );
+        std::fs::File::create(fresh.join(OVERFLOW)).unwrap();
+        discard_inactive_speaker(parent, &fresh).unwrap();
+        assert!(!fresh.exists());
+        assert!(DiscardedSpeakers::read(&ledger)
+            .unwrap()
+            .unwrap()
+            .contains(speaker_id(&fresh).unwrap()));
+        assert!(quiet_dir(&fresh, Duration::ZERO).await.is_err());
+
+        let before_rotation = speaker(4098);
+        mark_speaker_generation(parent, &before_rotation).unwrap();
+        let header = std::fs::read_to_string(&ledger).unwrap();
+        std::fs::write(
+            &ledger,
+            format!("{}\n{full}", header.lines().next().unwrap()),
+        )
+        .unwrap();
+        record_discarded_speaker(parent, speaker_id(&unproven).unwrap()).unwrap();
+        assert!(quiet_dir(&before_rotation, Duration::ZERO).await.is_err());
+        let after_rotation = speaker(4099);
+        mark_speaker_generation(parent, &after_rotation).unwrap();
+        quiet_dir(&after_rotation, Duration::ZERO).await.unwrap();
+    }
+
+    #[test]
+    fn pruning_repairs_a_torn_or_legacy_wildcard_ledger() {
+        for torn in [
+            format!("{:032x}\n{:031x}", 0, 1),
+            ALL_SPEAKERS_DISCARDED.into(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = dir.path();
+            let ledger = parent.join(DISCARDED_SPEAKERS);
+            let speaker = |i| parent.join(format!("{i:032x}"));
+            let pruned = speaker(2);
+            std::fs::write(&ledger, torn).unwrap();
+            std::fs::create_dir(&pruned).unwrap();
+            std::fs::File::create(pruned.join(OVERFLOW)).unwrap();
+
+            assert!(check_overflow(&speaker(3)).is_err());
+            discard_inactive_speaker(parent, &pruned).unwrap();
+            assert!(!pruned.exists());
+            let repaired = DiscardedSpeakers::read(&ledger).unwrap().unwrap();
+            assert!(repaired.generation.is_some());
+            assert!(repaired.ids.is_empty());
+            for i in 0..4 {
+                let error = check_overflow(&speaker(i)).unwrap_err();
+                assert!(error
+                    .to_string()
+                    .contains("unresolved records were discarded"));
+            }
+            let fresh = speaker(4);
+            mark_speaker_generation(parent, &fresh).unwrap();
+            check_overflow(&fresh).unwrap();
+            std::fs::write(fresh.join(SPEAKER_GENERATION), "torn").unwrap();
+            assert!(check_overflow(&fresh).is_err());
+        }
+    }
+
+    #[test]
+    fn a_fresh_speaker_repairs_a_wildcard_without_waiting_for_a_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        let ledger = parent.join(DISCARDED_SPEAKERS);
+        std::fs::write(ledger, ALL_SPEAKERS_DISCARDED).unwrap();
+        let earlier = parent.join(format!("{:032x}", 1));
+        let fresh = parent.join(format!("{:032x}", 2));
+        mark_speaker_generation(parent, &fresh).unwrap();
+        assert!(check_overflow(&earlier).is_err());
+        check_overflow(&fresh).unwrap();
     }
 
     #[tokio::test]

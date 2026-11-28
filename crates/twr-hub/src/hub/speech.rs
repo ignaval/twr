@@ -1162,10 +1162,12 @@ fn message(
     })
 }
 
+/// Keep enough state to recognize late finals, including those of items already ended.
+const FOLLOW_ITEMS_MAX: usize = 32;
+const FOLLOW_ITEM_ID_MAX: usize = 256;
+
 /// An answer message a [`Follower`] reads as it streams.
 struct Answer {
-    /// Its runtime item (`ext.codex.item`), if the runtime names it.
-    item: Option<String>,
     /// Which of the follow's messages it is, once a part of it was sent.
     n: Option<u32>,
     /// Its first delta's seq.
@@ -1175,6 +1177,15 @@ struct Answer {
     sent: usize,
     /// Nothing more of it is sent (past [`TEXT_MAX`]).
     done: bool,
+}
+
+impl Answer {
+    /// The text that fits in this answer's remaining budget, and whether it was cut.
+    fn cap(&mut self, text: String) -> (String, bool) {
+        let (text, cut) = cap_text(&text, TEXT_MAX.saturating_sub(self.sent));
+        self.sent += text.len();
+        (text, cut)
+    }
 }
 
 /// What a [`Follower`] does after an event.
@@ -1225,8 +1236,8 @@ struct Follower {
     batch: u64,
     /// The next message's `n`.
     next_n: u32,
-    /// The answer streaming.
-    cur: Option<Answer>,
+    /// Each answer's stream, or a tombstone after its final. Never evicted during the turn.
+    answers: HashMap<Option<String>, Option<Answer>>,
     /// The turn's last final text of no phase: its reply, at the turn's end.
     held: Option<Arc<Event>>,
     /// A text of the turn said what it is (`ext.codex.phase`): no unphased text is its reply.
@@ -1297,7 +1308,7 @@ impl Follower {
                     () = &mut moved => continue,
                     () = tokio::time::sleep_until(until) => {
                         tracing::debug!(thread = %self.thread, turn = self.turn, "a follow timed out");
-                        return !self.started || self.end_current().await;
+                        return !self.started || self.end_answers(false).await;
                     }
                 }
                 match self.hub.subscribe_thread(&self.thread, 0) {
@@ -1327,7 +1338,7 @@ impl Follower {
                 }
                 Err(_) => {
                     tracing::debug!(thread = %self.thread, turn = self.turn, "a follow timed out");
-                    return !self.started || self.end_current().await;
+                    return !self.started || self.end_answers(false).await;
                 }
             };
             last = last.max(ev.seq);
@@ -1372,11 +1383,7 @@ impl Follower {
                 Next::Go
             }
             EventBody::TurnWithdrawn(_) => {
-                if let Some(n) = self.cur.as_ref().and_then(|c| c.n) {
-                    let seq = self.cur.as_ref().map_or(ev.seq, |c| c.seq);
-                    self.send_part(n, seq, String::new(), true, false, true)
-                        .await;
-                }
+                self.end_answers(true).await;
                 Next::Quit
             }
             EventBody::TurnEnded(e) => {
@@ -1411,164 +1418,145 @@ impl Follower {
         }
     }
 
+    /// Find the item's stream, allowing an unlabelled fragment to continue an
+    /// unambiguous stream. Refuse new items at the bound so a late final cannot
+    /// replay text from an evicted stream.
+    fn answer_key(&mut self, t: &AgentText, match_unlabelled: bool) -> Option<Option<String>> {
+        let item = codex_item(t);
+        if item.is_some_and(|id| id.len() > FOLLOW_ITEM_ID_MAX) {
+            return None;
+        }
+        let key = item.map(str::to_owned);
+        if self.answers.contains_key(&key) {
+            return Some(key);
+        }
+        if match_unlabelled {
+            if key.is_none() {
+                let mut open = self.answers.iter().filter(|(_, answer)| answer.is_some());
+                if let Some((only, _)) = open.next() {
+                    return open.next().is_none().then(|| only.clone());
+                }
+            } else if let Some(answer) = self.answers.remove(&None) {
+                self.answers.insert(key.clone(), answer);
+                return Some(key);
+            }
+        }
+        (self.answers.len() < FOLLOW_ITEMS_MAX).then_some(key)
+    }
+
     /// A delta of the final answer.
     async fn on_delta(&mut self, ev: &Event, t: &AgentText) -> Next {
-        let item = codex_item(t);
-        // Another item's: the one before ended without its final text.
-        if self
-            .cur
-            .as_ref()
-            .is_some_and(|c| c.item.is_some() && item.is_some() && c.item != item)
-            && !self.end_current().await
-        {
-            return Next::Quit;
-        }
-        let cur = self.cur.get_or_insert_with(|| Answer {
-            item,
-            n: None,
-            seq: ev.seq,
-            text: Streamed::new(),
-            sent: 0,
-            done: false,
-        });
-        if cur.done {
+        let Some(key) = self.answer_key(t, true) else {
             return Next::Go;
-        }
-        // At [`TEXT_MAX`] (a code block that never closed): the rest of what it kept, and
-        // the message's end, `truncated`, as a final text that long is sent.
+        };
+        let cur = self.answers.entry(key).or_insert_with(|| {
+            Some(Answer {
+                n: None,
+                seq: ev.seq,
+                text: Streamed::new(),
+                sent: 0,
+                done: false,
+            })
+        });
+        let Some(cur) = cur.as_mut().filter(|cur| !cur.done) else {
+            return Next::Go;
+        };
         let piece = cur.text.push(&t.text);
         let last = cur.text.exhausted();
         let Some(piece) = piece.or_else(|| last.then(String::new)) else {
             return Next::Go;
         };
-        let (n, seq) = (
-            self.n_of_current(),
-            self.cur.as_ref().map_or(ev.seq, |c| c.seq),
-        );
-        if self.send_text(n, seq, piece, last).await {
+        let n = *cur.n.get_or_insert_with(|| {
+            let n = self.next_n;
+            self.next_n += 1;
+            n
+        });
+        let (text, cut) = cur.cap(piece);
+        let cut = cut || last;
+        cur.done = cut;
+        let seq = cur.seq;
+        if self.send_part(n, seq, text, cut, cut, false).await {
             Next::Go
         } else {
             Next::Quit
         }
     }
 
-    /// A final text of the final answer: what was not read of it, and its end.
+    /// A final text of the final answer: what was not read of its item, and its end.
     async fn on_answer(&mut self, ev: &Event, t: &AgentText) -> Next {
         let (full, whole) = hydrated(&self.hub, ev);
         let text = match &full.body {
-            EventBody::AgentText(f) => f.text.clone(),
-            _ => t.text.clone(),
+            EventBody::AgentText(f) => &f.text,
+            _ => &t.text,
         };
-        let item = codex_item(t);
         let blank = text.trim().is_empty();
-        let mine = self
-            .cur
-            .as_ref()
-            .is_some_and(|c| c.item == item || (!blank && (c.item.is_none() || item.is_none())));
-        if blank && !mine {
+        let Some(key) = self.answer_key(t, !blank) else {
             return Next::Go;
+        };
+        let answer = self.answers.remove(&key);
+        if key.is_some() {
+            self.answers.insert(key, None);
         }
-        if !mine && self.cur.is_some() && !self.end_current().await {
-            return Next::Quit;
-        }
-        let ok = match self.cur.take().filter(|_| mine) {
-            Some(mut cur) => {
-                let n = match cur.n {
-                    Some(n) => n,
-                    None => {
-                        let n = self.next_n;
-                        self.next_n += 1;
-                        n
-                    }
-                };
-                let text = if blank { "" } else { &text };
-                match (cur.done, cur.text.finish(text)) {
-                    // Ended already, cut at its size.
-                    (true, _) => true,
-                    (false, Some(rest)) => {
-                        let rest = self.cap(&mut cur, rest);
-                        let cut = rest.1 || !whole;
-                        self.send_part(n, ev.seq, rest.0, true, cut, false).await
+        let (n, text, cut) = match answer {
+            Some(Some(mut cur)) if !cur.done => {
+                let n = cur.n;
+                match cur.text.finish(if blank { "" } else { text }) {
+                    Some(_) if blank && n.is_none() => return Next::Go,
+                    Some(rest) => {
+                        let (text, cut) = cur.cap(rest);
+                        (n, text, cut || !whole)
                     }
                     // It changed from what was read: nothing more of it.
-                    (false, None) => {
-                        self.send_part(n, ev.seq, String::new(), true, true, false)
-                            .await
-                    }
+                    None => (n, String::new(), true),
                 }
             }
-            None => {
-                let n = self.next_n;
-                self.next_n += 1;
-                let (text, cut) = cap_text(&text, TEXT_MAX);
-                self.send_part(n, ev.seq, text, true, cut || !whole, false)
-                    .await
+            None if !blank => {
+                let (text, cut) = cap_text(text, TEXT_MAX);
+                (None, text, cut || !whole)
             }
+            _ => return Next::Go,
         };
-        if ok {
+        let n = n.unwrap_or_else(|| {
+            let n = self.next_n;
+            self.next_n += 1;
+            n
+        });
+        if self.send_part(n, ev.seq, text, true, cut, false).await {
             Next::Go
         } else {
             Next::Quit
         }
     }
 
-    /// The current answer's `n`, given it now.
-    fn n_of_current(&mut self) -> u32 {
-        let next = &mut self.next_n;
-        let cur = self.cur.as_mut().expect("an answer streams");
-        *cur.n.get_or_insert_with(|| {
-            let n = *next;
-            *next += 1;
-            n
-        })
-    }
-
-    /// `text` as much as fits in what is left of the answer's [`TEXT_MAX`]; whether it was
-    /// cut (then nothing more of it is sent).
-    fn cap(&self, cur: &mut Answer, text: String) -> (String, bool) {
-        let room = TEXT_MAX.saturating_sub(cur.sent);
-        let (text, cut) = cap_text(&text, room);
-        cur.sent += text.len();
-        if cut {
-            cur.done = true;
+    /// Ends open items in their playback order. A withdrawn turn discards their
+    /// remaining audio; otherwise report a cut when a delta was left unread.
+    async fn end_answers(&mut self, drop: bool) -> bool {
+        let mut open: Vec<_> = self
+            .answers
+            .drain()
+            .filter_map(|(_, cur)| cur.filter(|cur| !cur.done && cur.n.is_some()))
+            .collect();
+        open.sort_unstable_by_key(|cur| cur.n);
+        for cur in open {
+            let unsaid = !drop
+                && cur.text.text()[cur.text.said().len()..]
+                    .chars()
+                    .any(char::is_alphanumeric);
+            if !self
+                .send_part(cur.n.unwrap(), cur.seq, String::new(), true, unsaid, drop)
+                .await
+            {
+                return false;
+            }
         }
-        (text, cut)
-    }
-
-    /// Sends `piece` of the current answer (message `n`): its end too when it was cut, or is
-    /// the `last` of it read (then `truncated`, and nothing more of it is sent).
-    async fn send_text(&mut self, n: u32, seq: u64, piece: String, last: bool) -> bool {
-        let mut cur = self.cur.take().expect("an answer streams");
-        let (text, cut) = self.cap(&mut cur, piece);
-        let cut = cut || last;
-        if cut {
-            cur.done = true;
-        }
-        self.cur = Some(cur);
-        self.send_part(n, seq, text, cut, cut, false).await
-    }
-
-    /// Ends the current answer (it got no final text): `truncated` when some of what it
-    /// streamed was not read. `false` once no speaker is left.
-    async fn end_current(&mut self) -> bool {
-        let Some(cur) = self.cur.take().filter(|c| !c.done) else {
-            return true;
-        };
-        let Some(n) = cur.n else {
-            return true;
-        };
-        let unsaid = cur.text.text()[cur.text.said().len()..]
-            .chars()
-            .any(char::is_alphanumeric);
-        self.send_part(n, cur.seq, String::new(), true, unsaid, false)
-            .await
+        !self.targets.is_empty()
     }
 
     /// The turn is over: the answer streaming ends, and a reply held is sent whole, if it is
     /// one (see [`Follower`]: a completed turn none of whose texts had a phase). `false` once
     /// no speaker is left.
     async fn finish(&mut self) -> bool {
-        if !self.end_current().await {
+        if !self.end_answers(false).await {
             return false;
         }
         let reply = self.held.take().filter(|_| self.completed && !self.phased);
@@ -1644,13 +1632,8 @@ fn fit_batch(finals: &[Event], room: usize) -> &[Event] {
 }
 
 /// The runtime item a text is of, as Codex names it (`ext.codex.item`).
-fn codex_item(t: &AgentText) -> Option<String> {
-    t.ext
-        .as_ref()?
-        .get("codex")?
-        .get("item")?
-        .as_str()
-        .map(str::to_string)
+fn codex_item(t: &AgentText) -> Option<&str> {
+    t.ext.as_ref()?.get("codex")?.get("item")?.as_str()
 }
 
 /// Refuses the orchestrator.
@@ -2083,7 +2066,7 @@ impl Hub {
                 moved: Arc::clone(&self.speakers().moved),
                 batch,
                 next_n: 0,
-                cur: None,
+                answers: HashMap::new(),
                 held: None,
                 phased: false,
                 completed: false,
@@ -2532,7 +2515,7 @@ mod tests {
             moved: Arc::default(),
             batch: 1,
             next_n: 0,
-            cur: None,
+            answers: HashMap::new(),
             held: None,
             phased: false,
             completed: false,
@@ -2619,7 +2602,7 @@ mod tests {
             moved: Arc::clone(&moved),
             batch: 1,
             next_n: 0,
-            cur: None,
+            answers: HashMap::new(),
             held: None,
             phased: false,
             completed: false,
@@ -2896,7 +2879,7 @@ mod tests {
             moved: Arc::clone(&out.moved),
             batch: 1,
             next_n: 0,
-            cur: None,
+            answers: HashMap::new(),
             held: None,
             phased: false,
             completed: false,

@@ -2275,6 +2275,92 @@ async fn a_codex_answer_is_followed_as_it_is_written() {
     th.stop().await;
 }
 
+#[tokio::test]
+async fn interleaved_codex_items_keep_their_own_spoken_prefixes_and_ends() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call(
+        "speech.request",
+        json!({"thread": "c1", "follow": true, "speaker": "dev1"}),
+    )
+    .await
+    .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    for (item, text, final_, expected) in [
+        ("A", "One. ", false, (0, "One. ", false, false, false)),
+        ("B", "Two. ", false, (1, "Two. ", false, false, false)),
+        (
+            "A",
+            "One. The tail",
+            true,
+            (0, "The tail", true, false, false),
+        ),
+        ("B", "Three. ", false, (1, "Three. ", false, false, false)),
+        ("B", "A different answer.", true, (1, "", true, true, false)),
+    ] {
+        codex(h, "c1", 1, text, "final_answer", item, final_);
+        assert_eq!(part(&next_follow(&mut link).await), expected);
+    }
+    codex(h, "c1", 1, "One. The tail", "final_answer", "A", true);
+    codex(h, "c1", 1, "Never read this. ", "commentary", "C", false);
+    codex(h, "c1", 1, "Never read this.", "commentary", "C", true);
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn a_follow_bounds_item_state_without_forgetting_what_it_read() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    th.call(
+        "speech.request",
+        json!({"thread": "c1", "follow": true, "speaker": "dev1"}),
+    )
+    .await
+    .unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+    codex(h, "c1", 1, "One. ", "final_answer", "A", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "One. ", false, false, false)
+    );
+    for n in 1..32 {
+        codex(
+            h,
+            "c1",
+            1,
+            "Complete.",
+            "final_answer",
+            &n.to_string(),
+            true,
+        );
+        assert_eq!(
+            part(&next_follow(&mut link).await),
+            (n, "Complete.", true, false, false)
+        );
+    }
+    codex(h, "c1", 1, "Over the limit. ", "final_answer", "B", false);
+    codex(h, "c1", 1, "Over the limit.", "final_answer", "B", true);
+    codex(h, "c1", 1, "One. Last words", "final_answer", "A", true);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (0, "Last words", true, false, false)
+    );
+    codex(h, "c1", 1, "One. Last words", "final_answer", "A", true);
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+    drop(link);
+    th.stop().await;
+}
+
 /// Another runtime says which text is the reply only at the turn's end: its last final text
 /// is sent whole then, never what came before it.
 #[tokio::test]

@@ -428,9 +428,15 @@ speaker's first `--control stdio` line named, once the speaker is gone. It signa
    each other as its guard. At most 16 unconfirmed files are kept per speaker, and
    those of 32 speakers during the speaker's tracking cleanup. When pruning removes
    unresolved records, an overflow marker or the parent `discarded-speakers` ledger
-   preserves that loss. If the ledger fills, silence treats every speaker ID as having
-   lost evidence. For a torn ledger, the next prune atomically publishes the same
-   global coverage before removing any more records.
+   preserves that loss. A full or torn ledger is replaced atomically with a fresh
+   generation. Speakers with a creation record for that generation are checked against
+   its own list of discarded IDs. Earlier speakers and speakers missing that proof
+   stay unconfirmed, including when their tracking directory has been pruned.
+   To clear the parent ledger manually, stop all speakers using that data directory
+   and delete `speech-live/discarded-speakers` only after independently confirming
+   that every utterance whose records could have been discarded has stopped, including
+   any queued speech in the dispatcher. Per-speaker overflow markers continue to
+   apply.
    A sentence whose file can't be made is not played (its error says why), so a speaker that
    played something has its files;
 2. then it stops what that engine may still be playing outside a speaker: for `spd`,
@@ -602,7 +608,8 @@ A turn never read aloud is refused as a message of it is (`… is not read aloud
 can follow lists `"follow"` in `speech.status`'s `features` (and names its `workspace`, the
 id the speaker's `attached` line gives); an older one refuses the `follow`
 field (`unknown field`), and the program then asks for the stored answer by `seq` as before.
-Requests without `follow` are answered as before.
+Requests without `follow` are answered as before. While following, the hub tracks up
+to 32 answer items in a turn. If more arrive, it finishes the items it already tracks.
 
 The speaker gets a follow as items of its stream: `{"item":"follow","thread","turn","batch"}`
 as the hub takes the request, before anything else the hub sends that speaker after it (stop,
