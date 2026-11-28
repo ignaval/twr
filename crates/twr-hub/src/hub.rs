@@ -3167,6 +3167,9 @@ impl Hub {
                     if let Err(error) = store::build_phase_index(path) {
                         tracing::debug!(db = %path.display(), %error, "phase index unavailable");
                     }
+                    if let Err(error) = store::build_item_final_index(path) {
+                        tracing::debug!(db = %path.display(), %error, "item final index unavailable");
+                    }
                 }
             }
             if archive.exists() {

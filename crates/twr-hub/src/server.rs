@@ -20,6 +20,7 @@
 //! | `conversation.search` | `{query, thread?, before?:event_id, limit?}` | literal case-insensitive search across messages, tool output and decisions, including archive; `{items, next, more, workspace}` |
 //! | `thread.event_context` | `{thread, event_id, before?, after?, query?}` | exact event plus nearby events in its recorded workspace/thread, including archive |
 //! | `thread.transcript` | `{thread, turn?, since_seq?, limit?}` | filtered semantic events (reasoning, `turn.withdrawn` and `turn.interrupted` included, streamed deltas not), default latest turn |
+//! | `thread.first_final` | `{thread, turn, item}` | `{seq: number \| null}`: earliest nonblank final for the exact turn and runtime item, after hydration, in the log or archive (including late finals). Older hubs return unknown method. |
 //! | `thread.new`        | `{project, runtime?, name?, mode?, model?, effort?, aliases?, box?, worktree?, no_worktree?, base?}` | thread object |
 //! | `thread.list`       | -                                                   | `[thread object]` |
 //! | `thread.get`        | `{thread}`                                          | thread object + `attention: [item]` |
@@ -771,6 +772,7 @@ pub const METHODS: &[&str] = &[
     "thread.trim",
     "thread.events",
     "thread.transcript",
+    "thread.first_final",
     "conversation.search",
     "thread.event_context",
     "thread.subscribe",
@@ -869,6 +871,7 @@ pub const ORCHESTRATOR_METHODS: &[&str] = &[
     "thread.resume",
     "thread.events",
     "thread.transcript",
+    "thread.first_final",
     "conversation.search",
     "thread.event_context",
     "thread.subscribe",
@@ -955,6 +958,7 @@ pub const AGENT_METHODS: &[&str] = &[
     "thread.get",
     "thread.events",
     "thread.transcript",
+    "thread.first_final",
     "conversation.search",
     "thread.event_context",
     "thread.subscribe",
@@ -3457,6 +3461,17 @@ fn call(
                 json!({ "thread": thread, "events": page, "since_seq": since,
                 "last_seq": next, "next": next, "turn": turn, "more": more, "phased_turns": phased_turns }),
             )
+        }
+        "thread.first_final" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct FirstFinalParams {
+                thread: String,
+                turn: u64,
+                item: String,
+            }
+            let p: FirstFinalParams = required_params(p)?;
+            Ok(json!({ "seq": hub.thread_first_final(&p.thread, p.turn, &p.item)? }))
         }
         "control.read" => {
             let p: ControlParams = params(p)?;

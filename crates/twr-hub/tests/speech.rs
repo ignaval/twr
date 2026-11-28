@@ -2850,7 +2850,7 @@ async fn follow_after_reads_an_itemless_unphased_reply_by_its_final() {
 }
 
 #[tokio::test]
-async fn itemless_commentary_does_not_end_a_cutoff_deferred_answer() {
+async fn unrelated_itemless_finals_do_not_end_a_cutoff_deferred_answer() {
     let th = start().await;
     let h = &th.hub;
     thread_of(h, "c1", "codex");
@@ -2858,12 +2858,20 @@ async fn itemless_commentary_does_not_end_a_cutoff_deferred_answer() {
     turn(h, "c1", 1, TurnFrom::User, None);
     let cutoff = codex(h, "c1", 1, "Old prefix. ", "final_answer", "", false).seq;
     say(h, "c1", 1, "Commentary.", Some("commentary"));
+    say(
+        h,
+        "c1",
+        1,
+        "A phaseless final before the first suffix.",
+        None,
+    );
     let request = json!({"thread": "c1", "follow": true, "turn": 1, "after": cutoff});
     th.call("speech.request", request.clone()).await.unwrap();
     let batch = follow_batch(&next_follow(&mut link).await);
 
     codex(h, "c1", 1, "First suffix. ", "final_answer", "", false);
     say(h, "c1", 1, "More commentary.", Some("commentary"));
+    say(h, "c1", 1, "A phaseless final during the answer.", None);
     codex(h, "c1", 1, "Second suffix. ", "final_answer", "", false);
     let whole = "Old prefix. First suffix. Second suffix.";
     say(h, "c1", 1, whole, Some("final_answer"));
@@ -2930,12 +2938,76 @@ async fn a_named_final_closes_an_itemless_cutoff_answer() {
 }
 
 #[tokio::test]
-async fn completed_follow_checks_earlier_readable_finals_outside_its_window() {
+async fn first_final_finds_a_late_readable_original_in_the_log_and_archive() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    turn(h, "c1", 1, TurnFrom::User, None);
+    codex(h, "c1", 1, "A delta.", "final_answer", "A", false);
+    codex(h, "c1", 1, " \t\n\u{2003}", "final_answer", "A", true);
+    end(h, "c1", 1);
+    turn(h, "c1", 2, TurnFrom::User, None);
+    codex(h, "c1", 2, "Different turn.", "final_answer", "A", true);
+    codex(h, "c1", 1, &" ".repeat(5000), "final_answer", "A", true);
+    let full = format!("{}{}", " ".repeat(600), "Late original. ".repeat(300));
+    let original = codex(h, "c1", 1, &full, "final_answer", "A", true);
+    assert!(matches!(&original.body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+    codex(h, "c1", 1, "Later copy.", "final_answer", "A", true);
+    end(h, "c1", 2);
+
+    let lookup = |item| {
+        th.call(
+            "thread.first_final",
+            json!({"thread": "c1", "turn": 1, "item": item}),
+        )
+    };
+    assert_eq!(lookup("A").await.unwrap(), json!({"seq": original.seq}));
+    assert_eq!(lookup("missing").await.unwrap(), json!({"seq": null}));
+    let max_item = "é".repeat(256);
+    assert_eq!(lookup(&max_item).await.unwrap(), json!({"seq": null}));
+    for params in [
+        json!({"thread": "c1", "turn": 1, "item": "é".repeat(257)}),
+        json!({"thread": "c1", "turn": 1, "item": ""}),
+        json!({"thread": "c1", "turn": 0, "item": "A"}),
+        json!({"thread": "c1", "turn": u64::MAX, "item": "A"}),
+        json!({"thread": "", "turn": 1, "item": "A"}),
+    ] {
+        let e = th.call("thread.first_final", params).await.unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<RpcError>().unwrap().code,
+            codes::BAD_REQUEST
+        );
+    }
+
+    let archive = twr_hub::archive::open(&twr_hub::archive::path_of(&th.db)).unwrap();
+    archive
+        .execute("ATTACH DATABASE ?1 AS hot", [th.db.to_str().unwrap()])
+        .unwrap();
+    archive
+        .execute_batch("INSERT INTO blobs SELECT * FROM hot.blobs; DELETE FROM hot.blobs;")
+        .unwrap();
+    archive
+        .execute(
+            "INSERT INTO events SELECT * FROM hot.events WHERE id = ?1",
+            [&original.id],
+        )
+        .unwrap();
+    archive
+        .execute("DELETE FROM hot.events WHERE id = ?1", [&original.id])
+        .unwrap();
+    drop(archive);
+    assert_eq!(lookup("A").await.unwrap(), json!({"seq": original.seq}));
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn completed_follow_windows_only_canonical_readable_answers() {
     let th = start().await;
     let h = &th.hub;
     thread_of(h, "c1", "codex");
     turn(h, "c1", 1, TurnFrom::User, None);
 
+    let start = say(h, "c1", 1, "Before the answers.", Some("commentary"));
     let first = codex(h, "c1", 1, "Original.", "final_answer", "A", true);
     let long = format!("{}{}", " ".repeat(600), "Original answer. ".repeat(300));
     let capped = codex(h, "c1", 1, &long, "final_answer", "B", true);
@@ -2943,12 +3015,14 @@ async fn completed_follow_checks_earlier_readable_finals_outside_its_window() {
     for _ in 0..1280 {
         say(h, "c1", 1, "Commentary.", Some("commentary"));
     }
-    codex(h, "c1", 1, "Duplicate A.", "final_answer", "A", true);
+    for _ in 0..80 {
+        codex(h, "c1", 1, "Duplicate A.", "final_answer", "A", true);
+    }
     codex(h, "c1", 1, "Duplicate B.", "final_answer", "B", true);
     codex(h, "c1", 1, "Fresh.", "final_answer", "C", true);
     end(h, "c1", 1);
 
-    // The original A is older than the hot window. B's original is in the archive.
+    // The originals precede a full window of commentary and later copies. Archive B.
     let archive = twr_hub::archive::open(&twr_hub::archive::path_of(&th.db)).unwrap();
     archive
         .execute("ATTACH DATABASE ?1 AS hot", [th.db.to_str().unwrap()])
@@ -2965,7 +3039,21 @@ async fn completed_follow_checks_earlier_readable_finals_outside_its_window() {
     drop(archive);
 
     let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
-    assert!(first.seq < capped.seq);
+    let included = th
+        .call(
+            "speech.request",
+            json!({"thread": "c1", "follow": true, "turn": 1, "after": start.seq}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(included["count"], 3);
+    replaced(&mut link, 3).await;
+    for expected in [first.seq, capped.seq] {
+        assert!(matches!(next_follow(&mut link).await,
+            SpeechItem::Msg { seq, .. } if seq == expected));
+    }
+    assert_eq!(msg(&next_follow(&mut link).await).2, "Fresh.");
+
     let response = th
         .call(
             "speech.request",

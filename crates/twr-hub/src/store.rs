@@ -382,6 +382,38 @@ pub(crate) const PHASE_INDEX: &str = concat!(
     ";"
 );
 
+// Keep the index expressions identical to the item-final page predicate.
+macro_rules! codex_item_key {
+    () => {
+        "CASE WHEN json_valid(data) THEN json_extract(data, '$.ext.codex.item') END"
+    };
+}
+
+macro_rules! final_text_row {
+    () => {
+        "kind = 'agent.text' AND CASE WHEN json_valid(data)
+            THEN json_extract(data, '$.final') = 1 END"
+    };
+}
+
+pub(crate) const ITEM_FINAL_INDEX: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS events_item_final ON events (thread, turn, ",
+    codex_item_key!(),
+    ", seq) WHERE ",
+    final_text_row!(),
+    ";"
+);
+
+pub(crate) fn build_item_final_index(path: &Path) -> anyhow::Result<()> {
+    build_optional_index(
+        path,
+        "events_item_final",
+        ITEM_FINAL_INDEX,
+        None,
+        INDEX_BUILD_BUDGET,
+    )
+}
+
 const INDEX_BUILD_BUDGET: Duration = Duration::from_secs(1);
 const INDEX_BUILD_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -525,6 +557,7 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
     let tx = conn.transaction()?;
     if version == 0 {
         tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(ITEM_FINAL_INDEX)?;
     }
     // 1 → 2: `pending_prompts.said_after`. Rows queued before it stay NULL: their turns carry
     // no `said_after`, so the relay guard refuses to relay in them (fail-closed).
@@ -2747,17 +2780,42 @@ const FINALS_BEFORE: &str = concat!(
      ORDER BY seq DESC LIMIT ?3"
 );
 
-/// [`turn_finals`]: through `events_kind_turn` (the turn's texts alone; `+seq` keeps SQLite
-/// from walking the thread's primary key instead), the newest first.
+/// Through `events_kind_turn` when available. Filter phase and cutoff before paging.
 const TURN_FINALS: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
+     AND seq >= ?3 AND seq <= ?4
      AND CASE WHEN json_valid(data) THEN json_extract(data, '$.final') = 1 AND ",
     candidate_agent_text!(),
-    "
-     END ORDER BY +seq DESC LIMIT ?3"
+    " AND (NOT ?5 OR json_extract(data, '$.ext.codex.phase') = 'final_answer')
+     END ORDER BY +seq DESC LIMIT ?6"
 );
+
+macro_rules! item_finals {
+    ($index:literal, $order:literal) => {
+        concat!(
+            "SELECT ",
+            event_cols!(),
+            " FROM events ",
+            $index,
+            " WHERE thread = ?1 AND turn = ?2 AND seq >= ?3 AND seq <= ?4 AND ",
+            final_text_row!(),
+            " AND (",
+            codex_item_key!(),
+            ") = ?5 AND CASE WHEN json_valid(data) THEN ",
+            candidate_agent_text!(),
+            " AND (NOT ?6 OR json_extract(data, '$.ext.codex.phase') = 'final_answer')
+              END ORDER BY ",
+            $order,
+            " LIMIT ?7"
+        )
+    };
+}
+
+const ITEM_FINALS: &str = item_finals!("INDEXED BY events_item_final", "seq");
+// On a legacy store, prefer the turn's text rows over the thread's whole log.
+const ITEM_FINALS_LEGACY: &str = item_finals!("", "+seq");
 
 /// [`turn_has_phase`], independent of the page of final texts read for the answer.
 const TURN_HAS_PHASE: &str = concat!(
@@ -2924,8 +2982,30 @@ pub fn turn_finals(
     turn: u64,
     limit: usize,
 ) -> anyhow::Result<Vec<Event>> {
+    turn_final_page(conn, thread, turn, 1..=i64::MAX as u64, false, limit)
+}
+
+/// Candidate finals, newest first, with phase and sequence filters applied before the limit.
+pub fn turn_final_page(
+    conn: &Connection,
+    thread: &str,
+    turn: u64,
+    seqs: std::ops::RangeInclusive<u64>,
+    answer_only: bool,
+    limit: usize,
+) -> anyhow::Result<Vec<Event>> {
     let mut st = conn.prepare_cached(TURN_FINALS)?;
-    let rows = st.query_map(params![thread, to_i64(turn)?, limit as i64], row_to_raw)?;
+    let rows = st.query_map(
+        params![
+            thread,
+            to_i64(turn)?,
+            to_i64(*seqs.start())?,
+            to_i64(*seqs.end())?,
+            answer_only,
+            limit as i64
+        ],
+        row_to_raw,
+    )?;
     rows.map(|r| r?.into_event()).collect()
 }
 
@@ -2963,8 +3043,7 @@ pub fn itemless_text_bounds(
 ) -> anyhow::Result<(Option<i64>, Option<i64>)> {
     let sql = "SELECT
         MAX(CASE WHEN json_extract(data, '$.final') = 1
-                 AND (json_extract(data, '$.ext.codex.phase') IS ?5
-                      OR json_extract(data, '$.ext.codex.phase') IS NULL) THEN seq END),
+                 AND json_extract(data, '$.ext.codex.phase') IS ?5 THEN seq END),
         MAX(CASE WHEN seq <= ?4 AND json_extract(data, '$.delta') = 1
                  AND json_extract(data, '$.ext.codex.phase') IS ?5 THEN seq END)
         FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
@@ -2983,67 +3062,29 @@ pub fn itemless_text_bounds(
     )?)
 }
 
-// The same scope for the ordinary preview check and the blank capped candidates.
-macro_rules! earlier_answer_finals {
-    () => {
-        " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
-          AND seq > ?3 AND seq < ?4 AND CASE WHEN json_valid(data) THEN
-              json_extract(data, '$.final') = 1
-              AND json_extract(data, '$.ext.codex.phase') = 'final_answer'
-              AND json_extract(data, '$.ext.codex.item') = ?5 AND "
-    };
-}
-
-/// Whether this item had a readable phased final earlier in the followed portion of the turn.
-pub fn has_answer_final(
+/// Candidate finals for the exact item, oldest first. The caller checks blank capped
+/// previews after hydration. Older databases can use the kind/turn or thread/seq index
+/// while the item index is built.
+pub fn item_final_page(
     conn: &Connection,
     thread: &str,
     turn: u64,
-    after: u64,
-    before: u64,
     item: &str,
-) -> anyhow::Result<bool> {
-    let sql = concat!(
-        "SELECT EXISTS (SELECT 1",
-        earlier_answer_finals!(),
-        nonblank_agent_text!(),
-        " END)"
-    );
-    let mut stmt = conn.prepare_cached(sql)?;
-    Ok(stmt.query_row(
-        params![thread, to_i64(turn)?, to_i64(after)?, to_i64(before)?, item],
-        |row| row.get(0),
-    )?)
-}
-
-/// Earlier phased finals of the item whose blank previews require a blob lookup.
-pub fn capped_answer_finals(
-    conn: &Connection,
-    thread: &str,
-    turn: u64,
-    after: u64,
-    before: u64,
-    item: &str,
+    seqs: std::ops::RangeInclusive<u64>,
+    answer_only: bool,
     limit: usize,
 ) -> anyhow::Result<Vec<Event>> {
-    let sql = concat!(
-        "SELECT ",
-        event_cols!(),
-        earlier_answer_finals!(),
-        "NOT (",
-        nonblank_agent_text!(),
-        ") AND ",
-        capped_agent_text!(),
-        " END ORDER BY +seq DESC LIMIT ?6"
-    );
-    let mut stmt = conn.prepare_cached(sql)?;
+    let mut stmt = conn
+        .prepare_cached(ITEM_FINALS)
+        .or_else(|_| conn.prepare_cached(ITEM_FINALS_LEGACY))?;
     let rows = stmt.query_map(
         params![
             thread,
             to_i64(turn)?,
-            to_i64(after)?,
-            to_i64(before)?,
+            to_i64(*seqs.start())?,
+            to_i64(*seqs.end())?,
             item,
+            answer_only,
             limit as i64
         ],
         row_to_raw,
@@ -3397,12 +3438,40 @@ mod tests {
             };
             assert_eq!(bounds(12), (None, Some(10)));
             assert_eq!(bounds(13), (Some(12), Some(10)));
-            assert_eq!(bounds(14), (Some(13), Some(10)));
-            assert!(!has_answer_final(conn, "t1", 1, 0, 16, "A").unwrap());
-            assert!(has_answer_final(conn, "t1", 1, 0, 17, "A").unwrap());
+            assert_eq!(bounds(14), (Some(12), Some(10)));
+            assert!(item_final_page(conn, "t1", 1, "A", 1..=15, true, 10)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                item_final_page(conn, "t1", 1, "A", 1..=16, true, 10).unwrap()[0].seq,
+                16
+            );
             let finals = turn_finals(conn, "t1", 1, 10).unwrap();
             assert_eq!(finals.iter().map(|ev| ev.seq).collect::<Vec<_>>(), [16, 11]);
         }
+    }
+
+    #[test]
+    fn item_final_pages_seek_the_item_in_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let store = Store::open(&db).unwrap();
+        let conn = store.conn();
+        let mut plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {ITEM_FINALS}"))
+            .unwrap();
+        let lines: Vec<String> = plan
+            .query_map(params!["t1", 2, 1, 100, "A", false, 64], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            lines.iter().any(
+                |line| line.contains("SEARCH events USING INDEX events_item_final")
+                    && line.contains("<expr>=?")
+            ),
+            "{lines:?}"
+        );
     }
 
     #[test]

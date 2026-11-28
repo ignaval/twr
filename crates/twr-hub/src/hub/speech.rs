@@ -1447,9 +1447,6 @@ impl Follower {
                     self.on_answer(ev, t, false).await
                 }
                 None => {
-                    if codex_phase(t).is_none() && codex_item(t).is_none() {
-                        self.cutoff_items.remove(&None);
-                    }
                     if !self.phased && readable_final(&self.hub, ev) {
                         self.held = Some(Arc::clone(ev));
                     }
@@ -2360,99 +2357,127 @@ impl Hub {
         turn: u64,
         cutoff: Option<u64>,
     ) -> anyhow::Result<Vec<Event>> {
-        // The turn's own texts, wherever they are in the log: a late text of an older turn
-        // after them (a runtime's notice in a turn it reopened) hides none of them.
-        let limit = PAGE * PAGES;
-        let hot = self.inner.reader();
-        let mut phased = store::turn_has_phase(&hot, thread, turn)?;
-        let mut texts = store::turn_finals(&hot, thread, turn, limit)?;
-        drop(hot);
-        if let Some(a) = self.inner.archive_reader().as_ref() {
-            phased |= store::turn_has_phase(a, thread, turn)?;
-            let have: std::collections::HashSet<u64> = texts.iter().map(|e| e.seq).collect();
-            let archived = store::turn_finals(a, thread, turn, limit)?;
-            texts.extend(archived.into_iter().filter(|e| !have.contains(&e.seq)));
-            texts.sort_by_key(|e| std::cmp::Reverse(e.seq));
-            texts.truncate(limit);
+        let mut phased = store::turn_has_phase(&self.inner.reader(), thread, turn)?;
+        if !phased {
+            if let Some(archive) = self.inner.archive_reader().as_ref() {
+                phased = store::turn_has_phase(archive, thread, turn)?;
+            }
         }
-        let older = texts.last().filter(|_| texts.len() == limit).map(|e| e.seq);
-        texts.reverse();
-        let mut answers: Vec<_> = if phased {
-            let mut seen = HashSet::new();
-            let mut answers = Vec::new();
+        if !phased && !self.turn_completed(thread, turn)? {
+            return Ok(Vec::new());
+        }
+
+        let limit = if phased { PAGE * PAGES } else { 1 };
+        let start = cutoff.unwrap_or(0).saturating_add(1);
+        let mut end = i64::MAX as u64;
+        let mut answers = Vec::new();
+        let mut first_finals = HashMap::new();
+        // Use the turn tag, even for finals that arrived after a later turn started.
+        // Only readable canonical answers consume slots in the newest-answer window.
+        while start <= end && answers.len() < limit {
+            let page = |db: &rusqlite::Connection| {
+                store::turn_final_page(db, thread, turn, start..=end, phased, PAGE)
+            };
+            let mut texts = page(&self.inner.reader())?;
+            if let Some(archive) = self.inner.archive_reader().as_ref() {
+                texts.extend(page(archive)?);
+                texts.sort_unstable_by_key(|ev| std::cmp::Reverse(ev.seq));
+                texts.dedup_by_key(|ev| ev.seq);
+                texts.truncate(PAGE);
+            }
+            let Some(oldest) = texts.last() else {
+                break;
+            };
+            end = if texts.len() < PAGE {
+                0
+            } else {
+                oldest.seq.saturating_sub(1)
+            };
             for ev in texts {
-                let EventBody::AgentText(t) = &ev.body else {
-                    continue;
-                };
-                if phase_kind(t) != Some(MsgKind::Reply) || !readable_final(self, &ev) {
+                if !readable_final(self, &ev) {
                     continue;
                 }
-                if let Some(id) = codex_item(t) {
-                    if !seen.insert(id.to_owned()) {
-                        continue;
-                    }
-                    if let Some(before) = older {
-                        if self.earlier_answer_final(thread, turn, 0, before, id)? {
-                            continue;
+                if let Some(item) = phased
+                    .then(|| match &ev.body {
+                        EventBody::AgentText(text) => codex_item(text),
+                        _ => None,
+                    })
+                    .flatten()
+                {
+                    let first = if let Some(&first) = first_finals.get(item) {
+                        first
+                    } else {
+                        let first = self.first_item_final(thread, turn, item, 1..=ev.seq, true)?;
+                        if first_finals.len() < limit && item.len() <= FOLLOW_ITEM_ID_MAX {
+                            first_finals.insert(item.to_owned(), first);
                         }
+                        first
+                    };
+                    if first.is_some_and(|seq| seq < ev.seq) {
+                        continue;
                     }
                 }
                 answers.push(ev);
+                if answers.len() == limit {
+                    break;
+                }
             }
-            answers
-        } else if self.turn_completed(thread, turn)? {
-            // Its last readable text, unless a tool came after it.
-            let last = texts.into_iter().rev().find(|ev| readable_final(self, ev));
-            let tool = ["agent.tool_call", "agent.tool_result"]
-                .into_iter()
-                .map(|kind| self.turn_last_of_kind(thread, turn, kind))
-                .collect::<anyhow::Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .map(|e| e.seq)
-                .max();
-            last.filter(|t| tool.is_none_or(|s| s < t.seq))
-                .into_iter()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if let Some(cutoff) = cutoff {
-            answers.retain(|ev| ev.seq > cutoff);
+        }
+        if phased {
+            answers.reverse();
+        } else if let Some(last) = answers.first() {
+            for kind in ["agent.tool_call", "agent.tool_result"] {
+                if self
+                    .turn_last_of_kind(thread, turn, kind)?
+                    .is_some_and(|tool| tool.seq >= last.seq)
+                {
+                    return Ok(Vec::new());
+                }
+            }
         }
         Ok(answers)
     }
 
-    /// Look beyond the in-memory final window in both stores. Only blank previews
-    /// marked as capped need blob reads, and only one page is kept at a time.
-    fn earlier_answer_final(
+    /// First readable final for an exact turn and item, even outside the turn's transcript.
+    pub(crate) fn thread_first_final(
         &self,
         thread: &str,
         turn: u64,
-        after: u64,
-        before: u64,
         item: &str,
-    ) -> anyhow::Result<bool> {
-        let known = |db: &rusqlite::Connection| {
-            store::has_answer_final(db, thread, turn, after, before, item)
-        };
-        let hot = known(&self.inner.reader())?;
-        if hot
-            || self
-                .inner
-                .archive_reader()
-                .as_ref()
-                .map(known)
-                .transpose()?
-                .unwrap_or(false)
-        {
-            return Ok(true);
+    ) -> Result<Option<u64>, RpcError> {
+        let bad = |message| rpc(codes::BAD_REQUEST, message);
+        if thread.trim().is_empty() {
+            return Err(bad("thread must be non-empty"));
         }
+        if turn == 0 || turn > i64::MAX as u64 {
+            return Err(bad("turn must be a positive sequence number"));
+        }
+        if item.is_empty() || item.chars().take(FOLLOW_ITEM_ID_MAX + 1).count() > FOLLOW_ITEM_ID_MAX
+        {
+            return Err(bad("item must be 1 to 256 characters"));
+        }
+        let thread = self.resolve(thread)?;
+        self.first_item_final(&thread, turn, item, 1..=i64::MAX as u64, false)
+            .map_err(internal)
+    }
+
+    /// Read the live store first so an event being copied to the archive can't be missed.
+    /// Release each reader before checking capped previews, which may open either store.
+    fn first_item_final(
+        &self,
+        thread: &str,
+        turn: u64,
+        item: &str,
+        seqs: std::ops::RangeInclusive<u64>,
+        answer_only: bool,
+    ) -> anyhow::Result<Option<u64>> {
+        let mut first = None;
+        let mut end = *seqs.end();
         for archived in [false, true] {
-            let mut before = before;
-            loop {
+            let mut start = *seqs.start();
+            while start <= end {
                 let page = |db: &rusqlite::Connection| {
-                    store::capped_answer_finals(db, thread, turn, after, before, item, PAGE)
+                    store::item_final_page(db, thread, turn, item, start..=end, answer_only, PAGE)
                 };
                 let events = if archived {
                     match self.inner.archive_reader().as_ref() {
@@ -2462,16 +2487,37 @@ impl Hub {
                 } else {
                     page(&self.inner.reader())?
                 };
-                if events.iter().any(|ev| readable_final(self, ev)) {
-                    return Ok(true);
+                if let Some(ev) = events.iter().find(|ev| readable_final(self, ev)) {
+                    first = Some(ev.seq);
+                    end = ev.seq.saturating_sub(1);
+                    break;
                 }
                 if events.len() < PAGE {
                     break;
                 }
-                before = events.last().expect("full page").seq;
+                start = events.last().expect("full page").seq + 1;
             }
         }
-        Ok(false)
+        Ok(first)
+    }
+
+    fn earlier_answer_final(
+        &self,
+        thread: &str,
+        turn: u64,
+        after: u64,
+        before: u64,
+        item: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(self
+            .first_item_final(
+                thread,
+                turn,
+                item,
+                after.saturating_add(1)..=before.saturating_sub(1),
+                true,
+            )?
+            .is_some())
     }
 
     /// Whether this text's item began at or before the request cutoff.

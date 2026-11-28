@@ -445,6 +445,7 @@ pub const METHOD_SCOPES: &[(&str, &[&str])] = &[
             "thread.activity",
             "thread.events",
             "thread.transcript",
+            "thread.first_final",
             "conversation.search",
             "thread.event_context",
             "thread.spawn_status",

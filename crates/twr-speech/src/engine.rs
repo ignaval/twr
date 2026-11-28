@@ -416,11 +416,63 @@ fn tracked() -> Option<PathBuf> {
         .map(|(dir, _)| dir.clone())
 }
 
+/// Open the stable directory whose lock serializes admission and whole-directory scans.
+fn open_admission(parent: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    std::fs::File::open(parent)
+}
+
+fn try_admission(lock: &std::fs::File) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    // SAFETY: an open descriptor of ours.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.kind() {
+        ErrorKind::WouldBlock | ErrorKind::Interrupted => Ok(false),
+        _ => Err(error),
+    }
+}
+
+fn admission_busy() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "speech tracking admission lock is busy",
+    )
+}
+
+async fn wait_admission(lock: &std::fs::File) -> std::io::Result<()> {
+    let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
+    while !try_admission(lock)? {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(admission_busy());
+        }
+        tokio::time::sleep_until(deadline.min(now + Duration::from_millis(10))).await;
+    }
+    Ok(())
+}
+
 /// Publish `alive` only once it is locked. A sweep may remove the free temporary
 /// file before we lock it. In that case the rename fails and we start over.
 fn lock_speaker(dir: &Path) -> std::io::Result<std::fs::File> {
     use std::io::ErrorKind::NotFound;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let parent = dir.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let admission = open_admission(parent)?;
+    let deadline = std::time::Instant::now() + ADMISSION_WAIT;
+    while !try_admission(&admission)? {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(admission_busy());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
     for _ in 0..4 {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -489,9 +541,12 @@ fn exited_speaker(dir: &Path) -> anyhow::Result<Option<std::fs::File>> {
             "{}: speaker instance still alive, silence unconfirmed",
             path.display()
         ),
-        result => {
-            result.with_context(|| format!("checking {}: silence unconfirmed", path.display()))
-        }
+        result => result.with_context(|| {
+            format!(
+                "checking {}: the speaker is not confirmed gone, silence unconfirmed",
+                path.display()
+            )
+        }),
     }
 }
 
@@ -511,14 +566,12 @@ fn sweep(parent: &Path, own: &Path) {
         for path in entries(&names) {
             look(&path);
         }
-        clean_dir(&other);
+        let _ = clean_dir(&other);
     }
 }
 
-fn clean_dir(dir: &Path) {
-    let Ok(alive) = exited_speaker(dir) else {
-        return;
-    };
+fn clean_dir(dir: &Path) -> anyhow::Result<()> {
+    let alive = exited_speaker(dir)?;
     // Files from an earlier, unreleased tracker. Neither is an utterance record.
     for name in ["overflow", "generation"] {
         let _ = std::fs::remove_file(dir.join(name));
@@ -527,6 +580,7 @@ fn clean_dir(dir: &Path) {
         let _ = std::fs::remove_file(dir.join("alive"));
     }
     let _ = std::fs::remove_dir(dir);
+    Ok(())
 }
 
 /// Remove only finished entries and abandoned temporary files, then count what still
@@ -699,37 +753,12 @@ struct Live {
 }
 
 impl Live {
-    /// Reserve capacity and publish the locked entry in one critical section across
-    /// speakers. The parent directory is stable even when empty speaker directories
-    /// are removed. Recovery and cleanup only remove entries and need no admission lock.
+    /// Reserve capacity and publish the locked entry under the shared admission lock.
     async fn admit(dir: &Path, engine: &str) -> std::io::Result<Live> {
         use std::io::{Error, ErrorKind};
-        use std::os::unix::fs::DirBuilderExt;
         let parent = dir.parent().ok_or(ErrorKind::InvalidInput)?;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-        let lock = std::fs::File::open(parent)?;
-        let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
-        loop {
-            // SAFETY: an open descriptor of ours, held until the entry is published.
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                break;
-            }
-            let error = Error::last_os_error();
-            if !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
-                return Err(error);
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Err(Error::new(
-                    ErrorKind::TimedOut,
-                    "speech tracking admission lock is busy",
-                ));
-            }
-            tokio::time::sleep_until(deadline.min(now + Duration::from_millis(10))).await;
-        }
+        let lock = open_admission(parent)?;
+        wait_admission(&lock).await?;
         let full = |limit, scope| {
             Error::other(format!(
                 "speech tracking is full ({limit} entries {scope}); run `twr speech silence --all` to recover records and list entries that need attention"
@@ -1187,6 +1216,7 @@ async fn scan_quiet_dir(
     mut recover: Option<(&str, &mut Vec<PathBuf>)>,
 ) -> anyhow::Result<()> {
     let until = tokio::time::Instant::now() + limit;
+    exited_speaker(dir)?;
     let names = match read_names(dir) {
         Ok(names) => names,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1196,7 +1226,6 @@ async fn scan_quiet_dir(
             dir.display()
         ),
     };
-    exited_speaker(dir)?;
     remove_strays(&names);
     let strays = remaining_strays(&names).count();
     let candidates = entries(&names);
@@ -1259,8 +1288,7 @@ async fn scan_quiet_dir(
     }
     let left = waiting.len() + unconfirmed;
     if left == 0 {
-        clean_dir(dir);
-        return Ok(());
+        return clean_dir(dir);
     }
     bail!(
         "{left} of the speaker's utterances not confirmed gone after {limit:?} ({} still \
@@ -1857,7 +1885,7 @@ async fn silence_engine_in(
     }
     quiet?;
     if let Some(dir) = live {
-        clean_dir(dir);
+        clean_dir(dir)?;
     }
     Ok(cancelled)
 }
@@ -1879,11 +1907,16 @@ async fn silence_all_in(
     path: Option<&OsStr>,
     limit: Duration,
 ) -> anyhow::Result<()> {
-    let dirs = match std::fs::read_dir(parent) {
-        Ok(dirs) => dirs,
+    let lock = match std::fs::File::open(parent) {
+        Ok(lock) => lock,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", parent.display())),
+        Err(e) => return Err(e).with_context(|| format!("opening {}", parent.display())),
     };
+    wait_admission(&lock)
+        .await
+        .with_context(|| format!("scanning {}: silence unconfirmed", parent.display()))?;
+    let dirs =
+        std::fs::read_dir(parent).with_context(|| format!("reading {}", parent.display()))?;
     let mut remaining = Vec::new();
     let mut dispatcher = Vec::new();
     let remove = |path: &Path, remaining: &mut Vec<String>| {
@@ -1972,7 +2005,9 @@ async fn silence_all_in(
             };
             remaining.push(format!("{}: {why}", record.display()));
         }
-        clean_dir(&dir);
+        if let Err(e) = clean_dir(&dir) {
+            remaining.push(format!("{e:#}"));
+        }
     }
     if !dispatcher.is_empty() {
         let cancelled = match which("spd-say", path) {
@@ -1984,7 +2019,9 @@ async fn silence_all_in(
                 Ok(()) => {
                     remove(&record, &mut remaining);
                     if let Some(dir) = record.parent() {
-                        clean_dir(dir);
+                        if let Err(e) = clean_dir(dir) {
+                            remaining.push(format!("{e:#}"));
+                        }
                     }
                 }
                 Err(e) => remaining.push(format!(
@@ -3043,6 +3080,42 @@ echo next > "$0.log"
             .await
             .unwrap());
         assert!(!live.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speaker_publication_and_silence_all_share_admission() {
+        let data = tempfile::tempdir().unwrap();
+        let idle = live_dir(data.path(), &format!("{:032x}", 1));
+        let parent = idle.parent().unwrap();
+        let scan = open_admission(parent).unwrap();
+        assert!(try_admission(&scan).unwrap());
+
+        let error = lock_speaker(&idle).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            !idle.exists(),
+            "startup must wait before publishing the lock"
+        );
+
+        let error = silence_all_in(parent, None, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("admission lock is busy"));
+        drop(scan);
+
+        let alive = lock_speaker(&idle).unwrap();
+        let error = clean_dir(&idle).unwrap_err();
+        assert!(error.to_string().contains("speaker instance still alive"));
+        let error = quiet_dir(&idle, Duration::ZERO).await.unwrap_err();
+        assert!(error.to_string().contains("speaker instance still alive"));
+        let error = silence_all_in(parent, None, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("speaker instance still alive"));
+
+        drop(alive);
+        silence_all_in(parent, None, Duration::ZERO).await.unwrap();
+        assert!(!idle.exists());
     }
 
     #[tokio::test]

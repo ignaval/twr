@@ -62,9 +62,10 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
     }
     if version < ARCHIVE_SCHEMA_VERSION {
         conn.execute_batch(&format!(
-            "BEGIN; {ARCHIVE_SCHEMA} {} {} PRAGMA user_version = {ARCHIVE_SCHEMA_VERSION}; COMMIT;",
+            "BEGIN; {ARCHIVE_SCHEMA} {} {} {} PRAGMA user_version = {ARCHIVE_SCHEMA_VERSION}; COMMIT;",
             crate::store::KIND_TURN_INDEX,
-            crate::store::PHASE_INDEX
+            crate::store::PHASE_INDEX,
+            crate::store::ITEM_FINAL_INDEX
         ))
         .with_context(|| format!("creating the archive {}", path.display()))?;
     }
@@ -124,9 +125,10 @@ mod tests {
             .execute_batch(
                 r#"DROP INDEX events_kind_turn;
                DROP INDEX events_codex_phase_turn;
+               DROP INDEX events_item_final;
                INSERT INTO events(thread, seq, id, v, ts, turn, source, kind, data)
                VALUES ('t1', 1, '01', 1, '2026-11-06T12:00:00.000Z', 2, 'hub', 'agent.text',
-                       '{"text":"kept","final":true,"ext":{"codex":{"phase":"final_answer"}}}');"#,
+                       '{"text":"kept","final":true,"ext":{"codex":{"phase":"final_answer","item":"A"}}}');"#,
             )
             .unwrap();
         drop(archive);
@@ -135,6 +137,10 @@ mod tests {
         let indexed = "SELECT seq FROM events INDEXED BY events_kind_turn";
         for conn in [&reader, &writer] {
             assert!(conn.prepare(indexed).is_err());
+            assert_eq!(
+                crate::store::item_final_page(conn, "t1", 2, "A", 1..=9, false, 1).unwrap()[0].seq,
+                1
+            );
             assert!(crate::store::turn_has_phase(conn, "t1", 2).unwrap());
             assert_eq!(
                 crate::store::turn_finals(conn, "t1", 2, 1).unwrap()[0].seq,
