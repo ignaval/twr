@@ -1199,7 +1199,8 @@ enum Next {
     Quit,
 }
 
-/// A follow (`speech.request` with `follow`): reads turn `turn` of `thread` from its start,
+/// A follow (`speech.request` with `follow`): reads turn `turn` of `thread`, skipping answers
+/// that began at or before the optional cutoff,
 /// and sends its answer to `targets` as it is written (`docs/read-aloud.md`, "As it is
 /// written"):
 ///
@@ -1238,10 +1239,15 @@ struct Follower {
     batch: u64,
     /// The next message's `n`.
     next_n: u32,
+    /// The request skips answer items that started at or before this sequence.
+    cutoff: Option<u64>,
     /// Each answer still buffering text.
     answers: HashMap<Option<String>, Answer>,
     /// Items already ended in speech but still awaiting a phased final in the log.
     pending_finals: HashSet<String>,
+    /// Tagged items left for their finals after they could not start buffering.
+    /// At capacity, all new streams are left for their finals for the rest of the turn.
+    deferred: HashSet<String>,
     /// Cache of phased finals already processed. The event log covers overflow.
     finished: HashSet<String>,
     /// The turn's last final text of no phase: its reply, at the turn's end.
@@ -1398,20 +1404,24 @@ impl Follower {
             }
             // Interrupted (a message sent now): its end comes, not completed.
             EventBody::TurnInterrupted(_) => Next::Finish,
-            EventBody::AgentText(t) if t.delta && !t.is_final => {
-                if phase_kind(t) == Some(MsgKind::Reply) {
-                    self.on_delta(ev, t).await
-                } else {
-                    Next::Go
-                }
+            EventBody::AgentText(t)
+                if t.delta
+                    && !t.is_final
+                    && phase_kind(t) == Some(MsgKind::Reply)
+                    && !self.before_cutoff(ev, t) =>
+            {
+                self.on_delta(ev, t).await
             }
             EventBody::AgentText(t) if t.is_final => match phase_kind(t) {
-                Some(MsgKind::Reply) => self.on_answer(ev, t, true).await,
+                Some(MsgKind::Reply) if !self.before_cutoff(ev, t) => {
+                    self.on_answer(ev, t, true).await
+                }
                 Some(_) => Next::Go,
                 None if codex_phase(t).is_none()
                     && codex_item(t).is_some_and(|id| {
                         id.len() <= FOLLOW_ITEM_ID_MAX
-                            && self.answers.contains_key(&Some(id.to_owned()))
+                            && (self.answers.contains_key(&Some(id.to_owned()))
+                                || self.deferred.contains(id))
                     }) =>
                 {
                     self.on_answer(ev, t, false).await
@@ -1430,6 +1440,18 @@ impl Follower {
             }
             _ => Next::Go,
         }
+    }
+
+    fn before_cutoff(&self, ev: &Event, text: &AgentText) -> bool {
+        self.cutoff.is_some_and(|cutoff| {
+            if self.answers.contains_key(&codex_item(text).map(str::to_owned)) {
+                return false;
+            }
+            self.hub.answer_started_by(ev, text, self.turn, cutoff).unwrap_or_else(|e| {
+                tracing::warn!(thread = %self.thread, seq = ev.seq, error = %e, "cannot check when an answer began");
+                true
+            })
+        })
     }
 
     /// Find a stream, allowing undifferentiated fragments to continue an unambiguous stream.
@@ -1481,8 +1503,14 @@ impl Follower {
         if item.is_some_and(|id| {
             id.len() > FOLLOW_ITEM_ID_MAX
                 || self.pending_finals.contains(id)
+                || self.deferred.contains(id)
                 || self.finished_before(id, ev.seq)
         }) {
+            return Next::Go;
+        }
+        if self.deferred.len() >= FOLLOW_FINISHED_MAX
+            && !self.answers.contains_key(&item.map(str::to_owned))
+        {
             return Next::Go;
         }
         let Some(key) = self.answer_key(item, true) else {
@@ -1494,6 +1522,9 @@ impl Follower {
             && (self.answers.len() >= FOLLOW_ITEMS_MAX
                 || self.pending_finals.len() + self.answers.len() >= FOLLOW_FINISHED_MAX)
         {
+            if let Some(id) = item {
+                self.deferred.insert(id.to_owned());
+            }
             return Next::Go;
         }
         let cur = self.answers.entry(key.clone()).or_insert_with(|| Answer {
@@ -1536,14 +1567,16 @@ impl Follower {
         let item = codex_item(t);
         let oversized = item.is_some_and(|id| id.len() > FOLLOW_ITEM_ID_MAX);
         if let Some(id) = item {
-            if self.pending_finals.remove(id) {
-                // Only phased finals are routed here once the stream is gone.
-                if self.finished.len() < FOLLOW_FINISHED_MAX {
-                    self.finished.insert(id.to_owned());
+            if self.pending_finals.contains(id) {
+                if phased {
+                    self.pending_finals.remove(id);
+                    if self.finished.len() < FOLLOW_FINISHED_MAX {
+                        self.finished.insert(id.to_owned());
+                    }
                 }
                 return Next::Go;
             }
-            if phased && self.finished_before(id, ev.seq) {
+            if self.finished_before(id, ev.seq) {
                 return Next::Go;
             }
         }
@@ -1562,7 +1595,12 @@ impl Follower {
         let answer = if oversized {
             None
         } else {
-            let Some(key) = self.answer_key(item, phased && !blank) else {
+            let match_unlabelled = phased
+                && !blank
+                && item.is_none_or(|id| {
+                    self.deferred.len() < FOLLOW_FINISHED_MAX && !self.deferred.contains(id)
+                });
+            let Some(key) = self.answer_key(item, match_unlabelled) else {
                 return Next::Go;
             };
             let answer = self.answers.remove(&key);
@@ -1655,7 +1693,7 @@ impl Follower {
         if let Some(h) = reply {
             let (full, whole) = hydrated(&self.hub, &h);
             if let EventBody::AgentText(t) = &full.body {
-                if t.text.trim().is_empty() {
+                if t.text.trim().is_empty() || self.before_cutoff(&h, t) {
                     return !self.targets.is_empty();
                 }
                 let (text, cut) = cap_text(&t.text, TEXT_MAX);
@@ -1725,7 +1763,12 @@ fn fit_batch(finals: &[Event], room: usize) -> &[Event] {
 
 /// The runtime item a text is of, as Codex names it (`ext.codex.item`).
 fn codex_item(t: &AgentText) -> Option<&str> {
-    t.ext.as_ref()?.get("codex")?.get("item")?.as_str()
+    t.ext
+        .as_ref()?
+        .get("codex")?
+        .get("item")?
+        .as_str()
+        .filter(|id| !id.is_empty())
 }
 
 /// Refuses the orchestrator.
@@ -2004,6 +2047,9 @@ impl Hub {
         if p.turn.is_some() {
             return Err(rpc(codes::BAD_REQUEST, "turn goes with follow"));
         }
+        if p.after.is_some() {
+            return Err(rpc(codes::BAD_REQUEST, "after goes with follow"));
+        }
         let finals = match (p.last, p.seq) {
             (Some(n), None) if (1..=REQUEST_MAX).contains(&n) => {
                 self.last_messages(&thread, n as usize)?
@@ -2103,7 +2149,9 @@ impl Hub {
         let (targets, batch) =
             self.speech_targets(p.speaker.as_deref(), p.attachment.as_deref())?;
         if !running {
-            let answers = self.turn_answers(&thread, turn).map_err(internal)?;
+            let answers = self
+                .turn_answers(&thread, turn, p.after)
+                .map_err(internal)?;
             let (count, speakers) = self.send_batch(&answers, &targets, batch).await;
             still_there(p.attachment.as_deref(), &targets, speakers)?;
             return Ok(SpeechRequestResult {
@@ -2158,8 +2206,10 @@ impl Hub {
                 moved: Arc::clone(&self.speakers().moved),
                 batch,
                 next_n: 0,
+                cutoff: p.after,
                 answers: HashMap::new(),
                 pending_finals: HashSet::new(),
+                deferred: HashSet::new(),
                 finished: HashSet::new(),
                 held: None,
                 phased: false,
@@ -2195,7 +2245,12 @@ impl Hub {
     /// says are the final answer; without a phase, its last final text (its reply), only when
     /// the turn completed ([`Hub::turn_completed`]: one interrupted or cut off may have
     /// stopped at a text written before a tool) and no tool came after it (as followed).
-    fn turn_answers(&self, thread: &str, turn: u64) -> anyhow::Result<Vec<Event>> {
+    fn turn_answers(
+        &self,
+        thread: &str,
+        turn: u64,
+        cutoff: Option<u64>,
+    ) -> anyhow::Result<Vec<Event>> {
         // The turn's own texts, wherever they are in the log: a late text of an older turn
         // after them (a runtime's notice in a turn it reopened) hides none of them.
         let limit = PAGE * PAGES;
@@ -2212,11 +2267,14 @@ impl Hub {
             texts.truncate(limit);
         }
         texts.reverse();
-        Ok(if phased {
+        let candidates = if phased {
+            let mut seen = HashSet::new();
             texts
                 .into_iter()
                 .filter(|ev| {
-                    matches!(&ev.body, EventBody::AgentText(t) if phase_kind(t) == Some(MsgKind::Reply))
+                    matches!(&ev.body, EventBody::AgentText(t)
+                        if phase_kind(t) == Some(MsgKind::Reply)
+                            && codex_item(t).is_none_or(|id| seen.insert(id.to_owned())))
                 })
                 .collect()
         } else if self.turn_completed(thread, turn)? {
@@ -2235,7 +2293,66 @@ impl Hub {
                 .collect()
         } else {
             Vec::new()
-        })
+        };
+        let Some(cutoff) = cutoff else {
+            return Ok(candidates);
+        };
+        let mut answers = Vec::new();
+        for ev in candidates {
+            if let EventBody::AgentText(t) = &ev.body {
+                if !self.answer_started_by(&ev, t, turn, cutoff)? {
+                    answers.push(ev);
+                }
+            }
+        }
+        Ok(answers)
+    }
+
+    /// Whether this text's item began at or before the request cutoff.
+    fn answer_started_by(
+        &self,
+        ev: &Event,
+        text: &AgentText,
+        turn: u64,
+        cutoff: u64,
+    ) -> anyhow::Result<bool> {
+        if ev.seq <= cutoff {
+            return Ok(true);
+        }
+        let hot = self.inner.reader();
+        if let Some(id) = codex_item(text) {
+            let check = |db: &rusqlite::Connection| {
+                store::item_started_by(db, &ev.thread, turn, cutoff, id)
+            };
+            let hot_match = check(&hot)?;
+            drop(hot);
+            return if hot_match {
+                Ok(true)
+            } else {
+                self.inner
+                    .archive_reader()
+                    .as_ref()
+                    .map_or(Ok(false), check)
+            };
+        }
+        let bounds = |db: &rusqlite::Connection| {
+            store::itemless_text_bounds(
+                db,
+                &ev.thread,
+                turn,
+                ev.seq,
+                cutoff,
+                codex_phase(text).and_then(Value::as_str),
+            )
+        };
+        let (mut final_seq, mut delta_seq) = bounds(&hot)?;
+        drop(hot);
+        if let Some(archive) = self.inner.archive_reader().as_ref() {
+            let (archived_final, archived_delta) = bounds(archive)?;
+            final_seq = final_seq.max(archived_final);
+            delta_seq = delta_seq.max(archived_delta);
+        }
+        Ok(delta_seq > final_seq)
     }
 
     /// The latest event of `kind` of turn `turn` of `thread`: `twr.db`'s, else the archive's
@@ -2609,8 +2726,10 @@ mod tests {
             moved: Arc::default(),
             batch: 1,
             next_n: 0,
+            cutoff: None,
             answers: HashMap::new(),
             pending_finals: HashSet::new(),
+            deferred: HashSet::new(),
             finished: HashSet::new(),
             held: None,
             phased: false,
@@ -2698,8 +2817,10 @@ mod tests {
             moved: Arc::clone(&moved),
             batch: 1,
             next_n: 0,
+            cutoff: None,
             answers: HashMap::new(),
             pending_finals: HashSet::new(),
+            deferred: HashSet::new(),
             finished: HashSet::new(),
             held: None,
             phased: false,
@@ -2977,8 +3098,10 @@ mod tests {
             moved: Arc::clone(&out.moved),
             batch: 1,
             next_n: 0,
+            cutoff: None,
             answers: HashMap::new(),
             pending_finals: HashSet::new(),
+            deferred: HashSet::new(),
             finished: HashSet::new(),
             held: None,
             phased: false,

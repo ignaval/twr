@@ -168,11 +168,12 @@ const MAX_ANSWERS: usize = MAX_IN_FLIGHT + 4;
 /// watchdog waiting on (its pipe reader ignores it), so the watchdog is reaped only once the
 /// server was, and while the server is there its group can still be killed.
 const WATCHDOG: &str = r#"exec 3<&0 0</dev/null
-t=
-trap 't=1' TERM
+trap ':' TERM
 trap ':' USR1
 "$@" 3<&- &
 p=$!
+# The server inherited the default TERM action. Keep our wait uninterrupted.
+trap '' TERM
 {
     trap '' TERM
     trap 'exit 0' USR1
@@ -182,14 +183,8 @@ p=$!
     kill -KILL 0
 } &
 w=$!
-s=
-while :; do
-t=
 wait "$p" 2>/dev/null
-r=$?
-if [ "$r" -ne 127 ] || [ -z "$s" ]; then s=$r; fi
-[ -n "$t" ] || break
-done
+s=$?
 # The server has exited. Interrupt the pipe reader by signalling our own group,
 # which still belongs to us even if the reader has already exited.
 kill -USR1 0 2>/dev/null
@@ -3510,18 +3505,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_watchdog_keeps_the_exit_status_when_term_forces_a_second_wait() {
-        // Inject TERM before the first wait, after t is reset. Some shells remember a
-        // child's exit for repeated waits, so force the second one to report 127.
-        let script = WATCHDOG.replace(
-            "wait \"$p\" 2>/dev/null",
-            r#"if [ -z "$s" ]; then
-    kill -TERM "$$"
-    wait "$p" 2>/dev/null
-else
-    (exit 127)
-fi"#,
-        );
+    async fn the_watchdog_reports_a_real_exit_127_after_sigterm() {
+        // Signal only the watchdog while the server is still running. Its
+        // exit 127 must be reported even though the watchdog received TERM.
+        let script = WATCHDOG.replace(r#""$@" 3<&- &"#, r#"TWR_TEST_WATCHDOG=$$ "$@" 3<&- &"#);
         let mut watchdog = tokio::process::Command::new("/bin/sh")
             .args([
                 "-c",
@@ -3529,7 +3516,7 @@ fi"#,
                 "twr-whisper-server",
                 "/bin/sh",
                 "-c",
-                "exit 17",
+                r#"sleep 0.1; kill -TERM "$TWR_TEST_WATCHDOG"; sleep 0.1; exit 127"#,
             ])
             .stdin(std::process::Stdio::piped())
             .process_group(0)
@@ -3541,7 +3528,7 @@ fi"#,
             .await
             .expect("the watchdog ends")
             .unwrap();
-        assert_eq!(status.code(), Some(17));
+        assert_eq!(status.code(), Some(127));
         drop(pipe);
     }
 

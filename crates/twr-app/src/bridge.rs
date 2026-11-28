@@ -888,7 +888,7 @@ async fn deliver(
                 .downcast_ref::<twr_core::client::HubClosed>()
                 .and_then(|closed| closed.said.as_ref())
             {
-                return Err(anyhow::anyhow!("{}", refusal.message));
+                return Err(refusal.clone().into());
             }
         }
         return Err(error);
@@ -1741,8 +1741,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let got = got.lock().unwrap().clone();
             if once {
-                let e = format!("{:#}", result.unwrap_err());
-                assert_eq!(e, "the hub is stopping");
+                let response = reply(9, result);
+                assert_eq!(
+                    response["rpc_error"],
+                    json!({"code": twr_core::proto::codes::STOPPING, "message": "the hub is stopping"})
+                );
                 assert_eq!(got, [vec!["hello", "say"]], "no other connection");
             } else {
                 result.unwrap();

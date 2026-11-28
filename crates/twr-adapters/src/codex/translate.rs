@@ -2380,6 +2380,8 @@ impl Translator {
                     let mut codex = Map::new();
                     if let Some(ph) = self.phases.get(item) {
                         codex.insert("phase".into(), ph.clone());
+                    }
+                    if !item.is_empty() {
                         codex.insert("item".into(), Value::String(item.to_string()));
                     }
                     let body = EventBody::AgentText(AgentText {
@@ -2799,18 +2801,17 @@ impl Translator {
                 };
                 // Stored transcripts omit deltas, so an empty completion still carries
                 // the item's phase for readers classifying the rest of the turn.
-                // Preserve the item ID and truncation when the buffer was evicted:
-                // a live speech follower may still have received that item's deltas.
+                // Keep the item ID even after its phase is evicted so a live speech
+                // follower can finish the stream it already heard.
                 if !text.is_empty() || phase.is_some() || truncated {
                     let mut codex = Map::new();
-                    let phased = phase.is_some();
                     if let Some(ph) = phase {
                         codex.insert("phase".into(), ph);
                     }
                     if truncated {
                         codex.insert("truncated".into(), Value::Bool(true));
                     }
-                    if (phased || truncated) && !id.is_empty() {
+                    if !id.is_empty() {
                         codex.insert("item".into(), Value::String(id.to_string()));
                     }
                     let body = EventBody::AgentText(AgentText {
@@ -4273,6 +4274,47 @@ mod tests {
             json!({"item": "lost-phase", "truncated": true})
         );
 
+        let result = notify(
+            &mut phase_test,
+            "item/completed",
+            json!({"item": {
+                "type": "agentMessage", "id": "lost-phase", "text": "First sentence. Last words"
+            }}),
+        );
+        let EventBody::AgentText(final_text) = &result.events[0].body else {
+            panic!("no phaseless final text")
+        };
+        assert_eq!(final_text.text, "First sentence. Last words");
+        assert_eq!(
+            final_text.ext.as_ref().unwrap()["codex"],
+            json!({"item": "lost-phase"})
+        );
+
+        // The phase and text caches evict independently. A startless item can
+        // still recover its whole text from the buffer on a blank completion.
+        let mut phase_test = translator();
+        let result = delta(&mut phase_test, "startless", "Whole recovered answer");
+        let EventBody::AgentText(emitted) = &result.events[0].body else {
+            panic!("no phaseless delta")
+        };
+        assert_eq!(
+            emitted.ext.as_ref().unwrap()["codex"],
+            json!({"item": "startless"})
+        );
+        let result = notify(
+            &mut phase_test,
+            "item/completed",
+            json!({"item": {"type": "agentMessage", "id": "startless", "text": ""}}),
+        );
+        let EventBody::AgentText(final_text) = &result.events[0].body else {
+            panic!("no recovered final text")
+        };
+        assert_eq!(final_text.text, "Whole recovered answer");
+        assert_eq!(
+            final_text.ext.as_ref().unwrap()["codex"],
+            json!({"item": "startless"})
+        );
+
         // Missing turn ids and turns that never finish cannot keep more than 32 items.
         for i in 0..AGENT_TEXT_ITEMS + 4 {
             let id = i.to_string();
@@ -4357,7 +4399,10 @@ mod tests {
                 panic!("no final text for a fresh item")
             };
             assert_eq!(final_text.text, "whole fresh message");
-            assert!(final_text.ext.is_none());
+            assert_eq!(
+                final_text.ext.as_ref().unwrap()["codex"],
+                json!({"item": id})
+            );
         }
         notify(&mut t, "turn/started", json!({"turn": {"id": "next"}}));
         // Deltas suppressed by an existing loss must not consume eviction slots or

@@ -1926,6 +1926,10 @@ pub struct SpeechReadParams {
     /// its last one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<u64>,
+    /// With `follow`: skip answer items whose first delta, or final if they have no deltas,
+    /// has a sequence at or before this value, even if the turn already ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
     /// Read the turn's answer as it is written ([`SpeechItem::Follow`]), from its start;
     /// once the turn ended, its answer as stored.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1955,9 +1959,10 @@ impl From<SpeechRequestParams> for SpeechReadParams {
 
 /// What a hub's `speech.*` does beyond the first version, as `speech.status` lists it
 /// (`features`): `follow`, [`SpeechReadParams::follow`] and the items it sends;
+/// `follow-after`, [`SpeechReadParams::after`];
 /// `attachment`, [`SpeechAttachAck::attachment`] and requests and controls aimed at one
 /// ([`SpeechReadParams::attachment`], [`SpeechControlParams::attachment`]).
-pub const FEATURES: &[&str] = &["follow", "attachment"];
+pub const FEATURES: &[&str] = &["follow", "attachment", "follow-after"];
 
 /// How long a follow waits for its turn to start, in seconds.
 pub const FOLLOW_START_SECS: u64 = 120;
@@ -2654,11 +2659,19 @@ mod tests {
     #[test]
     fn follow_params_and_items() {
         let p: SpeechReadParams = serde_json::from_value(
-            json!({"thread": "o", "turn": 3, "follow": true, "speaker": "d"}),
+            json!({"thread": "o", "turn": 3, "after": 0, "follow": true, "speaker": "d"}),
         )
         .unwrap();
         assert!(p.follow);
         assert_eq!(p.turn, Some(3));
+        assert_eq!(p.after, Some(0));
+        assert_eq!(serde_json::to_value(p).unwrap()["after"], 0);
+        for after in [json!(-1), json!(1.5), json!("2")] {
+            assert!(serde_json::from_value::<SpeechReadParams>(
+                json!({"follow": true, "turn": 3, "after": after})
+            )
+            .is_err());
+        }
         // An older request is the same as before.
         let old: SpeechReadParams = serde_json::from_value(json!({"seq": 4})).unwrap();
         assert_eq!(

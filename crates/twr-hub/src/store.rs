@@ -2910,6 +2910,54 @@ pub fn turn_finals(
     rows.map(|r| r?.into_event()).collect()
 }
 
+/// A tagged item's first text event at or before the cutoff, if it has one.
+pub fn item_started_by(
+    conn: &Connection,
+    thread: &str,
+    turn: u64,
+    cutoff: u64,
+    item: &str,
+) -> anyhow::Result<bool> {
+    let sql = "SELECT EXISTS (
+        SELECT 1 FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
+        AND seq <= ?3 AND json_extract(data, '$.ext.codex.item') = ?4
+        AND (json_extract(data, '$.delta') = 1 OR json_extract(data, '$.final') = 1)
+    )";
+    Ok(conn.prepare_cached(sql)?.query_row(
+        params![thread, to_i64(turn)?, to_i64(cutoff)?, item],
+        |row| row.get(0),
+    )?)
+}
+
+/// Itemless fragments are delimited by their finals. Find the latest preceding
+/// final and the latest delta of the same phase at or before the cutoff, so
+/// callers can compare them even when they are in different databases.
+pub fn itemless_text_bounds(
+    conn: &Connection,
+    thread: &str,
+    turn: u64,
+    before: u64,
+    cutoff: u64,
+    phase: Option<&str>,
+) -> anyhow::Result<(Option<i64>, Option<i64>)> {
+    let sql = "SELECT
+        MAX(CASE WHEN json_extract(data, '$.final') = 1 THEN seq END),
+        MAX(CASE WHEN seq <= ?4 AND json_extract(data, '$.delta') = 1
+                 AND json_extract(data, '$.ext.codex.phase') IS ?5 THEN seq END)
+        FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
+        AND seq < ?3 AND nullif(json_extract(data, '$.ext.codex.item'), '') IS NULL";
+    Ok(conn.prepare_cached(sql)?.query_row(
+        params![
+            thread,
+            to_i64(turn)?,
+            to_i64(before)?,
+            to_i64(cutoff)?,
+            phase
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
 /// Whether this item had a phased answer final earlier in the followed portion of the turn.
 pub fn has_answer_final(
     conn: &Connection,

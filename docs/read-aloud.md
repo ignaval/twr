@@ -603,6 +603,10 @@ writes what its agents read.
 - `follow: true`: read the answer of a turn as it is written;
 - `turn`: which turn (one that has not started yet is waited for, two minutes at most); else
   the turn of the event `seq`, else the thread's turn running now, else its last one;
+- `after`: with `follow`, an optional non-negative event sequence. Skips each answer item
+  whose first delta (or final if it has no deltas) has a sequence at or before `after`, both
+  while the turn is running and after it ends. Omit it to read the whole answer. A hub that
+  supports it lists `"follow-after"` in `speech.status`'s `features`.
 - `attachment`: only the speaker of this registration (the `attachment` of its `attached`
   line), never another speaker of the same device. Once it is gone (it detached, quit, or
   was replaced, a reconnect included) the request fails with `not_found` ("the speaker is
