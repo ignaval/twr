@@ -2734,10 +2734,10 @@ const TURN_FINALS: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
-     AND json_extract(data, '$.final') = 1 AND ",
+     AND CASE WHEN json_valid(data) THEN json_extract(data, '$.final') = 1 AND ",
     nonblank_agent_text!(),
     "
-     ORDER BY +seq DESC LIMIT ?3"
+     END ORDER BY +seq DESC LIMIT ?3"
 );
 
 /// [`turn_has_phase`], independent of the page of final texts read for the answer.
@@ -2920,8 +2920,10 @@ pub fn item_started_by(
 ) -> anyhow::Result<bool> {
     let sql = "SELECT EXISTS (
         SELECT 1 FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
-        AND seq <= ?3 AND json_extract(data, '$.ext.codex.item') = ?4
-        AND (json_extract(data, '$.delta') = 1 OR json_extract(data, '$.final') = 1)
+        AND seq <= ?3 AND CASE WHEN json_valid(data) THEN
+            json_extract(data, '$.ext.codex.item') = ?4
+            AND (json_extract(data, '$.delta') = 1 OR json_extract(data, '$.final') = 1)
+        END
     )";
     Ok(conn.prepare_cached(sql)?.query_row(
         params![thread, to_i64(turn)?, to_i64(cutoff)?, item],
@@ -2929,9 +2931,9 @@ pub fn item_started_by(
     )?)
 }
 
-/// Itemless fragments are delimited by their finals. Find the latest preceding
-/// final and the latest delta of the same phase at or before the cutoff, so
-/// callers can compare them even when they are in different databases.
+/// Find the latest preceding itemless final of this phase (or without a phase)
+/// and the latest itemless delta of this phase by the cutoff. Callers can
+/// compare the sequences even when they are in different databases.
 pub fn itemless_text_bounds(
     conn: &Connection,
     thread: &str,
@@ -2941,11 +2943,15 @@ pub fn itemless_text_bounds(
     phase: Option<&str>,
 ) -> anyhow::Result<(Option<i64>, Option<i64>)> {
     let sql = "SELECT
-        MAX(CASE WHEN json_extract(data, '$.final') = 1 THEN seq END),
+        MAX(CASE WHEN json_extract(data, '$.final') = 1
+                 AND (json_extract(data, '$.ext.codex.phase') IS ?5
+                      OR json_extract(data, '$.ext.codex.phase') IS NULL) THEN seq END),
         MAX(CASE WHEN seq <= ?4 AND json_extract(data, '$.delta') = 1
                  AND json_extract(data, '$.ext.codex.phase') IS ?5 THEN seq END)
         FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
-        AND seq < ?3 AND nullif(json_extract(data, '$.ext.codex.item'), '') IS NULL";
+        AND seq < ?3 AND CASE WHEN json_valid(data) THEN
+            nullif(json_extract(data, '$.ext.codex.item'), '') IS NULL
+        END";
     Ok(conn.prepare_cached(sql)?.query_row(
         params![
             thread,
@@ -2958,7 +2964,7 @@ pub fn itemless_text_bounds(
     )?)
 }
 
-/// Whether this item had a phased answer final earlier in the followed portion of the turn.
+/// Whether this item had a readable phased final earlier in the followed portion of the turn.
 pub fn has_answer_final(
     conn: &Connection,
     thread: &str,
@@ -2967,12 +2973,16 @@ pub fn has_answer_final(
     before: u64,
     item: &str,
 ) -> anyhow::Result<bool> {
-    let sql = "SELECT EXISTS (
-        SELECT 1 FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
-        AND seq > ?3 AND seq < ?4 AND json_extract(data, '$.final') = 1
-        AND json_extract(data, '$.ext.codex.phase') = 'final_answer'
-        AND json_extract(data, '$.ext.codex.item') = ?5
-    )";
+    let sql = concat!(
+        "SELECT EXISTS (
+            SELECT 1 FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
+            AND seq > ?3 AND seq < ?4 AND CASE WHEN json_valid(data) THEN
+                json_extract(data, '$.final') = 1
+                AND json_extract(data, '$.ext.codex.phase') = 'final_answer'
+                AND json_extract(data, '$.ext.codex.item') = ?5 AND ",
+        nonblank_agent_text!(),
+        " END)"
+    );
     let mut stmt = conn.prepare_cached(sql)?;
     Ok(stmt.query_row(
         params![thread, to_i64(turn)?, to_i64(after)?, to_i64(before)?, item],
@@ -3290,6 +3300,48 @@ mod tests {
             is_final: true,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn follow_lookups_ignore_malformed_rows_and_use_matching_final_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let archive = crate::archive::path_of(&db);
+        let store = Store::open(&db).unwrap();
+        let archived = crate::archive::open(&archive).unwrap();
+        for conn in [store.conn(), &archived] {
+            conn.execute_batch(
+                r#"INSERT INTO events (thread, seq, id, v, ts, turn, source, kind, data) VALUES
+                     ('t1',  9, 'bad',  1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text', 'malformed'),
+                     ('t1', 10, 'd1',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":"prefix","delta":true,"ext":{"codex":{"phase":"final_answer"}}}'),
+                     ('t1', 11, 'f1',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":"commentary","final":true,"ext":{"codex":{"phase":"commentary"}}}'),
+                     ('t1', 12, 'f2',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":"","final":true,"ext":{"codex":{"phase":"final_answer"}}}'),
+                     ('t1', 13, 'f3',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":"","final":true,"ext":{"codex":{"phase":null}}}'),
+                     ('t1', 14, 'd2',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":"prefix","delta":true,"ext":{"codex":{"phase":"final_answer","item":"A"}}}'),
+                     ('t1', 15, 'f4',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":" \t\u2003","final":true,"ext":{"codex":{"phase":"final_answer","item":"A"}}}'),
+                     ('t1', 16, 'f5',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":"answer","final":true,"ext":{"codex":{"phase":"final_answer","item":"A"}}}');"#,
+            )
+            .unwrap();
+            assert!(!item_started_by(conn, "t1", 1, 13, "A").unwrap());
+            assert!(item_started_by(conn, "t1", 1, 14, "A").unwrap());
+            let bounds = |before| {
+                itemless_text_bounds(conn, "t1", 1, before, 10, Some("final_answer")).unwrap()
+            };
+            assert_eq!(bounds(12), (None, Some(10)));
+            assert_eq!(bounds(13), (Some(12), Some(10)));
+            assert_eq!(bounds(14), (Some(13), Some(10)));
+            assert!(!has_answer_final(conn, "t1", 1, 0, 16, "A").unwrap());
+            assert!(has_answer_final(conn, "t1", 1, 0, 17, "A").unwrap());
+            let finals = turn_finals(conn, "t1", 1, 10).unwrap();
+            assert_eq!(finals.iter().map(|ev| ev.seq).collect::<Vec<_>>(), [16, 11]);
+        }
     }
 
     #[test]

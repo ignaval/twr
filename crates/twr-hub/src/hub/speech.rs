@@ -1199,10 +1199,9 @@ enum Next {
     Quit,
 }
 
-/// A follow (`speech.request` with `follow`): reads turn `turn` of `thread`, skipping answers
-/// that began at or before the optional cutoff,
-/// and sends its answer to `targets` as it is written (`docs/read-aloud.md`, "As it is
-/// written"):
+/// A follow (`speech.request` with `follow`): reads the answer of turn `turn` of `thread`
+/// to `targets` as it is written (`docs/read-aloud.md`, "As it is written"). Items that
+/// began by the optional cutoff are read whole when their final arrives past it:
 ///
 /// - **Answer only.** A delta Codex marks `final_answer` (`ext.codex.phase`, from its item's
 ///   start) is read as it comes, cut where it reads by itself ([`Streamed`]); commentary, and
@@ -1239,8 +1238,10 @@ struct Follower {
     batch: u64,
     /// The next message's `n`.
     next_n: u32,
-    /// The request skips answer items that started at or before this sequence.
+    /// Stream only items that began after this sequence and read only finals past it.
     cutoff: Option<u64>,
+    /// Cutoff verdicts for tagged items and the current itemless answer, if any.
+    cutoff_items: HashMap<Option<String>, bool>,
     /// Each answer still buffering text.
     answers: HashMap<Option<String>, Answer>,
     /// Items already ended in speech but still awaiting a phased final in the log.
@@ -1405,16 +1406,17 @@ impl Follower {
             // Interrupted (a message sent now): its end comes, not completed.
             EventBody::TurnInterrupted(_) => Next::Finish,
             EventBody::AgentText(t)
-                if t.delta
-                    && !t.is_final
-                    && phase_kind(t) == Some(MsgKind::Reply)
-                    && !self.before_cutoff(ev, t) =>
+                if t.delta && !t.is_final && phase_kind(t) == Some(MsgKind::Reply) =>
             {
                 self.on_delta(ev, t).await
             }
             EventBody::AgentText(t) if t.is_final => match phase_kind(t) {
-                Some(MsgKind::Reply) if !self.before_cutoff(ev, t) => {
-                    self.on_answer(ev, t, true).await
+                Some(MsgKind::Reply) => {
+                    let next = self.on_answer(ev, t, true).await;
+                    if codex_item(t).is_none() {
+                        self.cutoff_items.remove(&None);
+                    }
+                    next
                 }
                 Some(_) => Next::Go,
                 None if codex_phase(t).is_none()
@@ -1426,9 +1428,13 @@ impl Follower {
                 {
                     self.on_answer(ev, t, false).await
                 }
-                None if t.text.trim().is_empty() => Next::Go,
                 None => {
-                    self.held = Some(Arc::clone(ev));
+                    if codex_phase(t).is_none() && codex_item(t).is_none() {
+                        self.cutoff_items.remove(&None);
+                    }
+                    if !t.text.trim().is_empty() {
+                        self.held = Some(Arc::clone(ev));
+                    }
                     Next::Go
                 }
             },
@@ -1442,16 +1448,28 @@ impl Follower {
         }
     }
 
-    fn before_cutoff(&self, ev: &Event, text: &AgentText) -> bool {
-        self.cutoff.is_some_and(|cutoff| {
-            if self.answers.contains_key(&codex_item(text).map(str::to_owned)) {
-                return false;
-            }
-            self.hub.answer_started_by(ev, text, self.turn, cutoff).unwrap_or_else(|e| {
-                tracing::warn!(thread = %self.thread, seq = ev.seq, error = %e, "cannot check when an answer began");
+    fn before_cutoff(&mut self, ev: &Event, text: &AgentText, key: &Option<String>) -> bool {
+        let Some(cutoff) = self.cutoff else {
+            return false;
+        };
+        if self.answers.contains_key(key) {
+            return false;
+        }
+        if let Some(&before) = self.cutoff_items.get(key) {
+            return before;
+        }
+        let before = self
+            .hub
+            .answer_started_by(ev, text, self.turn, cutoff)
+            .unwrap_or_else(|e| {
+                tracing::warn!(thread = %self.thread, seq = ev.seq, error = %e, "cannot check when an answer began; waiting for its final");
                 true
-            })
-        })
+            });
+        // Always track the itemless answer, whose key is reused at each boundary.
+        if key.is_none() || self.cutoff_items.len() < FOLLOW_FINISHED_MAX {
+            self.cutoff_items.insert(key.clone(), before);
+        }
+        before
     }
 
     /// Find a stream, allowing undifferentiated fragments to continue an unambiguous stream.
@@ -1499,6 +1517,9 @@ impl Follower {
 
     /// A delta of the final answer.
     async fn on_delta(&mut self, ev: &Event, t: &AgentText) -> Next {
+        if self.cutoff.is_some_and(|cutoff| ev.seq <= cutoff) {
+            return Next::Go;
+        }
         let item = codex_item(t);
         if item.is_some_and(|id| {
             id.len() > FOLLOW_ITEM_ID_MAX
@@ -1508,9 +1529,22 @@ impl Follower {
         }) {
             return Next::Go;
         }
-        if self.deferred.len() >= FOLLOW_FINISHED_MAX
-            && !self.answers.contains_key(&item.map(str::to_owned))
-        {
+        let key = item.map(str::to_owned);
+        if !self.answers.contains_key(&key) {
+            if self.deferred.len() >= FOLLOW_FINISHED_MAX {
+                return Next::Go;
+            }
+            if let Some(id) = item.filter(|_| {
+                self.cutoff.is_some()
+                    && self.cutoff_items.len() >= FOLLOW_FINISHED_MAX
+                    && !self.cutoff_items.contains_key(&key)
+            }) {
+                // A new item without room for its verdict can still be read whole.
+                self.deferred.insert(id.to_owned());
+                return Next::Go;
+            }
+        }
+        if self.before_cutoff(ev, t, &key) {
             return Next::Go;
         }
         let Some(key) = self.answer_key(item, true) else {
@@ -1566,32 +1600,36 @@ impl Follower {
     async fn on_answer(&mut self, ev: &Event, t: &AgentText, phased: bool) -> Next {
         let item = codex_item(t);
         let oversized = item.is_some_and(|id| id.len() > FOLLOW_ITEM_ID_MAX);
-        if let Some(id) = item {
-            if self.pending_finals.contains(id) {
-                if phased {
-                    self.pending_finals.remove(id);
-                    if self.finished.len() < FOLLOW_FINISHED_MAX {
-                        self.finished.insert(id.to_owned());
-                    }
-                }
-                return Next::Go;
-            }
-            if self.finished_before(id, ev.seq) {
-                return Next::Go;
-            }
+        let pending = item.is_some_and(|id| self.pending_finals.contains(id));
+        if !pending && item.is_some_and(|id| self.finished_before(id, ev.seq)) {
+            return Next::Go;
         }
         let (full, whole) = hydrated(&self.hub, ev);
         let text = match &full.body {
             EventBody::AgentText(f) => f,
             _ => t,
         };
+        let blank = text.text.trim().is_empty();
+        if let Some(id) = item.filter(|_| pending) {
+            if phased && !blank {
+                self.pending_finals.remove(id);
+                self.mark_finished(id.to_owned());
+            }
+            return Next::Go;
+        }
+        if self.cutoff.is_some_and(|cutoff| ev.seq <= cutoff) {
+            // Remember readable finals from the live portion so later copies stay silent.
+            if let Some(id) = item.filter(|_| phased && !blank && !oversized) {
+                self.mark_finished(id.to_owned());
+            }
+            return Next::Go;
+        }
         let cut = !whole
             || text
                 .ext
                 .as_ref()
                 .and_then(|ext| ext.get("codex")?.get("truncated")?.as_bool())
                 == Some(true);
-        let blank = text.text.trim().is_empty();
         let answer = if oversized {
             None
         } else {
@@ -1600,17 +1638,30 @@ impl Follower {
                 && item.is_none_or(|id| {
                     self.deferred.len() < FOLLOW_FINISHED_MAX && !self.deferred.contains(id)
                 });
+            let key = item.map(str::to_owned);
+            // An item waiting to be read whole must leave other drafts alone.
+            let can_relabel = if item.is_some() {
+                self.answers.contains_key(&None)
+            } else {
+                !self.answers.is_empty()
+            };
+            let match_unlabelled =
+                match_unlabelled && !(can_relabel && self.before_cutoff(ev, t, &key));
             let Some(key) = self.answer_key(item, match_unlabelled) else {
                 return Next::Go;
             };
             let answer = self.answers.remove(&key);
-            if let Some(id) = key {
-                if !phased {
-                    // A phaseless completion can only close an exact match. Keep
-                    // its ID until a phased final can also be found in the log.
+            let readable = !blank
+                || answer
+                    .as_ref()
+                    .is_some_and(|cur| cur.n.is_some() || !cur.text.text().trim().is_empty());
+            if let Some(id) = key.filter(|_| readable) {
+                if phased && (!blank || self.finished.len() < FOLLOW_FINISHED_MAX) {
+                    self.mark_finished(id);
+                } else {
+                    // A blank or phaseless final can close a draft. Keep its ID
+                    // until a readable phased final is available in the event log.
                     self.pending_finals.insert(id);
-                } else if self.finished.len() < FOLLOW_FINISHED_MAX {
-                    self.finished.insert(id);
                 }
             }
             answer
@@ -1657,6 +1708,13 @@ impl Follower {
         }
     }
 
+    fn mark_finished(&mut self, id: String) {
+        self.cutoff_items.remove(&Some(id.clone()));
+        if self.finished.len() < FOLLOW_FINISHED_MAX {
+            self.finished.insert(id);
+        }
+    }
+
     /// Ends open items in their playback order. A withdrawn turn discards their
     /// remaining audio; otherwise report a cut when a delta was left unread.
     async fn end_answers(&mut self, drop: bool) -> bool {
@@ -1689,11 +1747,13 @@ impl Follower {
         if !self.end_answers(false).await {
             return false;
         }
-        let reply = self.held.take().filter(|_| self.completed && !self.phased);
+        let reply = self.held.take().filter(|ev| {
+            self.completed && !self.phased && self.cutoff.is_none_or(|cutoff| ev.seq > cutoff)
+        });
         if let Some(h) = reply {
             let (full, whole) = hydrated(&self.hub, &h);
             if let EventBody::AgentText(t) = &full.body {
-                if t.text.trim().is_empty() || self.before_cutoff(&h, t) {
+                if t.text.trim().is_empty() {
                     return !self.targets.is_empty();
                 }
                 let (text, cut) = cap_text(&t.text, TEXT_MAX);
@@ -2207,6 +2267,7 @@ impl Hub {
                 batch,
                 next_n: 0,
                 cutoff: p.after,
+                cutoff_items: HashMap::new(),
                 answers: HashMap::new(),
                 pending_finals: HashSet::new(),
                 deferred: HashSet::new(),
@@ -2267,7 +2328,7 @@ impl Hub {
             texts.truncate(limit);
         }
         texts.reverse();
-        let candidates = if phased {
+        let mut answers: Vec<_> = if phased {
             let mut seen = HashSet::new();
             texts
                 .into_iter()
@@ -2294,16 +2355,8 @@ impl Hub {
         } else {
             Vec::new()
         };
-        let Some(cutoff) = cutoff else {
-            return Ok(candidates);
-        };
-        let mut answers = Vec::new();
-        for ev in candidates {
-            if let EventBody::AgentText(t) = &ev.body {
-                if !self.answer_started_by(&ev, t, turn, cutoff)? {
-                    answers.push(ev);
-                }
-            }
+        if let Some(cutoff) = cutoff {
+            answers.retain(|ev| ev.seq > cutoff);
         }
         Ok(answers)
     }
@@ -2727,6 +2780,7 @@ mod tests {
             batch: 1,
             next_n: 0,
             cutoff: None,
+            cutoff_items: HashMap::new(),
             answers: HashMap::new(),
             pending_finals: HashSet::new(),
             deferred: HashSet::new(),
@@ -2818,6 +2872,7 @@ mod tests {
             batch: 1,
             next_n: 0,
             cutoff: None,
+            cutoff_items: HashMap::new(),
             answers: HashMap::new(),
             pending_finals: HashSet::new(),
             deferred: HashSet::new(),
@@ -3099,6 +3154,7 @@ mod tests {
             batch: 1,
             next_n: 0,
             cutoff: None,
+            cutoff_items: HashMap::new(),
             answers: HashMap::new(),
             pending_finals: HashSet::new(),
             deferred: HashSet::new(),
@@ -3123,6 +3179,70 @@ mod tests {
             _tx: tx,
             rx,
         }
+    }
+
+    #[tokio::test]
+    async fn follower_reuses_cutoff_verdict_and_bypasses_it_for_deferred_items() {
+        use twr_core::event::Source;
+
+        let FailingFollow {
+            _dir,
+            hub,
+            db,
+            mut follower,
+            ..
+        } = failing_follower(Duration::from_secs(FOLLOW_MAX_SECS)).await;
+        db.execute_batch("ALTER TABLE events_hidden RENAME TO events")
+            .unwrap();
+        let delta = |id: &str| {
+            Arc::new(
+                hub.append(
+                    "c1",
+                    Some(1),
+                    Source::Hub,
+                    EventBody::AgentText(AgentText {
+                        text: "Draft. ".into(),
+                        delta: true,
+                        ext: Some(serde_json::Map::from_iter([(
+                            "codex".into(),
+                            json!({"phase": "final_answer", "item": id}),
+                        )])),
+                        ..Default::default()
+                    }),
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+        let old = delta("old");
+        follower.cutoff = Some(old.seq);
+        follower.on_event(&delta("old")).await;
+        let old_key = Some("old".to_owned());
+        assert_eq!(follower.cutoff_items.get(&old_key), Some(&true));
+
+        // With the original delta gone, a second lookup would let the suffix stream.
+        db.execute("DELETE FROM events WHERE id = ?1", [&old.id])
+            .unwrap();
+        follower.on_event(&delta("old")).await;
+        assert!(follower.answers.is_empty());
+
+        for id in ["capacity", "pending", "finished"] {
+            match id {
+                "capacity" => follower.deferred.insert(id.to_owned()),
+                "pending" => follower.pending_finals.insert(id.to_owned()),
+                _ => follower.finished.insert(id.to_owned()),
+            };
+            follower.on_event(&delta(id)).await;
+            assert!(!follower.cutoff_items.contains_key(&Some(id.to_owned())));
+        }
+        follower
+            .cutoff_items
+            .extend((0..FOLLOW_FINISHED_MAX - 1).map(|n| (Some(n.to_string()), true)));
+        follower.on_event(&delta("overflow")).await;
+        assert_eq!(follower.cutoff_items.len(), FOLLOW_FINISHED_MAX);
+        assert!(follower.deferred.contains("overflow"));
+        assert!(follower.answers.is_empty());
+        hub.shutdown().await;
     }
 
     /// A follow whose subscription keeps failing still ends at its deadline (its end sent),

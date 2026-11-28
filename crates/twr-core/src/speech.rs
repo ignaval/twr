@@ -1926,8 +1926,8 @@ pub struct SpeechReadParams {
     /// its last one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<u64>,
-    /// With `follow`: skip answer items whose first delta, or final if they have no deltas,
-    /// has a sequence at or before this value, even if the turn already ended.
+    /// With `follow`: stream only items that started after this sequence. Read items that
+    /// started earlier whole if their final is past it, even if the turn already ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
     /// Read the turn's answer as it is written ([`SpeechItem::Follow`]), from its start;

@@ -2644,7 +2644,7 @@ async fn a_turn_that_ended_reads_its_answer_and_old_requests_are_unchanged() {
 }
 
 #[tokio::test]
-async fn follow_after_skips_whole_items_in_running_and_ended_turns() {
+async fn follow_after_reads_straddling_items_whole_in_running_and_ended_turns() {
     let th = start().await;
     let h = &th.hub;
     thread_of(h, "c1", "codex");
@@ -2654,7 +2654,8 @@ async fn follow_after_skips_whole_items_in_running_and_ended_turns() {
         turn(h, "c1", n, TurnFrom::User, None);
         codex(h, "c1", n, "Already finished.", "final_answer", "A", true);
         let first_delta = codex(h, "c1", n, "Old prefix. ", "final_answer", "B", false);
-        let cutoff = first_delta.seq;
+        let cutoff = say(h, "c1", n, "At the boundary.", Some("commentary")).seq;
+        assert_eq!(cutoff, first_delta.seq + 1);
         codex(h, "c1", n, "Old suffix. ", "final_answer", "B", false);
         codex(
             h,
@@ -2714,8 +2715,12 @@ async fn follow_after_skips_whole_items_in_running_and_ended_turns() {
             .unwrap();
         assert_eq!(response["following"], !ended);
         if ended {
-            assert_eq!(response["count"], 2);
-            replaced(&mut link, 2).await;
+            assert_eq!(response["count"], 3);
+            replaced(&mut link, 3).await;
+            assert_eq!(
+                msg(&next_follow(&mut link).await).2,
+                "Old prefix. Old suffix."
+            );
             assert_eq!(msg(&next_follow(&mut link).await).2, "New prefix. New tail");
             assert_eq!(msg(&next_follow(&mut link).await).2, "New final.");
             let response = th
@@ -2739,9 +2744,10 @@ async fn follow_after_skips_whole_items_in_running_and_ended_turns() {
             }
         } else {
             let batch = follow_batch(&next_follow(&mut link).await);
+            part_said(&mut link, 0, "Old prefix. Old suffix.").await;
             assert_eq!(
                 part(&next_follow(&mut link).await),
-                (0, "New prefix. ", false, false, false)
+                (1, "New prefix. ", false, false, false)
             );
             codex(
                 h,
@@ -2752,9 +2758,9 @@ async fn follow_after_skips_whole_items_in_running_and_ended_turns() {
                 "C",
                 true,
             );
-            part_said(&mut link, 0, "New tail").await;
+            part_said(&mut link, 1, "New tail").await;
             codex(h, "c1", n, "New final.", "final_answer", "D", true);
-            part_said(&mut link, 1, "New final.").await;
+            part_said(&mut link, 2, "New final.").await;
             end(h, "c1", n);
             assert_eq!(follow_ended(&mut link).await, batch);
         }
@@ -2773,7 +2779,7 @@ async fn follow_after_skips_whole_items_in_running_and_ended_turns() {
 }
 
 #[tokio::test]
-async fn follow_after_uses_the_first_delta_of_an_itemless_reply() {
+async fn follow_after_reads_an_itemless_unphased_reply_by_its_final() {
     let th = start().await;
     let h = &th.hub;
     thread_of(h, "c1", "fake");
@@ -2795,9 +2801,51 @@ async fn follow_after_uses_the_first_delta_of_an_itemless_reply() {
     let batch = follow_batch(&next_follow(&mut link).await);
     say(h, "c1", 1, "Old prefix and tail.", None);
     end(h, "c1", 1);
+    part_said(&mut link, 0, "Old prefix and tail.").await;
     assert_eq!(follow_ended(&mut link).await, batch);
     let response = th.call("speech.request", follow).await.unwrap();
-    assert_eq!(response["count"], 0);
+    assert_eq!(response["count"], 1);
+    replaced(&mut link, 1).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, "Old prefix and tail.");
+    drop(link);
+    th.stop().await;
+}
+
+#[tokio::test]
+async fn itemless_commentary_does_not_end_a_cutoff_deferred_answer() {
+    let th = start().await;
+    let h = &th.hub;
+    thread_of(h, "c1", "codex");
+    let (_, mut link) = attach(&th, &speaker("dev1")).await.unwrap();
+    turn(h, "c1", 1, TurnFrom::User, None);
+    let cutoff = codex(h, "c1", 1, "Old prefix. ", "final_answer", "", false).seq;
+    say(h, "c1", 1, "Commentary.", Some("commentary"));
+    let request = json!({"thread": "c1", "follow": true, "turn": 1, "after": cutoff});
+    th.call("speech.request", request.clone()).await.unwrap();
+    let batch = follow_batch(&next_follow(&mut link).await);
+
+    codex(h, "c1", 1, "First suffix. ", "final_answer", "", false);
+    say(h, "c1", 1, "More commentary.", Some("commentary"));
+    codex(h, "c1", 1, "Second suffix. ", "final_answer", "", false);
+    let whole = "Old prefix. First suffix. Second suffix.";
+    say(h, "c1", 1, whole, Some("final_answer"));
+    part_said(&mut link, 0, whole).await;
+
+    codex(h, "c1", 1, "Fresh answer. ", "final_answer", "", false);
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (1, "Fresh answer. ", false, false, false)
+    );
+    say(h, "c1", 1, "Fresh answer. Tail.", Some("final_answer"));
+    part_said(&mut link, 1, "Tail.").await;
+    end(h, "c1", 1);
+    assert_eq!(follow_ended(&mut link).await, batch);
+
+    let response = th.call("speech.request", request).await.unwrap();
+    assert_eq!(response["count"], 2);
+    replaced(&mut link, 2).await;
+    assert_eq!(msg(&next_follow(&mut link).await).2, whole);
+    assert_eq!(msg(&next_follow(&mut link).await).2, "Fresh answer. Tail.");
     drop(link);
     th.stop().await;
 }
@@ -2995,6 +3043,72 @@ async fn a_followed_answer_ends_truncated_at_text_max() {
             (n, "Complete.", true, false, false)
         );
     }
+    // The event-log fallback skips blank finals that had nothing to read.
+    codex(
+        h,
+        "c1",
+        1,
+        " \u{2003}",
+        "final_answer",
+        "first-readable",
+        true,
+    );
+    codex(
+        h,
+        "c1",
+        1,
+        "Readable.",
+        "final_answer",
+        "first-readable",
+        true,
+    );
+    part_said(&mut link, 515, "Readable.").await;
+    codex(
+        h,
+        "c1",
+        1,
+        "Silent duplicate.",
+        "final_answer",
+        "first-readable",
+        true,
+    );
+
+    // A blank final that closed spoken text still suppresses subsequent copies.
+    codex(
+        h,
+        "c1",
+        1,
+        "Already spoken. ",
+        "final_answer",
+        "blank-end",
+        false,
+    );
+    assert_eq!(
+        part(&next_follow(&mut link).await),
+        (516, "Already spoken. ", false, false, false)
+    );
+    codex(h, "c1", 1, "", "final_answer", "blank-end", true);
+    part_said(&mut link, 516, "").await;
+    codex(h, "c1", 1, "", "final_answer", "blank-end", true);
+    codex(
+        h,
+        "c1",
+        1,
+        "Already spoken.",
+        "final_answer",
+        "blank-end",
+        true,
+    );
+    codex(
+        h,
+        "c1",
+        1,
+        "Silent duplicate.",
+        "final_answer",
+        "blank-end",
+        true,
+    );
+
     codex(h, "c1", 1, "Complete. ", "final_answer", "514", false);
     codex(h, "c1", 1, "Complete.", "final_answer", "514", true);
     full.push_str("```\n\nDone.");
@@ -3445,6 +3559,24 @@ async fn a_blank_final_closes_only_its_matching_streamed_answer() {
     );
     codex(h, "c1", 1, "Two. The tail", "final_answer", "m2", true);
     part_said(&mut link, 1, "The tail").await;
+    codex(h, "c1", 1, "  ", "final_answer", "blank-draft", false);
+    codex(h, "c1", 1, "", "final_answer", "blank-draft", true);
+    for (n, id) in ["never-streamed", "another-item", "blank-draft"]
+        .into_iter()
+        .enumerate()
+    {
+        codex(
+            h,
+            "c1",
+            1,
+            "First readable final.",
+            "final_answer",
+            id,
+            true,
+        );
+        part_said(&mut link, 2 + n as u32, "First readable final.").await;
+        codex(h, "c1", 1, "Silent duplicate.", "final_answer", id, true);
+    }
     end(h, "c1", 1);
     follow_ended(&mut link).await;
     drop(link);
