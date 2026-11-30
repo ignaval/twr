@@ -405,16 +405,17 @@ async fn a_turn_left_open_behind_a_jobs_wake_gets_a_hung_card() {
     hub.start_job(&api, req, Source::User("test".into()))
         .unwrap();
     let evs = until(&hub, &api, |e| hung_card(e).is_some()).await;
-    // While the job ran, the silent turn was no stall.
+    // While the job ran, the silent turn was no stall. (Compared by log position: a stall
+    // raised in the millisecond the job ended carries its end's time.)
     let job_end = evs
         .iter()
         .find(|e| matches!(&e.body, EventBody::TaskUpdated(t) if !t.running))
         .unwrap()
-        .ts;
+        .seq;
     assert!(evs
         .iter()
         .filter(|e| matches!(&e.body, EventBody::AttentionRaised(p) if p.reason == AttentionReason::Stalled))
-        .all(|e| e.ts > job_end));
+        .all(|e| e.seq > job_end));
     let card = hung_card(&evs).unwrap();
     assert_eq!(card.options, [HUNG_INTERRUPT, HUNG_WAIT]);
     assert!(
@@ -549,13 +550,14 @@ async fn background_work_waiting_on_a_job_does_not_stall() {
     let job_end = evs
         .iter()
         .find(|e| matches!(&e.body, EventBody::TaskUpdated(t) if !t.running))
-        .map(|e| e.ts)
+        .map(|e| e.seq)
         .expect("no stall before the job ended");
     let stall = evs
         .iter()
         .find(|e| matches!(&e.body, EventBody::AttentionRaised(p) if p.reason == AttentionReason::Stalled))
         .unwrap();
-    assert!(stall.ts > job_end);
+    // By log position: a stall raised in the millisecond the job ended carries its end's time.
+    assert!(stall.seq > job_end);
     assert_eq!(
         stalls(&evs)[0].summary,
         "No activity for 1 s from its background tasks"
