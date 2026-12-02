@@ -1126,6 +1126,67 @@ fn reasoning_only_when_thinking() {
 }
 
 #[test]
+fn image_generation_is_a_tool_call_with_its_saved_file() {
+    let mut tr = new_translator(&cfg("manual"), TranslatorOptions::default());
+    tr.start();
+    tr.translate(r#"{"id":1,"result":{}}"#);
+    tr.translate(OPENED_MANUAL);
+    tr.send("draw a fox", 1);
+    let started = tr.translate(
+        r#"{"method":"item/started","params":{"item":{"type":"imageGeneration","id":"ig_1","status":"in_progress","revisedPrompt":null,"result":""},"threadId":"th","turnId":"T-1"}}"#,
+    );
+    let done = tr.translate(
+        r#"{"method":"item/completed","params":{"item":{"type":"imageGeneration","id":"ig_1","status":"completed","revisedPrompt":"A red fox in snow","result":"iVBORw0KGgo=","savedPath":"/home/u/.codex/generated_images/th/ig_1.png"},"threadId":"th","turnId":"T-1"}}"#,
+    );
+    let calls: Vec<&AgentToolCall> = started
+        .events
+        .iter()
+        .chain(&done.events)
+        .filter_map(|e| match &e.body {
+            EventBody::AgentToolCall(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool, "image_generation");
+    assert!(!calls[0].risky);
+    let [result] = &done.events[..] else {
+        panic!("{:?}", done.events)
+    };
+    let EventBody::AgentToolResult(r) = &result.body else {
+        panic!("{:?}", result.body)
+    };
+    assert!(r.ok);
+    assert_eq!(r.call_id, "ig_1");
+    assert_eq!(
+        ext(&r.ext, "saved_path"),
+        "/home/u/.codex/generated_images/th/ig_1.png"
+    );
+    // The inline image is not kept with the events.
+    assert!(started
+        .events
+        .iter()
+        .chain(&done.events)
+        .all(|e| e.raw.is_none()));
+
+    // A failed generation saves nothing.
+    let failed = tr.translate(
+        r#"{"method":"item/completed","params":{"item":{"type":"imageGeneration","id":"ig_2","status":"failed","revisedPrompt":null,"failure":{"type":"usageLimitExceeded","limitId":"img"},"savedPath":"/tmp/x.png"},"threadId":"th","turnId":"T-1"}}"#,
+    );
+    let r = failed
+        .events
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::AgentToolResult(r) => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!r.ok);
+    assert_eq!(r.output_summary, "usageLimitExceeded");
+    assert!(ext(&r.ext, "saved_path").is_null());
+}
+
+#[test]
 fn user_input_request_raises_one_question_per_question() {
     let (mut tr, _) = fed_until("approve", "\"id\":3,\"result\"");
     let out = tr.translate(

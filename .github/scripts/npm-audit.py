@@ -19,12 +19,31 @@ import subprocess
 import sys
 
 # Advisory URL -> why it is allowed for now.
+# node-tar 7.x: every fix is in tar 8, which node-gyp (through electron-builder's rebuild of
+# node-pty) cannot use: with tar 8 the rebuild fails unpacking Electron's headers. tar reaches
+# clients/ only through build tools (node-gyp, electron-builder, the Capacitor CLI) unpacking
+# archives they download themselves, so it does not ship in the apps.
+TAR_7 = (
+    "node-tar 7.x: fixed only in tar 8, which node-gyp cannot use yet; build tools only "
+    "(node-gyp, electron-builder, Capacitor CLI), not shipped in the apps"
+)
 ALLOWED = {
-    "https://github.com/advisories/GHSA-fc5q-39xc-vjpf": (
-        "picomatch ReDoS: no fixed version yet (every version up to 4.0.7 is affected); it "
-        "reaches clients/ only through build tools (vite, electron-builder, node-gyp), so it "
-        "does not ship in the apps"
-    ),
+    "https://github.com/advisories/GHSA-25mm-r35j-6hgm": TAR_7,
+    "https://github.com/advisories/GHSA-3wwj-8j6r-q339": TAR_7,
+    "https://github.com/advisories/GHSA-4pf9-5fpx-xmr6": TAR_7,
+    "https://github.com/advisories/GHSA-6wwr-g865-f46r": TAR_7,
+    "https://github.com/advisories/GHSA-72fp-85cc-g945": TAR_7,
+    "https://github.com/advisories/GHSA-7c32-79xj-j3jp": TAR_7,
+    "https://github.com/advisories/GHSA-98v3-7xjr-fg83": TAR_7,
+    "https://github.com/advisories/GHSA-ffhw-4r4q-5cwv": TAR_7,
+    "https://github.com/advisories/GHSA-gvrf-jx37-rjv5": TAR_7,
+    "https://github.com/advisories/GHSA-hqgx-p3r3-2cfg": TAR_7,
+    "https://github.com/advisories/GHSA-jmj2-9c5q-vw73": TAR_7,
+    "https://github.com/advisories/GHSA-mhqm-9wj8-w7r4": TAR_7,
+    "https://github.com/advisories/GHSA-mpg7-vg3p-wc3m": TAR_7,
+    "https://github.com/advisories/GHSA-qv2w-fc3h-pm27": TAR_7,
+    "https://github.com/advisories/GHSA-rgjp-p5j7-w36x": TAR_7,
+    "https://github.com/advisories/GHSA-wpwg-r92p-fjjh": TAR_7,
 }
 
 FAILING = ("high", "critical")

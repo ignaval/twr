@@ -89,6 +89,10 @@
 //!   `total` over the turn. There is no USD cost. `last.totalTokens` is how full the context
 //!   is, `modelContextWindow` the window: a turn's end carries the latest (`turn.ended`
 //!   `context`).
+//! - Image generation (Codex 0.173.0): an item `{type: "imageGeneration", status,
+//!   revisedPrompt, savedPath, failure}` becomes an `image_generation` tool call (its revised
+//!   prompt) and result whose `ext.codex.saved_path` is the generated file, for clients to
+//!   show. Its raw lines are not kept: older Codex inlines the image as base64 (`result`).
 //! - Context compaction (Codex 0.162.1): an item `{type: "contextCompaction"}` between its
 //!   `item/started` (`context.compacting`) and `item/completed` (`context.compacted`), at a
 //!   turn's start or after a tool's output; in between, a `thread/tokenUsage/updated` whose
@@ -2609,7 +2613,12 @@ impl Translator {
         }
         self.items.insert(id, call.input_summary.clone());
         let turn = self.turn_of(turn_id.as_deref());
-        self.push(out, EventBody::AgentToolCall(call), turn, Some(line));
+        self.push(
+            out,
+            EventBody::AgentToolCall(call),
+            turn,
+            raw_of(item, line),
+        );
     }
 
     /// A decision of Codex's reviewer agent (`[codex] auto = "auto_review"`), which answers
@@ -2861,10 +2870,15 @@ impl Translator {
                 }
                 if !self.items.contains_key(&id) {
                     self.items.insert(id.clone(), call.input_summary.clone());
-                    self.push(out, EventBody::AgentToolCall(call), turn, Some(line));
+                    self.push(
+                        out,
+                        EventBody::AgentToolCall(call),
+                        turn,
+                        raw_of(item, line),
+                    );
                 }
                 let body = EventBody::AgentToolResult(tool_result(item));
-                self.push(out, body, turn, Some(line));
+                self.push(out, body, turn, raw_of(item, line));
             }
         }
     }
@@ -3863,6 +3877,13 @@ fn tool_call(item: &Value, cwd: Option<&str>) -> Option<AgentToolCall> {
             one_line(str_at(item, "query"), INPUT_SUMMARY_MAX),
             false,
         ),
+        // Codex's built-in image generation: its result carries the saved file
+        // (`ext.codex.saved_path`) for clients to show.
+        "imageGeneration" => (
+            "image_generation".to_string(),
+            one_line(str_at(item, "revisedPrompt"), INPUT_SUMMARY_MAX),
+            false,
+        ),
         _ => return None,
     };
     Some(AgentToolCall {
@@ -3874,6 +3895,12 @@ fn tool_call(item: &Value, cwd: Option<&str>) -> Option<AgentToolCall> {
         ext: ext_of(codex),
         ..Default::default()
     })
+}
+
+/// The raw line kept with a tool-like item's events: none for an image generation, whose
+/// line may hold the whole image (an inline base64 `result`).
+fn raw_of<'a>(item: &Value, line: &'a str) -> Option<&'a str> {
+    (str_at(item, "type") != "imageGeneration").then_some(line)
 }
 
 fn compact(v: &Value) -> String {
@@ -3936,6 +3963,24 @@ fn tool_result(item: &Value) -> AgentToolResult {
             status == "completed" && item.get("success").and_then(Value::as_bool) != Some(false),
             status.to_string(),
         ),
+        "imageGeneration" => {
+            let failure = item.get("failure").filter(|f| !f.is_null());
+            let saved = opt_str(item, "savedPath").filter(|_| failure.is_none());
+            if let Some(path) = &saved {
+                codex.insert("saved_path".into(), json!(path));
+            }
+            let text = match failure {
+                Some(f) => match str_at(f, "type") {
+                    "" => "failed".to_string(),
+                    kind => kind.to_string(),
+                },
+                None => saved.unwrap_or_else(|| status.to_string()),
+            };
+            (
+                failure.is_none() && status != "failed" && status != "declined",
+                text,
+            )
+        }
         _ => (
             status != "failed" && status != "declined",
             status.to_string(),
