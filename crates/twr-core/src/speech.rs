@@ -6,7 +6,8 @@
 //! - **Faithful reading.** [`utterances`] keeps a message's own words in order and only
 //!   drops or replaces markup: emphasis, heading marks and quotes go; a link reads as its
 //!   text, a bare URL as `link to <host>`; a code block is announced ([`CodeMode`]); a long
-//!   path reads as its last two parts ([`PathMode`]); control, bidirectional and zero-width
+//!   path reads as its last two parts ([`PathMode`]); a separator standing alone (`·`, `•`,
+//!   `|`, `/`, a dash) is a pause, never named; control, bidirectional and zero-width
 //!   characters, emoji and box drawing are dropped. No model rewrites anything.
 //! - **Chunks.** Utterances are at most [`CHUNK_MAX`] characters, cut at a sentence end, then
 //!   at a comma or semicolon, then at a space: stop, pause and skip act within one chunk on
@@ -461,7 +462,7 @@ impl Reader {
     /// Adds `s` as a sentence, its spaces collapsed and a full stop added when it ends in no
     /// punctuation. Nothing for one without a letter or digit.
     fn push_sentence(&mut self, s: &str) {
-        let s = squash(s);
+        let s = pauses(s);
         if !s.chars().any(char::is_alphanumeric) {
             return;
         }
@@ -528,6 +529,11 @@ impl Reader {
     fn token(&self, token: &str) -> String {
         if matches!(token, "→" | "->" | "⇒" | "=>" | "⟶") {
             return "to".to_string();
+        }
+        // A separator between items ("Longvie · Domec · Bosch", "a | b") is a pause, never a
+        // word: a voice would name it ("punto medio", "vertical bar").
+        if token.chars().all(separator) {
+            return ",".to_string();
         }
         let lead = token
             .find(|c: char| !matches!(c, '(' | '[' | '"' | '\'' | '<' | '«' | '“' | '‘'))
@@ -623,6 +629,34 @@ fn short_path(token: &str) -> String {
         Some(n) => format!("{tail}, line {n}"),
         None => tail,
     }
+}
+
+/// A character that only separates items when it stands alone: a middle dot, bullet, bar,
+/// slash or dash.
+fn separator(c: char) -> bool {
+    matches!(
+        c,
+        '·' | '•' | '∙' | '⋅' | '‧' | '|' | '¦' | '‖' | '/' | '-' | '–' | '—'
+    )
+}
+
+/// `s` squashed ([`squash`]) with its pauses (a separator read as `,`, [`Reader::token`])
+/// attached to the word before: at most one, none first or last, none after other punctuation.
+fn pauses(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if word == "," {
+            if !out.is_empty() && !out.ends_with([',', '.', '!', '?', ':', ';', '…']) {
+                out.push(',');
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out.trim_end_matches(',').to_string()
 }
 
 /// `s` with runs of whitespace as one space, trimmed.
@@ -2234,6 +2268,33 @@ mod tests {
         assert_eq!(
             says("- [x] build\n- [ ] test"),
             vec!["Done: build.", "To do: test."]
+        );
+    }
+
+    #[test]
+    fn separators_are_pauses_not_words() {
+        assert_eq!(
+            says(
+                "Miraría **Bosch**. [Longvie](https://www.longvie.com/hornos/) · \
+                 [Domec](https://domec.com.ar/) · [Bosch](https://www.bosch-home.com/ar/)"
+            ),
+            vec!["Miraría Bosch. Longvie, Domec, Bosch."]
+        );
+        assert_eq!(
+            says("api | web • docs / tests — done"),
+            vec!["api, web, docs, tests, done."]
+        );
+        assert_eq!(says("· first ·"), vec!["first."]);
+        assert_eq!(says("Done. · Next"), vec!["Done. Next."]);
+        // Inside a word or a number they stay: they are not separators there.
+        assert_eq!(
+            says("l·l and/or -5 well-known 3–4"),
+            vec!["l·l and/or -5 well-known 3–4."]
+        );
+        // A table row's cells keep their commas.
+        assert_eq!(
+            says("| a | b |\n|---|---|\n| 1 | 2 |"),
+            vec!["Table, 1 row.", "a, b.", "1, 2."]
         );
     }
 
