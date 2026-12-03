@@ -14,15 +14,14 @@ import {
 } from "./offline";
 import { TerminalSnapshots } from "./terminalSnapshots";
 import { Outbox } from "./Outbox";
-import { ReadAloudControl } from "./ReadAloudControl";
 import { UploadController, unfinished } from "./uploads";
-import { QueuedText, SentMessage, attachmentWait } from "./ComposerAttachments";
+import { attachmentWait } from "./ComposerAttachments";
 import {
   splitAttachments,
   withAttachments,
   type NamedFile,
 } from "./attachmentText";
-import { UsageButton, UsagePanel } from "./UsageLimits";
+import { UsagePanel } from "./UsageLimits";
 import { Composer, Drafts, composerMemory, useHasDraft } from "./Composer";
 import { ModelPicker, openModelPicker } from "./ModelPicker";
 import { onSaveNow } from "./save-now";
@@ -32,77 +31,37 @@ import {
   droppedWords,
   withoutDroppedText,
 } from "./modelPick";
-import { MessageBody } from "./MessageBody";
-import { ThreadBox, aboutThread } from "./ThreadMessage";
-import { ConversationSearch, NeedsYouInbox } from "./InboxSearch";
-import { PaneResize } from "./LayoutOptions";
-import { stepTextSize, textSizeShortcut } from "./layoutPreferences";
+import { ConversationSearch } from "./InboxSearch";
+import { stepTextSize } from "./layoutPreferences";
 import {
   WORKSPACE_REFRESH_MS,
   labelOf,
   resolveWorkspace,
   workspaceEntries,
-  workspaceId,
-  workspaceLabel,
 } from "./workspaceTree";
 import { attentionSummary } from "./attentionSummary";
 import { connectionWords, errorMessage } from "./errors";
 import { savedAppearance } from "./appearance";
 import { useHostAPI } from "./host";
 import {
-  Fragment,
   useCallback,
   useEffect,
-  useId,
   useLayoutEffect,
   useMemo,
-  memo,
   useRef,
   useState,
-  lazy,
-  Suspense,
   type CSSProperties,
   type FormEvent,
   type ReactNode,
 } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  Asterisk,
   Wrench,
-  ArrowLeft,
-  ArrowDown,
   ArrowUpRight,
-  Plus,
-  PanelLeftClose,
-  PanelLeftOpen,
-  PanelRightClose,
-  PanelRightOpen,
-  LayoutGrid,
-  MessageSquare,
-  Bell,
-  Search,
-  Settings2,
-  TerminalSquare,
   X,
-  ChevronDown,
-  ChevronRight,
-  MoreHorizontal,
-  GitBranch,
-  Square,
-  Pin,
-  Server,
-  Activity,
-  FileText,
   Trash2,
-  Volume2,
-  Check,
-  CheckCircle2,
-  Circle,
-  ExternalLink,
   Download,
   Eye,
   Gauge,
-  Filter,
   AlertCircle,
   Cpu,
   Pencil,
@@ -118,83 +77,42 @@ import {
   confirmationOf,
   type Command,
 } from "./commands";
-import { accessLevel, accessOutcome } from "./orchestrator-access";
+import { accessLevel } from "./orchestrator-access";
 import { engineNotice } from "./engineHubs";
 import type {
   Attention,
   InboxSource,
-  DesktopEvent,
   EngineHub,
   HubEvent,
   Json,
   OperationOptions,
   TerminalSession,
-  Thread,
-  ViewState,
 } from "./types";
-import {
-  CopyButton,
-  DataView,
-  Dialog,
-  Empty,
-  FieldInput,
-  LinkConfirm,
-  Markdown,
-  Spinner,
-} from "./ui";
-import { DeleteBriefView } from "./DeleteBrief";
-import {
-  findThread,
-  pickerSources,
-  resolveField,
-  splitFields,
-} from "./fieldChoices";
-import { CommandResult } from "./CommandResult";
-import { AssistanceNotice, useAssistance, type Summary } from "./assistance";
+import { DataView, LinkConfirm, Spinner } from "./ui";
+import { findThread, pickerSources, splitFields } from "./fieldChoices";
+import { AssistanceNotice, useAssistance } from "./assistance";
 import { announcements, voiceHint } from "./voice";
-import {
-  blocksOf,
-  mergeEvents,
-  foldRoutineBlocks,
-  messageTime,
-} from "./transcript";
-import { Manager, JobLog, navSection, type Section } from "./Managers";
-import { ActionsMenu, type MenuItem } from "./ActionsMenu";
+import { blocksOf, mergeEvents } from "./transcript";
+import { Manager, type Section } from "./Managers";
+import type { MenuItem } from "./ActionsMenu";
+// Drawn in AppHeader and Inspector now, and imported here still: their stylesheets
+// (actions-menu.css, inspector.css) keep their places in the bundle, before palette.css.
+import "./ActionsMenu";
 import { StatusStrip, type StripItem } from "./StatusStrip";
-import {
-  attentionKindLabel,
-  hubOffline,
-  isOffline,
-  offlineNoticeText,
-  offlineThreads,
-} from "./connectivity";
-import { PermissionModePicker, ThreadActions } from "./ThreadActions";
+import { hubOffline, offlineNoticeText, offlineThreads } from "./connectivity";
+import "./ThreadActions";
 import "./palette.css";
-import { useEditorSessions } from "./editors";
 import { localWorkingDirectory } from "./paths";
-import { approvalShortcut, canRespond } from "./attention";
-import { mayAnswer } from "./arming";
-import { useArming } from "./useArming";
-import { scrollCue } from "./scrollCue";
 import {
-  LoopChip,
   LoopContext,
   LoopEditorDialog,
   LoopEndedLine,
-  LoopSetupCard,
-  LoopsSection,
-  NewThreadLoopLine,
   ReviewLoopOffer,
   isPhone,
   type LoopActions,
 } from "./LoopViews";
 import {
   countedRounds,
-  endedLately,
-  auditingWords,
-  endedLoops,
-  boxWaits,
-  endedWords,
   implementRequest,
   loopAccess,
   loopSlash,
@@ -206,7 +124,6 @@ import {
   startedWords,
   offerReviewSetting,
   offersReview,
-  requestLine,
   reviewRequest,
   type EditorSource,
   type ImplementRequest,
@@ -214,119 +131,43 @@ import {
   type LoopState,
   type ReviewRequest,
 } from "./loops";
-import {
-  announce,
-  attentionAnnouncement,
-  focusableWithin,
-  handleRovingKey,
-  prepareAnnouncer,
-  scrollBehavior,
-  turnAnnouncement,
-  useModal,
-} from "./a11y";
-import { omarchyProperties } from "./omarchy";
+import { announce, scrollBehavior } from "./a11y";
 import {
   type AwaitedTurn,
   AWAIT_LIMIT_MS,
   animateChange,
   animateSetting,
   conversationWorks,
-  cursorPlace,
   lastTurnEnd,
   stillAwaited,
 } from "./working";
 import { omarchyInkVar, parseHex, threadInk, threadStyle } from "./threadColor";
-const Terminal = lazy(() =>
-  import("./Terminal").then((module) => ({ default: module.Terminal })),
-);
-
-const noAttention: Attention[] = [];
-const initial: ViewState = {
-  threads: [],
-  attention: [],
-  decisions: [],
-  decisions_seen: 0,
-  head: 0,
-};
-/** The Manage pages, then Settings. Other sections render one of these pages (Boxes and
- * Usage are parts of Machines & accounts and Activity; Read aloud and Hub & storage are
- * Settings pages): `navSection` says which entry is current for them. */
-const nav: { id: Section; label: string; icon: typeof Activity }[] = [
-  { id: "accounts", label: "Machines & accounts", icon: Server },
-  { id: "jobs", label: "Activity", icon: Activity },
-  { id: "memory", label: "Context & memory", icon: FileText },
-  { id: "trash", label: "Trash", icon: Trash2 },
-  { id: "settings", label: "Settings", icon: Settings2 },
-];
-/** The words the topbar shows for a section. */
-function sectionTitle(section: Section): string {
-  if (section === "grid") return "Threads";
-  if (section === "attention") return "Needs you";
-  if (section === "decisions") return "Decisions";
-  return nav.find((n) => n.id === navSection(section))?.label || "";
-}
-const statusIcon = (status: string) =>
-  status === "running" || status === "background" ? (
-    <span className="working-dot" />
-  ) : status === "waiting" ? (
-    <AlertCircle size={12} />
-  ) : status === "done" ? (
-    <CheckCircle2 size={12} />
-  ) : (
-    <Circle size={10} />
-  );
-
-/** What `orchestrator.access` did, in words, as Settings › Orchestrator says it. */
-function AccessResult({ value }: { value: Json }) {
-  const outcome = accessOutcome(value);
-  return (
-    <>
-      <p className="success-text">{outcome.text}</p>
-      {outcome.warning && (
-        <p className="error-text" role="alert">
-          {outcome.warning}
-        </p>
-      )}
-    </>
-  );
-}
-function operationAction(command: Command, again: boolean) {
-  const labels: Record<string, string> = {
-    new: "Create thread",
-    delete: "Delete thread",
-    restore: "Restore",
-    rename: "Rename",
-    mode: "Change mode",
-    model: "Change model",
-    park: "Park thread",
-    resume: "Resume thread",
-    stop: "Stop thread",
-  };
-  const label = labels[command.id] || command.title.replace(/…$/, "");
-  return again ? `${label} again` : label;
-}
-/** A list of strings saved in local storage; anything else there reads as empty. */
-function storedList(key: string): string[] {
-  try {
-    const saved = JSON.parse(localStorage.getItem(key) || "[]");
-    return Array.isArray(saved)
-      ? saved.filter((v): v is string => typeof v === "string").slice(0, 256)
-      : [];
-  } catch {
-    return [];
-  }
-}
-/** Draw with the selected Omarchy theme (Linux, System appearance): every token comes from
- * `omarchyProperties`, which keeps the theme's colours where they read and adjusts the
- * others (shared/omarchy.ts). A theme without a usable background and text: the app's own. */
-function applyOmarchyTheme(theme: Record<string, string> | null | undefined) {
-  const root = document.documentElement;
-  const properties = omarchyProperties(theme);
-  root.dataset.omarchy = properties ? "true" : "false";
-  if (!properties) return;
-  for (const [name, value] of Object.entries(properties))
-    root.style.setProperty(name, value);
-}
+import {
+  applyOmarchyTheme,
+  initial,
+  nav,
+  noAttention,
+  storedList,
+  type Confirmation,
+} from "./appHelpers";
+import { Sidebar } from "./Sidebar";
+import { ConversationHeading, TopBar } from "./AppHeader";
+import { ConversationAttention, NeedsYouView } from "./AttentionViews";
+import { Conversation, QueuedMessages, ShellRuns } from "./Conversation";
+import { ThreadGrid } from "./ThreadGrid";
+import { Inspector } from "./Inspector";
+import { CompactNav, MobileTabs } from "./MobileTabs";
+import { TerminalDock } from "./TerminalDock";
+import {
+  CommandPalette,
+  ConfirmationDialog,
+  Toasts,
+  WorkspacesDialog,
+} from "./AppDialogs";
+import { OperationDialog, operationAction } from "./OperationDialog";
+import { useAppShortcuts } from "./useAppShortcuts";
+import { useAnnouncements } from "./useAnnouncements";
+import { useSidebar } from "./useSidebar";
 
 export default function App({
   deviceScopes,
@@ -383,22 +224,8 @@ export default function App({
   const [connectionError, setConnectionError] = useState("");
   const [error, setError] = useState("");
   const [section, setSection] = useState<Section>("chat");
-  const [sidebar, setSidebar] = useState(() => window.innerWidth > 800);
-  const [narrow, setNarrow] = useState(
-    () => window.matchMedia("(max-width:800px)").matches,
-  );
-  const sidebarRef = useRef<HTMLElement>(null);
-  // On narrow layouts the sidebar is an overlay sheet ("More"): treat it as modal.
-  const sidebarModal = narrow && sidebar;
-  useModal(sidebarRef, {
-    active: sidebarModal,
-    onClose: () => setSidebar(false),
-    inertBackground: false,
-    initialFocus: (root) =>
-      focusableWithin(root).find((node) =>
-        node.matches('[aria-current="page"]'),
-      ),
-  });
+  const { sidebar, setSidebar, narrow, sidebarRef, sidebarModal } =
+    useSidebar();
   const [hovering, setHovering] = useState(false);
   const [focus, setFocus] = useState(false);
   const [parked, setParked] = useState(false);
@@ -622,17 +449,7 @@ export default function App({
   const terminalSnapshots = useRef(new TerminalSnapshots());
   const [activeTerminal, setActiveTerminal] = useState<string>();
   const [terminalVisible, setTerminalVisible] = useState(true);
-  const [confirmation, setConfirmation] = useState<{
-    title: string;
-    detail: string;
-    /** The confirming button's label: the action it takes. */
-    action: string;
-    /** Something stops, goes or is interrupted: the button says so in danger style. */
-    destructive?: boolean;
-    run: () => void;
-    /** A second way to go on, beside the confirming button (a switch without its summary). */
-    alt?: { action: string; run: () => void };
-  }>();
+  const [confirmation, setConfirmation] = useState<Confirmation>();
   const [workspaceModal, setWorkspaceModal] = useState(false);
   const [newWorkspace, setNewWorkspace] = useState("");
   const [showTools, setShowTools] = useState(false);
@@ -1439,23 +1256,6 @@ export default function App({
     const timer = setInterval(save, 5000);
     return () => clearInterval(timer);
   }, [journal, workspace, connected]);
-  // Whether the sidebar shows in the wide layout, kept while the window is narrow (where the
-  // sidebar is the More sheet and starts closed) so that widening the window brings back what
-  // the wide layout had. A tiling window manager (Hyprland on Omarchy) narrows and widens the
-  // window each time another one opens or closes beside it.
-  const wideSidebar = useRef(true);
-  useEffect(() => {
-    if (!narrow) wideSidebar.current = sidebar;
-  }, [narrow, sidebar]);
-  useEffect(() => {
-    const media = window.matchMedia("(max-width:800px)");
-    const change = () => {
-      setNarrow(media.matches);
-      setSidebar(media.matches ? false : wideSidebar.current);
-    };
-    media.addEventListener("change", change);
-    return () => media.removeEventListener("change", change);
-  }, []);
   useEffect(() => {
     if (!connected) return;
     const timer = setInterval(() => {
@@ -1640,108 +1440,25 @@ export default function App({
     )
       setDestination(undefined);
   }, [destination, view.threads, connected, connecting]);
-  useEffect(() => {
-    const keyboard = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || document.querySelector("[role=dialog]"))
-        return;
-      const mac = ["darwin", "ios"].includes(
-        document.documentElement.dataset.platform || "",
-      );
-      const menu = document.querySelector<HTMLDetailsElement>(
-        ".actions-menu[open]",
-      );
-      if (event.key === "Escape" && menu) {
-        event.preventDefault();
-        menu.removeAttribute("open");
-        menu.querySelector<HTMLElement>("summary")?.focus();
-        return;
-      }
-      const mod = mac ? event.metaKey : event.ctrlKey;
-      if (
-        mod &&
-        event.key.toLowerCase() === "f" &&
-        !event.shiftKey &&
-        !(event.target as HTMLElement)?.closest(".terminal-surface")
-      ) {
-        event.preventDefault();
-        if (connectionRef.current && liveView.current) setSearchOpen(true);
-        return;
-      }
-      const inTerminal = (event.target as HTMLElement)?.closest(
-        ".terminal-surface",
-      );
-      if (inTerminal) return;
-      const textStep = textSizeShortcut(event, mac);
-      if (textStep) {
-        event.preventDefault();
-        stepTextSize(textStep, "keyboard");
-        return;
-      }
-      if (mod && event.key.toLowerCase() === "n") {
-        event.preventDefault();
-        actionRef.current("new");
-        return;
-      }
-      if (mod && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        setQuery("");
-        setPalette(true);
-        return;
-      }
-      if (mod && event.key.toLowerCase() === "b") {
-        event.preventDefault();
-        setSidebar((v) => !v);
-      }
-      if (mod && event.key.toLowerCase() === "g") {
-        event.preventDefault();
-        setSection((v) => (v === "grid" ? "chat" : "grid"));
-      }
-      if (
-        mod &&
-        (!mac || event.shiftKey) &&
-        event.key.toLowerCase() === "f" &&
-        !(event.target instanceof HTMLInputElement) &&
-        !(event.target instanceof HTMLTextAreaElement)
-      ) {
-        event.preventDefault();
-        setFocus((v) => !v);
-      }
-      if (mod && event.key === "," && permitted("admin")) {
-        event.preventDefault();
-        setSection("settings");
-      }
-      if (event.key === "Escape") {
-        // The `/usage` panel above the message box closes first, a draft in the box or not
-        // (a menu of the box's own that took the Esc has prevented it): Esc from the box
-        // would otherwise leave the conversation with the panel still open.
-        if (usagePanel && !event.defaultPrevented) {
-          setUsagePanel(false);
-          input.current?.focus();
-          return;
-        }
-        if (event.target instanceof HTMLTextAreaElement && event.target.value)
-          return;
-        if (event.target instanceof HTMLInputElement) return;
-        if (selected) setSelected(undefined);
-        else if (destination) setDestination(undefined);
-        input.current?.focus();
-      }
-    };
-    const closeMenu = (event: PointerEvent) => {
-      if (
-        event.target instanceof Element &&
-        event.target.closest(".actions-menu")
-      )
-        return;
-      document.querySelector(".actions-menu[open]")?.removeAttribute("open");
-    };
-    window.addEventListener("keydown", keyboard);
-    window.addEventListener("pointerdown", closeMenu);
-    return () => {
-      window.removeEventListener("keydown", keyboard);
-      window.removeEventListener("pointerdown", closeMenu);
-    };
-  }, [selected, destination, usagePanel]);
+  useAppShortcuts({
+    connectionRef,
+    liveView,
+    setSearchOpen,
+    actionRef,
+    setQuery,
+    setPalette,
+    setSidebar,
+    setSection,
+    setFocus,
+    permitted,
+    usagePanel,
+    setUsagePanel,
+    input,
+    selected,
+    setSelected,
+    destination,
+    setDestination,
+  });
   useEffect(() => {
     if (connected)
       void rpc("desktop.preferences", {
@@ -1749,104 +1466,20 @@ export default function App({
         held: !!selected || hovering,
       }).catch(() => {});
   }, [pins, selected, hovering, connected, rpc]);
-  useEffect(() => prepareAnnouncer(), []);
-  // Screen-reader announcements. The transcript itself is not a live region, so
-  // streaming output never floods the reader; only state changes are spoken.
-  const connectionAnnounced = useRef("");
-  useEffect(() => {
-    if (connecting) return;
-    const key = workspace + ":" + connected;
-    const previous = connectionAnnounced.current;
-    if (key === previous) return;
-    connectionAnnounced.current = key;
-    if (connected)
-      announce(`Connected to ${labelOf(listingRef.current, workspace)}`);
-    else if (previous)
-      announce(
-        `Disconnected from ${labelOf(listingRef.current, workspace)}${connectionError ? ". " + connectionWords(connectionError).text : ""}`,
-      );
-    else if (connectionError)
-      announce(
-        `Could not connect to ${labelOf(listingRef.current, workspace)}. ${connectionWords(connectionError).text}`,
-      );
-  }, [connected, connecting, workspace]);
-  const knownAttention = useRef<{ workspace: string; ids: Set<string> }>(
-    undefined,
-  );
-  useEffect(() => {
-    if (!connected) return;
-    const ids = new Set(view.attention.map((item) => item.attn_id));
-    const known = knownAttention.current;
-    knownAttention.current = { workspace, ids };
-    if (!known || known.workspace !== workspace) return;
-    const fresh = view.attention.filter((item) => !known.ids.has(item.attn_id));
-    for (const item of fresh.slice(0, 3))
-      announce(
-        attentionAnnouncement({
-          reason: item.reason,
-          loop_setup: item.loop_setup === true,
-          loop_stuck: item.loop_stuck === true,
-          offline: isOffline(item),
-          summary: item.summary,
-          threadName: view.threads.find((t) => t.id === item.thread)?.name,
-        }),
-      );
-    if (fresh.length > 3)
-      announce(`${fresh.length - 3} more requests need you`);
-  }, [view.attention, connected, workspace]);
-  // A loop that ends is said, as a new request is: in any thread, not only the one shown.
-  const knownLoops = useRef<{ workspace: string; ids: Map<string, string> }>(
-    undefined,
-  );
-  useEffect(() => {
-    if (!connected) return;
-    const known = knownLoops.current;
-    const { said, known: ids } = endedLoops(
-      known?.workspace === workspace ? known.ids : undefined,
-      view.threads,
-    );
-    knownLoops.current = { workspace, ids };
-    for (const words of said.slice(0, 3)) announce(words);
-  }, [view.threads, connected, workspace]);
-  // A loop that starts or stops waiting on its thread's remote box is said once, in any
-  // thread: the loop line and the inspector show it, in words.
-  const knownBoxWaits = useRef<{
-    workspace: string;
-    ids: Map<string, string>;
-  }>(undefined);
-  useEffect(() => {
-    if (!connected) return;
-    const known = knownBoxWaits.current;
-    const { said, known: ids } = boxWaits(
-      known?.workspace === workspace ? known.ids : undefined,
-      view.threads,
-    );
-    knownBoxWaits.current = { workspace, ids };
-    for (const words of said.slice(0, 3)) announce(words);
-  }, [view.threads, connected, workspace]);
-  const turnBaseline = useRef<{ thread?: string; end?: string }>({});
-  useEffect(() => {
-    const end = events.findLast((event) => event.kind === "turn.ended");
-    const id = end ? end.id || String(end.seq) : undefined;
-    const baseline = turnBaseline.current;
-    turnBaseline.current = { thread: target?.id, end: id };
-    if (
-      transcriptLoading ||
-      !end ||
-      baseline.thread !== target?.id ||
-      baseline.end === id
-    )
-      return;
-    announce(
-      turnAnnouncement(
-        destination ? target?.name || "Thread" : "Orchestrator",
-        end.data?.result,
-      ),
-    );
-  }, [events, transcriptLoading, target?.id]);
-  useEffect(() => {
-    if (result !== undefined && operation) announce(`${operation.title}: done`);
-  }, [result]);
+  useAnnouncements({
+    connected,
+    connecting,
+    connectionError,
+    workspace,
+    listingRef,
+    view,
+    events,
+    transcriptLoading,
+    target,
+    destination,
+    result,
+    operation,
+  });
   const execute = async () => {
     if (!operation) return;
     const run = async () => {
@@ -3579,597 +3212,91 @@ export default function App({
       >
         Skip to {section === "chat" ? "message composer" : "main content"}
       </button>
-      <button
-        className="sidebar-backdrop"
-        aria-label="Close navigation"
-        tabIndex={-1}
-        onClick={() => setSidebar(false)}
-        style={{ display: sidebar ? undefined : "none" }}
+      <Sidebar
+        sidebar={sidebar}
+        setSidebar={setSidebar}
+        sidebarRef={sidebarRef}
+        sidebarModal={sidebarModal}
+        section={section}
+        setSection={setSection}
+        view={view}
+        workers={workers}
+        visible={visible}
+        focus={focus}
+        setFocus={setFocus}
+        parked={parked}
+        setParked={setParked}
+        entries={entries}
+        collapsed={collapsed}
+        toggleCollapsed={toggleCollapsed}
+        destination={destination}
+        permitted={permitted}
+        openIn={openIn}
+        actionRef={actionRef}
+        connecting={connecting}
+        connected={connected}
+        attentionFor={attentionFor}
+        selected={selected}
+        pins={pins}
+        selectThread={selectThread}
+        openThread={openThread}
+        showLoop={showLoop}
+        offerReview={offerReview}
+        setWorkspaceModal={setWorkspaceModal}
+        visibleNav={visibleNav}
+        setQuery={setQuery}
+        setPalette={setPalette}
+        version={paths?.version}
+        setHovering={setHovering}
       />
-      <aside
-        className="sidebar"
-        id="twr-sidebar"
-        ref={sidebarRef}
-        aria-label={sidebarModal ? "Navigation" : "Sidebar"}
-        role={sidebarModal ? "dialog" : undefined}
-        aria-modal={sidebarModal ? true : undefined}
-        onClick={(event) => {
-          if (
-            window.innerWidth <= 800 &&
-            (event.target as HTMLElement).closest(
-              ".primary-nav button,.thread-card,.workspace-orchestrator,.workspace-thread,.sidebar-secondary button,.sidebar-footer button",
-            )
-          )
-            setSidebar(false);
-        }}
-      >
-        <PaneResize pane="sidebar" />
-        <div className="brand drag-region">
-          <span className="wordmark">
-            twr<span>_</span>
-          </span>
-          <button
-            className="icon-button no-drag"
-            aria-label="Hide sidebar"
-            aria-controls="twr-sidebar"
-            aria-expanded={true}
-            title="Hide sidebar"
-            onClick={() => setSidebar(false)}
-          >
-            <PanelLeftClose size={16} />
-          </button>
-        </div>
-        <nav className="primary-nav" aria-label="Primary">
-          <button
-            className={section === "attention" ? "active" : ""}
-            aria-current={section === "attention" ? "page" : undefined}
-            onClick={() => setSection("attention")}
-          >
-            <Bell size={17} />
-            Needs you
-            {view.attention.length > 0 && (
-              <>
-                {" "}
-                <span className="count attention-count">
-                  {view.attention.length}
-                </span>
-              </>
-            )}
-          </button>
-          <button
-            className={section === "grid" ? "active" : ""}
-            aria-current={section === "grid" ? "page" : undefined}
-            onClick={() => setSection("grid")}
-          >
-            <LayoutGrid size={17} />
-            Thread grid <span className="count">{workers.length}</span>
-          </button>
-        </nav>
-        <div className="threads-heading">
-          <span role="heading" aria-level={2} id="twr-workspaces-heading">
-            Workspaces
-          </span>
-          <div>
-            <button
-              className={`icon-button ${focus ? "on" : ""}`}
-              title="Only active threads"
-              aria-label="Toggle focus filter"
-              aria-pressed={focus}
-              onClick={() => setFocus((v) => !v)}
-            >
-              <Filter size={13} />
-            </button>
-          </div>
-        </div>
-        <div
-          className="workspace-tree"
-          aria-labelledby="twr-workspaces-heading"
-          role="group"
-        >
-          {entries.map((entry) => {
-            const shut = collapsed.includes(entry.id);
-            const headingId = `twr-ws-${entry.id}`;
-            const status =
-              entry.running === false
-                ? "hub not running"
-                : [
-                    entry.waiting ? `${entry.waiting} waiting on you` : "",
-                    entry.working ? `${entry.working} working` : "",
-                  ]
-                    .filter(Boolean)
-                    .join(", ") || (entry.stale ? "not refreshed" : "idle");
-            const talkingToOrchestrator =
-              entry.current && section === "chat" && !destination;
-            return (
-              <section
-                key={entry.id}
-                className={`workspace-entry ${entry.current ? "current" : ""} ${entry.running === false ? "stopped" : ""}`}
-                data-workspace={entry.id}
-                aria-labelledby={headingId}
-              >
-                <div className="workspace-entry-head">
-                  <button
-                    className="workspace-toggle"
-                    id={headingId}
-                    aria-expanded={!shut}
-                    aria-current={entry.current ? "true" : undefined}
-                    title={`${entry.name}: ${status}`}
-                    onClick={() => toggleCollapsed(entry.id)}
-                  >
-                    {shut ? (
-                      <ChevronRight size={14} aria-hidden="true" />
-                    ) : (
-                      <ChevronDown size={14} aria-hidden="true" />
-                    )}
-                    <span className="workspace-name">{entry.name}</span>
-                    <span className="visually-hidden">, {status}</span>
-                    <span className="workspace-badges" aria-hidden="true">
-                      {entry.running === false ? (
-                        <span className="workspace-stopped">○</span>
-                      ) : (
-                        <>
-                          {entry.waiting > 0 && (
-                            <span className="workspace-waiting">
-                              ⚠{entry.waiting}
-                            </span>
-                          )}
-                          {entry.working > 0 && (
-                            <span className="workspace-working">
-                              ●{entry.working}
-                            </span>
-                          )}
-                        </>
-                      )}
-                    </span>
-                  </button>
-                  <button
-                    className="icon-button"
-                    aria-label={
-                      entry.current
-                        ? "New thread"
-                        : `New thread in ${entry.name}`
-                    }
-                    title={`New thread in ${entry.name}`}
-                    disabled={!permitted("operate")}
-                    onClick={() =>
-                      openIn(entry.id, undefined, false, () =>
-                        actionRef.current("new"),
-                      )
-                    }
-                  >
-                    <Plus size={15} />
-                  </button>
-                </div>
-                {!shut && (
-                  <>
-                    <button
-                      className={`workspace-orchestrator ${talkingToOrchestrator ? "active" : ""}`}
-                      aria-current={talkingToOrchestrator ? "page" : undefined}
-                      onClick={() => openIn(entry.id)}
-                    >
-                      <MessageSquare size={15} />
-                      Orchestrator
-                    </button>
-                    {entry.current && !connecting ? (
-                      <>
-                        <div
-                          className="thread-list"
-                          role="list"
-                          aria-label={`Threads in ${entry.name}`}
-                          onMouseEnter={() => setHovering(true)}
-                          onMouseLeave={() => setHovering(false)}
-                        >
-                          {visible.map((thread) => (
-                            <ThreadCard
-                              listItem
-                              key={thread.id}
-                              thread={thread}
-                              items={attentionFor(thread.id)}
-                              dived={destination === thread.id}
-                              selected={selected === thread.id}
-                              pinned={pins.includes(thread.id)}
-                              onSelect={selectThread}
-                              onOpen={openThread}
-                              onLoop={showLoop}
-                              offer={offersReview(
-                                thread,
-                                offerReview,
-                                view.attention,
-                              )}
-                            />
-                          ))}
-                          {!visible.length && (
-                            <p className="sidebar-empty" role="listitem">
-                              {connecting
-                                ? "Connecting…"
-                                : workers.length
-                                  ? "No threads match your filters."
-                                  : "Threads appear here as your agents start working."}
-                            </p>
-                          )}
-                        </div>
-                        {workers.some((t) => t.status === "parked") && (
-                          <button
-                            className="parked-toggle"
-                            aria-pressed={parked}
-                            onClick={() => setParked((v) => !v)}
-                          >
-                            {parked
-                              ? "Hide parked"
-                              : `${workers.filter((t) => t.status === "parked").length} parked threads hidden`}
-                          </button>
-                        )}
-                      </>
-                    ) : (
-                      <ul
-                        className="workspace-peek"
-                        aria-label={`Threads in ${entry.name}`}
-                      >
-                        {entry.threads.map((thread) => (
-                          <li key={thread.id}>
-                            <button
-                              className="workspace-thread"
-                              style={threadStyle(thread.accent)}
-                              title={`${thread.name} in ${entry.name}: ${thread.status_label || thread.status}. ${document.documentElement.dataset.mobile === "true" ? "Double-click" : "Click"} to talk to it.`}
-                              onClick={(event) =>
-                                openIn(
-                                  entry.id,
-                                  thread.id,
-                                  document.documentElement.dataset.mobile !==
-                                    "true" || event.detail > 1,
-                                )
-                              }
-                            >
-                              {thread.accent && (
-                                <span
-                                  className="thread-color-dot"
-                                  aria-hidden="true"
-                                />
-                              )}
-                              <span className="workspace-thread-name">
-                                {thread.name}
-                              </span>
-                              <span className="visually-hidden">, </span>
-                              <span
-                                className={`thread-status status-${thread.status}`}
-                              >
-                                {thread.status_label || thread.status}
-                              </span>
-                            </button>
-                          </li>
-                        ))}
-                        {entry.more > 0 && (
-                          <li>
-                            <button
-                              className="workspace-thread workspace-more"
-                              onClick={() =>
-                                openIn(entry.id, undefined, false, () =>
-                                  setSection("grid"),
-                                )
-                              }
-                            >
-                              +{entry.more} more
-                            </button>
-                          </li>
-                        )}
-                      </ul>
-                    )}
-                  </>
-                )}
-              </section>
-            );
-          })}
-          <button
-            className="workspace-add"
-            aria-haspopup="dialog"
-            onClick={() => setWorkspaceModal(true)}
-          >
-            <Plus size={14} />
-            New workspace
-          </button>
-        </div>
-        <details className="sidebar-secondary manage-nav">
-          <summary>Manage</summary>
-          <nav aria-label="Manage">
-            {visibleNav
-              .filter((n) => n.id !== "settings")
-              .map((n) => (
-                <button
-                  key={n.id}
-                  aria-current={
-                    navSection(section) === n.id ? "page" : undefined
-                  }
-                  onClick={() => setSection(n.id)}
-                >
-                  <n.icon size={15} />
-                  {n.label}
-                </button>
-              ))}
-            <button
-              aria-current={section === "decisions" ? "page" : undefined}
-              onClick={() => setSection("decisions")}
-            >
-              <CheckCircle2 size={15} />
-              Decisions
-            </button>
-          </nav>
-        </details>
-        <div className="sidebar-footer">
-          <button
-            aria-haspopup="dialog"
-            onClick={() => {
-              setQuery("");
-              setPalette(true);
-            }}
-          >
-            <Search size={15} />
-            Commands
-            <span className="key-hint" aria-hidden="true">
-              {document.documentElement.dataset.platform === "darwin"
-                ? "⌘K"
-                : "Ctrl K"}
-            </span>
-          </button>
-          <button
-            aria-current={
-              navSection(section) === "settings" ? "page" : undefined
-            }
-            onClick={() => setSection("settings")}
-          >
-            <Settings2 size={15} />
-            Settings
-          </button>
-          <div className="connection-status">
-            <span
-              className={`status-dot ${connected ? "online" : ""}`}
-              aria-hidden="true"
-            />
-            {connected
-              ? "Hub connected"
-              : connecting
-                ? "Connecting…"
-                : "Disconnected"}
-            <span>v{paths?.version || "0.7.0"}</span>
-          </div>
-        </div>
-      </aside>
       <main className="main-shell" id="twr-main" tabIndex={-1}>
-        <header className="topbar drag-region">
-          <div className="topbar-left">
-            {!sidebar && (
-              <button
-                className="icon-button"
-                aria-label="Show sidebar"
-                aria-controls="twr-sidebar"
-                aria-expanded={false}
-                title="Show sidebar"
-                onClick={() => setSidebar(true)}
-              >
-                <PanelLeftOpen size={18} />
-              </button>
-            )}
-            {destination && section === "chat" && (
-              <button
-                className="icon-button mobile-back-button"
-                aria-label="Return to orchestrator"
-                title="Return to orchestrator"
-                onClick={() => setDestination(undefined)}
-              >
-                <ArrowLeft size={18} />
-              </button>
-            )}
-            <span className="workspace-breadcrumb">
-              {labelOf(workspaces, workspace)}
-            </span>
-            <ChevronRight size={13} />
-            <span className="visually-hidden">,</span>
-            <span className="topbar-title">
-              {destination
-                ? target?.name
-                : section === "chat"
-                  ? "Orchestrator"
-                  : sectionTitle(section)}
-              {section === "chat" && target && (
-                <small className="mobile-runtime">
-                  {target.runtime} ·{" "}
-                  {target.model_actual || target.model || "default model"}
-                </small>
-              )}
-            </span>
-            {connected && (
-              <span
-                className="live-indicator"
-                title="Hub connected"
-                role="img"
-                aria-label="Live connection"
-              >
-                <span />
-              </span>
-            )}
-          </div>
-          {headerAccessory && (
-            <div className="topbar-accessory">{headerAccessory}</div>
-          )}
-          <div className="topbar-actions">
-            <button
-              className="icon-button"
-              aria-label="Search conversations"
-              title="Search conversations (⌘/Ctrl F)"
-              disabled={!connected}
-              onClick={() => setSearchOpen(true)}
-            >
-              <Search size={17} />
-            </button>
-            <button
-              className="icon-button"
-              aria-label="Open shell"
-              disabled={!permitted("terminal")}
-              title={
-                !permitted("terminal")
-                  ? "This device has no terminal access"
-                  : "Open shell"
-              }
-              onClick={openShell}
-            >
-              <TerminalSquare size={17} />
-            </button>
-            <ActionsMenu
-              // A phone hides the conversation's header: its actions menu shows here,
-              // with New thread and Open shell, whose own buttons a phone hides.
-              className="conversation-menu"
-              label="More actions"
-              items={[
-                ...conversationMenu,
-                {
-                  key: "new",
-                  label: "New thread",
-                  icon: <Plus size={16} aria-hidden="true" />,
-                  dialog: true,
-                  disabled: !permitted("operate"),
-                  group: conversationMenu.length > 0,
-                  onSelect: () => action("new"),
-                },
-                {
-                  key: "shell",
-                  label: "Open shell",
-                  icon: <TerminalSquare size={16} aria-hidden="true" />,
-                  disabled: !permitted("terminal"),
-                  onSelect: openShell,
-                },
-              ]}
-            />
-            <button
-              className="topbar-new-thread"
-              aria-label="New thread"
-              title="New thread"
-              disabled={!permitted("operate")}
-              onClick={() => action("new")}
-            >
-              <Plus size={14} aria-hidden="true" />
-              {/* Icon alone in a narrow window (style.css); the button keeps its name. */}
-              <span className="topbar-new-thread-label">New thread</span>
-            </button>
-          </div>
-        </header>
+        <TopBar
+          sidebar={sidebar}
+          setSidebar={setSidebar}
+          destination={destination}
+          section={section}
+          setDestination={setDestination}
+          workspaces={workspaces}
+          workspace={workspace}
+          target={target}
+          connected={connected}
+          headerAccessory={headerAccessory}
+          setSearchOpen={setSearchOpen}
+          permitted={permitted}
+          openShell={openShell}
+          conversationMenu={conversationMenu}
+          action={action}
+        />
         <StatusStrip items={notices} />
         <div className="work-area">
           <div className="content-column">
             {section === "chat" && (
               <>
-                <header className="conversation-heading">
-                  <div>
-                    {destination && (
-                      <button
-                        className="icon-button"
-                        aria-label="Back to orchestrator"
-                        title="Back to orchestrator"
-                        onClick={() => setDestination(undefined)}
-                      >
-                        <ArrowLeft size={17} />
-                      </button>
-                    )}
-                    <span
-                      className={`destination-symbol ${destination ? "worker" : ""}`}
-                      aria-hidden="true"
-                    >
-                      {destination ? (
-                        <ArrowUpRight size={18} />
-                      ) : (
-                        <Asterisk size={20} />
-                      )}
-                    </span>
-                    <div>
-                      <h1>{destination ? target?.name : "Orchestrator"}</h1>
-                      <p>
-                        {target
-                          ? `${target.runtime}${target.account ? " · " + target.account : ""} · ${target.model_actual || target.model || "default model"}${target.effort ? " · " + target.effort : ""}`
-                          : "One conversation for all your coding agents."}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="conversation-actions">
-                    <ReadAloudControl
-                      key={workspace}
-                      host={hostApi}
-                      rpc={rpc}
-                      workspace={workspace}
-                      connected={connected}
-                    />
-                    <UsageButton
-                      // Each workspace's limits from its own hub: a switch starts afresh.
-                      // (Its own key: the read-aloud control beside it is keyed by workspace.)
-                      key={`usage:${workspace}`}
-                      rpc={rpc}
-                      revision={usageRevision}
-                      connected={connected}
-                      onOpenPage={() => setSection("usage")}
-                    />
-                    {destination &&
-                      target &&
-                      document.documentElement.dataset.mobile !== "true" && (
-                        <button
-                          ref={detailsToggle}
-                          className={`icon-button ${selected === target.id ? "on" : ""}`}
-                          aria-label={
-                            selected === target.id
-                              ? "Hide thread details"
-                              : "Show thread details"
-                          }
-                          title={
-                            selected === target.id
-                              ? "Hide thread details"
-                              : "Show thread details"
-                          }
-                          aria-expanded={selected === target.id}
-                          aria-controls="twr-inspector"
-                          onClick={() =>
-                            setSelected((id) =>
-                              id === target.id ? undefined : target.id,
-                            )
-                          }
-                        >
-                          {selected === target.id ? (
-                            <PanelRightClose size={16} />
-                          ) : (
-                            <PanelRightOpen size={16} />
-                          )}
-                        </button>
-                      )}
-                    <ActionsMenu
-                      label="Conversation actions"
-                      items={conversationMenu}
-                    />
-                  </div>
-                </header>
-                <div
-                  className="conversation-attention"
-                  ref={scrollCue}
-                  role={
-                    view.attention.some(
-                      (a) => a.thread === "hub" || a.thread === target?.id,
-                    )
-                      ? "region"
-                      : undefined
-                  }
-                  aria-label="Requests for this conversation"
-                >
-                  {view.attention
-                    .filter(
-                      (a) => a.thread === "hub" || a.thread === target?.id,
-                    )
-                    .map((item) => (
-                      <AttentionCard
-                        key={item.attn_id + ":" + item.revision}
-                        item={item}
-                        thread={view.threads.find((t) => t.id === item.thread)}
-                        readOnly={!connected || !permitted("operate")}
-                        onRespond={respond}
-                        onDismiss={dismissAttention}
-                        rpc={rpc}
-                        fail={fail}
-                      />
-                    ))}
-                </div>
+                <ConversationHeading
+                  destination={destination}
+                  setDestination={setDestination}
+                  target={target}
+                  workspace={workspace}
+                  hostApi={hostApi}
+                  rpc={rpc}
+                  connected={connected}
+                  usageRevision={usageRevision}
+                  setSection={setSection}
+                  detailsToggle={detailsToggle}
+                  selected={selected}
+                  setSelected={setSelected}
+                  conversationMenu={conversationMenu}
+                />
+                <ConversationAttention
+                  view={view}
+                  target={target}
+                  connected={connected}
+                  permitted={permitted}
+                  respond={respond}
+                  dismissAttention={dismissAttention}
+                  rpc={rpc}
+                  fail={fail}
+                />
                 <Conversation
                   key={target?.id || "orchestrator"}
                   events={presentedEvents}
@@ -4256,79 +3383,20 @@ export default function App({
                   }}
                 />
                 {queued.length > 0 && (
-                  <section className="queue" aria-label="Queued messages">
-                    <div className="eyebrow">
-                      QUEUED MESSAGES · {queueInfo.total || queued.length}
-                      {queueInfo.held ? " · Held after a failure" : ""}
-                    </div>
-                    {queued.map((message, i) => (
-                      <div
-                        className="queued-message"
-                        key={message.ref || message.id || i}
-                      >
-                        <QueuedText
-                          text={
-                            message.prompt ||
-                            message.message ||
-                            JSON.stringify(message)
-                          }
-                        />
-                        <button
-                          disabled={
-                            !message.mine || queueBusy.includes(message.ref)
-                          }
-                          onClick={() => void takeBack(message)}
-                        >
-                          Take back
-                        </button>
-                        <button
-                          disabled={i !== 0 || queueBusy.includes(message.ref)}
-                          onClick={() => {
-                            setConfirmation({
-                              title: "Send this message now?",
-                              detail:
-                                "The running turn will be interrupted so this message can start.",
-                              action: "Send now",
-                              destructive: true,
-                              run: () => void sendNow(message),
-                            });
-                          }}
-                        >
-                          Send now
-                        </button>
-                      </div>
-                    ))}
-                  </section>
+                  <QueuedMessages
+                    queued={queued}
+                    queueInfo={queueInfo}
+                    queueBusy={queueBusy}
+                    takeBack={takeBack}
+                    sendNow={sendNow}
+                    setConfirmation={setConfirmation}
+                  />
                 )}
-                <div className="shell-runs">
-                  {shellJobs.map((job) => (
-                    <div key={job.job}>
-                      <TerminalSquare size={12} />
-                      <span>{job.command}</span>
-                      <button
-                        onClick={() => action("job-log", { job: job.job })}
-                      >
-                        Output
-                      </button>
-                      <button
-                        onClick={() => action("job-cancel", { job: job.job })}
-                      >
-                        Stop…
-                      </button>
-                      <button
-                        aria-label={`Hide shell command ${job.command}`}
-                        title="Hide"
-                        onClick={() =>
-                          setShellJobs((old) =>
-                            old.filter((j) => j.job !== job.job),
-                          )
-                        }
-                      >
-                        <X size={12} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
+                <ShellRuns
+                  shellJobs={shellJobs}
+                  action={action}
+                  setShellJobs={setShellJobs}
+                />
                 {usagePanel && (
                   <UsagePanel
                     // Each workspace's limits from its own hub: a switch starts afresh.
@@ -4411,132 +3479,43 @@ export default function App({
               </>
             )}
             {section === "grid" && (
-              <div className="manager">
-                <header className="section-heading">
-                  <div>
-                    <span className="eyebrow">Your agents</span>
-                    <h1>Threads</h1>
-                    <p>
-                      Live work, clear outcomes, and the things waiting on you.
-                    </p>
-                  </div>
-                </header>
-                <div
-                  className="manager-actions"
-                  role="group"
-                  aria-label="Thread filters"
-                >
-                  <button
-                    className={focus ? "active" : ""}
-                    aria-pressed={focus}
-                    onClick={() => setFocus((v) => !v)}
-                  >
-                    <Filter size={14} />
-                    Focus {focus ? "on" : "off"}
-                  </button>
-                  <button
-                    aria-pressed={parked}
-                    onClick={() => setParked((v) => !v)}
-                  >
-                    {parked ? "Hide" : "Show"} parked
-                  </button>
-                </div>
-                <div className="thread-grid" role="list" aria-label="Threads">
-                  {visible.map((t) => (
-                    <ThreadCard
-                      listItem
-                      key={t.id}
-                      thread={t}
-                      items={attentionFor(t.id)}
-                      dived={destination === t.id}
-                      selected={selected === t.id}
-                      pinned={pins.includes(t.id)}
-                      onSelect={selectThread}
-                      onOpen={openThread}
-                      // A narrow window (a phone) has no sidebar list beside the grid: the
-                      // grid is where its cards are, so they carry the loop chip and offer.
-                      onLoop={narrow ? showLoop : undefined}
-                      offer={
-                        narrow && offersReview(t, offerReview, view.attention)
-                      }
-                      large
-                    />
-                  ))}
-                </div>
-                {!visible.length && (
-                  <Empty
-                    title="A little room for parallel work"
-                    description="Start a thread on a repository, or ask your orchestrator to split up the work."
-                  />
-                )}
-              </div>
+              <ThreadGrid
+                focus={focus}
+                setFocus={setFocus}
+                parked={parked}
+                setParked={setParked}
+                visible={visible}
+                attentionFor={attentionFor}
+                destination={destination}
+                selected={selected}
+                pins={pins}
+                selectThread={selectThread}
+                openThread={openThread}
+                narrow={narrow}
+                showLoop={showLoop}
+                offerReview={offerReview}
+                view={view}
+              />
             )}
             {section === "attention" && (
-              <NeedsYouInbox
-                source={{
-                  hubId: hostId,
-                  cached: !connected,
-                  provisional:
-                    !connected &&
-                    !hasLiveSnapshot.current &&
-                    !journal?.snapshot.workspaces[workspace],
-                  updatedAt: !connected
-                    ? journal?.snapshot.workspaces[workspace]?.savedAt
-                    : undefined,
-                  hubName:
-                    hostId === "local"
-                      ? "This computer"
-                      : String(
-                          inboxSources.find((source) => source.hubId === hostId)
-                            ?.hubName ||
-                            info?.hostname ||
-                            hostId,
-                        ),
-                  workspace,
-                  attention:
-                    !connected && !hasLiveSnapshot.current
-                      ? journal?.snapshot.workspaces[workspace]?.view
-                          .attention || view.attention
-                      : view.attention,
-                  threads:
-                    !connected && !hasLiveSnapshot.current
-                      ? journal?.snapshot.workspaces[workspace]?.view.threads ||
-                        view.threads
-                      : view.threads,
-                }}
-                sources={inboxSources}
-                refreshing={inboxRefreshing}
-                onRefresh={() => void refreshInboxSources()}
-                onOpenSource={(source) => {
-                  if (source.hubId === hostId)
-                    void connect(source.workspace, { byId: true }).then(() =>
-                      setSection("attention"),
-                    );
-                  else
-                    window.dispatchEvent(
-                      new CustomEvent("twr:select-host", {
-                        detail: {
-                          hubId: source.hubId,
-                          workspace: source.workspace,
-                          attention: true,
-                        },
-                      }),
-                    );
-                }}
-                renderItem={(item) => (
-                  <AttentionCard
-                    key={item.attn_id + ":" + item.revision}
-                    item={item}
-                    thread={view.threads.find(
-                      (thread) => thread.id === item.thread,
-                    )}
-                    readOnly={!connected || !permitted("operate")}
-                    onRespond={respond}
-                    onDismiss={dismissAttention}
-                    rpc={rpc}
-                    fail={fail}
-                  />
-                )}
+              <NeedsYouView
+                hostId={hostId}
+                connected={connected}
+                hasLiveSnapshot={hasLiveSnapshot}
+                journal={journal}
+                workspace={workspace}
+                inboxSources={inboxSources}
+                info={info}
+                view={view}
+                inboxRefreshing={inboxRefreshing}
+                refreshInboxSources={refreshInboxSources}
+                connect={connect}
+                setSection={setSection}
+                permitted={permitted}
+                respond={respond}
+                dismissAttention={dismissAttention}
+                rpc={rpc}
+                fail={fail}
               />
             )}
             {section === "decisions" && (
@@ -4576,350 +3555,69 @@ export default function App({
             )}
           </div>
           {selectedThread && (
-            <aside
-              className="inspector"
-              id="twr-inspector"
-              aria-label={`Thread details: ${selectedThread.name}`}
-            >
-              <PaneResize pane="inspector" />
-              <header>
-                <span className="eyebrow">Thread details</span>
-                <button
-                  className="icon-button"
-                  aria-label="Close thread details"
-                  title="Close thread details"
-                  onClick={() => {
-                    setSelected(undefined);
-                    if (selected === destination && section === "chat")
-                      detailsToggle.current?.focus();
-                  }}
-                >
-                  <X size={17} />
-                </button>
-              </header>
-              <div className="inspector-body">
-                {notice && !error && noticeInInspector && (
-                  // On a phone the inspector fills the screen under the header, where a
-                  // toast would cover its close button: the notice takes its place in it.
-                  <div role="status" className="inspector-notice">
-                    <Check size={15} aria-hidden="true" />
-                    <span>{notice}</span>
-                    <button
-                      className="icon-button"
-                      aria-label="Dismiss notice"
-                      title="Dismiss"
-                      onClick={() => setNotice("")}
-                    >
-                      <X size={15} />
-                    </button>
-                  </div>
-                )}
-                <span className="thread-runtime">
-                  {selectedThread.runtime} · {selectedThread.box_name}
-                </span>
-                <h2
-                  className="thread-ink"
-                  style={threadStyle(selectedThread.accent)}
-                >
-                  {selectedThread.name}
-                </h2>
-                <div
-                  className={`thread-status status-${selectedThread.status}`}
-                >
-                  {statusIcon(selectedThread.status)}
-                  {selectedThread.status_label || selectedThread.status}
-                </div>
-                <button
-                  className="primary full-width"
-                  onClick={() => {
-                    setDestination(selectedThread.id);
-                    setSection("chat");
-                    setSelected(undefined);
-                  }}
-                >
-                  <MessageSquare size={15} />
-                  Talk to this thread
-                </button>
-                <button
-                  className="full-width"
-                  onClick={() =>
-                    void openTerminal({
-                      args: ["attach", selectedThread.id],
-                      title: selectedThread.name,
-                    })
-                  }
-                >
-                  <TerminalSquare size={15} />
-                  Attach agent terminal
-                </button>
-                <ThreadActions
-                  thread={selectedThread}
-                  has={has}
-                  pinned={pins.includes(selectedThread.id)}
-                  onPin={() => togglePin(selectedThread.id)}
-                  action={action}
-                  more={threadMenu(selectedThread.id, true)}
-                />
-                <div className="inspector-meta">
-                  <span>Project</span>
-                  <b>{selectedThread.project || "—"}</b>
-                  <span>Model</span>
-                  <span className="inspector-value">
-                    <b>
-                      {selectedThread.model_actual ||
-                        selectedThread.model ||
-                        "Default"}
-                    </b>
-                    {has("model") && (
-                      <button
-                        className="text-button"
-                        aria-haspopup="dialog"
-                        aria-label={`Change model of ${selectedThread.name}`}
-                        onClick={() =>
-                          // The conversation shown: its composer's model picker.
-                          section === "chat" && target?.id === selectedThread.id
-                            ? openModelPicker()
-                            : action(
-                                "model",
-                                { thread: selectedThread.id },
-                                { fixed: true },
-                              )
-                        }
-                      >
-                        Change…
-                      </button>
-                    )}
-                  </span>
-                  <label htmlFor="twr-inspector-mode">Permission mode</label>
-                  <PermissionModePicker
-                    id="twr-inspector-mode"
-                    thread={selectedThread}
-                    admin={permitted("admin")}
-                    editable={has("mode") && connected && permitted("operate")}
-                    rpc={rpc}
-                    fail={fail}
-                    onChanged={(label) =>
-                      setNotice(`${selectedThread.name} now: ${label}.`)
-                    }
-                  />
-                  <span>Worktree</span>
-                  <button
-                    className="text-button path"
-                    title="Reveal worktree"
-                    onClick={() =>
-                      void hostApi
-                        .reveal(
-                          selectedThread.worktree || selectedThread.repo || "",
-                        )
-                        .catch(fail)
-                    }
-                  >
-                    {selectedThread.worktree || selectedThread.repo || "—"}
-                  </button>
-                </div>
-                {attentionFor(selectedThread.id).map((item) => (
-                  <AttentionCard
-                    key={item.attn_id + ":" + item.revision}
-                    item={item}
-                    thread={selectedThread}
-                    readOnly={!connected || !permitted("operate")}
-                    onRespond={respond}
-                    onDismiss={dismissAttention}
-                    rpc={rpc}
-                    fail={fail}
-                  />
-                ))}
-                {!selectedThread.is_orchestrator && (
-                  <LoopsSection
-                    key={selectedThread.id}
-                    thread={selectedThread}
-                    connected={connected}
-                    focus={loopFocus === selectedThread.id}
-                    onFocused={() => setLoopFocus(undefined)}
-                  />
-                )}
-                {selectedThread.last_report && (
-                  <section className="inspector-report">
-                    <h3>Latest report</h3>
-                    <Markdown text={selectedThread.last_report.summary || ""} />
-                  </section>
-                )}
-                <details>
-                  <summary>Full thread state</summary>
-                  <DataView value={selectedThread} />
-                </details>
-              </div>
-            </aside>
+            <Inspector
+              selectedThread={selectedThread}
+              setSelected={setSelected}
+              selected={selected}
+              destination={destination}
+              section={section}
+              detailsToggle={detailsToggle}
+              notice={notice}
+              error={error}
+              noticeInInspector={noticeInInspector}
+              setNotice={setNotice}
+              setDestination={setDestination}
+              setSection={setSection}
+              openTerminal={openTerminal}
+              has={has}
+              pins={pins}
+              togglePin={togglePin}
+              action={action}
+              threadMenu={threadMenu}
+              target={target}
+              permitted={permitted}
+              connected={connected}
+              rpc={rpc}
+              fail={fail}
+              hostApi={hostApi}
+              attentionFor={attentionFor}
+              respond={respond}
+              dismissAttention={dismissAttention}
+              loopFocus={loopFocus}
+              setLoopFocus={setLoopFocus}
+            />
           )}
         </div>
-        <nav className="compact-nav" aria-label="Sections">
-          <button
-            aria-current={section === "chat" ? "page" : undefined}
-            onClick={() => {
-              setSection("chat");
-            }}
-          >
-            <MessageSquare size={15} />
-            Chat
-          </button>
-          <button
-            aria-current={section === "attention" ? "page" : undefined}
-            onClick={() => setSection("attention")}
-          >
-            <Bell size={15} />
-            Needs you
-            {view.attention.length > 0 && (
-              <>
-                {" "}
-                <span className="count">{view.attention.length}</span>
-              </>
-            )}
-          </button>
-          <button
-            aria-current={section === "grid" ? "page" : undefined}
-            onClick={() => setSection("grid")}
-          >
-            <LayoutGrid size={15} />
-            Threads
-          </button>
-          <button
-            aria-expanded={sidebar}
-            aria-controls="twr-sidebar"
-            onClick={() => setSidebar((v) => !v)}
-          >
-            <MoreHorizontal size={16} />
-            More
-          </button>
-        </nav>
+        <CompactNav
+          section={section}
+          setSection={setSection}
+          view={view}
+          sidebar={sidebar}
+          setSidebar={setSidebar}
+        />
 
         {terminals.length > 0 && (
-          <section
-            className={`terminal-dock ${terminalVisible ? "" : "collapsed"}`}
-            aria-label="Terminals"
-          >
-            <div className="terminal-tabs">
-              <button
-                className="icon-button"
-                aria-label={
-                  terminalVisible ? "Collapse terminals" : "Expand terminals"
-                }
-                title={
-                  terminalVisible ? "Collapse terminals" : "Expand terminals"
-                }
-                aria-expanded={terminalVisible}
-                aria-controls="twr-terminal-content"
-                onClick={() => setTerminalVisible((v) => !v)}
-              >
-                <ChevronDown size={15} />
-              </button>
-              {terminals.map((t) => (
-                <div
-                  className={`terminal-tab ${t.id === activeTerminal ? "active" : ""}`}
-                  key={t.id}
-                >
-                  <button
-                    aria-current={t.id === activeTerminal ? "true" : undefined}
-                    onClick={() => {
-                      setActiveTerminal(t.id);
-                      setTerminalVisible(true);
-                    }}
-                  >
-                    {t.exited ? (
-                      <Square size={10} />
-                    ) : (
-                      <TerminalSquare size={13} />
-                    )}
-                    <span>{t.title}</span>
-                    {t.exited && (
-                      <span className="visually-hidden"> (exited)</span>
-                    )}
-                  </button>
-                  <button
-                    aria-label={`Close ${t.title}`}
-                    title={`Close ${t.title}`}
-                    onClick={() =>
-                      setConfirmation({
-                        title: "Close terminal?",
-                        detail: t.exited
-                          ? "Remove this terminal tab?"
-                          : "Its interactive program will exit. The hub and other agents keep running.",
-                        action: t.exited ? "Remove tab" : "Close terminal",
-                        destructive: !t.exited,
-                        run: () => {
-                          terminalSnapshots.current.changed();
-                          void hostApi
-                            .terminalClose(t.id)
-                            .then(() => {
-                              terminalSnapshots.current.removed(t.id);
-                              setTerminals((old) =>
-                                old.filter((s) => s.id !== t.id),
-                              );
-                              if (activeTerminal === t.id)
-                                setActiveTerminal(
-                                  terminals.find((s) => s.id !== t.id)?.id,
-                                );
-                            })
-                            .catch(fail);
-                        },
-                      })
-                    }
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              ))}
-            </div>
-            <div
-              className="terminal-content"
-              id="twr-terminal-content"
-              style={{ display: terminalVisible ? "block" : "none" }}
-            >
-              <Suspense
-                fallback={
-                  <div className="transcript-loading">
-                    <Spinner />
-                    Opening terminal…
-                  </div>
-                }
-              >
-                {terminals.map((t) => (
-                  <Terminal
-                    key={t.id}
-                    session={t}
-                    visible={terminalVisible && activeTerminal === t.id}
-                  />
-                ))}
-              </Suspense>
-            </div>
-          </section>
+          <TerminalDock
+            terminals={terminals}
+            terminalVisible={terminalVisible}
+            setTerminalVisible={setTerminalVisible}
+            activeTerminal={activeTerminal}
+            setActiveTerminal={setActiveTerminal}
+            setConfirmation={setConfirmation}
+            terminalSnapshots={terminalSnapshots}
+            hostApi={hostApi}
+            setTerminals={setTerminals}
+            fail={fail}
+          />
         )}
       </main>
-      {error && (
-        <div role="alert" className="toast" data-modal-keep="">
-          <AlertCircle size={17} />
-          <span>{error}</span>
-          <button
-            aria-label="Dismiss error"
-            title="Dismiss"
-            onClick={() => setError("")}
-          >
-            <X size={15} />
-          </button>
-        </div>
-      )}
-      {notice && !error && !noticeInInspector && (
-        <div role="status" className="toast notice-toast" data-modal-keep="">
-          <Check size={17} aria-hidden="true" />
-          <span>{notice}</span>
-          <button
-            aria-label="Dismiss notice"
-            title="Dismiss"
-            onClick={() => setNotice("")}
-          >
-            <X size={15} />
-          </button>
-        </div>
-      )}
+      <Toasts
+        error={error}
+        setError={setError}
+        notice={notice}
+        noticeInInspector={noticeInInspector}
+        setNotice={setNotice}
+      />
       {loopEditor && (
         <LoopEditorDialog
           source={loopEditor}
@@ -4932,346 +3630,59 @@ export default function App({
         />
       )}
       {palette && (
-        <Dialog
-          title="Commands"
-          subtitle="Search actions and settings"
-          onClose={() => setPalette(false)}
-        >
-          <div className="palette-search">
-            <Search size={18} />
-            <input
-              autoFocus
-              aria-label="Search commands"
-              aria-controls="twr-palette-list"
-              aria-autocomplete="list"
-              aria-activedescendant={
-                matching[paletteIndex]
-                  ? `twr-palette-${paletteIndex}`
-                  : undefined
-              }
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search actions…"
-              onKeyDown={(e) => {
-                if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                  e.preventDefault();
-                  setPaletteIndex((i) =>
-                    matching.length
-                      ? (i +
-                          (e.key === "ArrowDown" ? 1 : matching.length - 1)) %
-                        matching.length
-                      : 0,
-                  );
-                }
-                if (e.key === "Enter" && matching[paletteIndex])
-                  openOperation(matching[paletteIndex], {
-                    thread: selected || destination || "",
-                  });
-              }}
-            />
-          </div>
-          <div className="palette-list">
-            <div
-              className="palette-options"
-              id="twr-palette-list"
-              role="listbox"
-              aria-label="Commands"
-            >
-              {matching.map((command, index) => (
-                <button
-                  data-cli={command.cli ? "true" : undefined}
-                  data-palette-active={index === paletteIndex}
-                  className={index === paletteIndex ? "active" : ""}
-                  role="option"
-                  id={`twr-palette-${index}`}
-                  aria-selected={index === paletteIndex}
-                  tabIndex={-1}
-                  key={command.id}
-                  onClick={() =>
-                    openOperation(command, {
-                      thread: selected || destination || "",
-                    })
-                  }
-                >
-                  <span>
-                    <b>{command.title}</b>
-                    <small>{command.description.slice(0, 130)}</small>
-                  </span>
-                  <span className="visually-hidden">, </span>
-                  <span className="command-group">{command.group}</span>
-                  <ChevronRight size={15} />
-                </button>
-              ))}
-            </div>
-            {!matching.length && (
-              <p className="muted" role="status">
-                No matching commands.
-              </p>
-            )}
-            {permitted("terminal") && (
-              <div className="palette-cli">
-                <label>
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    checked={paletteCli}
-                    aria-describedby="twr-palette-cli-hint"
-                    onChange={(event) => setPaletteCli(event.target.checked)}
-                  />
-                  Show CLI commands
-                </label>
-                <small id="twr-palette-cli-hint">
-                  Each runs in a terminal here.
-                </small>
-                {(paletteCli || query.trim()) && !cliCommands.length && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void hostApi.catalog().then(setCliCommands).catch(fail)
-                    }
-                  >
-                    Reload CLI commands
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-        </Dialog>
+        <CommandPalette
+          setPalette={setPalette}
+          matching={matching}
+          paletteIndex={paletteIndex}
+          setPaletteIndex={setPaletteIndex}
+          query={query}
+          setQuery={setQuery}
+          openOperation={openOperation}
+          selected={selected}
+          destination={destination}
+          permitted={permitted}
+          paletteCli={paletteCli}
+          setPaletteCli={setPaletteCli}
+          cliCommands={cliCommands}
+          hostApi={hostApi}
+          setCliCommands={setCliCommands}
+          fail={fail}
+        />
       )}
-      {operation &&
-        (() => {
-          const context = {
-            command: operation,
-            values,
-            threads: view.threads,
-            info,
-            admin: permitted("admin"),
-            modelCatalog,
-            lists: pickerLists,
-            orchestrator: Boolean(orchestrator),
-          };
-          const shown = operation.fields.filter(
-            (field) =>
-              // The setup card choice goes with the New thread form's loop only.
-              !(
-                operation.id === "new" &&
-                field.key === "loop_setup" &&
-                !values.implement
-              ) &&
-              // A form opened for a thread names it in its subtitle instead.
-              !(field.key === "thread" && fixedThread),
-          );
-          const { essential, advanced } = splitFields(shown, values);
-          const renderField = (field: (typeof shown)[number]) => (
-            <Fragment key={field.key}>
-              <FieldInput
-                field={resolveField(field, context)}
-                value={values[field.key]}
-                onChange={(value) =>
-                  setValues((old) => ({ ...old, [field.key]: value }))
-                }
-              />
-              {operation.id === "new" &&
-                field.key === "implement" &&
-                values.implement && (
-                  <NewThreadLoopLine
-                    project={values.project}
-                    connected={connected}
-                  />
-                )}
-            </Fragment>
-          );
-          const cwd = (operation.cli || operation.method === "thread.new") && (
-            <FieldInput
-              field={{
-                key: "_cwd",
-                label:
-                  operation.method === "thread.new"
-                    ? "Resolve project paths from"
-                    : "Working directory",
-                type: "directory",
-                required: true,
-                description:
-                  "Relative paths in this command are resolved from this folder.",
-              }}
-              value={values._cwd}
-              onChange={(value) =>
-                setValues((old) => ({ ...old, _cwd: value }))
-              }
-            />
-          );
-          // New thread's folder for relative paths goes under More options with the rest.
-          const cwdAdvanced = operation.method === "thread.new";
-          return (
-            <Dialog
-              title={operation.title}
-              subtitle={
-                fixedThread
-                  ? `For ${fixedThread}.${operation.description ? " " + operation.description : ""}`
-                  : operation.description
-              }
-              onClose={() => {
-                if (!operationBusy) setOperation(undefined);
-              }}
-              wide={operation.fields.some((f) => f.type === "textarea")}
-            >
-              {operationError && (
-                <div className="operation-error error-banner" role="alert">
-                  {operationError}
-                </div>
-              )}
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void execute();
-                }}
-              >
-                <div className="operation-fields">
-                  {fixedThread && (
-                    // Still the form's value, for the QA suites and the hub.
-                    <input
-                      type="hidden"
-                      id="field-thread"
-                      value={values.thread ?? ""}
-                    />
-                  )}
-                  {essential.map(renderField)}
-                  {(advanced.length > 0 || (cwd && cwdAdvanced)) && (
-                    <details
-                      className="more-options"
-                      open={moreOpen}
-                      onToggle={(event) =>
-                        setMoreOpen(event.currentTarget.open)
-                      }
-                    >
-                      <summary>More options</summary>
-                      <div className="more-options-fields">
-                        {advanced.map(renderField)}
-                        {cwdAdvanced && cwd}
-                      </div>
-                    </details>
-                  )}
-                  {!cwdAdvanced && cwd}
-                  {operation.cli && (
-                    <p className="form-note">
-                      Runs in this workspace’s embedded terminal. Any
-                      interactive confirmation or login stays there.
-                    </p>
-                  )}
-
-                  {result !== undefined && (
-                    <div className="operation-result">
-                      {operation.id === "job-log" ? (
-                        <JobLog job={values.job} rpc={rpc} />
-                      ) : operation.id === "access" ? (
-                        <AccessResult value={result} />
-                      ) : operation.id === "context-read" ? (
-                        <ContextEditor
-                          key={values.project + ":" + result.hash}
-                          value={result}
-                          project={values.project}
-                          rpc={rpc}
-                          fail={fail}
-                        />
-                      ) : (
-                        <CommandResult
-                          method={operation.method}
-                          value={result}
-                          values={values}
-                          onOpenThread={(id) => {
-                            setOperation(undefined);
-                            setDestination(id);
-                            setSelected(undefined);
-                            setSection("chat");
-                          }}
-                          onOpenLink={(url) =>
-                            void hostApi.openExternal(url).catch(fail)
-                          }
-                          onUpdateSettings={() => {
-                            setOperation(undefined);
-                            setSection("settings");
-                          }}
-                          onError={fail}
-                        />
-                      )}
-                    </div>
-                  )}
-                </div>
-                <footer className="dialog-footer">
-                  <span>In {workspace}</span>
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => setOperation(undefined)}
-                      disabled={operationBusy}
-                    >
-                      {result !== undefined ? "Close" : "Cancel"}
-                    </button>
-                    {/* An orchestrator chosen is final for this form: no offer to
-                        switch again (Close stays). */}
-                    {!(
-                      result !== undefined &&
-                      operation.method === "orchestrator.use"
-                    ) && (
-                      <button
-                        className="primary"
-                        type="submit"
-                        disabled={operationBusy}
-                      >
-                        {operationBusy ? (
-                          <Spinner />
-                        ) : operation.cli ? (
-                          <TerminalSquare size={15} />
-                        ) : operation.id === "new" ? (
-                          <Plus size={15} />
-                        ) : (
-                          <ArrowUpRight size={15} />
-                        )}{" "}
-                        {operation.cli
-                          ? "Open terminal"
-                          : operationAction(operation, result !== undefined)}
-                      </button>
-                    )}
-                  </div>
-                </footer>
-              </form>
-            </Dialog>
-          );
-        })()}
+      {operation && (
+        <OperationDialog
+          operation={operation}
+          values={values}
+          setValues={setValues}
+          view={view}
+          info={info}
+          permitted={permitted}
+          modelCatalog={modelCatalog}
+          pickerLists={pickerLists}
+          orchestrator={orchestrator}
+          fixedThread={fixedThread}
+          connected={connected}
+          operationBusy={operationBusy}
+          setOperation={setOperation}
+          operationError={operationError}
+          execute={execute}
+          moreOpen={moreOpen}
+          setMoreOpen={setMoreOpen}
+          result={result}
+          rpc={rpc}
+          fail={fail}
+          setDestination={setDestination}
+          setSelected={setSelected}
+          setSection={setSection}
+          hostApi={hostApi}
+          workspace={workspace}
+        />
+      )}
       {confirmation && (
-        <Dialog
-          title={confirmation.title}
-          subtitle={confirmation.detail}
-          onClose={() => setConfirmation(undefined)}
-        >
-          <footer className="dialog-footer">
-            <span />
-            <div>
-              <button onClick={() => setConfirmation(undefined)}>Cancel</button>
-              {confirmation.alt && (
-                <button
-                  onClick={() => {
-                    const run = confirmation.alt!.run;
-                    setConfirmation(undefined);
-                    run();
-                  }}
-                >
-                  {confirmation.alt.action}
-                </button>
-              )}
-              <button
-                className={confirmation.destructive ? "danger" : "primary"}
-                onClick={() => {
-                  const run = confirmation.run;
-                  setConfirmation(undefined);
-                  run();
-                }}
-              >
-                {confirmation.action}
-              </button>
-            </div>
-          </footer>
-        </Dialog>
+        <ConfirmationDialog
+          confirmation={confirmation}
+          setConfirmation={setConfirmation}
+        />
       )}
       {searchOpen && (
         <ConversationSearch
@@ -5292,122 +3703,26 @@ export default function App({
         />
       )}
       {workspaceModal && (
-        <Dialog
-          title="Workspaces"
-          subtitle="Each workspace has its own hub, conversation, and threads."
-          onClose={() => setWorkspaceModal(false)}
-        >
-          <div className="operation-fields">
-            {workspaces.map((w) => (
-              <div className="workspace-row" key={workspaceId(w)}>
-                <button
-                  aria-current={
-                    workspaceId(w) === workspace ? "true" : undefined
-                  }
-                  onClick={() => {
-                    setWorkspaceModal(false);
-                    void connect(workspaceId(w), { byId: true });
-                  }}
-                >
-                  {workspaceLabel(w)}
-                  <span className="visually-hidden">, </span>
-                  <span>{w.state || w.status}</span>
-                </button>
-                <button
-                  className="icon-button danger-quiet"
-                  aria-label={`Remove workspace ${workspaceLabel(w)}`}
-                  title={`Remove workspace ${workspaceLabel(w)}`}
-                  onClick={() => {
-                    setWorkspaceModal(false);
-                    cliAction("ws rm", { name: workspaceId(w) });
-                  }}
-                >
-                  <Trash2 size={14} />
-                </button>
-              </div>
-            ))}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void hostApi
-                  .cli(["ws", "new", newWorkspace])
-                  .then((r) => {
-                    if (r.code) throw new Error(r.stderr || r.stdout);
-                    setWorkspaceModal(false);
-                    setNewWorkspace("");
-                    return connect(newWorkspace);
-                  })
-                  .catch(fail);
-              }}
-            >
-              <label className="field">
-                New workspace name
-                <input
-                  value={newWorkspace}
-                  onChange={(e) => setNewWorkspace(e.target.value)}
-                  aria-describedby="twr-workspace-name-hint"
-                  pattern="[a-z0-9][a-z0-9-]{0,31}"
-                  maxLength={32}
-                  required
-                  placeholder="e.g. client-project"
-                />
-              </label>
-              <span className="visually-hidden" id="twr-workspace-name-hint">
-                Lowercase letters, numbers and hyphens, starting with a letter
-                or number; up to 32 characters.
-              </span>
-              <button className="primary">
-                <Plus size={15} />
-                Create workspace
-              </button>
-            </form>
-          </div>
-        </Dialog>
+        <WorkspacesDialog
+          setWorkspaceModal={setWorkspaceModal}
+          workspaces={workspaces}
+          workspace={workspace}
+          connect={connect}
+          cliAction={cliAction}
+          hostApi={hostApi}
+          newWorkspace={newWorkspace}
+          setNewWorkspace={setNewWorkspace}
+          fail={fail}
+        />
       )}
       {document.documentElement.dataset.mobile === "true" && (
-        <nav className="mobile-tabs" aria-label="Main navigation">
-          <button
-            aria-current={section === "chat" ? "page" : undefined}
-            onClick={() => {
-              setSection("chat");
-              setSidebar(false);
-            }}
-          >
-            <MessageSquare size={19} />
-            <span>Chat</span>
-          </button>
-          <button
-            aria-current={section === "attention" ? "page" : undefined}
-            onClick={() => {
-              setSection("attention");
-              setSidebar(false);
-            }}
-          >
-            <Bell size={19} />
-            <span>
-              Needs you
-              {view.attention.length ? ` · ${view.attention.length}` : ""}
-            </span>
-          </button>
-          <button
-            aria-current={section === "grid" ? "page" : undefined}
-            onClick={() => {
-              setSection("grid");
-              setSidebar(false);
-            }}
-          >
-            <LayoutGrid size={19} />
-            <span>Threads</span>
-          </button>
-          <button
-            aria-expanded={sidebar}
-            aria-controls="twr-sidebar"
-            onClick={() => setSidebar((v) => !v)}
-          >
-            <MoreHorizontal size={19} />
-            <span>More</span>
-          </button>
-        </nav>
+        <MobileTabs
+          section={section}
+          setSection={setSection}
+          view={view}
+          sidebar={sidebar}
+          setSidebar={setSidebar}
+        />
       )}
       <LinkConfirm onError={fail} />
       <span id="twr-thread-open-hint" hidden>
@@ -5417,1096 +3732,5 @@ export default function App({
   );
   return (
     <LoopContext.Provider value={loopActions}>{shell}</LoopContext.Provider>
-  );
-}
-
-/** Memoized, with stable `onSelect`/`onOpen` taking the thread's id and `items` shared
- * per thread: typing and streaming don't redraw every card. */
-const ThreadCard = memo(function ThreadCard({
-  thread,
-  items,
-  selected,
-  dived = false,
-  pinned,
-  onSelect,
-  onOpen,
-  onLoop,
-  offer = false,
-  large = false,
-  listItem = false,
-}: {
-  thread: Thread;
-  items: Attention[];
-  selected: boolean;
-  dived?: boolean;
-  pinned: boolean;
-  onSelect: (id: string) => void;
-  onOpen: (id: string) => void;
-  /** The loop chip's click: the sidebar's cards show the chip, and so do the grid's in a
-   * narrow window (a phone), where the grid is the thread list. */
-  onLoop?: (id: string) => void;
-  /** Offer a Review loop on the thread's finished turn with changes (where the chip shows). */
-  offer?: boolean;
-  large?: boolean;
-  listItem?: boolean;
-}) {
-  const card = (
-    <ThreadCardButton
-      thread={thread}
-      items={items}
-      selected={selected}
-      dived={dived}
-      pinned={pinned}
-      onSelect={() => onSelect(thread.id)}
-      onOpen={() => onOpen(thread.id)}
-      onLoop={onLoop && (() => onLoop(thread.id))}
-      large={large}
-    />
-  );
-  const item = offer ? (
-    <>
-      {card}
-      <ReviewLoopOffer thread={thread} className="thread-card-offer" />
-    </>
-  ) : (
-    card
-  );
-  return listItem ? (
-    <div role="listitem" className={`thread-item ${offer ? "has-offer" : ""}`}>
-      {item}
-    </div>
-  ) : (
-    item
-  );
-});
-function ThreadCardButton({
-  thread,
-  items,
-  selected,
-  dived,
-  pinned,
-  onSelect,
-  onOpen,
-  onLoop,
-  large,
-}: {
-  thread: Thread;
-  items: Attention[];
-  selected: boolean;
-  dived: boolean;
-  pinned: boolean;
-  onSelect: () => void;
-  onOpen: () => void;
-  onLoop?: () => void;
-  large: boolean;
-}) {
-  const git = thread.git || thread.git_snapshot;
-  const report = thread.last_report;
-  const mobile = document.documentElement.dataset.mobile === "true";
-  return (
-    <button
-      className={`thread-card ${selected ? "selected" : ""} ${dived ? "dived" : ""} ${large ? "large" : ""}`}
-      aria-current={dived ? "location" : undefined}
-      aria-describedby={mobile && selected ? "twr-thread-open-hint" : undefined}
-      style={threadStyle(thread.accent)}
-      onClick={(event) => {
-        // A click on the loop chip opens the inspector at the loop's progress.
-        if (
-          onLoop &&
-          event.target instanceof Element &&
-          event.target.closest(".loop-chip")
-        )
-          onLoop();
-        else onSelect();
-      }}
-      onDoubleClick={mobile ? onOpen : undefined}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" && selected) {
-          e.preventDefault();
-          onOpen();
-        }
-      }}
-    >
-      <div className="thread-card-title">
-        <span className="thread-color-dot" aria-hidden="true" />
-        <b>{thread.name}</b>
-        {dived && (
-          <ArrowUpRight
-            size={13}
-            className="dive-marker thread-ink"
-            role="img"
-            aria-label="Current destination"
-          />
-        )}
-        {pinned && <Pin size={11} role="img" aria-label="Pinned" />}
-        <span className="visually-hidden">, </span>
-        <span className={`thread-status status-${thread.status}`}>
-          {statusIcon(thread.status)}
-          <span className="thread-status-label">
-            {thread.status_label || thread.status}
-          </span>
-        </span>
-      </div>
-
-      {onLoop && thread.loop_line && (
-        <>
-          <span className="visually-hidden">. </span>
-          <LoopChip thread={thread} />
-        </>
-      )}
-      {onLoop && !thread.loop_line && endedLately(thread) && (
-        <>
-          <span className="visually-hidden">. </span>
-          <LoopEndedLine thread={thread} />
-        </>
-      )}
-      <span className="visually-hidden">. </span>
-      {items[0] ? (
-        <span className="thread-card-request">
-          <AlertCircle size={12} />
-          <span className="visually-hidden">Request: </span>
-          {requestLine(items[0])}
-        </span>
-      ) : report && ["done", "idle", "parked"].includes(thread.status) ? (
-        <span className="thread-card-summary">{report.summary}</span>
-      ) : (
-        <span className="thread-card-summary">
-          {auditingWords(thread) ||
-            thread.activity ||
-            (thread.background_tasks &&
-              Object.values(thread.background_tasks)
-                .map((t: any) => t.description)
-                .join(" · ")) ||
-            thread.project ||
-            "Ready for a task"}
-        </span>
-      )}
-      <span className="visually-hidden">. </span>
-      <span className="thread-card-runtime">
-        {thread.runtime}
-        {thread.box_name !== "local" ? " @" + thread.box_name : ""} ·{" "}
-        {thread.model_actual || thread.model || "default model"}
-        {git && (
-          <>
-            {" "}
-            · <GitBranch size={11} />
-            {git.branch || "detached"}
-            {git.dirty_files ? " *" : ""}
-            {git.ahead ? ` +${git.ahead}` : ""}
-            {git.behind ? ` −${git.behind}` : ""}
-          </>
-        )}
-      </span>
-    </button>
-  );
-}
-function AttentionCard({
-  item,
-  readOnly = false,
-  thread,
-  onRespond,
-  onDismiss,
-  rpc,
-  fail,
-}: {
-  item: Attention;
-  readOnly?: boolean;
-  thread?: Thread;
-  /** Answers through App's live-view guard; rejects when it can't be answered now. */
-  onRespond: (
-    item: Attention,
-    answer: string,
-    message?: string,
-  ) => Promise<void>;
-  onDismiss: (item: Attention) => Promise<void>;
-  rpc: (method: string, params?: Json) => Promise<Json>;
-  fail: (e: unknown) => void;
-}) {
-  const [answer, setAnswer] = useState("");
-  const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
-  // Once an answer is accepted the card stays answered until the next state removes it:
-  // a second click would only meet the stale revision.
-  const [sent, setSent] = useState(false);
-  const [requestError, setRequestError] = useState("");
-  const options = item.options || [];
-  const ids = useId();
-  const response = useRef<HTMLDivElement>(null);
-  const arming = useArming(response, item.attn_id + ":" + item.revision);
-  const pending = useRef(false);
-  const answered = useRef(false);
-  const settle = async (run: () => Promise<void>) => {
-    // Clicks and keys that land before the options have been on screen for 600 ms were
-    // meant for whatever was there before (a card that just slid away, the previous
-    // revision): they answer nothing.
-    if (
-      pending.current ||
-      answered.current ||
-      !canRespond(item, busy) ||
-      !mayAnswer({
-        arming: arming.state(),
-        now: performance.now(),
-        busy,
-        sent,
-        readOnly,
-      })
-    )
-      return;
-    pending.current = true;
-    setBusy(true);
-    setRequestError("");
-    try {
-      await run();
-      answered.current = true;
-      setSent(true);
-    } catch (e) {
-      setRequestError(errorMessage(e));
-    } finally {
-      pending.current = false;
-      setBusy(false);
-    }
-  };
-  const respond = (value: string) =>
-    settle(() => onRespond(item, value, message || undefined));
-  const locked = readOnly || busy || sent || !item.revision || item.incomplete;
-  const waiting = !locked && !arming.armed;
-  if (item.loop_setup)
-    return (
-      <LoopSetupCard
-        item={item}
-        thread={thread}
-        readOnly={readOnly}
-        onRespond={onRespond}
-      />
-    );
-  return (
-    <article
-      className={`attention-card attention-${item.reason}`}
-      tabIndex={0}
-      aria-labelledby={`${ids}-kind ${ids}-thread`}
-      aria-describedby={`${ids}-summary`}
-      aria-keyshortcuts={
-        options.length && !readOnly
-          ? options.map((_, i) => String(i + 1)).join(" ")
-          : undefined
-      }
-      onKeyDown={(event) => {
-        if (
-          event.target !== event.currentTarget ||
-          locked ||
-          event.ctrlKey ||
-          event.metaKey ||
-          event.altKey
-        )
-          return;
-        const answer = approvalShortcut(item, busy, event);
-        if (answer !== undefined) {
-          event.preventDefault();
-          void respond(answer);
-        }
-      }}
-    >
-      <header>
-        <span className="attention-kind" id={`${ids}-kind`}>
-          <AlertCircle size={14} />
-          {attentionKindLabel(item)}
-        </span>
-        <span id={`${ids}-thread`}>{thread?.name || "twr"}</span>
-      </header>
-      <div className="attention-body">
-        {item.incomplete && (
-          <p className="error-text">
-            The full request could not be loaded. Answering is disabled until it
-            can be reviewed.
-            <button
-              type="button"
-              onClick={() =>
-                void rpc("desktop.retry_attention", {
-                  attn_id: item.attn_id,
-                }).catch(fail)
-              }
-            >
-              Retry loading request
-            </button>
-          </p>
-        )}
-        {item.delete ? (
-          <DeleteBriefView
-            brief={item.delete}
-            summary={item.summary}
-            id={`${ids}-summary`}
-          />
-        ) : (
-          <pre className="attention-summary" id={`${ids}-summary`}>
-            {item.summary}
-          </pre>
-        )}
-        {item.context?.task && (
-          <details>
-            <summary>Task</summary>
-            <pre>{item.context.task}</pre>
-          </details>
-        )}
-        {item.context?.why && <p>{item.context.why}</p>}
-        {item.context?.cwd && (
-          <code className="request-cwd">{item.context.cwd}</code>
-        )}
-        {item.context?.input && (
-          <pre className="full-request">{item.context.input}</pre>
-        )}
-        {item.context?.said && (
-          <details>
-            <summary>What the agent said</summary>
-            <Markdown text={item.context.said} />
-          </details>
-        )}
-        {item.note && <p className="attention-note">{item.note}</p>}
-      </div>
-      {readOnly && <p className="muted">This device has read-only access.</p>}
-      <div className="attention-response" ref={response}>
-        <input
-          aria-label="Optional message with your decision"
-          aria-describedby={requestError ? `${ids}-error` : undefined}
-          placeholder="Add a note (optional)…"
-          value={message}
-          onChange={(e) => setMessage(e.target.value)}
-          disabled={readOnly || busy || sent}
-        />
-        <div
-          className={`attention-options ${waiting ? "arming" : ""}`}
-          data-armed={arming.armed && !locked ? "true" : "false"}
-        >
-          {options.map((option, i) => (
-            <button
-              disabled={locked}
-              aria-disabled={waiting || undefined}
-              key={option + ":" + i}
-              aria-keyshortcuts={String(i + 1)}
-              onClick={() => void respond(option)}
-            >
-              <kbd aria-hidden="true">{i + 1}</kbd>
-              {option === "allow"
-                ? "Allow"
-                : option === "deny"
-                  ? "Deny"
-                  : item.loop_stuck
-                    ? // A stuck loop's `resume` and `stop`, worded as the loop's
-                      // own Resume and Stop.
-                      option.charAt(0).toUpperCase() + option.slice(1)
-                    : option}
-            </button>
-          ))}
-          {!options.length &&
-            ["question", "permission"].includes(item.reason) && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (answer.trim()) void respond(answer);
-                }}
-              >
-                <input
-                  aria-label="Your answer"
-                  aria-required="true"
-                  aria-describedby={requestError ? `${ids}-error` : undefined}
-                  aria-invalid={requestError ? true : undefined}
-                  value={answer}
-                  onChange={(e) => setAnswer(e.target.value)}
-                  placeholder="Your answer…"
-                  disabled={readOnly || busy || sent}
-                />
-                <button
-                  disabled={locked || !answer.trim()}
-                  aria-disabled={waiting || undefined}
-                >
-                  Answer
-                </button>
-              </form>
-            )}
-          {!["permission", "question"].includes(item.reason) &&
-            !item.loop_stuck && (
-              <button
-                disabled={locked}
-                aria-disabled={waiting || undefined}
-                onClick={() => void settle(() => onDismiss(item))}
-              >
-                Dismiss
-              </button>
-            )}
-          {busy && <Spinner />}
-          {sent && (
-            <span className="attention-sent" role="status">
-              <Check size={14} aria-hidden="true" />
-              Sent
-            </span>
-          )}
-        </div>
-        {requestError && (
-          <p role="alert" className="error-text" id={`${ids}-error`}>
-            {requestError} Review the current request before trying again.
-          </p>
-        )}
-      </div>
-    </article>
-  );
-}
-/** Memoized: typing in the composer doesn't redraw the transcript. */
-const Conversation = memo(function Conversation({
-  events,
-  showTools,
-  showThinking,
-  loading,
-  error,
-  earlier,
-  earlierBusy,
-  target,
-  threads,
-  onSetup,
-  connected,
-  summaries,
-  onVisibleRoutines,
-  onError,
-  offer,
-  sentImage,
-  working = false,
-  animate = true,
-}: {
-  /** The thread shown runs a turn ([`conversationWorks`]): the working cursor waits where
-   * its next text will appear. */
-  working?: boolean;
-  /** `[tui] animate`: `false` keeps the cursor a still `_`. */
-  animate?: boolean;
-  /** The thread whose finished turn with changes the conversation offers a review loop. */
-  offer?: Thread;
-  /** The preview this client still holds of a file a message named, by its path. */
-  sentImage?: (path: string) => string | undefined;
-  onVisibleRoutines: (threads: string[]) => void;
-  onError: (error: unknown) => void;
-  summaries: Summary[];
-  events: HubEvent[];
-  showTools: boolean;
-  showThinking: boolean;
-  loading: boolean;
-  error: string;
-  earlier?: () => void;
-  earlierBusy: boolean;
-  target?: Thread;
-  threads: Thread[];
-  onSetup: () => void;
-  connected: boolean;
-}) {
-  const hostApi = useHostAPI();
-  const parent = useRef<HTMLDivElement>(null);
-  const list = useRef<HTMLDivElement>(null);
-  const [scrollMargin, setScrollMargin] = useState(0);
-  const [jumpTarget, setJumpTarget] = useState<string>();
-  // A jump can be clamped at the bottom of a short history. Remember the
-  // clicked message so another activation still steps back in that case.
-  const [steppedFrom, setSteppedFrom] = useState<string>();
-  const [, readScrollPosition] = useState(0);
-  const hasScrolled = useRef(false);
-  const follow = useRef(true);
-  const [following, setFollowing] = useState(true);
-  // Expanded messages and open tool details, by block: rows scrolled out of the virtual
-  // list unmount, and come back as they were left.
-  const [opened, setOpened] = useState<ReadonlyMap<string, boolean>>(
-    () => new Map(),
-  );
-  const setOpen = useCallback((key: string, open: boolean) => {
-    setOpened((old) => {
-      if ((old.get(key) ?? false) === open) return old;
-      const next = new Map(old);
-      if (open) next.set(key, true);
-      else next.delete(key);
-      return next;
-    });
-  }, []);
-  const blocks = useMemo(
-    () =>
-      foldRoutineBlocks(blocksOf(events), events, summaries).filter(
-        (b) =>
-          (showTools || b.kind !== "tool") &&
-          (showThinking || b.kind !== "thinking"),
-      ),
-    [events, showTools, showThinking, summaries],
-  );
-  const virtual = useVirtualizer({
-    count: blocks.length,
-    getScrollElement: () => parent.current,
-    estimateSize: () => 120,
-    overscan: 8,
-    getItemKey: (index) => blocks[index].id,
-    scrollMargin,
-    // Preserve the current message and pixel offset on every prepend, including
-    // background loads and scrolling during a request. Bottom-follow stays ours.
-    anchorTo: "end",
-    followOnAppend: false,
-  });
-  // Controls and loading/error notices precede the virtual rows in the scroller.
-  // Include their height when locating a message, including after a resize.
-  useLayoutEffect(() => {
-    const measure = () => {
-      const margin = list.current?.offsetTop ?? 0;
-      const delta = margin - virtual.options.scrollMargin;
-      // The last prepend removes Load earlier. Keep the reading position when
-      // that control (or a notice above the rows) changes the list's offset too.
-      // Relative scrolling includes prepend adjustments held during iOS gestures;
-      // DOM scrollTop can lag behind the virtualizer's layout position.
-      if (delta && !follow.current && parent.current)
-        virtual.scrollBy(delta, { behavior: "auto" });
-      setScrollMargin(margin);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    if (parent.current) observer.observe(parent.current);
-    return () => observer.disconnect();
-  }, [loading, error, earlier, earlierBusy, virtual]);
-  useLayoutEffect(() => {
-    if (!jumpTarget) return;
-    const index = blocks.findIndex((block) => block.id === jumpTarget);
-    if (index < 0) {
-      virtual.cancelScroll();
-      setJumpTarget(undefined);
-      return;
-    }
-    const message = parent.current?.querySelector<HTMLElement>(
-      `[data-index="${index}"]`,
-    );
-    const destination = virtual.getOffsetForIndex(index, "start")?.[0];
-    if (
-      !message ||
-      destination == null ||
-      Math.abs((virtual.scrollOffset ?? 0) - destination) > 1
-    ) {
-      // Resolve the ID again on every pending layout: an in-flight history
-      // prepend can move it while the virtualizer still retains a numeric index.
-      virtual.scrollToIndex(index, { align: "start", behavior: "auto" });
-      return;
-    }
-    // Alignment can precede the virtualizer's final reconciliation frames.
-    // Retire that numeric command before a fast predecessor lookup prepends
-    // rows under it. Subsequent measurements use normal prepend anchoring.
-    virtual.cancelScroll();
-    message.focus({ preventScroll: true });
-    setJumpTarget(undefined);
-  });
-  const userIndexes = useMemo(
-    () =>
-      blocks.flatMap((block, index) => (block.kind === "user" ? [index] : [])),
-    [blocks],
-  );
-  // Work in the virtualizer's layout coordinates. DOM scrollTop and rendered
-  // row starts omit held iOS prepend corrections and cannot be mixed with them.
-  const offset = virtual.scrollOffset ?? 0;
-  const readingRow = virtual.getVirtualItemForOffset(offset - 1);
-  const atBottom =
-    (!hasScrolled.current && follow.current) ||
-    !virtual.scrollRect?.height ||
-    virtual.isAtEnd(1);
-  // At the bottom offer the latest user message. Otherwise its start must be
-  // above the viewport's top edge (1 CSS px tolerance); reaching that start
-  // while scrolling upward advances to the preceding user message.
-  let beforeIndex = atBottom
-    ? blocks.length
-    : readingRow && readingRow.start <= offset - 1
-      ? readingRow.index + 1
-      : 0;
-  const steppedIndex = steppedFrom
-    ? blocks.findIndex((block) => block.id === steppedFrom)
-    : -1;
-  const stepOffset =
-    steppedIndex < 0
-      ? undefined
-      : virtual.getOffsetForIndex(steppedIndex, "start")?.[0];
-  const atStep = stepOffset != null && Math.abs(offset - stepOffset) <= 1;
-  if (steppedIndex >= 0 && (jumpTarget || atStep))
-    beforeIndex = Math.min(beforeIndex, steppedIndex);
-  const previousIndex = userIndexes.findLast((index) => index < beforeIndex);
-  const previousUser =
-    previousIndex == null ? undefined : blocks[previousIndex];
-  // A message of files only reads as their names (never their paths).
-  const previousUserLine = previousUser
-    ? ((sent) =>
-        sent.body.split(/\r\n|\r|\n/, 1)[0].trim() ||
-        (sent.files.length
-          ? "Attached " + sent.files.map((file) => file.name).join(", ")
-          : "Blank first line"))(splitAttachments(previousUser.text))
-    : "";
-  const boundaryText =
-    loading || (earlier && !error && connected)
-      ? "Loading your previous message…"
-      : error
-        ? "Previous message unavailable"
-        : earlier
-          ? "Connect to load earlier messages"
-          : userIndexes.length
-            ? "No earlier messages from you"
-            : "No messages from you yet";
-  useEffect(() => {
-    // Lookup must not turn off bottom-follow, move focus, or scroll. The parent
-    // serializes/pages requests and fences their results on thread switches.
-    if (
-      !previousUser &&
-      !jumpTarget &&
-      earlier &&
-      !earlierBusy &&
-      !loading &&
-      !error &&
-      connected
-    ) {
-      const frame = requestAnimationFrame(() => earlier());
-      return () => cancelAnimationFrame(frame);
-    }
-  }, [
-    previousUser,
-    jumpTarget,
-    earlier,
-    earlierBusy,
-    loading,
-    error,
-    connected,
-  ]);
-  useEffect(() => {
-    if (steppedFrom && !jumpTarget && !atStep) setSteppedFrom(undefined);
-  }, [steppedFrom, jumpTarget, atStep]);
-  function cancelMessageJump() {
-    setSteppedFrom(undefined);
-    setJumpTarget(undefined);
-    virtual.cancelScroll();
-  }
-  const totalSize = virtual.getTotalSize();
-  useLayoutEffect(() => {
-    const element = parent.current;
-    if (!element) return;
-    const observer = new ResizeObserver(() => {
-      if (follow.current) element.scrollTop = element.scrollHeight;
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-
-  const visibleRoutineKey = [
-    ...new Set(
-      virtual
-        .getVirtualItems()
-        .map((row) => blocks[row.index])
-        .filter((block) => block.children && block.about)
-        .map((block) => block.about!),
-    ),
-  ]
-    .sort()
-    .join(",");
-  useEffect(() => {
-    onVisibleRoutines(visibleRoutineKey ? visibleRoutineKey.split(",") : []);
-  }, [visibleRoutineKey, onVisibleRoutines]);
-  const last = blocks.at(-1);
-  // The working cursor shows only while the conversation is at its bottom (followed), and
-  // never takes room: inline it is drawn over the text's end, on its own line in the gap
-  // below the last message. So it neither moves the view nor shows where you read.
-  const cursor =
-    working && following && !loading && last ? cursorPlace(last) : undefined;
-  function loadEarlier() {
-    if (!earlier || earlierBusy || !parent.current) return;
-    follow.current = false;
-    setFollowing(false);
-    earlier();
-  }
-  useEffect(() => {
-    if (!follow.current || !blocks.length) return;
-    const frame = requestAnimationFrame(() => {
-      if (follow.current && parent.current)
-        parent.current.scrollTop = parent.current.scrollHeight;
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [blocks.length, last?.text, totalSize]);
-  const history = (
-    <div
-      className="conversation-scroll"
-      ref={parent}
-      role="region"
-      aria-label={`Conversation with ${target?.name || "orchestrator"}`}
-      aria-busy={loading || undefined}
-      data-still={animate ? undefined : ""}
-      tabIndex={0}
-      onWheel={cancelMessageJump}
-      onTouchStart={cancelMessageJump}
-      onPointerDown={cancelMessageJump}
-      onKeyDown={(event) => {
-        if (
-          [
-            "ArrowUp",
-            "ArrowDown",
-            "PageUp",
-            "PageDown",
-            "Home",
-            "End",
-            " ",
-          ].includes(event.key)
-        )
-          cancelMessageJump();
-      }}
-      onScroll={() => {
-        const p = parent.current!;
-        hasScrolled.current = true;
-        // A clamped jump near the bottom is still a deliberate history jump.
-        // Resume follow only when navigation leaves that jump position.
-        follow.current =
-          !jumpTarget &&
-          !steppedFrom &&
-          p.scrollHeight - p.scrollTop - p.clientHeight < 100;
-        setFollowing(follow.current);
-        // A boundary can be crossed within the same virtual range (even within
-        // one tall message), where the virtualizer need not rerender itself.
-        readScrollPosition((position) => position + 1);
-        if (p.scrollTop < 40 && !loading && !earlierBusy && earlier)
-          loadEarlier();
-      }}
-    >
-      {earlier && (
-        <button
-          className="load-earlier"
-          onClick={loadEarlier}
-          disabled={earlierBusy}
-        >
-          {earlierBusy ? <Spinner /> : null}Load earlier turn
-        </button>
-      )}
-      {error && (
-        <div className="error-banner" role="status">
-          {error}
-        </div>
-      )}
-      {loading && (
-        <div className="transcript-loading">
-          <Spinner />
-          Loading conversation…
-        </div>
-      )}
-      {!loading && !blocks.length && (
-        <Empty
-          title={
-            target
-              ? target.is_orchestrator
-                ? "What are we building?"
-                : target.name
-              : "One conversation. All your agents."
-          }
-          description={
-            target
-              ? target.is_orchestrator
-                ? "Describe the outcome you want. Your orchestrator can coordinate the work, and bring decisions back to you."
-                : "Send a task to this thread. Replies and requests will appear here."
-              : "Choose the agent that will coordinate your workspace. Your existing subscriptions do the work."
-          }
-        >
-          {!target && (
-            <button className="primary" disabled={!connected} onClick={onSetup}>
-              Choose your orchestrator
-              <ArrowUpRight size={16} />
-            </button>
-          )}
-          <div className="welcome-points">
-            <span>
-              <MessageSquare size={15} />
-              Talk naturally
-            </span>
-            <span>
-              <GitBranch size={15} />
-              Work in parallel
-            </span>
-            <span>
-              <Bell size={15} />
-              Decide when needed
-            </span>
-          </div>
-        </Empty>
-      )}
-      <div
-        ref={list}
-        className="transcript-virtual"
-        style={{ height: totalSize, position: "relative" }}
-      >
-        {virtual.getVirtualItems().map((row) => {
-          const block = blocks[row.index];
-          return (
-            <article
-              key={block.id}
-              data-index={row.index}
-              ref={virtual.measureElement}
-              className={`transcript-block block-${block.kind}`}
-              tabIndex={block.kind === "user" ? -1 : undefined}
-              aria-label={block.kind === "user" ? "Your message" : undefined}
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                width: "100%",
-                transform: `translateY(${row.start - scrollMargin}px)`,
-              }}
-            >
-              <div className="message-meta">
-                <span className="message-avatar" aria-hidden="true">
-                  {block.kind === "user" ? (
-                    <span aria-hidden="true">›</span>
-                  ) : block.kind === "tool" ? (
-                    <Wrench size={15} />
-                  ) : block.kind === "thinking" ? (
-                    <Circle size={14} />
-                  ) : (
-                    <Asterisk size={16} />
-                  )}
-                </span>
-                <b>
-                  {block.kind === "user"
-                    ? "You"
-                    : block.kind === "tool"
-                      ? block.text
-                      : block.kind === "thinking"
-                        ? "Reasoning"
-                        : block.kind === "notice"
-                          ? "twr"
-                          : target?.name || "Agent"}
-                </b>
-                <time
-                  dateTime={block.ts}
-                  title={new Date(block.ts).toLocaleString()}
-                >
-                  {messageTime(block.ts)}
-                </time>
-                {block.pending && <Spinner />}
-                {block.kind === "assistant" && !block.pending && target && (
-                  <button
-                    className="icon-button"
-                    aria-label="Read message aloud"
-                    title="Read this message aloud"
-                    onClick={() =>
-                      void hostApi
-                        .rpc("speech.request", {
-                          thread: target.id,
-                          seq: block.seq,
-                        })
-                        .catch(onError)
-                    }
-                  >
-                    <Volume2 size={13} />
-                  </button>
-                )}
-                <CopyButton
-                  className="icon-button copy-message"
-                  label="Copy message"
-                  size={13}
-                  text={() => block.detail || block.text}
-                  onError={onError}
-                />
-              </div>
-              {block.children ? (
-                <ThreadBox thread={aboutThread(threads, block.about)}>
-                  <details
-                    className="routine-updates"
-                    open={opened.get("details:" + block.id) ?? false}
-                    onToggle={(event) =>
-                      setOpen("details:" + block.id, event.currentTarget.open)
-                    }
-                  >
-                    <summary>
-                      {block.text}
-                      <span>
-                        {" "}
-                        · {block.children.length} update
-                        {block.children.length === 1 ? "" : "s"}
-                      </span>
-                    </summary>
-                    {block.children.map((entry) => (
-                      <div key={entry.id}>
-                        <time dateTime={entry.ts}>{messageTime(entry.ts)}</time>
-                        <Markdown text={entry.text} />
-                      </div>
-                    ))}
-                  </details>
-                </ThreadBox>
-              ) : block.kind === "tool" ? (
-                <details
-                  open={opened.get("details:" + block.id) ?? false}
-                  onToggle={(event) =>
-                    setOpen("details:" + block.id, event.currentTarget.open)
-                  }
-                >
-                  <summary>
-                    {block.detail?.split("\n")[0] || "Tool call"}
-                  </summary>
-                  <MessageBody
-                    text={block.detail || ""}
-                    mono
-                    expanded={opened.get(block.id) ?? false}
-                    onExpandedChange={(open) => setOpen(block.id, open)}
-                  />
-                </details>
-              ) : block.kind === "user" || block.kind === "notice" ? (
-                // A prompt the orchestrator forwarded is a notice: the files it names show as
-                // chips too, never their paths.
-                // A hub update about a worker sits in that worker's box.
-                <ThreadBox
-                  thread={
-                    block.kind === "notice"
-                      ? aboutThread(threads, block.about)
-                      : undefined
-                  }
-                >
-                  <SentMessage
-                    text={block.text}
-                    sentImage={sentImage}
-                    expanded={opened.get(block.id) ?? false}
-                    onExpandedChange={(open) => setOpen(block.id, open)}
-                  />
-                </ThreadBox>
-              ) : (
-                <MessageBody
-                  text={block.text}
-                  streaming={block.kind === "assistant" && !!block.pending}
-                  working={cursor === "inline" && block === last}
-                  threadTags={
-                    block.kind === "assistant" && !!target?.is_orchestrator
-                  }
-                  threads={threads}
-                  turnStartedAt={block.turnStartedAt}
-                  expanded={opened.get(block.id) ?? false}
-                  onExpandedChange={(open) => setOpen(block.id, open)}
-                />
-              )}
-            </article>
-          );
-        })}
-      </div>
-      {cursor === "line" && (
-        <div className="working-line" aria-hidden="true">
-          <span className="working-cursor" />
-        </div>
-      )}
-      {offer && !loading && (
-        <div className="loop-offer-row">
-          <span>
-            {offer.name}'s last turn left changes no loop has reviewed.
-          </span>
-          <ReviewLoopOffer thread={offer} />
-        </div>
-      )}
-      {!following && (
-        <button
-          className="jump-latest"
-          onClick={() => {
-            cancelMessageJump();
-            follow.current = true;
-            setFollowing(true);
-            parent.current?.scrollTo({
-              top: parent.current.scrollHeight,
-              behavior: scrollBehavior(),
-            });
-          }}
-        >
-          <ArrowDown size={14} />
-          Jump to latest
-        </button>
-      )}
-    </div>
-  );
-  return (
-    <>
-      <div className="latest-user-message">
-        {previousUser || userIndexes.length ? (
-          <button
-            type="button"
-            title={previousUser ? previousUserLine : boundaryText}
-            aria-label={
-              previousUser
-                ? `Jump to your previous message: ${previousUserLine}`
-                : boundaryText
-            }
-            // Keep keyboard focus stable while a predecessor loads or at the
-            // earliest boundary. An unavailable action remains a no-op.
-            aria-disabled={!previousUser || undefined}
-            onClick={() => {
-              if (!previousUser || previousIndex == null) return;
-              follow.current = false;
-              setFollowing(false);
-              setJumpTarget(previousUser.id);
-              setSteppedFrom(previousUser.id);
-            }}
-          >
-            <ArrowUpRight size={14} aria-hidden="true" />
-            <span className="latest-user-label">You</span>
-            <span className="latest-user-preview">
-              {previousUser ? previousUserLine : boundaryText}
-            </span>
-          </button>
-        ) : (
-          <span className="latest-user-empty" role="status">
-            {boundaryText}
-          </span>
-        )}
-      </div>
-      {history}
-    </>
-  );
-});
-function ContextEditor({
-  value,
-  project,
-  rpc,
-  fail,
-}: {
-  value: Json;
-  project: string;
-  rpc: (method: string, params?: Json) => Promise<Json>;
-  fail: (e: unknown) => void;
-}) {
-  const editors = useEditorSessions();
-  const key = "context:" + project;
-  const existing = editors.get(key);
-  const [text, setText] = useState(existing?.text ?? value.content ?? "");
-  const [hash, setHash] = useState(existing?.hash ?? value.hash);
-  const [busy, setBusy] = useState(false);
-  const [saved, setSaved] = useState(false);
-  return (
-    <div className="editor-form">
-      <label className="field">
-        Standing context
-        <textarea
-          aria-label="Standing context"
-          rows={14}
-          disabled={value.truncated || value.utf8 === false}
-          value={text}
-          onChange={(e) => {
-            setText(e.target.value);
-            setSaved(false);
-            editors.set(key, { text: e.target.value, hash });
-          }}
-        />
-      </label>
-      <button
-        type="button"
-        className="primary"
-        disabled={busy || value.truncated || value.utf8 === false}
-        onClick={() => {
-          setBusy(true);
-          void rpc("context.set", { project, content: text, expect_hash: hash })
-            .then(() => rpc("context.read", { project }))
-            .then((v) => {
-              editors.clear(key);
-              setHash(v.hash);
-              setSaved(true);
-            })
-            .catch(fail)
-            .finally(() => setBusy(false));
-        }}
-      >
-        {busy ? <Spinner /> : null}Save context
-      </button>
-      {(value.truncated || value.utf8 === false) && (
-        <p className="error-text">
-          This file was truncated or is not UTF-8. Open it in your editor; the
-          desktop will not overwrite a partial copy.
-        </p>
-      )}
-      {saved && <p className="success-text">Context saved.</p>}
-    </div>
   );
 }

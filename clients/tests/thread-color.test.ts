@@ -25,7 +25,10 @@ import {
 
 const root = join(import.meta.dirname, "..");
 const css = readFileSync(join(root, "shared/style.css"), "utf8");
-const app = readFileSync(join(root, "shared/App.tsx"), "utf8");
+// App and the parts split out of it that draw thread names (the inspector, the cards).
+const app = ["App.tsx", "Inspector.tsx", "ThreadCard.tsx"]
+  .map((file) => readFileSync(join(root, "shared", file), "utf8"))
+  .join("\n");
 const themes: Theme[] = ["light", "dark"];
 
 /** The declarations of the first rule whose selector is exactly `selector`. */

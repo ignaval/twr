@@ -479,7 +479,7 @@ describe("broken Omarchy themes", () => {
     );
     const main = readFileSync(join(root, "desktop/main.ts"), "utf8");
     expect(main).toMatch(/readOmarchyTheme\(homedir\(\)\)/);
-    const app = readFileSync(join(root, "shared/App.tsx"), "utf8");
+    const app = readFileSync(join(root, "shared/appHelpers.ts"), "utf8");
     expect(app).toMatch(/const properties = omarchyProperties\(theme\);/);
   });
 });

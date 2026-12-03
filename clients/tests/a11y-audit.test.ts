@@ -404,7 +404,7 @@ describe("styles that keep controls usable", () => {
     const cue = rule(css, '.conversation-attention[data-more="below"]::after');
     expect(cue).toContain("position: sticky");
     expect(cue).toContain("pointer-events: none");
-    const app = readFileSync(join(root, "shared/App.tsx"), "utf8");
+    const app = readFileSync(join(root, "shared/AttentionViews.tsx"), "utf8");
     expect(app).toMatch(
       /className="conversation-attention"\s+ref=\{scrollCue\}/,
     );
@@ -426,7 +426,7 @@ describe("styles that keep controls usable", () => {
     expect(
       rule(css, ".thread-card-title > .thread-status > .thread-status-label"),
     ).toContain("text-overflow: ellipsis");
-    const app = readFileSync(join(root, "shared/App.tsx"), "utf8");
+    const app = readFileSync(join(root, "shared/ThreadCard.tsx"), "utf8");
     expect(app).toMatch(
       /<span className="thread-status-label">\s*\{thread\.status_label \|\| thread\.status\}/,
     );
