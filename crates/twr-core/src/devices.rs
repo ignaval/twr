@@ -475,6 +475,8 @@ pub const METHOD_SCOPES: &[(&str, &[&str])] = &[
             "loop.list",
             "loop.setup.get",
             "loop.settings.get",
+            // Composed from what the device may read anyway (`hub::briefing`).
+            "briefing",
         ],
     ),
     (
@@ -548,6 +550,9 @@ pub const METHOD_SCOPES: &[(&str, &[&str])] = &[
             "attention.respond",
             "attention.dismiss",
             "attention.annotate",
+            // A spoken approval answers as `attention.respond` does (`hub::voice`).
+            "voice.confirm",
+            "voice.cancel",
             "message.withdraw",
             "message.send_now",
             "orchestrator.watch",

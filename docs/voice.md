@@ -6,8 +6,9 @@ for you to edit and send; hands-free conversation sends each utterance automatic
 orchestrator and reads its replies aloud ([read-aloud.md](read-aloud.md)) on that same device.
 
 Voice lives in the **voice dock**, the row between the requests ([attention
-dock](desktop.md#crew-and-attention-dock)) and the message box, on the desktop and on a phone.
-It is always there, and says in words what voice is doing, each state with a shape of its own
+dock](desktop.md#crew-and-attention-dock)) and the message box, on the desktop and on a
+tablet. A phone shows it as the **Talk row** in place of the message box until you pick
+**⌨ Type** ([on a phone](#on-a-phone)). It is always there, and says in words what voice is doing, each state with a shape of its own
 so it reads without colour (and without motion, under reduced motion):
 
 | State | The dock shows |
@@ -18,9 +19,10 @@ so it reads without colour (and without motion, under reduced motion):
 | Speaking | the sentence being read; the whole dock is one **Quiet** button, and Space quiets too |
 | Confirming | an amber ring, the request in words and a countdown, with Confirm and Never mind |
 
-Confirming is built and tested, but nothing reaches it yet: a spoken answer to a request is
-never an answer ([below](#spoken-messages-never-answer-by-themselves)), so for now the dock only shows
-the state when a later change hands it a confirmation. Beside the words are hands-free, on the local desktop app the
+Confirming is the one way a spoken answer can answer a request: the hub reads the request
+back and waits for a two-word confirmation ([below](#confirming-a-spoken-answer)). It only
+happens on a device where spoken approvals are turned on, which they are not by default; the
+hub's side is built, and the apps' setting that turns it on comes with a later change. Beside the words are hands-free, on the local desktop app the
 [read-aloud](read-aloud.md) control (moved from the header), and **Voice settings** (Voice and
 speed…, and on a computer Listen while speaking). Every one is a button and has a key path.
 
@@ -116,13 +118,68 @@ If it requires review, **Review in message box** explicitly makes that draft typ
 also require this explicit review before they can run. A direct worker message is a prompt,
 not an answer to the hub's waiting permission or question.
 
-To answer a request by voice, ask the orchestrator in your own words ("let the api worker run
-the migration"): the orchestrator relays it under the usual rules
-([orchestrator.md](orchestrator.md)), or use the request's buttons.
-
 Hands-free messages send at once; dictation waits for **Send**. Neither unreviewed spoken
 path uses the offline outbox or automatic retries. With the hub disconnected, capture is off
 and dictated drafts remain editable, saved with their spoken origin, until reconnected.
+
+### Confirming a spoken answer
+
+A spoken message still never answers by itself. With spoken approvals turned on for the
+device (off by default), one that reads as exactly one answer to exactly one open request
+("allow web", "deny the api migration", "yes web") gets one more step instead of only being
+handed back: the hub reads the request back, and only a second, exact phrase answers it.
+
+- **The read-back is the hub's, not the agent's.** It is composed from the request's
+  structured fields only: the thread's name, the tool and its target ("web wants to run git
+  push origin twr/web", a file's last two path parts, a URL's host). Nothing the agent wrote
+  is said: not a tool's description, not a comment in a command, not a question's text ("web
+  asks a question. To answer yes, say confirm yes, or never mind."). A question's answers are
+  said only when they are answer words (yes, no, allow, deny and the like).
+- **The confirmation is two words,** "confirm" and the answer: "confirm allow", "confirm
+  deny", "confirm yes". Said exactly (case, spaces and end punctuation aside), it answers the
+  request as a tap on that button would, as you, and the log records that it was spoken
+  (`ext.twr.voice` on the `attention.resolved` event: what was heard, the phrase and the
+  read-back). Anything else, and "never mind", answers nothing.
+- **It is bound and short-lived.** The confirmation belongs to the device and the hands-free
+  session it was read to, and to the request as it was read back: if the request is answered
+  on screen, withdrawn or raised again meanwhile, nothing is answered. It can be used once;
+  any failure, or "never mind", uses it up. The hub keeps it for 20 s from when it hands the
+  read-back out. The app keeps its own, tighter window on top: 10 s from when it finishes
+  saying the read-back, plus the 0.8 s it doesn't listen after speaking (its own voice), so a
+  slow read-back doesn't eat the time to answer; the hub's 20 s bounds the whole exchange
+  whatever the app does.
+- **Some requests are answered on screen only.** No read-back is offered for: deleting or
+  overwriting something (`rm`, `git push --force`, `git reset --hard`, a thread's deletion),
+  changing a permission mode or the sandbox (plan mode, bypass), a request with settings
+  beyond its command (extra sandbox or network grants), one twr can't describe exactly (an
+  MCP tool, a request without its structured fields), one whose answers can't be said safely
+  (a question with several parts, labels that aren't answer words), the orchestrator's
+  proposals and twr's own cards. The hub says why (`screen_only_reason`, also on the request
+  itself), and the app says "look at the screen".
+- **Only you confirm.** The orchestrator can neither confirm nor cancel a spoken approval:
+  its connection can't call either, and its MCP server has no tool for them.
+
+When the hub refuses a confirmation, it says why in a sentence the app can read out: "That
+took too long, so nothing was answered; look at the screen.", "I didn't hear confirm allow,
+so nothing was answered; look at the screen.", "That request changed; look at the screen."
+The protocol is in [SKILL.md](../SKILL.md) (`say`, `voice.confirm`, `voice.cancel`).
+
+Without spoken approvals, answer a request by voice by asking the orchestrator in your own
+words ("let the api worker run the migration"): the orchestrator relays it under the usual
+rules ([orchestrator.md](orchestrator.md)), or use the request's buttons.
+
+## Briefings
+
+"Catch me up" and "what needs me" are answered by the hub itself, from the workers' state,
+without a model and without writing to the orchestrator (`briefing` in
+[SKILL.md](../SKILL.md)). Each worker gets one short line, in this order: waiting for you
+("web wants to run git push origin twr/web."), working, failed, finished (since a time the
+app gives, or every last turn that completed without one), then the idle ones folded into
+one "+4 idle" line. The summary is one sentence: "web needs you, 2 working, auth failed, 1
+finished, 4 idle." "What needs me" says only the waiting ones: "Only auth needs you right
+now.", "Nothing needs you.", or "3 need you: api, auth and web." The same read-back rule
+applies: a waiting worker's line names its request from structured fields, never the agent's
+words; a finished worker's line uses the first sentence of its report.
 
 ## Setting up recognition
 
@@ -454,7 +511,20 @@ stdin quits it.
 
 ## On a phone
 
-The iOS and Android apps have the same voice dock, its controls at least 44 points. Recognition is the platform's own (iOS's
+A phone's thumb zone has one row, `[Catch me up] (Talk) [⌨ Type]`, with "Hold to talk · tap
+for hands-free" under it ([mobile.md](mobile.md#one-screen)). The 72-point **Talk** button is
+the dock's states too: a ring that follows your voice while it listens, a dashed ring while
+it thinks, a filled disc while it speaks, an amber double ring while it confirms, each with
+its word under it. **Hold** it (350 ms) to dictate and let go to transcribe into the message
+box; **tap** it for hands-free. While the phone reads aloud a tap is **Quiet**. Hands-free
+opens a full-screen sheet: a large orb with the state in words, one sentence in large type
+(what you say, or what is read), the request that waits as one large card with its buttons,
+or the confirming card with its countdown, and ✕ (or Esc, or Android's back) to leave
+hands-free; while it speaks a tap anywhere but a button is Quiet. **Catch me up** shows once
+the hub offers briefings. **⌨ Type** shows the message box and this dock above it, whose ⌨̸
+goes back to the Talk row; the phone remembers which.
+
+A tablet has the desktop's voice dock, as a phone has after ⌨ Type, its controls at least 44 points. Recognition is the platform's own (iOS's
 Speech framework, Android's `SpeechRecognizer`), on the device where the platform supports it,
 and the replies are said with the platform's voice. The phone can't run `twr speak`, so the
 mobile gateway runs a speaker for it on the hub's machine and sends it each sentence to say;

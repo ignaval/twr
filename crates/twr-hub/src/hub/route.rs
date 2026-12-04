@@ -637,6 +637,44 @@ impl Hub {
         caller: &Caller,
         origin: SayOrigin,
     ) -> Result<Value, RpcError> {
+        self.say_to_orchestrator_full(message, seen_gseq, caller, origin, None)
+    }
+
+    /// [`Hub::say_to_orchestrator_as`] for a transcript of the user's speech
+    /// ([`SayOrigin::Voice`]) from a device that opted in to spoken approvals in session
+    /// `voice_session` (`say` `voice_confirm.session`; `None`: not opted in): a transcript
+    /// that reads as a command is handed back as for any spoken message, and, when it reads as
+    /// exactly one answer to one item the user had seen, with a proposal to confirm by voice
+    /// or `screen_only` (`hub::voice`). Nothing is recorded either way.
+    pub fn say_spoken(
+        &self,
+        message: &str,
+        seen_gseq: Option<u64>,
+        caller: &Caller,
+        voice_session: Option<&str>,
+    ) -> Result<Value, RpcError> {
+        if let Some(s) = voice_session {
+            if !super::voice::valid_session(s) {
+                return Err(rpc(
+                    codes::BAD_REQUEST,
+                    format!(
+                        "voice_confirm.session must be 8-{} of [A-Za-z0-9_-]",
+                        super::voice::SESSION_MAX
+                    ),
+                ));
+            }
+        }
+        self.say_to_orchestrator_full(message, seen_gseq, caller, SayOrigin::Voice, voice_session)
+    }
+
+    fn say_to_orchestrator_full(
+        &self,
+        message: &str,
+        seen_gseq: Option<u64>,
+        caller: &Caller,
+        origin: SayOrigin,
+        voice_session: Option<&str>,
+    ) -> Result<Value, RpcError> {
         let suggested = origin != SayOrigin::Typed;
         if caller.is_orchestrator() {
             return Err(rpc(
@@ -693,12 +731,17 @@ impl Hub {
         // A transcript that reads as one may be a misheard word ("allow" for "a loud"): it is
         // handed back, nothing recorded, for the user to see and send as typed if they mean it.
         if origin == SayOrigin::Voice && core.reads_as_command(message) {
-            return Ok(json!({
+            let mut out = json!({
                 "action": "confirm",
                 "heard": message,
                 "reason": "this reads as an answer to a request or a mode change, and a spoken \
                            message never gives one by itself: confirm it to send it as typed",
-            }));
+            });
+            // With one request it answers: a proposal to confirm by voice, or why that
+            // request is answered on screen only (`hub::voice`).
+            core.voice_offer(message, seen_gseq, caller, voice_session)?
+                .add_to(&mut out);
+            return Ok(out);
         }
         if suggested && core.reads_as_command(message) {
             return Err(rpc(

@@ -1913,6 +1913,14 @@ impl Translator {
                     claude.insert("question_index".into(), json!(i));
                     claude.insert("question_count".into(), json!(n));
                 }
+                // What a spoken confirmation may say of it: that it is a question, never its
+                // body (`twr_core::spoken`).
+                let several =
+                    n > 1 || spec.get("multiSelect").and_then(Value::as_bool) == Some(true);
+                claude.insert(
+                    twr_core::spoken::SPOKEN_KEY.into(),
+                    json!({"tool": tool, "kind": "question", "several": several}),
+                );
                 let text = if q.is_empty() {
                     format!("{tool} asks a question")
                 } else {
@@ -1957,6 +1965,10 @@ impl Translator {
         // item's context when the summary shows only its start ([`render_request`]). The tool
         // name is the runtime's too: marked the same way.
         let (subject, extras) = card_input(&tool, &input);
+        claude.insert(
+            twr_core::spoken::SPOKEN_KEY.into(),
+            spoken_request(&tool, &input, extras.is_some()),
+        );
         let what = render_request(&subject, extras.as_ref(), PERMISSION_INPUT_MAX);
         if let Some(full) = &what.full {
             claude.insert(FULL_INPUT_KEY.into(), json!(full));
@@ -2754,6 +2766,36 @@ pub fn card_input(tool: &str, input: &Value) -> (String, Option<Value>) {
         other => return (subject, Some(other.clone())),
     };
     (subject, (!rest.is_empty()).then_some(Value::Object(rest)))
+}
+
+/// What a spoken confirmation may say of a `can_use_tool` request
+/// ([`twr_core::spoken::SpokenRequest`]), from its structured input only: the tool, and for a
+/// tool whose input names what an allow grants, that command, file, pattern or URL (none
+/// past [`twr_core::spoken::TARGET_MAX`] bytes). `extras`: the input has fields the card shows
+/// beside the subject ([`card_input`]); for `Bash` those change what runs (a sandbox bypass,
+/// a background run), so the request is `unusual`. Never a description or any other text the
+/// agent wrote about the call.
+pub fn spoken_request(tool: &str, input: &Value, extras: bool) -> Value {
+    let (kind, field) = match tool {
+        "Bash" => ("command", "command"),
+        "Read" | "Write" | "Edit" | "MultiEdit" => ("path", "file_path"),
+        "NotebookEdit" => ("path", "notebook_path"),
+        "Glob" | "Grep" => ("pattern", "pattern"),
+        "WebFetch" => ("url", "url"),
+        _ => return json!({"tool": tool, "kind": "command"}),
+    };
+    let mut out = json!({"tool": tool, "kind": kind});
+    if let Some(t) = input
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|t| t.len() <= twr_core::spoken::TARGET_MAX)
+    {
+        out["target"] = json!(t);
+    }
+    if tool == "Bash" && extras {
+        out["unusual"] = json!(true);
+    }
+    out
 }
 
 /// A request as a permission card shows it: `subject` marked ([`render_command`], its line

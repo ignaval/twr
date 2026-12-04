@@ -21,6 +21,7 @@
 //! - [`sealed`]: the hub's box key and the sealed channel to an SSH box's daemon
 //! - [`sorted`]: hash sets serialized in a fixed order
 //! - [`speech`]: reading messages aloud: which turns speak, Markdown to sentences, `speech.*` types
+//! - [`spoken`]: spoken approvals: which requests may be confirmed by voice, and what of them is said
 //! - [`testkit`]: event-sequence builders for tests
 //! - [`trace`]: `TWR_TRACE_STARTUP`, the steps of starting twr timed
 //! - [`usage`]: subscription usage windows, their fold and how clients show them
@@ -57,6 +58,7 @@ pub mod shell;
 pub mod slash;
 pub mod sorted;
 pub mod speech;
+pub mod spoken;
 pub mod testkit;
 pub mod trace;
 pub mod upload;

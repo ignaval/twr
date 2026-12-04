@@ -25,7 +25,7 @@
 //! | `thread.list`       | -                                                   | `[thread object]` |
 //! | `thread.get`        | `{thread}`                                          | thread object + `attention: [item]` |
 //! | `thread.send`       | `{thread, prompt}`                                  | `{thread, queued, ref, turn, pending, dispatch_error?}` |
-//! | `say`               | `{message, focused?, seen_gseq?}`                   | `{action, thread?, thread_name?, ref?, turn?, attn_id?, options?, answer?, decision_ids}` |
+//! | `say`               | `{message, focused?, seen_gseq?, to?, suggested?, voice?, voice_confirm?: {session}}` | `{action, thread?, thread_name?, ref?, turn?, attn_id?, options?, answer?, decision_ids}`; a spoken answer handed back (`action: "confirm"`) also carries `proposal` (`voice_confirm` given, one answer to one speakable item) or `screen_only: true, screen_only_reason, attn_id` (`hub::voice`) |
 //! | `message.withdraw`  | `{thread, ref}` (users only)                        | `{withdrawn: true, state: "queued" \| "running", thread, thread_name, ref, prompt, turn?}` or `{withdrawn: false, reason: "acted" \| "ended" \| "uninterruptible" \| "withdrawn" \| "unknown", message, thread, thread_name, ref, turn?}` (`hub::withdraw`) |
 //! | `message.send_now`  | `{thread, ref}` (users only)                        | `{sent_now: true, state: "interrupting" \| "started" \| "waiting", thread, thread_name, ref, turn?, message?}` or `{sent_now: false, reason: "unknown" \| "not_next" \| "uninterruptible", message, ...}`: runs the next queued message now, interrupting the turn that runs (`hub::queue`) |
 //! | `thread.compact`    | `{thread, offers?}` (users only)                    | `{thread, thread_name, state: "started" \| "queued", turn?, already?}`: compacts the thread's context in a turn of its own, now or after its running turn and the messages queued before (`hub::compact`); refused for a runtime that cannot, a remote box, a thread with no session, parked or attached. With `offers: "on" \| "off"`, compacts nothing: turns the hub's offers to compact the thread's context once its prompt cache expired on or off (`hub::idle_compact`) and returns `{thread, thread_name, offers}` |
@@ -54,6 +54,9 @@
 //! | `attention.dismiss` | `{attn_id, revision?}` (users only; hub-raised items only) | the `attention.resolved` event (`by: user`, answer `cancel`) |
 //! | `attention.list`    | `{all?}`                                            | `[item + thread_name]` in stack order |
 //! | `attention.annotate`| `{attn_id, note}`                                   | the `attention.annotated` event |
+//! | `voice.confirm`     | `{token, session, phrase}` (users only)             | `{applied: true, attn_id, revision, thread, option, verb, said, event}`: answers a spoken proposal's item as a tap would, recorded with `ext.twr.voice`; the token is used up either way; `voice_unknown`, `voice_expired`, `voice_mismatch`, `voice_changed` (`hub::voice`) |
+//! | `voice.cancel`      | `{token, session}` (users only)                     | `{cancelled}`: burns the caller's own proposal ("never mind") |
+//! | `briefing`          | `{workspace?, kind?: "catch_up" \| "needs_me", since?}` | `{workspace, kind, generated_at, since?, lines: [{thread, thread_name, state, text, attn_id?}], summary, counts}`, composed by the hub, nothing recorded (`hub::briefing`) |
 //! | `report.write`      | `{thread, turn?, summary, grade}`                   | `{thread, turn, report, decision, review, summary}` |
 //! | `attach.begin`      | `{thread, force?}`                                  | `{thread, lease, argv, cwd, env, session_id, runtime, box?, trust_prompt?}` |
 //! | `attach.child`      | `{thread, pid, start_time}` (on the connection that attached) | `{thread}` |
@@ -805,6 +808,9 @@ pub const METHODS: &[&str] = &[
     "attention.respond",
     "attention.dismiss",
     "attention.annotate",
+    "voice.confirm",
+    "voice.cancel",
+    "briefing",
     "report.write",
     "attach.begin",
     "attach.child",
@@ -2188,6 +2194,19 @@ struct SayParams {
     /// short command, and one that reads as one is handed back for the user to confirm.
     #[serde(default)]
     voice: bool,
+    /// With `voice`: the device opted in to spoken approvals (its own setting, off by
+    /// default), and the session a proposal is bound to (`hub::voice`). Absent: no proposal.
+    #[serde(default)]
+    voice_confirm: Option<VoiceConfirm>,
+}
+
+/// `say` `voice_confirm`.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceConfirm {
+    /// The client's session for spoken approvals: 8-128 of `[A-Za-z0-9_-]`, random, made when
+    /// the app starts (or hands-free starts); `voice.confirm` must name it.
+    session: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -2654,9 +2673,21 @@ async fn say(hub: &Hub, caller: &Caller, p: Value) -> Result<Value, RpcError> {
             "a message is either suggested or spoken, not both",
         ));
     }
-    let origin = if p.voice {
-        SayOrigin::Voice
-    } else if p.suggested {
+    if p.voice_confirm.is_some() && !p.voice {
+        return Err(RpcError::new(
+            codes::BAD_REQUEST,
+            "voice_confirm is for a spoken message (`voice: true`) only",
+        ));
+    }
+    if p.voice {
+        return hub.say_spoken(
+            &p.message,
+            p.seen_gseq,
+            caller,
+            p.voice_confirm.as_ref().map(|v| v.session.as_str()),
+        );
+    }
+    let origin = if p.suggested {
         SayOrigin::Suggested
     } else {
         SayOrigin::Typed
@@ -3375,6 +3406,11 @@ fn call(
             let p: AttentionListParams = params(p)?;
             Ok(Value::Array(hub.attention_list(p.all)))
         }
+        // A spoken approval's confirm phrase, or its cancel: the user's only (`hub::voice`).
+        "voice.confirm" => hub.voice_confirm(params(p)?, caller),
+        "voice.cancel" => hub.voice_cancel(params(p)?, caller),
+        // Composed by the hub from its state; nothing recorded (`hub::briefing`).
+        "briefing" => hub.briefing(params(p)?),
         "attention.respond" => {
             let p: RespondParams = params(p)?;
             let mut answer = match (p.answer, p.option_index) {

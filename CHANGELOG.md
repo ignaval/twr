@@ -4,6 +4,12 @@ All notable changes to twr are recorded here. The format is based on [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+
+- Spoken approvals, the hub's side. A device that turns them on (off by default; `say`'s `voice_confirm: {session}`) gets, for a spoken message that reads as exactly one answer to exactly one open request, a `proposal`: a read-back the hub composes from the request's structured fields only, never the agent's words ("web wants to run git push origin twr/web. To allow it, say confirm allow, or never mind."), and a two-word phrase. `voice.confirm {token, session, phrase}` answers the request as a tap would, recorded with `ext.twr.voice`, only from the same device and session, within 20 s, at the same revision, with the exact phrase, once; `voice.cancel` burns it. Every refusal (`voice_unknown`, `voice_expired`, `voice_mismatch`, `voice_changed`) comes with a sentence the app can say. Deletions, mode and sandbox changes, requests with extra settings, ones twr can't describe and questions whose answers can't be said are screen only, with the reason on the item (`screen_only`) and in the hand-back. The orchestrator can't confirm or cancel ([voice.md](docs/voice.md#confirming-a-spoken-answer)). The apps' setting comes in a later change.
+- `briefing {workspace?, kind: catch_up | needs_me, since?}`: "catch me up" and "what needs me" as short lines and a one-sentence summary, composed by the hub without a model and never sent to the orchestrator: waiting, working, failed, finished, then "+N idle" ([voice.md](docs/voice.md#briefings)).
+- Attention items carry `spoken` (what may be said of a Claude Code or Codex permission: its tool and target) or `screen_only` (why it is answered on screen only).
+
 ## [0.7.0] - 2026-11-25
 
 Pair a phone with a hub on any computer, a server over SSH included, with no certificate or domain: `twr phone` shows a QR code, and the phone pins the hub's own key. Rename or delete any workspace, `default` included, and choose which one is the default, from the command line or the TUI's new workspace menu. The hub tells you when its machine loses its internet connection instead of calling its threads stalled. `twr relay serve` runs a twr relay, which hubs and phones will use in a later release. Also text-size shortcuts and a working cursor in the desktop and phone apps, workers' updates drawn in their own boxes, and shorter delete cards.

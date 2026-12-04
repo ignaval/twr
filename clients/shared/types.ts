@@ -62,6 +62,99 @@ export interface Attention {
   offline_since?: string;
   /** A delete card in short (twr-core `DeleteBrief`): shown before its whole summary. */
   delete?: DeleteBrief;
+  /** Why it is answered on screen only, never by a spoken confirmation (twr-core
+   * `AttentionItem::screen_only`): "it deletes or overwrites something". */
+  screen_only?: string;
+  /** What a spoken read-back may say of it (twr-core `AttentionItem::spoken`); absent when
+   * it is screen only. */
+  spoken?: SpokenRequest;
+}
+/** What may be said of a request (twr-core `spoken::SpokenRequest`): from the runtime's
+ * structured fields, never the agent's prose. */
+export interface SpokenRequest {
+  tool: string;
+  kind: "command" | "path" | "pattern" | "url" | "question";
+  target?: string;
+  /** Settings beyond the command (extra sandbox or network grants). */
+  unusual?: boolean;
+  /** A question with several parts. */
+  several?: boolean;
+}
+/** `say {voice: true, voice_confirm: {session}}`'s spoken-approval proposal (docs/voice.md):
+ * speak `readback`, then send `voice.confirm` with what was heard. */
+export interface VoiceProposal {
+  /** One use; burned by `voice.confirm`, `voice.cancel` or any failure. */
+  token: string;
+  attn_id: string;
+  revision: number;
+  thread: string;
+  thread_name: string;
+  reason: string;
+  option: string;
+  option_index?: number | null;
+  /** "allow", "deny", or a question's answer word ("yes"). */
+  verb: string;
+  /** Composed by the hub: "web wants to run git push origin twr/web. To allow it, say
+   * confirm allow, or never mind." */
+  readback: string;
+  /** Exactly two words: "confirm allow". */
+  confirm_phrase: string;
+  /** RFC 3339: the hub's window (20 s from issue). */
+  expires_at: string;
+  window_ms: number;
+}
+/** Extra fields of `say`'s `{action: "confirm"}` hand-back of a spoken message. */
+export interface SayVoiceHandBack {
+  action: "confirm";
+  heard: string;
+  reason: string;
+  /** Present only with `voice_confirm` and one answer to one speakable item. */
+  proposal?: VoiceProposal;
+  /** The item it answers is answered on screen only. */
+  screen_only?: true;
+  screen_only_reason?: string;
+  attn_id?: string;
+}
+/** `voice.confirm {token, session, phrase}`'s result. Refusals are RPC errors whose message
+ * is a sentence to say: `voice_unknown`, `voice_expired`, `voice_mismatch`, `voice_changed`. */
+export interface VoiceConfirmResult {
+  applied: true;
+  attn_id: string;
+  revision: number;
+  thread: string;
+  option: string;
+  verb: string;
+  /** "Allowed web.", "Denied web.", "Answered yes for web." */
+  said: string;
+  /** The `attention.resolved` event. */
+  event: HubEvent;
+}
+/** `voice.cancel {token, session}`'s result. */
+export interface VoiceCancelResult {
+  cancelled: boolean;
+}
+export type BriefingKind = "catch_up" | "needs_me";
+export type BriefingState = "waiting" | "working" | "failed" | "finished" | "idle";
+/** One line of a briefing; the idle ones fold into one line with `thread: null` and
+ * `count`. */
+export interface BriefingLine {
+  thread: string | null;
+  thread_name: string | null;
+  state: BriefingState;
+  text: string;
+  attn_id?: string;
+  count?: number;
+}
+/** `briefing {workspace?, kind?, since?}`'s result (docs/voice.md#briefings). */
+export interface Briefing {
+  workspace: string;
+  kind: BriefingKind;
+  generated_at: string;
+  since?: string;
+  lines: BriefingLine[];
+  /** "Only auth needs you right now.", "Nothing needs you.", "web needs you, 4 idle." */
+  summary: string;
+  counts: Record<BriefingState, number>;
 }
 /** A delete card in short (twr-core `DeleteBrief`, `AttentionItem::delete`). */
 export interface DeleteBrief {

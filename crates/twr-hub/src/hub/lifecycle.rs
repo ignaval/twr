@@ -774,6 +774,7 @@ impl Core {
             after: Default::default(),
             idle_offers: HashMap::new(),
             card_outcomes: HashMap::new(),
+            voice: Default::default(),
             context_hashes: HashMap::new(),
             usage: Default::default(),
             client: Default::default(),
