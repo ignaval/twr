@@ -611,6 +611,12 @@ there. The end of stdin quits it.
   Nothing is written to the event log but the text you sent, as for a typed message.
 - **The echo filter only listens to this device.** It compares what it hears with what the app
   read aloud lately; it never sends audio or text anywhere to do so.
+- **On a phone, never without its page.** The phone's microphone opens only on screen, for
+  the page that asked; it stays on in the background only for a hands-free session begun on
+  screen with **Keep voice on in the background**, and the native side ends it at once when
+  that page goes (a reload, its process ending), on a call, or when the session ends. The
+  lock screen, the notification and the Live Activity show a state and a count, never what
+  was said or asked ([mobile.md](mobile.md#voice-in-the-background)).
 
 ## On a phone
 
@@ -635,10 +641,12 @@ and the replies are said with the platform's voice. The phone can't run `twr spe
 mobile gateway runs a speaker for it on the hub's machine and sends it each sentence to say;
 pausing, skipping and stopping act on the phone at once. Voice works while the app is in the
 foreground; with **Keep voice on in the background** (off by default) a hands-free session
-started on screen, or the phone reading aloud, goes on with the screen locked, and the
-headset's play/pause is Quiet while twr speaks and hands-free on or off otherwise
-([mobile.md](mobile.md#voice-in-the-background)). See [mobile.md](mobile.md#voice) for
-permissions, which platforms recognize on the device, and Android's limits on hands-free
+started on screen, or a reply being read aloud, goes on with the screen locked, and the
+headset's play/pause is Quiet while twr speaks or reads and hands-free off or on otherwise
+(never on from the background, from a bare play, or just after twr fell silent). A call, the
+notification's Stop or the page that owns the session going ends it, and nothing comes back
+by itself ([mobile.md](mobile.md#voice-in-the-background)). See [mobile.md](mobile.md#voice)
+for permissions, which platforms recognize on the device, and Android's limits on hands-free
 listening.
 
 ## Limits
@@ -653,8 +661,9 @@ listening.
 - The TUI has no microphone: voice mode is in the desktop and mobile apps.
 - Phones listen only in the foreground unless **Keep voice on in the background** is on, and
   then only for a hands-free session started on screen: locking the screen or switching apps
-  ends any other session, and nothing starts listening in the background. Whether iOS keeps
-  the app's page running there has not been checked on a phone
-  ([mobile.md](mobile.md#voice-in-the-background)).
+  ends any other session, and nothing starts listening in the background. Reading aloud goes
+  on there only to the end of the reply being read; later replies wait until voice is
+  started again on screen. Whether iOS keeps the app's page running there has not been
+  checked on a phone ([mobile.md](mobile.md#voice-in-the-background)).
 - A headset's button held is push to talk only on Android, and only where the headset sends
   the key's repeats; iOS gives apps no long press.

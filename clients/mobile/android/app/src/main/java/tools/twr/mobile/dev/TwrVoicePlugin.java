@@ -5,7 +5,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
@@ -28,6 +30,8 @@ import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebView;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.lifecycle.Lifecycle;
 import com.getcapacitor.*;
@@ -59,9 +63,13 @@ import java.util.Set;
  * ({@code setSession}), {@link TwrVoiceService} keeps it going: a hands-free session begun on
  * screen keeps listening and the voice keeps reading, with an ongoing notification and Stop
  * ({@link VoiceBackgroundPolicy}). While a session is on, a media session takes the headset's
- * buttons ({@link VoiceMediaKeys}) and reports them as {@code remote} events. Every event is
- * one {@code voice} listener call with a {@code type}; recognizer calls and state stay on the
- * main thread, AudioTrack calls on its own thread.
+ * buttons ({@link VoiceMediaKeys}) and reports them as {@code remote} events. While it listens
+ * or speaks it holds audio focus; a call, or another app taking the audio for good, ends voice
+ * (an {@code error} with {@code interrupted: true}) and nothing restarts by itself. A new page
+ * (a reload), the web view's renderer ending, the activity going or twr swiped from Recents
+ * end voice too ({@link #endVoice}): nothing listens or plays for a page that isn't there.
+ * Every event is one {@code voice} listener call with a {@code type}; recognizer calls and
+ * state stay on the main thread, AudioTrack calls on its own thread.
  */
 @CapacitorPlugin(
         name = "TwrVoice",
@@ -87,6 +95,13 @@ public class TwrVoicePlugin extends Plugin {
     private long lastLevel;
     /** Bumped whenever recognition is torn down or restarted: late callbacks are ignored. */
     private int generation;
+    /**
+     * Bumped by every stop, cancel and end of voice: a start waiting for the microphone
+     * permission that was stopped meanwhile never opens it.
+     */
+    private volatile int stops;
+    /** Bumped by every stop of the voice: an utterance waiting for TextToSpeech is dropped. */
+    private int voiceGeneration;
 
     private TextToSpeech tts;
     private boolean ttsReady, ttsFailed;
@@ -142,6 +157,26 @@ public class TwrVoicePlugin extends Plugin {
     /** The headset's buttons, while voice is on. */
     private MediaSession media;
     private final VoiceMediaKeys keys = new VoiceMediaKeys();
+    /** One of this plugin's permission prompts is up: the pause it brings is no leaving. */
+    private boolean asking;
+    /** Audio focus, held while voice listens or speaks. */
+    private AudioFocusRequest focusRequest;
+    private boolean hasFocus;
+    private final AudioManager.OnAudioFocusChangeListener focusListener = change -> main.post(() -> focusChanged(change));
+    /** Android 12+: the phone's audio mode (a call ringing or answered). */
+    private Object modeListener;
+    /** The page and the service: what ends voice when they go. */
+    private WebViewListener pageListener;
+    private final TwrVoiceService.Listener serviceListener = new TwrVoiceService.Listener() {
+        @Override public void stopTapped() { main.post(TwrVoicePlugin.this::stopFromNotification); }
+        // On screen voice goes on without it (and stops on leaving, as without the setting).
+        @Override public void lost() {
+            main.post(() -> {
+                if (keptInBackground) endVoice("Voice stopped: Android ended its background service", false);
+            });
+        }
+        @Override public void removed() { main.post(() -> endVoice(null, false)); }
+    };
 
     private void emit(JSObject data) {
         notifyListeners("voice", data);
@@ -153,7 +188,27 @@ public class TwrVoicePlugin extends Plugin {
 
     @Override
     public void load() {
-        TwrVoiceService.onStop = () -> main.post(this::stopFromNotification);
+        TwrVoiceService.listener = serviceListener;
+        // Voice belongs to the page that started it: a new page (a reload; the first load too,
+        // when nothing runs) or the renderer ending leaves nobody to own it.
+        pageListener = new WebViewListener() {
+            @Override public void onPageStarted(WebView webView) { main.post(() -> endVoice(null, false)); }
+            @Override public boolean onRenderProcessGone(WebView webView, RenderProcessGoneDetail detail) {
+                endVoice(null, false);
+                return false;
+            }
+        };
+        if (getBridge() != null) getBridge().addWebViewListener(pageListener);
+        AudioManager manager = audioManager();
+        if (Build.VERSION.SDK_INT >= 31 && manager != null) {
+            AudioManager.OnModeChangedListener listener = mode -> main.post(() -> {
+                if (VoiceBackgroundPolicy.inCall(mode) && (voiceOn || !silent())) {
+                    endVoice("Voice mode stopped for a call", true);
+                }
+            });
+            manager.addOnModeChangedListener(getContext().getMainExecutor(), listener);
+            modeListener = listener;
+        }
         audioThread = new HandlerThread("twr-voice-audio");
         audioThread.start();
         audio = new Handler(audioThread.getLooper());
@@ -197,10 +252,16 @@ public class TwrVoicePlugin extends Plugin {
         });
     }
 
+    private static final String STOPS = "twrStops";
+
     @PluginMethod
     public void start(PluginCall call) {
+        call.getData().put(STOPS, stops);
         if (getPermissionState("microphone") != PermissionState.GRANTED) {
-            requestPermissionForAlias("microphone", call, "microphoneAnswered");
+            main.post(() -> {
+                asking = true;
+                requestPermissionForAlias("microphone", call, "microphoneAnswered");
+            });
             return;
         }
         main.post(() -> begin(call));
@@ -208,18 +269,36 @@ public class TwrVoicePlugin extends Plugin {
 
     @PermissionCallback
     private void microphoneAnswered(PluginCall call) {
-        if (getPermissionState("microphone") != PermissionState.GRANTED) {
-            call.reject("Voice mode needs the microphone. Allow it in Settings › Apps › twr › Permissions.");
-            return;
-        }
-        main.post(() -> begin(call));
+        main.post(() -> {
+            answered();
+            if (getPermissionState("microphone") != PermissionState.GRANTED) {
+                call.reject("Voice mode needs the microphone. Allow it in Settings › Apps › twr › Permissions.");
+                return;
+            }
+            begin(call);
+        });
+    }
+
+    /** A prompt of this plugin's was answered (leaving while it was up is `handleOnStop`'s). */
+    private void answered() {
+        asking = false;
     }
 
     // ---- Recognition
 
     private void begin(PluginCall call) {
-        if (getActivity() == null || !getActivity().getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) {
+        // The prompt takes time: the microphone opens only on screen, for the page that asked,
+        // and not once it was stopped meanwhile.
+        if (!resumed()) {
             call.reject("Voice mode works while twr is open");
+            return;
+        }
+        if (call.getInt(STOPS, stops) != stops) {
+            call.reject("Voice mode was stopped");
+            return;
+        }
+        if (inCall()) {
+            call.reject("Voice mode can't listen during a call");
             return;
         }
         if (!onDeviceAvailable() && !SpeechRecognizer.isRecognitionAvailable(getContext())) {
@@ -246,6 +325,7 @@ public class TwrVoicePlugin extends Plugin {
         if ("push".equals(mode)) speechStarted();
         // A hands-free session under a service of media playback only: now of type microphone.
         syncService();
+        syncFocus();
         call.resolve();
     }
 
@@ -336,11 +416,18 @@ public class TwrVoicePlugin extends Plugin {
         if ("hands-free".equals(mode) && listening) {
             main.postDelayed(() -> {
                 if (pass != generation || !listening) return;
+                // A call came: the microphone stays off, and voice ends.
+                if (inCall()) {
+                    endVoice("Voice mode stopped for a call", true);
+                    return;
+                }
                 try { listen(); } catch (RuntimeException e) { stopWith("Speech recognition stopped: " + e.getMessage()); }
             }, delay);
         } else {
             listening = false;
             destroyRecognizer();
+            syncService();
+            syncFocus();
         }
     }
 
@@ -399,6 +486,7 @@ public class TwrVoicePlugin extends Plugin {
 
     @PluginMethod
     public void stop(PluginCall call) {
+        stops++;
         main.post(() -> {
             if (recognizer == null || !listening) {
                 boolean was = listening;
@@ -411,6 +499,7 @@ public class TwrVoicePlugin extends Plugin {
             listening = false;
             final int pass = generation;
             recognizer.stopListening();
+            syncService();
             if (push) {
                 // Its result follows; a recognizer that never answers still ends the utterance.
                 main.postDelayed(() -> { if (pass == generation) result(partial); }, FINAL_WAIT);
@@ -423,6 +512,7 @@ public class TwrVoicePlugin extends Plugin {
 
     @PluginMethod
     public void cancel(PluginCall call) {
+        stops++;
         main.post(() -> {
             teardown();
             call.resolve();
@@ -437,38 +527,87 @@ public class TwrVoicePlugin extends Plugin {
         }
     }
 
-    /** Stops listening and drops what was not recognized yet. */
+    /** Stops listening and drops what was not recognized yet; the service follows. */
     private void teardown() {
         generation++;
         listening = false;
         heardSpeech = false;
         partial = "";
         destroyRecognizer();
+        syncService();
+        syncFocus();
+    }
+
+    /** Nothing listens or speaks. */
+    private boolean silent() {
+        return !listening && recognizer == null && speaking == null && clip == null;
+    }
+
+    /**
+     * Ends everything voice does here, at once: listening, the voice, audio focus, the
+     * headset's buttons and the background service. JS hears it when it had a session:
+     * {@code error} with {@code message} (first, with {@code background} off screen), then
+     * {@code background} with {@code kept: false} off screen, so the page's session and its
+     * speaker end too. Main thread.
+     */
+    private void endVoice(String message, boolean interrupted) {
+        boolean wasOn = voiceOn || !silent();
+        boolean wasKept = keptInBackground;
+        boolean away = !resumed() && !asking;
+        stops++;
+        keptInBackground = false;
+        voiceOn = false;
+        releaseMedia();
+        teardown();
+        stopVoice();
+        syncFocus();
+        TwrVoiceService.stop(getContext());
+        if (message != null && (wasOn || wasKept)) {
+            JSObject error = event("error").put("message", message);
+            if (away || wasKept) error.put("background", true);
+            if (interrupted) error.put("interrupted", true);
+            emit(error);
+        }
+        if (away || wasKept) emit(event("background").put("background", true).put("kept", false));
     }
 
     @Override
     protected void handleOnPause() {
         main.post(() -> {
-            boolean active = listening || recognizer != null || speaking != null || clip != null;
-            boolean keep = VoiceBackgroundPolicy.keepVoice(backgroundEnabled(), voiceOn, TwrVoiceService.running);
-            if (keep) {
-                keptInBackground = true;
-                // The microphone stays on only for a hands-free session begun on screen, under a
-                // service of type microphone; a push recording ends here with what it heard.
-                if (!VoiceBackgroundPolicy.keepMicrophone(true, handsFreeListening(), TwrVoiceService.microphone)) {
-                    boolean push = "push".equals(mode) && listening;
-                    String heard = partial;
-                    teardown();
-                    if (push) emit(event("final").put("text", heard));
-                }
-                emit(event("background").put("background", true).put("kept", true));
-                return;
-            }
-            teardown();
-            stopVoice();
-            emit(event("background").put("background", true).put("kept", false));
-            if (active) emit(event("error").put("message", "Voice mode stops while twr is in the background").put("background", true));
+            // Our own permission prompt pauses twr without it leaving (twr stays visible).
+            if (!asking) leftScreen();
         });
+    }
+
+    /** twr is no longer visible: with a prompt of ours up, this is when it left. */
+    @Override
+    protected void handleOnStop() {
+        main.post(() -> {
+            if (!asking) return;
+            asking = false;
+            leftScreen();
+        });
+    }
+
+    /** twr left the screen: voice goes on there if the setting, a session and the service say so. */
+    private void leftScreen() {
+        // Back already (a quick switch): nothing to do.
+        if (resumed()) return;
+        boolean keep = VoiceBackgroundPolicy.keepVoice(backgroundEnabled(), voiceOn, TwrVoiceService.running);
+        if (!keep) {
+            endVoice("Voice mode stops while twr is in the background", false);
+            return;
+        }
+        keptInBackground = true;
+        // The microphone stays on only for a hands-free session begun on screen, under a
+        // service of type microphone; a push recording ends here with what it heard.
+        if (!VoiceBackgroundPolicy.keepMicrophone(true, handsFreeListening(), TwrVoiceService.microphone)) {
+            boolean push = "push".equals(mode) && listening;
+            String heard = partial;
+            teardown();
+            if (push) emit(event("final").put("text", heard));
+        }
+        emit(event("background").put("background", true).put("kept", true));
     }
 
     @Override
@@ -481,18 +620,92 @@ public class TwrVoicePlugin extends Plugin {
         });
     }
 
+    /**
+     * The activity goes (and with it the page): voice ends now, on this thread, before a new
+     * activity's plugin loads; the service's and the page's hooks are cleared only if still
+     * this plugin's.
+     */
     @Override
     protected void handleOnDestroy() {
-        main.post(() -> {
-            TwrVoiceService.onStop = null;
-            TwrVoiceService.stop(getContext());
-            releaseMedia();
-            teardown();
-            stopPlayback();
-            if (audioThread != null) audioThread.quitSafely();
-            if (tts != null) tts.shutdown();
-            tts = null;
-        });
+        if (TwrVoiceService.listener == serviceListener) TwrVoiceService.listener = null;
+        if (getBridge() != null && pageListener != null) getBridge().removeWebViewListener(pageListener);
+        AudioManager manager = audioManager();
+        if (Build.VERSION.SDK_INT >= 31 && manager != null && modeListener != null) {
+            manager.removeOnModeChangedListener((AudioManager.OnModeChangedListener) modeListener);
+            modeListener = null;
+        }
+        keptInBackground = false;
+        voiceOn = false;
+        releaseMedia();
+        teardown();
+        stopVoice();
+        syncFocus();
+        TwrVoiceService.stop(getContext());
+        if (audioThread != null) audioThread.quitSafely();
+        if (tts != null) tts.shutdown();
+        tts = null;
+    }
+
+    // ---- Calls and audio focus
+
+    private AudioManager audioManager() {
+        return (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+    }
+
+    /** A call rings or is under way (or another app's voice chat). */
+    private boolean inCall() {
+        AudioManager manager = audioManager();
+        return manager != null && VoiceBackgroundPolicy.inCall(manager.getMode());
+    }
+
+    /** Holds audio focus while voice listens or speaks, and gives it back once it doesn't. */
+    private void syncFocus() {
+        AudioManager manager = audioManager();
+        if (manager == null) return;
+        boolean want = !silent();
+        if (want == hasFocus) return;
+        if (want) {
+            int result;
+            if (Build.VERSION.SDK_INT >= 26) {
+                if (focusRequest == null) {
+                    focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                            .setAudioAttributes(new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                            .setOnAudioFocusChangeListener(focusListener, main)
+                            .build();
+                }
+                result = manager.requestAudioFocus(focusRequest);
+            } else {
+                result = manager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK);
+            }
+            // Refused (a call holds it): voice goes on as it can; a call ends it anyway.
+            hasFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        } else {
+            if (Build.VERSION.SDK_INT >= 26) {
+                if (focusRequest != null) manager.abandonAudioFocusRequest(focusRequest);
+            } else {
+                manager.abandonAudioFocus(focusListener);
+            }
+            hasFocus = false;
+        }
+    }
+
+    /**
+     * Another app took the audio for good, or a call took it for a while: voice ends, and
+     * nothing restarts by itself. A brief loss otherwise (the recognizer's own, a navigation
+     * prompt) goes on, checked again in a moment in case it was a call ringing.
+     */
+    private void focusChanged(int change) {
+        if (!hasFocus) return;
+        if (VoiceBackgroundPolicy.focusLossEnds(change, inCall())) {
+            if (change == VoiceBackgroundPolicy.FOCUS_LOSS) hasFocus = false;
+            endVoice("Voice mode stopped for a call or another app's audio", true);
+        } else if (change == VoiceBackgroundPolicy.FOCUS_LOSS_TRANSIENT) {
+            main.postDelayed(() -> {
+                if (inCall() && (voiceOn || !silent())) endVoice("Voice mode stopped for a call", true);
+            }, 500);
+        }
     }
 
     // ---- The phone's voice
@@ -623,11 +836,21 @@ public class TwrVoicePlugin extends Plugin {
         }
     }
 
-    /** Stops what the phone says or plays, at once and with no ack: it was replaced or dropped. */
+    /**
+     * Stops what the phone says or plays, at once and with no ack: it was replaced or dropped.
+     * An utterance still waiting for TextToSpeech to start is dropped too.
+     */
     private void stopVoice() {
+        voiceGeneration++;
         speaking = null;
         if (tts != null && ttsReady) tts.stop();
         stopPlayback();
+        syncFocus();
+    }
+
+    /** The voice may start an utterance: on screen (or our own prompt over it), or kept on in the background. */
+    private boolean mayPlay() {
+        return resumed() || asking || keptInBackground;
     }
 
     @PluginMethod
@@ -642,7 +865,22 @@ public class TwrVoicePlugin extends Plugin {
         String lang = call.getString("lang");
         int rate = call.getInt("rate", 0);
         main.post(() -> {
+            final int at = voiceGeneration;
+            // Checked when it would start, which may be once TextToSpeech has started.
             Runnable say = () -> {
+                // Stopped meanwhile (barge-in, voice ended): dropped, with no ack, as a stopped one.
+                if (at != voiceGeneration) {
+                    call.resolve();
+                    return;
+                }
+                if (!mayPlay()) {
+                    call.reject("Voice mode works while twr is open");
+                    return;
+                }
+                if (inCall()) {
+                    call.reject("The phone is on a call");
+                    return;
+                }
                 if (!ttsReady || tts == null) {
                     call.reject(NO_TTS);
                     return;
@@ -656,9 +894,11 @@ public class TwrVoicePlugin extends Plugin {
                 int queued = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, String.valueOf(id));
                 if (queued != TextToSpeech.SUCCESS) {
                     speaking = null;
+                    syncFocus();
                     call.reject("The phone's voice could not start");
                     return;
                 }
+                syncFocus();
                 call.resolve();
             };
             if (ttsReady || ttsFailed) say.run();
@@ -670,11 +910,14 @@ public class TwrVoicePlugin extends Plugin {
     public void stopSpeaking(PluginCall call) {
         Integer id = call.getInt("id");
         main.post(() -> {
+            // Everything: an utterance still waiting for TextToSpeech is dropped too.
+            if (id == null) voiceGeneration++;
             if (id == null || id.equals(speaking)) {
                 speaking = null;
                 if (tts != null && ttsReady) tts.stop();
             }
             if (clip != null && (id == null || id == clip.id)) stopPlayback();
+            syncFocus();
             call.resolve();
         });
     }
@@ -684,12 +927,14 @@ public class TwrVoicePlugin extends Plugin {
         try { id = Integer.valueOf(utterance); } catch (NumberFormatException e) { return; }
         if (!id.equals(speaking)) return;
         speaking = null;
+        syncFocus();
         emit(error == null ? event("spoken").put("id", id) : event("speakError").put("id", id).put("message", error));
     }
 
     private void stopped(String utterance) {
         // Stopped on purpose: the gateway dropped it already, nothing is acked.
         if (String.valueOf(speaking).equals(utterance)) speaking = null;
+        syncFocus();
     }
 
     // ---- The hub's voice
@@ -756,8 +1001,12 @@ public class TwrVoicePlugin extends Plugin {
         long limit = (long) MAX_QUEUED * sampleRate;
         final Clip c;
         if (seq == 0) {
-            if (!resumed() && !keptInBackground) {
+            if (!mayPlay()) {
                 call.reject("Voice mode works while twr is open");
+                return;
+            }
+            if (inCall()) {
+                call.reject("The phone is on a call");
                 return;
             }
             if (frames > limit) {
@@ -768,6 +1017,7 @@ public class TwrVoicePlugin extends Plugin {
             stopVoice();
             c = new Clip(id, sampleRate);
             clip = c;
+            syncFocus();
             audio.post(() -> open(c));
         } else {
             // A chunk of an utterance that was replaced, stopped or has ended.
@@ -804,6 +1054,7 @@ public class TwrVoicePlugin extends Plugin {
         final Clip c = clip;
         clip = null;
         if (c != null && audio != null) audio.post(() -> close(c));
+        if (c != null) syncFocus();
     }
 
     private void fail(Clip c, String message) {
@@ -916,6 +1167,7 @@ public class TwrVoicePlugin extends Plugin {
             main.post(() -> {
                 if (c != clip) return;
                 clip = null;
+                syncFocus();
                 emit(event("spoken").put("id", c.id));
             });
             return;
@@ -991,12 +1243,18 @@ public class TwrVoicePlugin extends Plugin {
     public void setBackground(PluginCall call) {
         boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
         prefs().edit().putBoolean(BACKGROUND, enabled).apply();
-        if (enabled && Build.VERSION.SDK_INT >= 33 && getPermissionState("notifications") != PermissionState.GRANTED) {
-            requestPermissionForAlias("notifications", call, "notificationsAnswered");
-            return;
-        }
         main.post(() -> {
+            if (!enabled && keptInBackground) {
+                endVoice("Voice stopped: Keep voice on in the background was turned off", false);
+            }
+            // The service starts now for a session that is on; the prompt below pauses twr
+            // without ending it (`asking`).
             syncService();
+            if (enabled && Build.VERSION.SDK_INT >= 33 && getPermissionState("notifications") != PermissionState.GRANTED) {
+                asking = true;
+                requestPermissionForAlias("notifications", call, "notificationsAnswered");
+                return;
+            }
             call.resolve(new JSObject().put("enabled", enabled).put("notifications", notificationsState()));
         });
     }
@@ -1004,6 +1262,7 @@ public class TwrVoicePlugin extends Plugin {
     @PermissionCallback
     private void notificationsAnswered(PluginCall call) {
         main.post(() -> {
+            answered();
             syncService();
             call.resolve(new JSObject().put("enabled", backgroundEnabled()).put("notifications", notificationsState()));
         });
@@ -1020,18 +1279,20 @@ public class TwrVoicePlugin extends Plugin {
         String state = VoiceStatusText.state(call.getString("state"));
         int count = VoiceStatusText.waiting(call.getInt("waiting"));
         main.post(() -> {
-            voiceOn = active;
             voiceState = state;
             waiting = count;
-            if (active) registerMedia();
-            else releaseMedia();
-            if (!active && keptInBackground) {
+            // Away from the screen a session is taken only if voice went on there: one that
+            // ended there doesn't come back from a late call.
+            boolean on = VoiceBackgroundPolicy.sessionOn(active, !resumed() && !asking, keptInBackground);
+            if (!on && keptInBackground) {
                 // Voice ended while twr was away: nothing goes on listening or playing.
-                keptInBackground = false;
-                teardown();
-                stopVoice();
-                emit(event("background").put("background", true).put("kept", false));
+                endVoice(null, false);
+                call.resolve();
+                return;
             }
+            voiceOn = on;
+            if (on) registerMedia();
+            else releaseMedia();
             syncService();
             call.resolve();
         });
@@ -1044,29 +1305,25 @@ public class TwrVoicePlugin extends Plugin {
     private void syncService() {
         Context context = getContext();
         if (!VoiceBackgroundPolicy.wantService(backgroundEnabled(), voiceOn)) {
-            if (TwrVoiceService.running) TwrVoiceService.stop(context);
+            // Also when it was asked for and has not started yet: it must not start after.
+            if (TwrVoiceService.wanted || TwrVoiceService.running) TwrVoiceService.stop(context);
             return;
         }
         String text = VoiceStatusText.notification(voiceState, waiting);
         boolean mic = VoiceBackgroundPolicy.serviceMicrophone(handsFreeListening(),
                 getPermissionState("microphone") == PermissionState.GRANTED);
-        if (resumed() && (!TwrVoiceService.running || (mic && !TwrVoiceService.microphone))) {
+        if (resumed() && (!TwrVoiceService.wanted || !TwrVoiceService.running || (mic && !TwrVoiceService.microphone))) {
             TwrVoiceService.start(context, text, mic);
         } else {
-            TwrVoiceService.update(context, text);
+            // In the background it only drops the microphone type, never gains it.
+            TwrVoiceService.update(context, text, mic);
         }
     }
 
     /** The notification's Stop: voice ends now, whatever JS does next. */
     private void stopFromNotification() {
-        boolean away = !resumed();
-        keptInBackground = false;
-        voiceOn = false;
-        releaseMedia();
-        teardown();
-        stopVoice();
         emit(event("remote").put("command", "stop").put("source", "notification"));
-        emit(event("error").put("message", "Voice stopped from its notification").put("background", away));
+        endVoice("Voice stopped from its notification", false);
     }
 
     /**
@@ -1092,14 +1349,18 @@ public class TwrVoicePlugin extends Plugin {
                 @Override public void onPause() { remote("pause"); }
                 @Override public void onStop() { remote("stop"); }
             }, main);
-            session.setPlaybackState(new PlaybackState.Builder()
-                    .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
-                            | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP)
-                    .setState(PlaybackState.STATE_PLAYING, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f)
-                    .build());
             session.setActive(true);
             media = session;
         }
+        // Playing while voice does something, paused while it is idle (the system and other
+        // apps' players read it).
+        boolean playing = VoiceBackgroundPolicy.mediaPlaying(voiceState);
+        media.setPlaybackState(new PlaybackState.Builder()
+                .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+                        | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP)
+                .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                        PlaybackState.PLAYBACK_POSITION_UNKNOWN, playing ? 1f : 0f)
+                .build());
         // Now Playing says "twr" and the state, nothing else.
         media.setMetadata(new MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, "twr")
@@ -1116,7 +1377,10 @@ public class TwrVoicePlugin extends Plugin {
     }
 
     private void remote(String command) {
-        if (command != null) emit(event("remote").put("command", command).put("source", "media"));
+        // A press that comes after the session ended is nobody's.
+        if (command != null && (voiceOn || "talkEnd".equals(command))) {
+            emit(event("remote").put("command", command).put("source", "media"));
+        }
     }
 
     @PluginMethod

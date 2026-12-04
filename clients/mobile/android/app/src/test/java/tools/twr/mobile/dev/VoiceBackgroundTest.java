@@ -32,6 +32,58 @@ public class VoiceBackgroundTest {
     }
 
     @Test
+    public void theServiceIsOfOneTypeAtATime() {
+        assertEquals("microphone", VoiceBackgroundPolicy.serviceType(true, 34));
+        assertEquals("microphone", VoiceBackgroundPolicy.serviceType(true, 30));
+        // Reading aloud alone, or a hands-free session that stopped listening: media playback.
+        assertEquals("mediaPlayback", VoiceBackgroundPolicy.serviceType(false, 34));
+        // Android 10 has no microphone type.
+        assertEquals("mediaPlayback", VoiceBackgroundPolicy.serviceType(true, 29));
+    }
+
+    @Test
+    public void aSessionEndedInTheBackgroundDoesNotComeBack() {
+        assertTrue(VoiceBackgroundPolicy.sessionOn(true, false, false));
+        assertTrue(VoiceBackgroundPolicy.sessionOn(true, true, true));
+        // Away, with voice not kept (it ended there, or never went on): a late call takes nothing.
+        assertFalse(VoiceBackgroundPolicy.sessionOn(true, true, false));
+        assertFalse(VoiceBackgroundPolicy.sessionOn(false, false, false));
+        assertFalse(VoiceBackgroundPolicy.sessionOn(false, true, true));
+    }
+
+    @Test
+    public void aCallEndsVoiceAndOtherBriefLossesDoNot() {
+        // AudioManager's modes: normal, ringtone, in call, in communication, call screening.
+        assertFalse(VoiceBackgroundPolicy.inCall(0));
+        assertTrue(VoiceBackgroundPolicy.inCall(1));
+        assertTrue(VoiceBackgroundPolicy.inCall(2));
+        assertTrue(VoiceBackgroundPolicy.inCall(3));
+        assertTrue(VoiceBackgroundPolicy.inCall(4));
+        // MODE_INVALID and MODE_CURRENT are no call.
+        assertFalse(VoiceBackgroundPolicy.inCall(-2));
+        assertFalse(VoiceBackgroundPolicy.inCall(-1));
+        // Another app taking the audio for good ends voice.
+        assertTrue(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS, false));
+        // A brief loss ends it only during a call (the recognizer's own focus doesn't).
+        assertTrue(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS_TRANSIENT, true));
+        assertFalse(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS_TRANSIENT, false));
+        assertFalse(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS_TRANSIENT_CAN_DUCK, true));
+        // Gaining focus is no loss.
+        assertFalse(VoiceBackgroundPolicy.focusLossEnds(1, true));
+    }
+
+    @Test
+    public void theMediaSessionIsPausedWhileVoiceIsIdle() {
+        assertFalse(VoiceBackgroundPolicy.mediaPlaying("idle"));
+        assertFalse(VoiceBackgroundPolicy.mediaPlaying(null));
+        assertFalse(VoiceBackgroundPolicy.mediaPlaying("anything else"));
+        assertTrue(VoiceBackgroundPolicy.mediaPlaying("listening"));
+        assertTrue(VoiceBackgroundPolicy.mediaPlaying("speaking"));
+        assertTrue(VoiceBackgroundPolicy.mediaPlaying("thinking"));
+        assertTrue(VoiceBackgroundPolicy.mediaPlaying("confirming"));
+    }
+
+    @Test
     public void aPressTogglesAndAHoldTalks() {
         VoiceMediaKeys keys = new VoiceMediaKeys();
         assertNull(keys.onKey(true, VoiceMediaKeys.PLAY_PAUSE, 0, false));

@@ -31,8 +31,14 @@ enum TwrVoiceStatus {
     /// A count of requests waiting, clamped to what a person can read at a glance.
     static func waiting(_ raw: Int?) -> Int { min(max(raw ?? 0, 0), 999) }
 
-    /// "3 waiting · Listening", or the state alone with nothing waiting (the Live Activity).
-    static func summary(state: String, waiting: Int) -> String {
+    /// What a Live Activity twr stopped renewing says (twr was killed or suspended): voice may
+    /// be off, whatever it last showed.
+    static let stale = "Voice off"
+
+    /// "3 waiting · Listening", or the state alone with nothing waiting (the Live Activity);
+    /// `stale`, "Voice off".
+    static func summary(state: String, waiting: Int, stale: Bool = false) -> String {
+        if stale { return self.stale }
         let count = self.waiting(waiting)
         return count > 0 ? "\(count) waiting · \(label(state))" : label(state)
     }

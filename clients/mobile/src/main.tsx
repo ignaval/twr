@@ -245,8 +245,9 @@ function Mobile() {
       appActive.current = isActive;
       if (host.current) {
         // Voice kept on in the background (docs/mobile.md) needs the hub: its connection
-        // stays as on screen until voice ends there (`onBackground` below), and the hub
-        // hears that nobody is looking.
+        // stays as on screen until voice ends there (`onBackground` below, which also
+        // corrects this guess when the plugin decides otherwise), and the hub hears that
+        // nobody is looking.
         const kept = !isActive && !!voice.current?.phone.keepsInBackground();
         host.current.setForeground(isActive || kept);
         if (kept) host.current.setLooking(false);
@@ -452,16 +453,15 @@ function Mobile() {
       if (voice.current) {
         api.nativeVoice = voice.current;
         api.readAloudVoices = voice.current.voices;
-        // Voice that went on in the background has ended there: the connection closes after
-        // its grace, as it does when twr leaves the screen.
+        // The plugin's word on voice in the background, which may come before or after
+        // `appStateChange`: the connection follows it. Voice that ended there closes the
+        // connection after its grace, as when twr leaves the screen; voice that goes on
+        // keeps it, with the hub hearing nobody is looking.
         voice.current.phone.onBackground(({ background, kept }) => {
-          if (
-            background &&
-            !kept &&
-            !appActive.current &&
-            host.current === started
-          )
-            started.setForeground(false);
+          if (!background || appActive.current || host.current !== started)
+            return;
+          started.setForeground(kept);
+          if (kept) started.setLooking(false);
         });
       }
       window.twr = api;

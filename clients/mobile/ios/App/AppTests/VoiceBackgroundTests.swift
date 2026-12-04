@@ -20,6 +20,36 @@ final class VoiceBackgroundTests: XCTestCase {
         XCTAssertFalse(TwrBackgroundPolicy.keepMicrophone(enabled: true, voiceOn: false, mode: "hands-free", listening: true))
     }
 
+    func testASessionEndedInTheBackgroundDoesNotComeBack() {
+        XCTAssertTrue(TwrBackgroundPolicy.sessionOn(active: true, inBackground: false, kept: false))
+        XCTAssertTrue(TwrBackgroundPolicy.sessionOn(active: true, inBackground: true, kept: true))
+        // Voice ended in the background (or never went on there): a late call takes nothing.
+        XCTAssertFalse(TwrBackgroundPolicy.sessionOn(active: true, inBackground: true, kept: false))
+        XCTAssertFalse(TwrBackgroundPolicy.sessionOn(active: false, inBackground: false, kept: false))
+        XCTAssertFalse(TwrBackgroundPolicy.sessionOn(active: false, inBackground: true, kept: true))
+    }
+
+    func testTheCallRouteIsOnlyForTheMicrophone() {
+        XCTAssertTrue(TwrBackgroundPolicy.recordCategory(recording: true, playing: false, currentlyRecord: false))
+        // Reading aloud alone plays as media (AirPods stay on A2DP).
+        XCTAssertFalse(TwrBackgroundPolicy.recordCategory(recording: false, playing: false, currentlyRecord: true))
+        XCTAssertFalse(TwrBackgroundPolicy.recordCategory(recording: false, playing: true, currentlyRecord: false))
+        // An utterance under way finishes where it started.
+        XCTAssertTrue(TwrBackgroundPolicy.recordCategory(recording: false, playing: true, currentlyRecord: true))
+    }
+
+    func testTheBackgroundHoldIsBounded() {
+        XCTAssertGreaterThan(TwrBackgroundPolicy.holdLimit, 0)
+        // Longer than the page's own reading grace (READING_GRACE_MS, 15 s), which ends it first.
+        XCTAssertGreaterThan(TwrBackgroundPolicy.holdLimit, 15)
+        XCTAssertLessThanOrEqual(TwrBackgroundPolicy.holdLimit, 30)
+    }
+
+    func testAStaleLiveActivitySaysVoiceOff() {
+        XCTAssertEqual(TwrVoiceStatus.summary(state: "listening", waiting: 3, stale: true), "Voice off")
+        XCTAssertEqual(TwrVoiceStatus.summary(state: "listening", waiting: 3, stale: false), "3 waiting · Listening")
+    }
+
     func testStatusWordsCarryCountsAndStateOnly() {
         XCTAssertEqual(TwrVoiceStatus.summary(state: "listening", waiting: 3), "3 waiting · Listening")
         XCTAssertEqual(TwrVoiceStatus.summary(state: "speaking", waiting: 0), "Speaking")
