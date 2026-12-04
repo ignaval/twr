@@ -324,6 +324,11 @@ export interface PhoneVoiceControls {
   ): () => void;
   /** What this adapter knows for `remoteAction`; the dock adds `talking` (and may its `speaking`). */
   remoteState(): RemoteNow;
+  /** Maps a control to what voice does (the module's `remoteAction`), for the dock. */
+  remoteAction(
+    command: RemoteCommand,
+    now: RemoteNow,
+  ): RemoteAction | undefined;
   /**
    * twr left the screen or came back, and whether voice went on there. A `kept: false` after a
    * `kept: true` is voice ending in the background: this adapter has ended its session and
@@ -805,6 +810,7 @@ export function createMobileVoice(
         recentlySpoke: Date.now() - lastSpoke < QUIET_GRACE_MS,
         background: away.background,
       }),
+      remoteAction,
       keepsInBackground: () =>
         (away.background ? away.kept : backgroundEnabled) && active(),
     },
