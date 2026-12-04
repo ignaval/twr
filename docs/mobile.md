@@ -331,9 +331,13 @@ notification or a media control, voice ending in the background), the adapter en
 hands-free and reading at once, tells the plugin once, and stops the phone's speaker once;
 twr's own words still waiting (`say`) reject with `VOICE_ENDED` (`isVoiceEnded`), never
 resolve, so a read-back cut off by a call can't open the confirmation window. Otherwise `say`
-resolves `completed` once said to its end, and `stopped` when cut short: `stopSaying`, the
-phone's speaker paused, skipped, silenced or stopped, or the gateway's own utterance taking
-the voice; only `completed` lets a read-back open the window. The `error` the page hears keeps
+resolves `completed` once said to its end, and `stopped` when cut short: `stopSaying`, or the
+phone's speaker paused, skipped, silenced or stopped; only `completed` lets a read-back open
+the window. An utterance the gateway sends while the phone says its own words waits for them
+(`voice-speak`, `voice-audio`, in order; one the gateway stops meanwhile goes), and so does
+everything it sends while `holdSpeech(true)` holds it, which the page does for a spoken
+approval, from its read-back to its end; a hold nothing lets go ends by itself after two
+minutes, and the speaker stopping drops what waits. The `error` the page hears keeps
 its `background` and `interrupted` flags, so the session ends for good. A `start` that resolves after `stop` or
 `cancel` is dropped. The page's side is `clients/shared/phoneControls.ts`: it shows the
 dock's state, plays the haptics, keeps the Live Activity and hands each press to the dock's

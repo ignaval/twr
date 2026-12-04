@@ -215,6 +215,7 @@ pub fn allowed_method(method: &str) -> bool {
             | "attention.dismiss"
             | "attention.annotate"
             | "voice.session"
+            | "voice.listen"
             | "voice.confirm"
             | "voice.cancel"
             | "voice.session_end"

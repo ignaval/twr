@@ -8,6 +8,7 @@ vi.mock("@capacitor/core", () => ({
 }));
 import {
   createMobileVoice,
+  HOLD_MAX_MS,
   isVoiceEnded,
   mobileVoice,
   QUIET_GRACE_MS,
@@ -903,22 +904,6 @@ describe("mobile voice", () => {
     await flush();
     await r.voice.speaker!("pause");
     await expect(paused).resolves.toBe("stopped");
-    // The gateway's utterance takes the voice.
-    const spoken = r.voice.say!("Approve the push?");
-    await flush();
-    r.gateway({ type: "voice-speak", id: 7, text: "Done." });
-    await expect(spoken).resolves.toBe("stopped");
-    // Its audio does, from its first chunk.
-    const played = r.voice.say!("Approve the push?");
-    await flush();
-    r.gateway({
-      type: "voice-audio",
-      id: 8,
-      seq: 0,
-      pcm: "",
-      rate: 24_000,
-    });
-    await expect(played).resolves.toBe("stopped");
     // The speaker stopped at the gateway.
     const ended = r.voice.say!("Approve the push?");
     await flush();
@@ -936,6 +921,86 @@ describe("mobile voice", () => {
     });
     await expect(said).resolves.toBe("completed");
     r.voice.dispose();
+  });
+
+  it("keeps the gateway's utterances waiting while the phone says its own words", async () => {
+    const r = rig();
+    await flush();
+    const own = r.voice.say!("Approve the push?");
+    await flush();
+    const ownId = (r.plugin.speak.mock.calls.at(-1) as any)[0].id;
+    // A reply (and a natural voice's audio) comes while the read-back is said: it waits, and
+    // the read-back goes on to its end.
+    r.gateway({ type: "voice-speak", id: 7, text: "Done." });
+    r.gateway({ type: "voice-audio", id: 8, seq: 0, pcm: "", rate: 24_000 });
+    r.gateway({ type: "voice-audio", id: 8, seq: 1, pcm: "", rate: 24_000 });
+    await flush();
+    expect(r.plugin.speak).toHaveBeenCalledTimes(1);
+    expect(r.plugin.playAudio).not.toHaveBeenCalled();
+    // One the gateway stops meanwhile goes.
+    r.gateway({ type: "voice-speak", id: 9, text: "Never said." });
+    r.gateway({ type: "voice-speak-stop", id: 9 });
+    r.native({ type: "spoken", id: ownId });
+    await expect(own).resolves.toBe("completed");
+    await flush();
+    // Said: what waited plays, in order.
+    expect(r.plugin.speak.mock.calls.slice(1).map((c: any) => c[0].id)).toEqual(
+      [7],
+    );
+    expect(r.plugin.playAudio.mock.calls.map((c: any) => c[0].seq)).toEqual([
+      0, 1,
+    ]);
+    r.voice.dispose();
+  });
+
+  it("holds the gateway's utterances for a spoken approval until let go", async () => {
+    vi.useFakeTimers();
+    try {
+      const r = rig();
+      await vi.advanceTimersByTimeAsync(0);
+      r.voice.holdSpeech!(true);
+      r.gateway({ type: "voice-speak", id: 7, text: "Done." });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(r.plugin.speak).not.toHaveBeenCalled();
+      // The read-back is said, and the window opens: still held.
+      const own = r.voice.say!("Approve the push?");
+      await vi.advanceTimersByTimeAsync(0);
+      const ownId = (r.plugin.speak.mock.calls.at(-1) as any)[0].id;
+      r.native({ type: "spoken", id: ownId });
+      await expect(own).resolves.toBe("completed");
+      expect(r.plugin.speak).toHaveBeenCalledTimes(1);
+      // Let go: it plays.
+      r.voice.holdSpeech!(false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect((r.plugin.speak.mock.calls.at(-1) as any)[0].id).toBe(7);
+      // A hold nothing lets go ends by itself.
+      r.voice.holdSpeech!(true);
+      r.gateway({ type: "voice-speak", id: 10, text: "Later." });
+      await vi.advanceTimersByTimeAsync(HOLD_MAX_MS - 1);
+      expect(r.plugin.speak).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((r.plugin.speak.mock.calls.at(-1) as any)[0].id).toBe(10);
+      // Pausing the speaker drops what waits (the gateway sends it again on resume).
+      r.voice.holdSpeech!(true);
+      r.gateway({ type: "voice-speak", id: 12, text: "Resent later." });
+      await r.voice.speaker!("pause");
+      r.voice.holdSpeech!(false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(r.plugin.speak).toHaveBeenCalledTimes(3);
+      // The speaker stopping at the gateway drops what waits.
+      r.voice.holdSpeech!(true);
+      r.gateway({ type: "voice-speak", id: 11, text: "Dropped." });
+      r.gateway({
+        type: "voice-device-speaker",
+        speaker: { running: false, playing: false, paused: false, queued: 0 },
+      });
+      r.voice.holdSpeech!(false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(r.plugin.speak).toHaveBeenCalledTimes(3);
+      r.voice.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("passes on a recognition error's background and interrupted flags", async () => {

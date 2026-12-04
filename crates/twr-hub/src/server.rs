@@ -54,9 +54,10 @@
 //! | `attention.dismiss` | `{attn_id, revision?}` (users only; hub-raised items only) | the `attention.resolved` event (`by: user`, answer `cancel`) |
 //! | `attention.list`    | `{all?}`                                            | `[item + thread_name]` in stack order |
 //! | `attention.annotate`| `{attn_id, note}`                                   | the `attention.annotated` event |
-//! | `voice.confirm`     | `{token, session, phrase}` (users only)             | `{applied: true, attn_id, revision, thread, option, verb, said, event}`: answers a spoken proposal's item as a tap would, recorded with `ext.twr.voice`; the token is used up either way; `voice_unknown`, `voice_expired`, `voice_mismatch`, `voice_changed` (`hub::voice`) |
+//! | `voice.listen`      | `{token, session}` (users only)                     | `{listening: true, window_ms}`: the read-back was said; the proposal's confirmation window (15 s) starts now, once per token; `voice_unknown`, `voice_expired` (none within 60 s of the proposal) (`hub::voice`) |
+//! | `voice.confirm`     | `{token, session, phrase}` (users only)             | `{applied: true, attn_id, revision, thread, option, verb, said, event}`: answers a spoken proposal's item as a tap would, recorded with `ext.twr.voice`, once its client listens (`voice.listen`); the token is used up either way; `voice_unknown`, `voice_expired`, `voice_mismatch`, `voice_changed` (`hub::voice`) |
 //! | `voice.cancel`      | `{token, session}` (users only)                     | `{cancelled}`: burns the caller's own proposal ("never mind") |
-//! | `voice.session`     | - (users only)                                      | `{session}`: a spoken-approval session for this client (its identity and the process that opened its connection), to name in `say` `voice_confirm`, `voice.confirm` and `voice.cancel`; it ends when the client's last connection closes (`hub::voice`) |
+//! | `voice.session`     | - (users only)                                      | `{session}`: a spoken-approval session for this client (its identity and the process that opened its connection), to name in `say` `voice_confirm`, `voice.listen`, `voice.confirm` and `voice.cancel`; it ends when the client's last connection closes (`hub::voice`) |
 //! | `voice.session_end` | `{session?}` (users only)                           | `{ended}`: ends the caller's own session `session`, or all of its sessions without one, with their proposals (hands-free stopping; the gateway for a phone whose connection closed) |
 //! | `briefing`          | `{workspace?, kind?: "catch_up" \| "needs_me", since?}` | `{workspace, kind, generated_at, since?, lines: [{thread, thread_name, state, text, spoken, attn_id?}], summary, counts}`, composed by the hub, nothing recorded (`hub::briefing`) |
 //! | `report.write`      | `{thread, turn?, summary, grade}`                   | `{thread, turn, report, decision, review, summary}` |
@@ -828,6 +829,7 @@ pub const METHODS: &[&str] = &[
     "attention.respond",
     "attention.dismiss",
     "attention.annotate",
+    "voice.listen",
     "voice.confirm",
     "voice.cancel",
     "voice.session",
@@ -3444,9 +3446,10 @@ fn call(
             let p: AttentionListParams = params(p)?;
             Ok(Value::Array(hub.attention_list(p.all)))
         }
-        // A spoken approval's session, confirm phrase, or cancel: the user's only, bound to
-        // the client (`hub::voice`).
+        // A spoken approval's session, listening, confirm phrase, or cancel: the user's only,
+        // bound to the client (`hub::voice`).
         "voice.session" => hub.voice_session(caller, &conn.voice_client(caller)),
+        "voice.listen" => hub.voice_listen(params(p)?, caller, &conn.voice_client(caller)),
         "voice.confirm" => hub.voice_confirm(params(p)?, caller, &conn.voice_client(caller)),
         "voice.cancel" => hub.voice_cancel(params(p)?, caller, &conn.voice_client(caller)),
         "voice.session_end" => {

@@ -274,6 +274,17 @@ export function setAutoLive(workspace: string, on: boolean) {
 }
 
 /**
+ * The dock's line while a spoken approval's window is open: what it listens for, or, while
+ * hands-free is deaf (something plays on this device, and its echo after), that it doesn't
+ * listen now. The window runs on meanwhile.
+ */
+export function confirmListening(phrase: string, deaf?: boolean): string {
+  return deaf
+    ? `Not listening while something plays; then “${phrase}” or “never mind”`
+    : `Listening for “${phrase}” or “never mind”`;
+}
+
+/**
  * What the dock's (and the hands-free sheet's) live region announces: the dock's words, but
  * while a spoken approval is under way (`approval`: its phase) or its read-back is said, a
  * neutral sentence with no answer word in it. A screen reader's voice saying "confirm allow"
@@ -283,8 +294,12 @@ export function dockAnnouncement(
   model: DockModel,
   approval?: "reading" | "open" | "answering",
   readback = false,
+  deaf = false,
 ): string {
-  if (approval === "open") return "Waiting for your confirmation";
+  if (approval === "open")
+    return deaf
+      ? "Not listening while something plays"
+      : "Waiting for your confirmation";
   if (approval === "answering") return "Answering";
   if (approval === "reading" || readback) return "Reading the request back";
   return model.detail ? `${model.title}: ${model.detail}` : model.title;

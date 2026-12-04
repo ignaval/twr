@@ -407,11 +407,21 @@ describe("saying a text on this device", () => {
     await flush();
     await phone.speaker!("pause");
     expect(await two).toBe("stopped");
-    // The gateway's utterance takes the voice.
+    // The gateway's utterance waits for it (a reply never cuts a read-back short), and plays
+    // once it was said.
     const three = phone.say!("three");
     await flush();
     gateway!({ type: "voice-speak", id: 7, text: "a reply" });
-    expect(await three).toBe("stopped");
+    await flush();
+    expect(plugin.speak).toHaveBeenCalledTimes(3);
+    const [{ id: threeId }] = plugin.speak.mock.calls[2] as unknown as [
+      { id: number },
+    ];
+    native!({ type: "spoken", id: threeId });
+    expect(await three).toBe("completed");
+    expect(
+      (plugin.speak.mock.calls[3] as unknown as [{ id: number }])[0].id,
+    ).toBe(7);
     // The phone's speaker ends.
     const four = phone.say!("four");
     await flush();

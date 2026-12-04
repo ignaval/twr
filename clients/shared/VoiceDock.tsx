@@ -64,6 +64,7 @@ import {
   setAutoLive,
   spaceQuiets,
   voiceShortcut,
+  confirmListening,
   dockAnnouncement,
   type DockConfirm,
   type DockModel,
@@ -354,8 +355,8 @@ export function VoiceDock(props: VoiceDockProps) {
             ownSpoken: () => ownSaid.current,
             prepare: () => readyRef.current(),
             onChange: setState,
-            handBack: (result, text) =>
-              latest.current.approvals?.handBack(result as Json, text) ===
+            handBack: (result, text, how) =>
+              latest.current.approvals?.handBack(result as Json, text, how) ===
               "confirming",
             confirming: () => !!latest.current.approvals?.state,
             confirmHeard: (text, utterance) =>
@@ -398,19 +399,39 @@ export function VoiceDock(props: VoiceDockProps) {
     if (!ownVoice) return;
     ownVoice.duck = async (kind) => {
       const info = speakerRef.current;
-      if (!speaker || !info?.playing || info.paused) return undefined;
-      await speaker.control("pause").catch(() => {});
-      const resume = () => void speaker.control("resume").catch(() => {});
       if (kind === "readback") {
-        afterApproval.current.push(resume);
+        // A spoken approval holds the speaker from its read-back to its end, playing or not:
+        // a reply that came meanwhile would talk over the read-back, or keep hands-free deaf
+        // through the window. A phone's speaker also keeps the gateway's utterances waiting.
+        const native = host.nativeVoice;
+        if (native?.holdSpeech) {
+          native.holdSpeech(true);
+          afterApproval.current.push(() => native.holdSpeech?.(false));
+        }
+        // Another speaker of this computer (the TUI's) is held through the hub. Paused by
+        // the user already: it stays so after.
+        if (!speaker || !info?.running || info.paused) return undefined;
+        try {
+          await speaker.control("pause");
+        } catch {
+          // Nothing keeps it from talking over the approval, nor can this device tell when it
+          // does (another speaker of this computer): it ends.
+          latest.current.approvals?.unheld();
+          return undefined;
+        }
+        afterApproval.current.push(
+          () => void speaker.control("resume").catch(() => {}),
+        );
         return undefined;
       }
-      return resume;
+      if (!speaker || !info?.playing || info.paused) return undefined;
+      await speaker.control("pause").catch(() => {});
+      return () => void speaker.control("resume").catch(() => {});
     };
     return () => {
       ownVoice.duck = undefined;
     };
-  }, [ownVoice, speaker]);
+  }, [ownVoice, speaker, host]);
   // A spoken approval over: what it kept paused goes on, and hands-free hears again.
   const approvals = props.approvals;
   useEffect(() => {
@@ -440,6 +461,11 @@ export function VoiceDock(props: VoiceDockProps) {
   useLayoutEffect(() => {
     if (speakerInfo) session?.speakerState(sessionSpeakerState(speakerInfo));
   }, [speakerInfo, session]);
+  // A spoken approval hears of it too: one that starts during the read-back talked over it.
+  const speakerOn = speakerPlaying(speakerInfo);
+  useLayoutEffect(() => {
+    approvals?.speaker(speakerOn);
+  }, [approvals, speakerOn]);
   useLayoutEffect(() => {
     const off = host.onEvent((event) => {
       if (event.type === "voice-speaker" && event.speaker)
@@ -744,7 +770,7 @@ export function VoiceDock(props: VoiceDockProps) {
           ? "Reading the request back…"
           : approval.phase === "answering"
             ? "Answering…"
-            : `Listening for “${approval.proposal.confirm_phrase}” or “never mind”`,
+            : confirmListening(approval.proposal.confirm_phrase, state.deaf),
     heard: approval.heard,
     closesAt: approval.closesAt,
     windowMs: approval.windowMs,
@@ -791,6 +817,7 @@ export function VoiceDock(props: VoiceDockProps) {
     model,
     approval?.phase,
     own?.kind === "readback" && own.playing,
+    !!state.deaf,
   );
 
   const start = async () => {

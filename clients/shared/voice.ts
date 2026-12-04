@@ -192,6 +192,11 @@ export interface NativeVoice {
    * (`VoiceCapture.setDeaf`); with `status().utterances`, no `final` comes for an utterance
    * begun before. */
   setDeaf?(deaf: boolean): Promise<void>;
+  /** While held, the speaker's utterances (the gateway's `voice-speak`, `voice-audio`) wait
+   * instead of playing, and play once let go: a spoken approval holds them from its read-back
+   * to its end, so nothing talks over it or cuts it short. Its own words are always held
+   * the same way while they are said. */
+  holdSpeech?(held: boolean): void;
   /** What only a phone has (mobile/src/voice.ts `phone`, docs/mobile.md "Voice in the
    * background"); the shared UI drives it from one place (phoneControls.ts). */
   phone?: NativePhone;
@@ -336,6 +341,9 @@ const words = (text: string) =>
     .replace(/[^a-z0-9' ]+/g, " ")
     .split(/\s+/)
     .filter(Boolean);
+
+/** How many words a transcript has, as voice mode reads them. */
+export const wordCount = (text: string) => words(text).length;
 
 export type LocalCommand =
   | "quiet"
@@ -1070,7 +1078,11 @@ export interface VoiceSessionDeps {
    * spoken approval waiting for its confirmation (SpokenApprovals.handBack), so it is not
    * offered for review and what this session paused stays paused until it is over.
    */
-  handBack?(result: VoiceSubmitResult, text: string): boolean;
+  handBack?(
+    result: VoiceSubmitResult,
+    text: string,
+    how: { overSpeaker: boolean },
+  ): boolean;
   /** Whether a spoken approval waits for its confirmation now. */
   confirming?(): boolean;
   /** A transcript while one waits: only the confirmation, "never mind", Quiet and "stop
@@ -1514,7 +1526,14 @@ export class VoiceSession {
     try {
       const result = await this.deps.submit(text);
       if (generation !== this.generation) return;
-      if (result.action === "confirm" && this.deps.handBack?.(result, text)) {
+      if (
+        result.action === "confirm" &&
+        // Said while a speaker played, or one this device can't see ran: what it heard may
+        // be that speaker's voice.
+        this.deps.handBack?.(result, text, {
+          overSpeaker: this.heardWhilePlaying,
+        })
+      ) {
         // A spoken approval: its read-back is said now, and what this session paused for
         // the user waits until it is over.
         this.keepHold();

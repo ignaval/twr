@@ -90,14 +90,16 @@ export interface SpokenRequest {
  * and the process that connected; it ends when the client's last hub connection closes (ask
  * again after a reconnect, or when `say` hands back `voice_session_lost`). */
 export interface VoiceSession {
-  /** 64 hex digits; name it in `say`'s `voice_confirm` and in `voice.confirm` /
-   * `voice.cancel`. */
+  /** 64 hex digits; name it in `say`'s `voice_confirm` and in `voice.listen`,
+   * `voice.confirm` and `voice.cancel`. */
   session: string;
 }
 /** `say {voice: true, voice_confirm: {session}}`'s spoken-approval proposal (docs/voice.md):
- * speak `readback`, then send `voice.confirm` with what was heard. */
+ * speak `readback`, call `voice.listen` once it was said, then send `voice.confirm` with what
+ * was heard. */
 export interface VoiceProposal {
-  /** One use; burned by `voice.confirm`, `voice.cancel` or any failure. */
+  /** One use; burned by `voice.confirm`, `voice.cancel`, a second `voice.listen` or any
+   * failure. */
   token: string;
   attn_id: string;
   revision: number;
@@ -113,9 +115,12 @@ export interface VoiceProposal {
   readback: string;
   /** Exactly two words: "confirm allow". */
   confirm_phrase: string;
-  /** RFC 3339: the hub's window (20 s from issue). */
+  /** RFC 3339: when the token dies unless `voice.listen` came first (60 s from issue). */
   expires_at: string;
+  /** How long the hub waits for `voice.listen` (60 s), the read-back said meanwhile. */
   window_ms: number;
+  /** How long the hub takes the confirmation once `voice.listen` came (15 s). */
+  listen_ms?: number;
 }
 /** Extra fields of `say`'s `{action: "confirm"}` hand-back of a spoken message. */
 export interface SayVoiceHandBack {
@@ -146,6 +151,12 @@ export interface VoiceConfirmResult {
   said: string;
   /** The `attention.resolved` event. */
   event: HubEvent;
+}
+/** `voice.listen {token, session}`'s result: the hub takes the confirmation for `window_ms`
+ * from now. Refusals are RPC errors whose message is a sentence to say. */
+export interface VoiceListenResult {
+  listening: true;
+  window_ms: number;
 }
 /** `voice.cancel {token, session}`'s result. */
 export interface VoiceCancelResult {

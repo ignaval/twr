@@ -6,18 +6,21 @@
 //! the transcript reads, as a whole, as exactly one answer to exactly one open item the user
 //! had seen (`twr_decisions::code::voice::spoken_answer`), the hand-back also carries a
 //! proposal: a read-back the hub composed from trusted words only, a two-word confirm phrase,
-//! and a single-use token. Only `voice.confirm` with that token, from the same client and
-//! session, within [`WINDOW`] of the proposal, while the item is still open at the same
-//! revision, with the exact confirm phrase, answers the item: exactly as a tap on the option
-//! would, recorded with `ext.twr.voice` ([`twr_core::event::VOICE_KEY`]). Anything else burns
-//! the token, as does `voice.cancel`.
+//! and a single-use token. The client says the read-back, then tells the hub it listens
+//! (`voice.listen`), which starts the token's window ([`LISTEN_WINDOW`]); a token nobody
+//! listens for within [`ISSUED_WINDOW`] of the proposal dies. Only `voice.confirm` with that
+//! token, from the same client and session, inside that window, while the item is still open
+//! at the same revision, with the exact confirm phrase, answers the item: exactly as a tap on
+//! the option would, recorded with `ext.twr.voice` ([`twr_core::event::VOICE_KEY`]). Anything
+//! else burns the token, as does `voice.cancel`.
 //!
 //! # Sessions
 //!
 //! A session is the hub's: `voice.session` issues it (a random id) to the client that asks,
 //! known by its identity (`user:<client>`, `user:device:<id>`) AND the process that opened its
 //! connection (pid and start time, from the socket's peer credentials: [`VoiceOwner`]). Every
-//! later call naming it (`say`, `voice.confirm`, `voice.cancel`) must come from that same
+//! later call naming it (`say`, `voice.listen`, `voice.confirm`, `voice.cancel`) must come
+//! from that same
 //! client, on any of its connections: the desktop bridge keeps a pool of connections, all
 //! opened by its one process, and `say` and `voice.confirm` may travel on different ones. A
 //! session ends, with every proposal bound to it, when the last connection of its client
@@ -26,8 +29,8 @@
 //! never outlives the client it was read to. A connection whose opener can't be told (no peer
 //! credentials) gets no session.
 //!
-//! The orchestrator never reaches this: `voice.session`, `voice.confirm` and `voice.cancel`
-//! are not among its methods (`server::ORCHESTRATOR_METHODS`: its connection is refused with
+//! The orchestrator never reaches this: `voice.session`, `voice.listen`, `voice.confirm` and
+//! `voice.cancel` are not among its methods (`server::ORCHESTRATOR_METHODS`: its connection is refused with
 //! `unauthorized`), nor tools of its MCP server, and each refuses it here too
 //! (`relay_forbidden`). Items the hub may not propose are screen only
 //! (`AttentionItem::screen_only`, [`twr_core::spoken::classify`], and where the worker's folder
@@ -60,10 +63,16 @@ use twr_decisions::code::voice::{self, Item, NoProposal, SpokenRequest, TargetKi
 use super::attention::Provenance;
 use super::{rpc, AnswerFor, Caller, Core, Hub, Response};
 
-/// How long a proposal's token lives from when the hub issues it. The client closes its own
-/// window sooner: ten seconds after the read-back finished playing and the echo gap after it
-/// (`docs/voice.md`); the hub's bound covers the read-back itself.
-pub(super) const WINDOW: Duration = Duration::from_secs(20);
+/// How long a proposal's token waits for its client to listen (`voice.listen`) from when the
+/// hub issues it: the read-back is said meanwhile, however long it is. A token nobody listens
+/// for by then dies.
+pub(super) const ISSUED_WINDOW: Duration = Duration::from_secs(60);
+
+/// How long a token takes its confirmation once its client listens (`voice.listen`). The
+/// client listens for ten seconds from just before it calls it (`docs/voice.md`); the rest is
+/// for the round trips of `voice.listen` and `voice.confirm` (a phone's go through the
+/// gateway), so a confirmation the client sent in its window is never late here.
+pub(super) const LISTEN_WINDOW: Duration = Duration::from_secs(15);
 
 /// The most proposals open at once, across clients: the oldest goes first.
 const MAX_OPEN: usize = 64;
@@ -88,6 +97,10 @@ pub(super) mod said {
     pub const EXPIRED: &str = "That took too long, so nothing was answered; look at the screen.";
     /// [`twr_core::proto::codes::VOICE_CHANGED`].
     pub const CHANGED: &str = "That request changed; look at the screen.";
+    /// [`twr_core::proto::codes::VOICE_UNKNOWN`], for a confirmation sent before its client
+    /// listened for it (`voice.listen`).
+    pub const NOT_LISTENING: &str =
+        "That confirmation wasn't being listened for, so nothing was answered; look at the screen.";
     /// Any other refusal of the answer itself (its code is `attention.respond`'s).
     pub const UNANSWERABLE: &str =
         "That request can't be answered right now, so nothing was answered; look at the screen.";
@@ -136,6 +149,19 @@ pub(super) struct Pending {
     /// The transcript that asked for it.
     heard: String,
     issued: Instant,
+    /// When its client said it listens for the confirmation (`voice.listen`): its window
+    /// runs from then. None until then.
+    listening: Option<Instant>,
+}
+
+impl Pending {
+    /// Whether it may still be listened for (unarmed) or confirmed (armed) at `now`.
+    fn live(&self, now: Instant) -> bool {
+        match self.listening {
+            None => now.duration_since(self.issued) < ISSUED_WINDOW,
+            Some(at) => now.duration_since(at) < LISTEN_WINDOW,
+        }
+    }
 }
 
 /// One session.
@@ -163,7 +189,7 @@ impl VoiceState {
     fn issue(&mut self, p: Pending) -> Result<String, RpcError> {
         let now = Instant::now();
         self.open
-            .retain(|_, o| now.duration_since(o.issued) < WINDOW && o.session != p.session);
+            .retain(|_, o| o.live(now) && o.session != p.session);
         while self.open.len() >= MAX_OPEN {
             let Some(oldest) = self
                 .open
@@ -183,6 +209,16 @@ impl VoiceState {
     /// Takes the proposal of `token` out: it is used up (burned) whatever comes of it.
     fn take(&mut self, token: &str) -> Option<Pending> {
         self.open.remove(token)
+    }
+
+    /// Whether the proposal of `token` is `client`'s, in its session `session`.
+    fn mine(&self, token: &str, client: &VoiceClient, session: &str) -> bool {
+        match (client.owner.as_ref(), self.open.get(token)) {
+            (Some(owner), Some(o)) => {
+                o.owner == *owner && o.session == session && self.owns(owner, session)
+            }
+            _ => false,
+        }
     }
 
     /// Whether `session` is open and `owner`'s.
@@ -540,7 +576,8 @@ impl Core {
             Err(NoProposal::Unmatched) => return Ok(Offer::None),
         };
         let expires_at = chrono::Utc::now()
-            + chrono::Duration::from_std(WINDOW).unwrap_or_else(|_| chrono::Duration::seconds(20));
+            + chrono::Duration::from_std(ISSUED_WINDOW)
+                .unwrap_or_else(|_| chrono::Duration::seconds(60));
         let token = self.voice.issue(Pending {
             owner,
             session: session.to_string(),
@@ -555,6 +592,7 @@ impl Core {
             readback: rb.readback.clone(),
             heard: message.to_string(),
             issued: Instant::now(),
+            listening: None,
         })?;
         Ok(Offer::Proposal(json!({
             "token": token,
@@ -569,7 +607,8 @@ impl Core {
             "readback": rb.readback,
             "confirm_phrase": rb.confirm_phrase,
             "expires_at": expires_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "window_ms": WINDOW.as_millis() as u64,
+            "window_ms": ISSUED_WINDOW.as_millis() as u64,
+            "listen_ms": LISTEN_WINDOW.as_millis() as u64,
         })))
     }
 }
@@ -585,6 +624,16 @@ pub struct ConfirmParams {
     /// What the client heard: the confirm phrase, exactly (case, spaces and end punctuation
     /// aside).
     pub phrase: String,
+}
+
+/// `voice.listen` parameters.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenParams {
+    /// The proposal's token.
+    pub token: String,
+    /// The session it was asked for in.
+    pub session: String,
 }
 
 /// `voice.cancel` parameters.
@@ -677,7 +726,8 @@ impl Hub {
     /// as the user (module docs). A token the hub knows is used up whatever happens. Refused,
     /// nothing answered, each with a sentence the client may say as its message:
     /// `voice_unknown` (no such open token, or another client's or session's, or a session
-    /// that ended), `voice_expired` (past [`WINDOW`]), `voice_mismatch` (not the confirm
+    /// that ended, or one its client never listened for: `voice.listen`), `voice_expired`
+    /// (past [`LISTEN_WINDOW`] of `voice.listen`), `voice_mismatch` (not the confirm
     /// phrase, an overlong phrase included), `voice_changed` (the item was answered, withdrawn
     /// or raised again since); and as `attention.respond` would refuse the answer (`conflict`
     /// when its runtime stopped, `box_offline`, a device's scope: `forbidden`), with
@@ -708,8 +758,14 @@ impl Hub {
         if !mine {
             return Err(rpc(codes::VOICE_UNKNOWN, said::UNKNOWN));
         }
-        if pending.issued.elapsed() >= WINDOW {
-            return Err(rpc(codes::VOICE_EXPIRED, said::EXPIRED));
+        // Only once its client said it listens (the read-back said), and within the window
+        // from then.
+        match pending.listening {
+            None => return Err(rpc(codes::VOICE_UNKNOWN, said::NOT_LISTENING)),
+            Some(at) if at.elapsed() >= LISTEN_WINDOW => {
+                return Err(rpc(codes::VOICE_EXPIRED, said::EXPIRED))
+            }
+            Some(_) => {}
         }
         if p.phrase.len() > PHRASE_MAX
             || !voice::confirm_phrase_matches(&p.phrase, &pending.confirm_phrase)
@@ -783,6 +839,7 @@ impl Hub {
         let mut core = self.inner.core();
         for p in core.voice.open.values_mut() {
             p.issued = p.issued.checked_sub(by).unwrap_or(p.issued);
+            p.listening = p.listening.map(|at| at.checked_sub(by).unwrap_or(at));
         }
     }
 
@@ -810,16 +867,52 @@ impl Hub {
             ));
         }
         let mut core = self.inner.core();
-        let mine = match (client.owner.as_ref(), core.voice.open.get(&p.token)) {
-            (Some(owner), Some(o)) => {
-                o.owner == *owner && o.session == p.session && core.voice.owns(owner, &p.session)
-            }
-            _ => false,
-        };
+        let mine = core.voice.mine(&p.token, client, &p.session);
         if mine {
             core.voice.take(&p.token);
         }
         Ok(json!({ "cancelled": mine }))
+    }
+
+    /// `voice.listen {token, session}`: the client said the proposal's read-back to its end and
+    /// listens for the confirmation now: the token's window ([`LISTEN_WINDOW`]) starts here
+    /// (module docs). `{listening: true, window_ms}`. Once per token: a second call burns it.
+    /// Refused: `voice_unknown` (no such open token of this client and session, left as it
+    /// is; or listened for already, burned), `voice_expired` (nobody listened within
+    /// [`ISSUED_WINDOW`] of the proposal, burned). The orchestrator: `relay_forbidden`.
+    pub fn voice_listen(
+        &self,
+        p: ListenParams,
+        caller: &Caller,
+        client: &VoiceClient,
+    ) -> Result<Value, RpcError> {
+        if caller.is_orchestrator() {
+            return Err(rpc(
+                codes::RELAY_FORBIDDEN,
+                "only the user's clients listen for a spoken approval",
+            ));
+        }
+        let mut core = self.inner.core();
+        if p.token.len() > TOKEN_MAX || !core.voice.mine(&p.token, client, &p.session) {
+            return Err(rpc(codes::VOICE_UNKNOWN, said::UNKNOWN));
+        }
+        let now = Instant::now();
+        let Some(pending) = core.voice.open.get_mut(&p.token) else {
+            return Err(rpc(codes::VOICE_UNKNOWN, said::UNKNOWN));
+        };
+        if pending.listening.is_some() {
+            core.voice.take(&p.token);
+            return Err(rpc(codes::VOICE_UNKNOWN, said::UNKNOWN));
+        }
+        if now.duration_since(pending.issued) >= ISSUED_WINDOW {
+            core.voice.take(&p.token);
+            return Err(rpc(codes::VOICE_EXPIRED, said::EXPIRED));
+        }
+        pending.listening = Some(now);
+        Ok(json!({
+            "listening": true,
+            "window_ms": LISTEN_WINDOW.as_millis() as u64,
+        }))
     }
 }
 
@@ -850,6 +943,7 @@ mod tests {
             readback: String::new(),
             heard: String::new(),
             issued: Instant::now(),
+            listening: None,
         }
     }
 

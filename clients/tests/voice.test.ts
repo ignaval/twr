@@ -1743,6 +1743,33 @@ describe("spoken approvals and briefings in a hands-free session", () => {
     expect(heard).toEqual(["confirm allow"]);
     expect(r.session.state.phase).toBe("listening");
   });
+  it("tells a hand-back whether it was heard over a speaker (one it can't see counts)", async () => {
+    const how: boolean[] = [];
+    const r = rig(
+      { action: "confirm", reason: "x" },
+      {
+        extra: {
+          handBack: (_result, _text, h) => {
+            how.push(h.overSpeaker);
+            return false;
+          },
+        },
+      },
+    );
+    await r.session.begin();
+    r.events().speechStart();
+    await r.say("allow");
+    // Another speaker of this computer runs: it may be what was heard.
+    r.session.speakerState({
+      playing: false,
+      paused: false,
+      queued: 0,
+      unknown: true,
+    });
+    r.events().speechStart();
+    await r.say("allow");
+    expect(how).toEqual([false, true]);
+  });
   it("while an approval waits, sends only to it, and keeps Quiet and stop listening local", async () => {
     const heard: { text: string; startedAt?: number }[] = [];
     let confirming = true;

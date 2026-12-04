@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  CONFIRM_LATENCY_MS,
   CONFIRM_WINDOW_MS,
   SpokenApprovals,
   answeredWords,
@@ -24,8 +25,9 @@ const proposal = (over: Partial<VoiceProposal> = {}): VoiceProposal => ({
   readback:
     "web wants to run git push origin twr/web. To allow it, say confirm allow, or never mind.",
   confirm_phrase: "confirm allow",
-  expires_at: "2026-12-04T10:00:20Z",
-  window_ms: 20_000,
+  expires_at: "2026-12-04T10:01:00Z",
+  window_ms: 60_000,
+  listen_ms: 15_000,
   ...over,
 });
 
@@ -45,6 +47,7 @@ function rig(
     confirm?: (params: Json) => Promise<Json>;
     session?: () => Promise<Json>;
     cancel?: (params: Json) => Promise<Json>;
+    listen?: (params: Json) => Promise<Json>;
   } = {},
 ) {
   const calls: { method: string; params?: Json }[] = [];
@@ -64,6 +67,10 @@ function rig(
           : { applied: true, said: "Allowed web." };
       if (method === "voice.cancel")
         return options.cancel ? options.cancel(params!) : { cancelled: true };
+      if (method === "voice.listen")
+        return options.listen
+          ? options.listen(params!)
+          : { listening: true, window_ms: 15_000 };
       return {};
     },
     say(text, kind) {
@@ -92,6 +99,8 @@ function rig(
     finishSay?.("completed");
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(ECHO_TAIL_MS);
+    // `voice.listen` answered.
+    await vi.advanceTimersByTimeAsync(0);
   };
   /** An utterance begun now, inside the window, not over this device's voice. */
   const now = () => ({ startedAt: Date.now(), overOwnVoice: false });
@@ -218,27 +227,135 @@ describe("confirming a spoken answer", () => {
     r.finish();
     await vi.advanceTimersByTimeAsync(0);
     expect(r.approvals.state?.phase).toBe("reading");
-    await vi.advanceTimersByTimeAsync(ECHO_TAIL_MS);
-    expect(r.approvals.state?.phase).toBe("open");
-    // 10 s from the end of the gap, but never past the hub's 20 s (6.8 s are gone).
-    expect(r.approvals.state?.closesAt).toBe(
-      Math.min(
-        ended + ECHO_TAIL_MS + CONFIRM_WINDOW_MS,
-        ended - 6_000 + 20_000,
-      ),
-    );
     expect(r.methods()).toEqual(["voice.session"]);
+    await vi.advanceTimersByTimeAsync(ECHO_TAIL_MS);
+    // The gap passed: the hub hears it listens (its window starts), then this one opens.
+    expect(r.calls.at(-1)).toEqual({
+      method: "voice.listen",
+      params: { token: "tok-1", session: "s-1" },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.approvals.state?.phase).toBe("open");
+    expect(r.approvals.state?.closesAt).toBe(
+      ended + ECHO_TAIL_MS + CONFIRM_WINDOW_MS,
+    );
   });
-  it("is bounded by the hub's window when the read-back runs long", async () => {
+  it("a long read-back doesn't eat the window: the hub's starts when it listens", async () => {
     const r = rig();
     await proposed(r);
-    await vi.advanceTimersByTimeAsync(15_000);
+    await vi.advanceTimersByTimeAsync(50_000);
     await r.readBack();
-    const left = r.approvals.state!.closesAt! - Date.now();
-    expect(left).toBe(20_000 - 15_000 - ECHO_TAIL_MS);
-    await vi.advanceTimersByTimeAsync(left);
+    expect(r.approvals.state!.closesAt! - Date.now()).toBe(CONFIRM_WINDOW_MS);
+    expect(await r.approvals.heard("confirm allow", r.now())).toBe("sent");
+  });
+  it("ends before the hub's window, less a confirmation's round trip", async () => {
+    // A slow `voice.listen` (a phone through the gateway), and a hub that takes 5 s.
+    let answer: ((result: Json) => void) | undefined;
+    const r = rig({
+      listen: () => new Promise<Json>((resolve) => (answer = resolve)),
+    });
+    await proposed(r);
+    await r.readBack();
+    const asked = Date.now();
+    await vi.advanceTimersByTimeAsync(1_000);
+    answer!({ listening: true, window_ms: 5_000 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.approvals.state?.closesAt).toBe(
+      asked + 5_000 - CONFIRM_LATENCY_MS,
+    );
+  });
+  it("cancels when the read-back outlasts the hub's wait for it", async () => {
+    const r = rig();
+    await proposed(r);
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(r.approvals.state).toBeUndefined();
-    expect(r.methods()).toContain("voice.cancel");
+    expect(r.methods()).toEqual(["voice.session", "voice.cancel"]);
+    expect(r.log).toContain("stop readback");
+  });
+  it("shows the hub's sentence when it won't listen, and opens nothing", async () => {
+    const r = rig({
+      listen: () =>
+        Promise.reject(
+          new Error(
+            "voice_expired: That took too long, so nothing was answered; look at the screen.",
+          ),
+        ),
+    });
+    await proposed(r);
+    await r.readBack();
+    expect(r.approvals.state).toBeUndefined();
+    expect(r.notices.at(-1)).toBe(
+      "That took too long, so nothing was answered; look at the screen.",
+    );
+    expect(r.methods().at(-1)).toBe("voice.cancel");
+    expect(await r.approvals.heard("confirm allow", r.now())).toBe(false);
+  });
+  it("a speaker that starts during the read-back talks over it: nothing is answered", async () => {
+    const r = rig();
+    // Playing as the proposal came (it is held), then paused: no start.
+    r.approvals.speaker(true);
+    await proposed(r);
+    r.approvals.speaker(false);
+    expect(r.approvals.state?.phase).toBe("reading");
+    // A reply starts over the read-back.
+    r.approvals.speaker(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.approvals.state).toBeUndefined();
+    expect(r.log).toContain("stop readback");
+    expect(r.methods().at(-1)).toBe("voice.cancel");
+    expect(r.notices.at(-1)).toMatch(/read aloud over the request/);
+    expect(r.said).toHaveLength(1);
+  });
+  it("once the window is open, a speaker that starts leaves it open (hands-free is deaf meanwhile)", async () => {
+    const r = rig();
+    await proposed(r);
+    await r.readBack();
+    r.approvals.speaker(true);
+    expect(r.approvals.state?.phase).toBe("open");
+  });
+  it("a speaker that can't be held ends the approval", async () => {
+    const r = rig();
+    await proposed(r);
+    r.approvals.unheld();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.approvals.state).toBeUndefined();
+    expect(r.methods().at(-1)).toBe("voice.cancel");
+  });
+  it("one word heard over a speaker starts no approval, and burns the proposal", async () => {
+    const r = rig();
+    r.approvals.setEnabled(true);
+    await r.approvals.param();
+    expect(
+      r.approvals.handBack(
+        { action: "confirm", proposal: proposal() },
+        "Allow.",
+        { overSpeaker: true },
+      ),
+    ).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.approvals.state).toBeUndefined();
+    expect(r.calls.at(-1)).toEqual({
+      method: "voice.cancel",
+      params: { token: "tok-1", session: "s-1" },
+    });
+    expect(r.notices.at(-1)).toMatch(/one word can't start/);
+    expect(r.said).toEqual([]);
+    // Two words are checked for its echo elsewhere (VoiceSession): they start one.
+    expect(
+      r.approvals.handBack(
+        { action: "confirm", proposal: proposal() },
+        "allow web",
+        { overSpeaker: true },
+      ),
+    ).toBe("confirming");
+    // And one word not over a speaker does.
+    await r.approvals.cancel("left");
+    expect(
+      r.approvals.handBack(
+        { action: "confirm", proposal: proposal() },
+        "allow",
+      ),
+    ).toBe("confirming");
   });
   it("sends the phrase as heard with its token and session, and says the hub's sentence", async () => {
     const r = rig();
@@ -433,7 +550,11 @@ describe("confirming a spoken answer", () => {
     expect(r.approvals.state?.phase).toBe("open");
     await vi.advanceTimersByTimeAsync(1);
     expect(r.approvals.state).toBeUndefined();
-    expect(r.methods()).toEqual(["voice.session", "voice.cancel"]);
+    expect(r.methods()).toEqual([
+      "voice.session",
+      "voice.listen",
+      "voice.cancel",
+    ]);
     expect(r.said.at(-1)?.text).toMatch(/took too long/);
   });
   it("cancels with a notice (not spoken) on leaving, and when the request goes elsewhere", async () => {
@@ -466,7 +587,7 @@ describe("confirming a spoken answer", () => {
     await r.readBack();
     const order: string[] = [];
     await r.approvals.confirmByButton(async (answered) => {
-      order.push(...r.methods().slice(1), `answer@${answered.revision}`);
+      order.push(...r.methods().slice(2), `answer@${answered.revision}`);
     }, item());
     expect(order).toEqual(["voice.cancel", "answer@3"]);
     expect(r.methods()).not.toContain("voice.confirm");

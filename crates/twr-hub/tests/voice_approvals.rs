@@ -4,8 +4,8 @@
 //! A spoken message never answers by itself: one that reads, as a whole, as exactly one answer
 //! to one request is handed back with a proposal (a hub-composed read-back, a two-word confirm
 //! phrase, a token) only for a client that opted in with a session the hub issued it, and only
-//! `voice.confirm` with that token, from the same client and session, within the window, at
-//! the same revision, with the exact phrase, answers it: as the user, recorded with
+//! `voice.confirm` with that token, from the same client and session, within the window its
+//! `voice.listen` started, at the same revision, with the exact phrase, answers it: as the user, recorded with
 //! `ext.twr.voice`. Screen-only requests get no proposal. The orchestrator can neither confirm
 //! nor cancel.
 
@@ -26,7 +26,7 @@ use twr_core::paths::Paths;
 use twr_core::proto::{codes, RpcError};
 use twr_hub::{
     server, Caller, Hub, HubOptions, VoiceCancelParams, VoiceClient, VoiceConfirmParams,
-    VoiceOwner, VoiceSessionEndParams,
+    VoiceListenParams, VoiceOwner, VoiceSessionEndParams,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -322,7 +322,14 @@ async fn speak_seen(c: &mut Client, message: &str, seen: Value, session: Option<
     c.call("say", p).await.unwrap()
 }
 
-async fn confirm(
+/// The client said the read-back: it listens for the confirmation (`voice.listen`).
+async fn listen(c: &mut Client, token: &Value, session: &str) -> anyhow::Result<Value> {
+    c.call("voice.listen", json!({"token": token, "session": session}))
+        .await
+}
+
+/// `voice.confirm` alone.
+async fn confirm_only(
     c: &mut Client,
     token: &Value,
     session: &str,
@@ -333,6 +340,18 @@ async fn confirm(
         json!({"token": token, "session": session, "phrase": phrase}),
     )
     .await
+}
+
+/// As a client does: it listens (`voice.listen`, whose refusal `voice.confirm` then says
+/// again), then sends what it heard.
+async fn confirm(
+    c: &mut Client,
+    token: &Value,
+    session: &str,
+    phrase: &str,
+) -> anyhow::Result<Value> {
+    let _ = listen(c, token, session).await;
+    confirm_only(c, token, session, phrase).await
 }
 
 /// The hand-back carries nothing of spoken approvals: today's plain hand-back.
@@ -377,7 +396,8 @@ async fn a_spoken_answer_to_one_request_gets_a_proposal() {
         "web wants to run git push origin twr/web. To allow it, say confirm allow, or never mind."
     );
     assert_eq!(p["token"].as_str().unwrap().len(), 64, "{p}");
-    assert_eq!(p["window_ms"], 20_000);
+    assert_eq!(p["window_ms"], 60_000);
+    assert_eq!(p["listen_ms"], 15_000);
     assert!(p["expires_at"].as_str().unwrap().ends_with('Z'), "{p}");
     for msg in ["deny the api one", "Deny api, please."] {
         let r = speak(&th, &mut c, msg, s).await;
@@ -876,10 +896,11 @@ async fn a_proposal_answers_only_as_it_was_proposed() {
     assert_eq!(code(&e), codes::VOICE_UNKNOWN, "{e:#}");
     assert!(th.find(&attn).is_some(), "not answered");
 
-    // Too late.
+    // Too late (`the_window_starts_when_the_client_listens` for the rest).
     let token = speak(&th, &mut c, "allow web", so).await["proposal"]["token"].clone();
-    th.hub.age_voice_proposals(Duration::from_secs(21));
-    let e = confirm(&mut c, &token, &s, "confirm allow")
+    listen(&mut c, &token, &s).await.unwrap();
+    th.hub.age_voice_proposals(Duration::from_secs(16));
+    let e = confirm_only(&mut c, &token, &s, "confirm allow")
         .await
         .unwrap_err();
     assert_eq!(code(&e), codes::VOICE_EXPIRED, "{e:#}");
@@ -935,6 +956,66 @@ async fn a_proposal_answers_only_as_it_was_proposed() {
     th.stop().await;
 }
 
+/// The confirmation window starts when the client listens (`voice.listen`, once the read-back
+/// was said), not when the proposal was issued: a long read-back doesn't eat it. A token is
+/// confirmed only once listened for, listened for once, by its client and session only, and
+/// one nobody listens for dies.
+#[tokio::test]
+async fn the_window_starts_when_the_client_listens() {
+    let th = start().await;
+    let mut c = th.client("desktop").await;
+    let mut other = th.client("phone").await;
+    let s = session(&mut c).await;
+    let so = Some(s.as_str());
+    let attn = th.bash("web", "w1", "git push origin twr/web").await;
+    // Not listened for: refused, and burned.
+    let token = speak(&th, &mut c, "allow web", so).await["proposal"]["token"].clone();
+    let e = confirm_only(&mut c, &token, &s, "confirm allow")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), codes::VOICE_UNKNOWN, "{e:#}");
+    assert!(format!("{e:#}").contains("look at the screen"), "{e:#}");
+    let e = listen(&mut c, &token, &s).await.unwrap_err();
+    assert_eq!(code(&e), codes::VOICE_UNKNOWN, "burned: {e:#}");
+    // Listened for twice: the second burns it.
+    let token = speak(&th, &mut c, "allow web", so).await["proposal"]["token"].clone();
+    listen(&mut c, &token, &s).await.unwrap();
+    let e = listen(&mut c, &token, &s).await.unwrap_err();
+    assert_eq!(code(&e), codes::VOICE_UNKNOWN, "{e:#}");
+    let e = confirm_only(&mut c, &token, &s, "confirm allow")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), codes::VOICE_UNKNOWN, "{e:#}");
+    // Nobody listened in time: it died.
+    let token = speak(&th, &mut c, "allow web", so).await["proposal"]["token"].clone();
+    th.hub.age_voice_proposals(Duration::from_secs(61));
+    let e = listen(&mut c, &token, &s).await.unwrap_err();
+    assert_eq!(code(&e), codes::VOICE_EXPIRED, "{e:#}");
+    let e = confirm_only(&mut c, &token, &s, "confirm allow")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), codes::VOICE_UNKNOWN, "{e:#}");
+    assert!(th.find(&attn).is_some(), "not answered");
+    // Another client's listen, or another session's, is refused and leaves it as it is.
+    let token = speak(&th, &mut c, "allow web", so).await["proposal"]["token"].clone();
+    let e = listen(&mut other, &token, &s).await.unwrap_err();
+    assert_eq!(code(&e), codes::VOICE_UNKNOWN, "{e:#}");
+    let e = listen(&mut c, &token, "another-session").await.unwrap_err();
+    assert_eq!(code(&e), codes::VOICE_UNKNOWN, "{e:#}");
+    // A long read-back (50 s since the proposal), then listening: the window is whole.
+    th.hub.age_voice_proposals(Duration::from_secs(50));
+    let r = listen(&mut c, &token, &s).await.unwrap();
+    assert_eq!(r["listening"], true, "{r}");
+    assert_eq!(r["window_ms"], 15_000, "{r}");
+    th.hub.age_voice_proposals(Duration::from_secs(14));
+    let r = confirm_only(&mut c, &token, &s, "confirm allow")
+        .await
+        .unwrap();
+    assert_eq!(r["applied"], true, "{r}");
+    assert!(th.find(&attn).is_none(), "answered");
+    th.stop().await;
+}
+
 /// A session is its client's: any of the client's connections may use it (the desktop
 /// bridge's pool), no other client may, a process that says `hello` with the same name
 /// included; and it ends, with its proposals, when the client's last connection closes.
@@ -969,6 +1050,19 @@ async fn sessions_are_bound_to_their_client_and_its_connections() {
     };
     th.hub
         .voice_connection(elsewhere.conn, elsewhere.owner.clone());
+    let e = th
+        .hub
+        .voice_listen(
+            VoiceListenParams {
+                token: token.as_str().unwrap().into(),
+                session: s.clone(),
+            },
+            &Caller::user("desktop"),
+            &elsewhere,
+        )
+        .unwrap_err();
+    assert_eq!(e.code, codes::VOICE_UNKNOWN, "{e:?}");
+    listen(&mut c, &token, &s).await.unwrap();
     let e = th
         .hub
         .voice_confirm(
@@ -1062,6 +1156,7 @@ async fn a_client_ends_its_sessions_while_still_connected() {
 #[tokio::test]
 async fn the_orchestrator_cannot_confirm() {
     for m in [
+        "voice.listen",
         "voice.confirm",
         "voice.cancel",
         "voice.session",
@@ -1100,6 +1195,18 @@ async fn the_orchestrator_cannot_confirm() {
                 token: token.clone(),
                 session: s.clone(),
                 phrase: "confirm allow".into(),
+            },
+            &Caller::Orchestrator,
+            &nobody,
+        )
+        .unwrap_err();
+    assert_eq!(e.code, codes::RELAY_FORBIDDEN);
+    let e = th
+        .hub
+        .voice_listen(
+            VoiceListenParams {
+                token: token.clone(),
+                session: s.clone(),
             },
             &Caller::Orchestrator,
             &nobody,

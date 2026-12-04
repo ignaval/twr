@@ -200,11 +200,15 @@ and only a second, exact phrase answers it.
   it after that answers nothing. A confirmation belongs to that session and to
   the request as it was read back: if the request is answered on screen, withdrawn or raised
   again meanwhile, or the worker was created or renamed after you last looked, nothing is
-  answered. It can be used once; any failure, or "never mind", uses it up. The hub keeps it for
-  20 s from when it hands the read-back out. The app keeps its own, tighter window on top: 10 s
-  from when it finishes saying the read-back, plus the 0.8 s it doesn't listen after speaking
-  (its own voice), so a slow read-back doesn't eat the time to answer; the hub's 20 s bounds
-  the whole exchange whatever the app does.
+  answered. It can be used once; any failure, or "never mind", uses it up. Its window starts
+  when the app has said the read-back, not before, so a long read-back doesn't eat the time to
+  answer: once the app finished saying it and the 0.8 s it doesn't listen after speaking (its
+  own voice) passed, it tells the hub it listens (`voice.listen`, once per confirmation), and
+  the hub takes the confirmation for 15 s from then. The app listens for 10 s of those, counted
+  from just before it told the hub, and stops a second before the hub's 15 s run out, so a
+  confirmation it sends in time reaches the hub in time. A confirmation sent before
+  `voice.listen` answers nothing, and one nobody listens for within 60 s of the read-back
+  being handed out is gone.
 - **Some requests are answered on screen only.** No read-back is offered for anything not
   read back above, and in particular for: deleting or overwriting something (`rm`, `git push
   --force`, `git reset --hard`, a thread's deletion), changing a permission mode or the sandbox
@@ -234,8 +238,8 @@ the answer, stays on the screen.
 When the hub refuses a confirmation, it says why in a sentence the app can read out: "That
 took too long, so nothing was answered; look at the screen.", "I didn't hear confirm allow,
 so nothing was answered; look at the screen.", "That request changed; look at the screen."
-The protocol is in [SKILL.md](../SKILL.md) (`say`, `voice.session`, `voice.confirm`,
-`voice.cancel`, `voice.session_end`).
+The protocol is in [SKILL.md](../SKILL.md) (`say`, `voice.session`, `voice.listen`,
+`voice.confirm`, `voice.cancel`, `voice.session_end`).
 
 #### In the apps
 
@@ -246,20 +250,31 @@ it, and ends it (`voice.session_end`) when hands-free stops; with it off, no ses
 for and no message asks for a read-back.
 
 The app fails closed: only something you said that it knows began inside the window, after a
-read-back it said to its end, reaches the hub as a confirmation. Anything else answers
-nothing.
+read-back it said to its end with nothing else playing, reaches the hub as a confirmation.
+Anything else answers nothing.
 
 - **The read-back is said on this device,** with its voice (the read-aloud voice chosen for
-  the language on a computer, the platform's on a phone), whether live reading is on or off;
-  a reply being read pauses for it and goes on after. Hands-free doesn't listen while it is
-  said, nor for 0.8 s after, even with Listen while speaking on (the read-back says the
-  confirmation phrase itself). The 10 s start only then, with a short two-note chime (no
-  words) as the read-back ends.
-- **The read-back must be said to its end.** If it can't be said (no voice on this device, the
-  voice failed, voice ended on the phone under it), is quieted, is cut short (another app takes
-  the audio, the phone's speaker stops) or something else of twr's is said over it, no window
-  opens: the confirmation is cancelled at the hub, and the screen says "The request wasn't read
-  back in full, so nothing was answered; look at the screen." Nothing more is said.
+  the language on a computer, the platform's on a phone), whether live reading is on or off.
+  Hands-free doesn't listen while it is said, nor for 0.8 s after, even with Listen while
+  speaking on (the read-back says the confirmation phrase itself). The 10 s start only then,
+  with a short two-note chime (no words) as the read-back ends.
+- **This device's speaker waits for the whole approval,** from the read-back to the answer
+  (or its cancelling), whether it was reading something or not: a reply being read pauses and
+  goes on after, and a reply or announcement that arrives meanwhile waits. On a computer
+  whose replies another speaker reads (the TUI's `twr speak`), that one is paused through the
+  hub; if it can't be, the confirmation is cancelled, since the app can't hear when that
+  speaker plays. A phone also keeps every utterance the gateway sends it waiting while it
+  says its own words and while a confirmation waits, and plays them after. A speaker you had
+  paused stays paused.
+- **The read-back must be said to its end, alone.** If it can't be said (no voice on this
+  device, the voice failed, voice ended on the phone under it), is quieted, is cut short
+  (another app takes the audio, the phone's speaker stops) or something else of twr's is said
+  over it, no window opens: the confirmation is cancelled at the hub, and the screen says "The
+  request wasn't read back in full, so nothing was answered; look at the screen." If this
+  device's speaker starts reading during the read-back anyway (a reply asked for elsewhere),
+  it is cancelled the same way ("Something else was read aloud over the request, …"). Nothing
+  more is said. Once the window is open, a speaker that starts keeps hands-free deaf while it
+  plays: the dock says "Not listening while something plays", and the window runs on.
 - **Only what began inside the window counts.** The recognizer names each utterance as it
   begins and as it is recognized, and going deaf drops everything under way, recognized or
   not: what you (or the speakers) said before or during the read-back never comes back after
@@ -271,13 +286,21 @@ nothing.
   utterances has spoken approvals off (Settings and the dock's Voice settings say why), and
   its requests are answered on screen. A transcript said while this device's own voice spoke, that reads as
   the read-back heard back, is dropped; one said while another speaker of this computer reads
-  replies is not (the read-back is not that speaker's).
+  replies is not (the read-back is not that speaker's, and that speaker is paused for the
+  approval).
+- **One word heard over a speaker starts nothing.** A spoken answer heard while this device's
+  speaker played, or while another speaker of this computer runs (the app can't hear whether
+  it plays), is checked against what was read aloud lately, which takes two words at least:
+  a lone "allow" could be that speaker's voice. Such a one-word answer gets no read-back (the
+  hub's confirmation is cancelled at once), and the screen asks for the worker's name with it
+  ("allow web") or the request's buttons.
 - **While it waits, only four things are heard:** the confirmation, "never mind" (or
   "cancel"), "stop" (Quiet) and "stop listening". Anything else goes to the hub as heard, and
   the hub answers only the exact phrase; nothing goes to the orchestrator. The 10 s are
   checked as each transcript arrives, not only by a timer.
 - **The dock says Waiting for confirmation,** with "Listening for “confirm allow” or “never
-  mind”", the seconds left as a bar and in words, and **Never mind**. The attention dock shows
+  mind”" (or "Not listening while something plays" while hands-free is deaf), the seconds
+  left as a bar and in words, and **Never mind**. The attention dock shows
   the request as **Confirm by voice**: what was heard, the read-back, the countdown, **Confirm
   allow** and **Never mind**, and "Answers request web·a7 @ rev 3 only"; for a question, its
   text too (the read-back never says it). The next request is one line under it ("Next · 2 of

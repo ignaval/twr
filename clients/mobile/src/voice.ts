@@ -392,6 +392,9 @@ export function speakerState(value: any): MobileSpeakerState {
 }
 
 const SPEAKER_TIMEOUT = 15_000;
+/** The longest a spoken approval holds the gateway's utterances (`holdSpeech`): longer than
+ * any approval (the hub waits 60 s for the read-back, then 15 s for the confirmation). */
+export const HOLD_MAX_MS = 120_000;
 
 /**
  * Voice mode over the native plugin and the gateway's speaker. Recognition events pass
@@ -439,6 +442,24 @@ export function createMobileVoice(
     number,
     { resolve(end: "completed" | "stopped"): void; reject(e: Error): void }
   >();
+  // The gateway's utterances (`voice-speak`, `voice-audio`) that came while the phone said its
+  // own words or a spoken approval held the speaker (`holdSpeech`): they wait, in order, and
+  // play once both are over; one the gateway stops meanwhile goes. A hold is let go by
+  // itself after `HOLD_MAX_MS`, should nothing let it go.
+  type GatewayUtterance = DesktopEvent & {
+    id?: number;
+    text?: string;
+    voice?: string | null;
+    rate?: number;
+    lang?: string | null;
+    seq?: number;
+    pcm?: string;
+    last?: boolean;
+  };
+  let speechHeld = false;
+  let holdTimer: ReturnType<typeof setTimeout> | undefined;
+  let heldSpeech: GatewayUtterance[] = [];
+  const holding = () => speechHeld || ownWords.size > 0;
   // The plugin's last word on the background (`background` events).
   let away = { background: false, kept: false };
   // The phone's speaker: the gateway's last state, the utterance the phone says or plays now
@@ -552,6 +573,7 @@ export function createMobileVoice(
     refresh();
     if (error) waiting.reject(new Error(error));
     else waiting.resolve("completed");
+    releaseSpeech();
     return true;
   };
   /**
@@ -561,7 +583,7 @@ export function createMobileVoice(
    * rejected (`VOICE_ENDED`) when voice ended under them, so a read-back cut off by a call
    * never counts as said.
    */
-  const endOwnWords = (ended = false) => {
+  const endOwnWords = (ended = false, release = true) => {
     if (!ownWords.size) return;
     const waiting = [...ownWords.values()];
     ownWords.clear();
@@ -571,6 +593,7 @@ export function createMobileVoice(
       if (ended) w.reject(new Error(VOICE_ENDED));
       else w.resolve("stopped");
     }
+    if (release) releaseSpeech();
   };
   const ack = (id: number, error?: string) => {
     if (said(id, error)) return Promise.resolve();
@@ -589,6 +612,9 @@ export function createMobileVoice(
     if (op === "pause" || op === "skip" || op === "silence" || op === "stop") {
       void plugin.stopSpeaking({}).catch(() => {});
       saying(undefined);
+      // The gateway drops what it sent (and sends it again on resume): nothing that waited
+      // plays now.
+      heldSpeech = [];
       endOwnWords();
     }
     const state = speakerState(
@@ -614,6 +640,7 @@ export function createMobileVoice(
     setHandsFree(false);
     running = false;
     saying(undefined);
+    heldSpeech = [];
     endOwnWords(true);
     refresh();
     if (wasRunning) void speaker("stop").catch(() => {});
@@ -698,18 +725,8 @@ export function createMobileVoice(
     }
     void ack(id, String(error?.message || error));
   };
-  const offGateway = gateway.onEvent((event) => {
-    const value = event as DesktopEvent & {
-      id?: number;
-      text?: string;
-      voice?: string | null;
-      rate?: number;
-      lang?: string | null;
-      seq?: number;
-      pcm?: string;
-      last?: boolean;
-      install?: any;
-    };
+  /** Says or plays one of the gateway's utterances (or a piece of one) now. */
+  function play(value: GatewayUtterance) {
     if (value.type === "voice-speak") {
       const id = value.id;
       if (!Number.isSafeInteger(id) || typeof value.text !== "string") return;
@@ -750,6 +767,21 @@ export function createMobileVoice(
           last: value.last === true,
         })
         .catch((error) => failed(id!, error));
+    }
+  }
+  /** What waited plays, once nothing holds it. */
+  function releaseSpeech() {
+    if (holding() || !heldSpeech.length) return;
+    const waiting = heldSpeech;
+    heldSpeech = [];
+    for (const value of waiting) play(value);
+  }
+  const offGateway = gateway.onEvent((event) => {
+    const value = event as GatewayUtterance & { install?: any };
+    if (value.type === "voice-speak" || value.type === "voice-audio") {
+      // The phone's own words, or a spoken approval, hold it: it waits.
+      if (holding()) heldSpeech.push(value);
+      else play(value);
     } else if (value.type === "voice-preview-error") {
       if (Number.isSafeInteger(value.id)) {
         void plugin.stopSpeaking({ id: value.id }).catch(() => {});
@@ -759,6 +791,7 @@ export function createMobileVoice(
       voiceEvent({ type: "install", install: value.install });
     } else if (value.type === "voice-speak-stop") {
       if (Number.isSafeInteger(value.id)) {
+        heldSpeech = heldSpeech.filter((held) => held.id !== value.id);
         void plugin.stopSpeaking({ id: value.id }).catch(() => {});
         if (value.id === current) {
           saying(undefined);
@@ -772,6 +805,7 @@ export function createMobileVoice(
       if (!state.running) {
         void plugin.stopSpeaking({}).catch(() => {});
         saying(undefined);
+        heldSpeech = [];
         endOwnWords();
       }
       refresh();
@@ -826,7 +860,8 @@ export function createMobileVoice(
       // it), and a word of its own replaces the last one.
       for (const old of ownWords.keys())
         void plugin.stopSpeaking({ id: old }).catch(() => {});
-      endOwnWords();
+      // What the gateway sent meanwhile keeps waiting: these words come first.
+      endOwnWords(false, false);
       const done = new Promise<"completed" | "stopped">((resolve, reject) =>
         ownWords.set(id, { resolve, reject }),
       );
@@ -836,9 +871,22 @@ export function createMobileVoice(
       } catch (error) {
         ownWords.delete(id);
         refresh();
+        releaseSpeech();
         throw error;
       }
       return done;
+    },
+    holdSpeech(held) {
+      clearTimeout(holdTimer);
+      holdTimer = undefined;
+      speechHeld = held;
+      if (held)
+        holdTimer = setTimeout(() => {
+          holdTimer = undefined;
+          speechHeld = false;
+          releaseSpeech();
+        }, HOLD_MAX_MS);
+      else releaseSpeech();
     },
     setDeaf: (deaf) =>
       plugin.setDeaf ? plugin.setDeaf({ deaf }) : Promise.resolve(),

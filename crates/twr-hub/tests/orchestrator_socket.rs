@@ -374,6 +374,7 @@ async fn the_orchestrator_calls_only_its_methods() {
         "job.start",
         "trash.empty",
         "voice.session",
+        "voice.listen",
         "voice.confirm",
         "voice.cancel",
         "voice.session_end",

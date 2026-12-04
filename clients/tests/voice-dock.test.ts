@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopAPI, DesktopEvent, Json } from "../shared/types";
 import type { NativeVoiceEvent } from "../shared/voice";
 import {
+  confirmListening,
+  dockAnnouncement,
   dockModel,
   handsFreeHint,
   headphonesFrom,
@@ -26,6 +28,21 @@ const base: DockInput = {
 };
 
 describe("the dock's state and words", () => {
+  it("says it isn't listening while something plays in a spoken approval's window", () => {
+    expect(confirmListening("confirm allow")).toBe(
+      "Listening for “confirm allow” or “never mind”",
+    );
+    expect(confirmListening("confirm allow", true)).toBe(
+      "Not listening while something plays; then “confirm allow” or “never mind”",
+    );
+    const model = dockModel(base);
+    expect(dockAnnouncement(model, "open")).toBe(
+      "Waiting for your confirmation",
+    );
+    expect(dockAnnouncement(model, "open", false, true)).toBe(
+      "Not listening while something plays",
+    );
+  });
   it("names each of the five states", () => {
     expect(dockModel(base)).toEqual({
       state: "idle",
@@ -164,8 +181,8 @@ function approvalProps(confirm: DockConfirm) {
       readback:
         "web wants to run git push origin twr/web. Say confirm allow, or never mind.",
       confirm_phrase: "confirm allow",
-      expires_at: new Date(Date.now() + 20_000).toISOString(),
-      window_ms: 20_000,
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      window_ms: 60_000,
     },
     heard: confirm.heard || "allow web to push",
     phase: confirm.closesAt === undefined ? "reading" : "open",
@@ -183,6 +200,8 @@ function approvalProps(confirm: DockConfirm) {
       heard: async () => false,
       suppress: () => {},
       setCapture: () => {},
+      speaker: () => {},
+      unheld: () => {},
     },
   };
 }
@@ -215,6 +234,7 @@ describe("the dock on screen", () => {
     const voiceListeners = new Set<(event: NativeVoiceEvent) => void>();
     const desktopListeners = new Set<(event: DesktopEvent) => void>();
     const speakerOps: string[] = [];
+    const holds: boolean[] = [];
     const calls: { method: string; params: Json }[] = [];
     const errors: unknown[] = [];
     const host = {
@@ -231,6 +251,7 @@ describe("the dock on screen", () => {
           speakerOps.push(op);
           return { running: true, playing: false, paused: false, queued: 0 };
         },
+        holdSpeech: (held: boolean) => void holds.push(held),
       },
       onEvent: (callback: (event: DesktopEvent) => void) => {
         desktopListeners.add(callback);
@@ -344,6 +365,7 @@ describe("the dock on screen", () => {
       errors,
       field: field as FakeElement,
       speakerOps,
+      holds,
       drafted,
       state: () => find(".voice-dock")!.getAttribute("data-state"),
       words: () => find(".voice-dock-text")!.textContent,
@@ -526,6 +548,130 @@ describe("the dock on screen", () => {
     dialog.remove();
     await dock.key(body, "Space");
     expect(dock.state()).toBe("listening");
+  });
+
+  it("holds the speaker for a spoken approval, playing or not, until it ends", async () => {
+    const { OwnVoice } = await import("../shared/ownVoice");
+    const { UtteranceStore } = await import("../shared/readingHighlight");
+    let said: (() => void) | undefined;
+    const ownVoice = new OwnVoice({
+      say: () =>
+        new Promise<"completed">((resolve) => {
+          said = () => resolve("completed");
+        }),
+      stop: () => {},
+    });
+    const approvals = {
+      state: undefined,
+      cancel: async () => {},
+      forget: () => {},
+      prepare: () => {},
+      handBack: () => undefined,
+      heard: async () => false,
+      suppress: () => {},
+      setCapture: () => {},
+      speaker: vi.fn(),
+      unheld: vi.fn(),
+      onEnd: undefined as (() => void) | undefined,
+    };
+    // Idle: nothing plays, but a reply could start during the read-back.
+    const localSpeaker = {
+      info: { running: true, active: true, playing: false, paused: false },
+      mark: () => 0,
+      seed: () => {},
+      utterance: new UtteranceStore(),
+    };
+    const dock = await mount(undefined, {
+      props: { ownVoice, approvals, localSpeaker },
+    });
+    const reading = ownVoice.say("web wants to run ls.", "readback");
+    await dock.settle();
+    expect(dock.speakerOps).toEqual(["pause"]);
+    expect(dock.holds).toEqual([true]);
+    said!();
+    await expect(reading).resolves.toBe("completed");
+    await dock.settle();
+    // Read: still held, through the window.
+    expect(dock.speakerOps).toEqual(["pause"]);
+    expect(dock.holds).toEqual([true]);
+    // The approval ends: it goes on.
+    await dock.act(async () => approvals.onEnd?.());
+    await dock.settle();
+    expect(dock.speakerOps).toEqual(["pause", "resume"]);
+    expect(dock.holds).toEqual([true, false]);
+    expect(approvals.unheld).not.toHaveBeenCalled();
+  });
+
+  it("ends a spoken approval whose speaker can't be held", async () => {
+    const { OwnVoice } = await import("../shared/ownVoice");
+    const { UtteranceStore } = await import("../shared/readingHighlight");
+    const ownVoice = new OwnVoice({
+      say: async () => "completed" as const,
+      stop: () => {},
+    });
+    const approvals = {
+      state: undefined,
+      cancel: async () => {},
+      forget: () => {},
+      prepare: () => {},
+      handBack: () => undefined,
+      heard: async () => false,
+      suppress: () => {},
+      setCapture: () => {},
+      speaker: vi.fn(),
+      unheld: vi.fn(),
+    };
+    // Another speaker of this computer (the TUI's) speaks for it: reached through the hub,
+    // which refuses.
+    const localSpeaker = {
+      info: { running: true, active: false, playing: false, paused: false },
+      mark: () => 0,
+      seed: () => {},
+      utterance: new UtteranceStore(),
+    };
+    const dock = await mount(undefined, {
+      props: { ownVoice, approvals, localSpeaker },
+      rpc: (method) => {
+        if (method === "speech.control") throw new Error("no speaker");
+        return undefined;
+      },
+    });
+    await ownVoice.say("web wants to run ls.", "readback");
+    await dock.settle();
+    expect(dock.calls.map((c) => c.method)).toContain("speech.control");
+    expect(approvals.unheld).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells a spoken approval when its speaker starts playing", async () => {
+    const { UtteranceStore } = await import("../shared/readingHighlight");
+    const approvals = {
+      state: undefined,
+      cancel: async () => {},
+      forget: () => {},
+      prepare: () => {},
+      handBack: () => undefined,
+      heard: async () => false,
+      suppress: () => {},
+      setCapture: () => {},
+      speaker: vi.fn(),
+      unheld: vi.fn(),
+    };
+    const speaker = (playing: boolean, paused = false) => ({
+      info: { running: true, active: true, playing, paused },
+      mark: () => 0,
+      seed: () => {},
+      utterance: new UtteranceStore(),
+    });
+    const dock = await mount(undefined, {
+      props: { approvals, localSpeaker: speaker(false) },
+    });
+    await dock.render(undefined, { localSpeaker: speaker(true) });
+    await dock.render(undefined, { localSpeaker: speaker(true, true) });
+    expect(approvals.speaker.mock.calls.map((c) => c[0])).toEqual([
+      false,
+      true,
+      false,
+    ]);
   });
 
   it("starts from what the speaker does: Quiet, and a hands-free session deaf at once", async () => {
