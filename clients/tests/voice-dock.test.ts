@@ -181,6 +181,8 @@ function approvalProps(confirm: DockConfirm) {
       prepare: () => {},
       handBack: () => undefined,
       heard: async () => false,
+      suppress: () => {},
+      setCapture: () => {},
     },
   };
 }
@@ -414,6 +416,10 @@ describe("the dock on screen", () => {
     expect(dock.state()).toBe("confirming");
     expect(dock.words()).toContain("Waiting for confirmation");
     expect(dock.words()).toContain("confirm allow");
+    // The phrase is on screen, never in what is announced: a screen reader's voice saying
+    // it could answer the request.
+    const live = dock.find('[aria-live="polite"]');
+    expect(live!.textContent).toBe("Waiting for your confirmation");
     expect(dock.find(".voice-dock-countdown")!.textContent).toContain("7s");
     expect(
       dock.find('[role="progressbar"]')!.getAttribute("aria-valuenow"),

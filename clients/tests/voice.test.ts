@@ -245,8 +245,8 @@ function rig(
     onChange: (s) => states.push(s),
     ...options.extra,
   });
-  const say = async (text: string) => {
-    events!.final(text);
+  const say = async (text: string, utterance?: number) => {
+    events!.final(text, utterance);
     await new Promise((r) => setTimeout(r, 0));
     await new Promise((r) => setTimeout(r, 0));
   };
@@ -1756,17 +1756,18 @@ describe("spoken approvals and briefings in a hands-free session", () => {
       },
     });
     await r.session.begin();
-    r.events().speechStart();
-    await r.say("confirm allow");
-    r.events().speechStart();
-    await r.say("deploy the docs");
-    r.events().speechStart();
-    await r.say("never mind");
+    r.events().speechStart(1);
+    await r.say("confirm allow", 1);
+    r.events().speechStart(2);
+    await r.say("deploy the docs", 2);
+    r.events().speechStart(3);
+    await r.say("never mind", 3);
     expect(heard.map((h) => h.text)).toEqual([
       "confirm allow",
       "deploy the docs",
       "never mind",
     ]);
+    // Each began when its speechStart said, the capture naming the same utterance.
     expect(heard.every((h) => typeof h.startedAt === "number")).toBe(true);
     expect(r.session.state.heard).toEqual({
       text: "never mind",
@@ -1847,5 +1848,117 @@ describe("spoken approvals and briefings in a hands-free session", () => {
     expect(backs).toEqual(["allow it"]);
     expect(r.session.state.confirm).toBeUndefined();
     expect(r.session.state.phase).toBe("listening");
+  });
+});
+
+describe("only an utterance begun inside the window can confirm (fail closed)", () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  function confirmRig() {
+    const heard: { text: string; startedAt?: number; over: boolean }[] = [];
+    const r = rig(undefined, {
+      extra: {
+        confirming: () => true,
+        confirmHeard: async (text, utterance) => {
+          heard.push({
+            text,
+            startedAt: utterance.startedAt,
+            over: utterance.overOwnVoice,
+          });
+          return "sent";
+        },
+        spoken: () => [],
+        ownSpoken: () => [
+          "web wants to run git push. To allow it, say confirm allow, or never mind.",
+        ],
+      },
+    });
+    r.session.options.echoTailMs = 0;
+    return { ...r, heard };
+  }
+  it("a final of an utterance begun before the read-back, recognized after it, never reaches the approval", async () => {
+    const r = confirmRig();
+    await r.session.begin();
+    // Said before the read-back; its recognition is still under way when it starts.
+    r.events().speechStart(1);
+    r.session.ownVoice({ playing: true, strict: true });
+    r.session.ownVoice({ playing: false, strict: false });
+    await wait(5);
+    // The capture didn't drop it (a slow recognizer, a platform final): it comes now.
+    await r.say("confirm allow", 1);
+    expect(r.heard).toEqual([]);
+    expect(r.sent).toEqual([]);
+    // The next utterance is heard, with when it began.
+    r.events().speechStart(2);
+    await r.say("confirm allow", 2);
+    expect(r.heard.map((h) => h.text)).toEqual(["confirm allow"]);
+    expect(typeof r.heard[0].startedAt).toBe("number");
+  });
+  it("a final heard while deaf never reaches the approval", async () => {
+    const r = confirmRig();
+    await r.session.begin();
+    r.session.ownVoice({ playing: true, strict: true });
+    // No speechStart at all (iOS's final on silence, a replacement pass).
+    await r.say("confirm allow");
+    await r.say("confirm allow", 9);
+    expect(r.heard).toEqual([]);
+    r.session.ownVoice({ playing: false, strict: false });
+  });
+  it("a final the capture doesn't tie to its start can't say when it began", async () => {
+    const r = confirmRig();
+    await r.session.begin();
+    // An older phone: no utterance ids.
+    r.events().speechStart();
+    await r.say("confirm allow");
+    // A stray unnamed final from a capture that names them takes no other one's start.
+    r.events().speechStart(4);
+    await r.say("confirm allow");
+    await r.say("never mind", 4);
+    expect(r.heard).toEqual([
+      { text: "confirm allow", startedAt: undefined, over: false },
+      { text: "never mind", startedAt: expect.any(Number), over: false },
+    ]);
+  });
+  it("checks only what was said over this device's own voice for its echo", async () => {
+    const r = confirmRig();
+    await r.session.begin();
+    // A speaker of this computer it can't see stands by: the read-back is no echo of it.
+    r.session.speakerState({
+      playing: false,
+      paused: false,
+      queued: 0,
+      unknown: true,
+    });
+    r.events().speechStart(1);
+    await r.say("confirm allow", 1);
+    expect(r.heard).toEqual([
+      { text: "confirm allow", startedAt: expect.any(Number), over: false },
+    ]);
+    expect(r.session.state.heard?.outcome).toBe("answer");
+    // Said over its own voice (a briefing, listening while speaking): its echo is dropped,
+    // and never sent.
+    const b = rig(undefined, {
+      extra: { ownSpoken: () => ["web finished the docs build."] },
+    });
+    b.session.options.listenWhileSpeaking = true;
+    await b.session.begin();
+    b.session.ownVoice({ playing: true, strict: false });
+    b.events().speechStart(1);
+    b.session.ownVoice({ playing: false, strict: false });
+    await b.say("web finished the docs build", 1);
+    expect(b.session.state.heard?.outcome).toBe("echo");
+    // Not over it: the same words are a message.
+    b.events().speechStart(2);
+    await b.say("web finished the docs build", 2);
+    expect(b.sent).toEqual(["web finished the docs build"]);
+  });
+  it("ends hands-free when listening ended for good (the app left the screen)", async () => {
+    const r = confirmRig();
+    await r.session.begin();
+    r.events().error("Voice mode stops in the background", {
+      terminal: true,
+    });
+    await wait(5);
+    expect(r.session.state.phase).toBe("off");
+    expect(r.session.state.error).toMatch(/background/);
   });
 });

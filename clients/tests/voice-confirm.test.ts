@@ -194,6 +194,36 @@ describe("a spoken approval on screen", () => {
     expect(
       d.all(".voice-confirm-readback b").map((b) => b.textContent),
     ).toEqual(["confirm allow", "never mind"]);
+    // A screen reader is never handed the phrase: not the button's name, not the read-back.
+    expect(d.yes().getAttribute("aria-label")).toBe("Allow by tap");
+    expect(d.find(".voice-confirm-readback").getAttribute("aria-hidden")).toBe(
+      "true",
+    );
+    const described = d.find(".voice-confirm-card .sr-only").textContent;
+    expect(described).not.toMatch(/confirm\s+allow/i);
+    expect(described).toContain("the confirmation phrase on screen");
+  });
+  it("shows a question's own text on screen (its read-back never says it)", async () => {
+    const question = item({
+      attn_id: "p1",
+      revision: 3,
+      reason: "question",
+      summary: "Ship it now, or wait for review?",
+    });
+    const d = await dock([question], {
+      proposal: {
+        ...proposal,
+        reason: "question",
+        option: "yes",
+        verb: "yes",
+        readback:
+          "web asks a question. To answer yes, say confirm yes, or never mind.",
+        confirm_phrase: "confirm yes",
+      },
+    });
+    expect(d.find(".voice-confirm-question").textContent).toContain(
+      "Ship it now, or wait for review?",
+    );
   });
   it("says it is still reading back before the window opens", async () => {
     const d = await dock([p1], { phase: "reading", closesAt: undefined });

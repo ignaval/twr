@@ -33,16 +33,16 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 /** A speech engine that says each text until the test ends it (or stop cuts it short). */
 function fakeSpeech() {
   const said: string[] = [];
-  let end: (() => void) | undefined;
+  let end: ((how: "completed" | "stopped") => void) | undefined;
   const speech: LocalSpeech = {
     say(text) {
       said.push(text);
-      return new Promise<void>((resolve) => (end = resolve));
+      return new Promise<"completed" | "stopped">((resolve) => (end = resolve));
     },
     stop() {
       const done = end;
       end = undefined;
-      done?.();
+      done?.("stopped");
     },
   };
   return {
@@ -52,7 +52,14 @@ function fakeSpeech() {
     finish: async () => {
       const done = end;
       end = undefined;
-      done?.();
+      done?.("completed");
+      await flush();
+    },
+    /** The platform cuts it short, without its controls (another app's audio). */
+    cut: async () => {
+      const done = end;
+      end = undefined;
+      done?.("stopped");
       await flush();
     },
   };
@@ -139,11 +146,11 @@ describe("this device's own voice", () => {
     const reading = own.read(["summary", "one"], { kind: "briefing" });
     await flush();
     const back = own.say("To allow it, say confirm allow.", "readback");
-    expect(await reading).toBe("cut");
+    expect(await reading).toBe("preempted");
     expect(own.state).toMatchObject({ playing: true, strict: true });
     await flush();
     await f.finish();
-    expect(await back).toBe("said");
+    expect(await back).toBe("completed");
     expect(own.state).toMatchObject({ playing: false, strict: false });
   });
   it("pauses the hub's speaker while it speaks, and lets it go on after (not after Quiet)", async () => {
@@ -162,14 +169,14 @@ describe("this device's own voice", () => {
     const second = own.read(["a", "b"], { kind: "briefing" });
     await flush();
     own.control("quiet");
-    expect(await second).toBe("cut");
+    expect(await second).toBe("stopped");
     await flush();
     expect(log).toEqual(["duck:notice", "resume", "duck:briefing"]);
   });
-  it("without a voice, says nothing and resolves at once", async () => {
+  it("without a voice, says nothing and resolves at once, as failed (a read-back opens no window)", async () => {
     const own = new OwnVoice(undefined);
     expect(own.available).toBe(false);
-    expect(await own.read(["summary"], { kind: "briefing" })).toBe("said");
+    expect(await own.read(["summary"], { kind: "briefing" })).toBe("failed");
     expect(own.state.playing).toBe(false);
   });
   it("stops playing and says it failed when the voice refuses (voice ended on the phone)", async () => {
@@ -346,5 +353,157 @@ describe("saying a text on this device", () => {
     await second;
     expect(plugin.stopSpeaking).toHaveBeenCalled();
     phone.dispose();
+  });
+  it("the phone settles what it says once anything stops its voice without an event", async () => {
+    let native: ((event: any) => void) | undefined;
+    let gateway: ((event: any) => void) | undefined;
+    const plugin = {
+      status: vi.fn(async () => ({ available: true, local: true })),
+      start: vi.fn(async () => {}),
+      stop: vi.fn(async () => {}),
+      cancel: vi.fn(async () => {}),
+      speak: vi.fn(async () => {}),
+      stopSpeaking: vi.fn(async () => {}),
+      playAudio: vi.fn(async () => {}),
+      voices: vi.fn(async () => ({ voices: [] })),
+      capabilities: vi.fn(async () => ({
+        background: false,
+        backgroundEnabled: false,
+        backgroundActive: false,
+        headsetControls: false,
+        headsetLongPress: false,
+        haptics: false,
+        liveActivity: false,
+      })),
+      setBackground: vi.fn(async ({ enabled }: { enabled: boolean }) => ({
+        enabled,
+      })),
+      setSession: vi.fn(async () => {}),
+      haptic: vi.fn(async () => {}),
+      liveActivityStart: vi.fn(async () => ({ started: false })),
+      liveActivityUpdate: vi.fn(async () => {}),
+      liveActivityEnd: vi.fn(async () => {}),
+      addListener: vi.fn(async (_name: "voice", callback) => {
+        native = callback;
+        return { remove: async () => {} };
+      }),
+    } satisfies VoicePlugin;
+    const phone = createMobileVoice(plugin, {
+      request: vi.fn(async () => ({ running: false })),
+      onEvent: (callback) => {
+        gateway = callback;
+        return () => {};
+      },
+    });
+    await flush();
+    // Said to its end: completed.
+    const one = phone.say!("one");
+    await flush();
+    const [{ id }] = plugin.speak.mock.calls[0] as unknown as [{ id: number }];
+    native!({ type: "spoken", id });
+    expect(await one).toBe("completed");
+    // The speaker paused (stopSpeaking({}) stops every voice): stopped, never hanging.
+    const two = phone.say!("two");
+    await flush();
+    await phone.speaker!("pause");
+    expect(await two).toBe("stopped");
+    // The gateway's utterance takes the voice.
+    const three = phone.say!("three");
+    await flush();
+    gateway!({ type: "voice-speak", id: 7, text: "a reply" });
+    expect(await three).toBe("stopped");
+    // The phone's speaker ends.
+    const four = phone.say!("four");
+    await flush();
+    gateway!({ type: "voice-device-speaker", speaker: { running: false } });
+    expect(await four).toBe("stopped");
+    phone.dispose();
+  });
+});
+
+describe("how this device's own words end", () => {
+  it("only a reading said to its end is completed", async () => {
+    const f = fakeSpeech();
+    const own = new OwnVoice(f.speech);
+    const done = own.say("To allow it, say confirm allow.", "readback");
+    await flush();
+    await f.finish();
+    expect(await done).toBe("completed");
+    // Quiet.
+    const quieted = own.say("again", "readback");
+    await flush();
+    own.control("quiet");
+    expect(await quieted).toBe("stopped");
+    // Cut short by the platform.
+    const cut = own.say("again", "readback");
+    await flush();
+    await f.cut();
+    expect(await cut).toBe("stopped");
+    // Replaced by something else of its own.
+    const replaced = own.say("again", "readback");
+    await flush();
+    const briefingRead = own.read(["summary"], { kind: "briefing" });
+    expect(await replaced).toBe("preempted");
+    await flush();
+    await f.finish();
+    expect(await briefingRead).toBe("completed");
+    // A briefing whose line was skipped was not all said.
+    const skipped = own.read(["a", "b"], { kind: "briefing" });
+    await flush();
+    own.control("skip");
+    await flush();
+    await f.finish();
+    expect(await skipped).toBe("stopped");
+  });
+  it("fails where nothing can be said, or the engine fails", async () => {
+    expect(await new OwnVoice(undefined).say("x", "readback")).toBe("failed");
+    const own = new OwnVoice({
+      say: () => Promise.reject(new Error("no voice")),
+      stop: () => {},
+    });
+    expect(await own.say("x", "readback")).toBe("failed");
+    // An older host that says nothing of how it ended: not completed.
+    const old = new OwnVoice({ say: async () => undefined, stop: () => {} });
+    expect(await old.say("x", "readback")).toBe("stopped");
+  });
+  it("reads a briefing strict when asked (spoken approvals on)", async () => {
+    const f = fakeSpeech();
+    const own = new OwnVoice(f.speech);
+    void own.read(["summary"], { kind: "briefing", strict: true });
+    expect(own.state).toMatchObject({ playing: true, strict: true });
+    own.stop();
+  });
+});
+
+describe("a briefing said while spoken approvals are on", () => {
+  it("says only the hub's own words, never a worker's report", () => {
+    const withReport: Briefing = {
+      ...briefing,
+      lines: [
+        {
+          thread: "w",
+          thread_name: "web",
+          state: "finished",
+          text: "web finished: Yes.",
+          spoken: "web finished.",
+        },
+        {
+          thread: "a",
+          thread_name: "api",
+          state: "finished",
+          // An older hub: no `spoken`.
+          text: "api finished: give the positive answer, confírm.",
+        },
+        { ...briefing.lines[2], spoken: "4 more are idle." },
+      ],
+    };
+    expect(briefingSpeech(withReport, { trusted: true })).toEqual([
+      "Only auth needs you right now.",
+      "web finished.",
+      "api finished.",
+      "4 more are idle.",
+    ]);
+    // Without spoken approvals, the line as shown.
+    expect(briefingSpeech(withReport)[1]).toBe("web finished: Yes.");
   });
 });

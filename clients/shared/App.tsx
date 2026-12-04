@@ -183,7 +183,7 @@ import {
   withBriefing,
   type LocalBriefing,
 } from "./briefing";
-import { localSpeech } from "./localSpeech";
+import { localSpeech, playChime } from "./localSpeech";
 import { OwnVoice } from "./ownVoice";
 import {
   SpokenApprovals,
@@ -210,6 +210,9 @@ import { useAppShortcuts } from "./useAppShortcuts";
 import { useAnnouncements } from "./useAnnouncements";
 import { useMediaQuery, usePhone, useSidebar } from "./useSidebar";
 import { flushSync } from "react-dom";
+
+/** How long a briefing asked before the hub was connected waits for it. */
+const BRIEFING_WAIT_MS = 20_000;
 
 export default function App({
   deviceScopes,
@@ -300,7 +303,7 @@ export default function App({
   /** Catch me up: a briefing of the workspace read aloud (the voice dock's button, the
    * tray's Catch Me Up, a phone notification's Brief me, the palette). Set once the
    * briefings below are. */
-  const catchUpRef = useRef<() => void>(undefined);
+  const catchUpRef = useRef<(workspace?: string) => void>(undefined);
   // Needs you is no page of its own any more: what still asks for it (a form's result, a
   // link in Needs you itself) opens the dock's expanded view.
   useLayoutEffect(() => {
@@ -1117,7 +1120,8 @@ export default function App({
         setSection("chat");
         setNeedsYou(false);
         setDestination(undefined);
-        catchUpRef.current?.();
+        // Once connected to that workspace (a cold start, a switch): it waits for that.
+        catchUpRef.current?.(next);
       };
       if (next && next !== workspace)
         void connect(next, { byId: true }).then(show);
@@ -2927,6 +2931,12 @@ export default function App({
       new SpokenApprovals({
         rpc: (method, params) => rpc(method, params),
         say: (text, kind) => ownVoice.say(text, kind),
+        // A proposal that ended (left, turned off, another workspace) while its read-back
+        // was said: the read-back stops with it.
+        stopReadback: () => {
+          if (ownVoice.state.kind === "readback") ownVoice.stop();
+        },
+        chime: () => void playChime(),
         notice: (text) => setNotice(text),
         onChange: approvalsChanged,
       }),
@@ -2945,6 +2955,8 @@ export default function App({
     },
     [approvals, hostId, workspace, connected],
   );
+  // Another hub or workspace: what this device was saying of the old one stops.
+  useEffect(() => () => ownVoice.stop(), [ownVoice, hostId, workspace]);
   // The request answered, withdrawn or raised again elsewhere: its proposal ends.
   useEffect(
     () => approvals.itemsChanged(view.attention),
@@ -2971,12 +2983,15 @@ export default function App({
     (item: Attention) => {
       const option = approvals.state?.proposal.option;
       if (!option) return Promise.resolve();
-      return approvals.confirmByButton(
-        (pinned) => respond(pinned, option),
-        item,
-      );
+      // A failure is shown here, not only on the card: the card is gone once it ends.
+      return approvals
+        .confirmByButton((pinned) => respond(pinned, option), item)
+        .catch((e) => {
+          fail(e);
+          throw e;
+        });
     },
-    [approvals, respond],
+    [approvals, respond, fail],
   );
   const cancelApproval = useCallback(
     () => void approvals.cancel("never mind"),
@@ -3006,26 +3021,44 @@ export default function App({
   const [briefingSaid, setBriefingSaid] = useState("");
   /** When each workspace's last Catch me up was made: the next one says what finished since. */
   const caughtUp = useRef<Record<string, string>>({});
+  // With spoken approvals on, a briefing says only the hub's own words (a worker's report
+  // stays on screen), and hands-free doesn't hear it even listening while speaking: nothing
+  // read aloud can pass for an answer (docs/voice.md#briefings).
   const readBriefing = useCallback(
     (item: LocalBriefing) => {
       if (item.briefing)
-        void ownVoice.read(briefingSpeech(item.briefing), {
-          kind: "briefing",
-          id: item.id,
-        });
+        void ownVoice.read(
+          briefingSpeech(item.briefing, { trusted: spokenApprovalsOn }),
+          { kind: "briefing", id: item.id, strict: spokenApprovalsOn },
+        );
     },
-    [ownVoice],
+    [ownVoice, spokenApprovalsOn],
   );
+  /** Changes with the hub, workspace or connection: a briefing asked before reads nothing. */
+  const briefingScope = useRef(0);
+  useEffect(() => {
+    briefingScope.current++;
+  }, [hostId, workspace, connected]);
+  /** A briefing asked before the hub was connected (the tray's Catch Me Up as twr starts,
+   * a notification's Brief me): asked once it is, on the workspace it was meant for. */
+  const [pendingBriefing, setPendingBriefing] = useState<{
+    kind: BriefingKind;
+    workspace?: string;
+  }>();
   const brief = useCallback(
-    async (kind: BriefingKind) => {
-      if (!connected) {
-        fail("A briefing needs the hub: connect to the workspace first.");
+    async (kind: BriefingKind, target?: string) => {
+      if (!connected || (target && target !== workspace)) {
+        setPendingBriefing({ kind, workspace: target });
         return;
       }
+      // A spoken approval waiting ends first: a briefing never talks over a read-back, nor
+      // through the window to confirm.
+      if (approvals.state) await approvals.cancel("left");
       // It shows in the orchestrator's conversation.
       setSection("chat");
       setNeedsYou(false);
       setDestination(undefined);
+      const scope = briefingScope.current;
       const asked = askBriefing(kind, workspace);
       setBriefings((old) => withBriefing(old, asked));
       const since =
@@ -3035,6 +3068,16 @@ export default function App({
           kind,
           ...(since ? { since } : {}),
         })) as unknown as Briefing;
+        // Another hub or workspace meanwhile: this one is not read over it.
+        if (scope !== briefingScope.current) {
+          setBriefings((old) =>
+            withBriefing(old, {
+              ...asked,
+              error: "Not read: the workspace changed meanwhile.",
+            }),
+          );
+          return;
+        }
         if (kind === "catch_up" && typeof result.generated_at === "string")
           caughtUp.current[workspace] = result.generated_at;
         const done = { ...asked, briefing: result };
@@ -3047,9 +3090,25 @@ export default function App({
         );
       }
     },
-    [connected, fail, workspace, rpc, readBriefing],
+    [connected, workspace, rpc, readBriefing, approvals],
   );
-  catchUpRef.current = () => void brief("catch_up");
+  useEffect(() => {
+    if (!pendingBriefing) return;
+    if (
+      connected &&
+      (!pendingBriefing.workspace || pendingBriefing.workspace === workspace)
+    ) {
+      setPendingBriefing(undefined);
+      void brief(pendingBriefing.kind);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setPendingBriefing(undefined);
+      fail("A briefing needs the hub: connect to the workspace first.");
+    }, BRIEFING_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [pendingBriefing, connected, workspace, brief, fail]);
+  catchUpRef.current = (target?: string) => void brief("catch_up", target);
   const shownBriefings = useMemo(
     () => briefings.filter((b) => b.workspace === workspace),
     [briefings, workspace],

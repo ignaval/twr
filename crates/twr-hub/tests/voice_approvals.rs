@@ -25,7 +25,8 @@ use twr_core::event::*;
 use twr_core::paths::Paths;
 use twr_core::proto::{codes, RpcError};
 use twr_hub::{
-    server, Caller, Hub, HubOptions, VoiceCancelParams, VoiceClient, VoiceConfirmParams, VoiceOwner,
+    server, Caller, Hub, HubOptions, VoiceCancelParams, VoiceClient, VoiceConfirmParams,
+    VoiceOwner, VoiceSessionEndParams,
 };
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -579,7 +580,30 @@ async fn screen_only_requests_get_no_proposal() {
     let adapter = || Source::Adapter("claude-code".into());
     let edit = |path: &str| json!({"claude": {"spoken": {"tool": "Edit", "kind": "path", "target": path}}});
     let outside = "it reaches outside the worker's folder";
+    // A link in the worker's folder to a folder elsewhere: its words read as inside, but the
+    // hub resolves it (the fold can't: no lock on the item).
+    let away = tempfile::tempdir().unwrap();
+    std::fs::write(away.path().join("secret"), "x").unwrap();
+    std::os::unix::fs::symlink(away.path(), std::path::Path::new(&folder).join("out")).unwrap();
     let cases: Vec<Case> = vec![
+        (
+            "symlinked",
+            adapter(),
+            AttentionReason::Permission,
+            &["allow", "deny"],
+            edit(&format!("{folder}/out/secret")),
+            outside,
+            false,
+        ),
+        (
+            "symlinked-new",
+            adapter(),
+            AttentionReason::Permission,
+            &["allow", "deny"],
+            edit("out/new/file.rs"),
+            outside,
+            false,
+        ),
         (
             "rm",
             adapter(),
@@ -987,12 +1011,62 @@ async fn sessions_are_bound_to_their_client_and_its_connections() {
     th.stop().await;
 }
 
+/// `voice.session_end`: a client ends its own sessions while its connections stay open (the
+/// gateway, through a phone's companion, when the phone goes): a proposal bound to them
+/// answers nothing after, and another client's session is left as it is.
+#[tokio::test]
+async fn a_client_ends_its_sessions_while_still_connected() {
+    let th = start().await;
+    let mut c = th.client("desktop").await;
+    let mut phone = th.client("phone").await;
+    let s = session(&mut c).await;
+    let p = session(&mut phone).await;
+    let attn = th.bash("web", "w1", "git push origin twr/web").await;
+    let token = speak(&th, &mut phone, "allow web", Some(&p)).await["proposal"]["token"].clone();
+    // Another client's session, named: nothing ends.
+    let r = phone
+        .call("voice.session_end", json!({"session": s}))
+        .await
+        .unwrap();
+    assert_eq!(r["ended"], 0, "{r}");
+    assert!(th.hub.voice_session_open(&s));
+    // All of its own.
+    let r = phone.call("voice.session_end", json!({})).await.unwrap();
+    assert_eq!(r["ended"], 1, "{r}");
+    assert!(!th.hub.voice_session_open(&p));
+    let e = confirm(&mut phone, &token, &p, "confirm allow")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), codes::VOICE_UNKNOWN, "{e:#}");
+    assert!(th.find(&attn).is_some(), "not answered");
+    let r = speak(&th, &mut phone, "allow web", Some(&p)).await;
+    assert_eq!(r["voice_session_lost"], true, "{r}");
+    // The other client's session goes on; ending it by name ends that one only.
+    let token = speak(&th, &mut c, "allow web", Some(&s)).await["proposal"]["token"].clone();
+    let r = c
+        .call("voice.session_end", json!({"session": s}))
+        .await
+        .unwrap();
+    assert_eq!(r["ended"], 1, "{r}");
+    let e = confirm(&mut c, &token, &s, "confirm allow")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), codes::VOICE_UNKNOWN, "{e:#}");
+    assert!(th.find(&attn).is_some(), "not answered");
+    th.stop().await;
+}
+
 /// The orchestrator can neither open a session, nor confirm nor cancel a spoken approval: its
 /// connection may not call these methods (`unauthorized`, `orchestrator_socket.rs`), its MCP
 /// server offers no tool for them, and the hub refuses it anyway (`relay_forbidden`).
 #[tokio::test]
 async fn the_orchestrator_cannot_confirm() {
-    for m in ["voice.confirm", "voice.cancel", "voice.session"] {
+    for m in [
+        "voice.confirm",
+        "voice.cancel",
+        "voice.session",
+        "voice.session_end",
+    ] {
         assert!(server::METHODS.contains(&m));
         assert!(!server::ORCHESTRATOR_METHODS.contains(&m), "{m}");
         assert!(!server::AGENT_METHODS.contains(&m), "{m}");
@@ -1038,6 +1112,17 @@ async fn the_orchestrator_cannot_confirm() {
             VoiceCancelParams {
                 token: token.clone(),
                 session: s.clone(),
+            },
+            &Caller::Orchestrator,
+            &nobody,
+        )
+        .unwrap_err();
+    assert_eq!(e.code, codes::RELAY_FORBIDDEN);
+    let e = th
+        .hub
+        .voice_session_end(
+            VoiceSessionEndParams {
+                session: Some(s.clone()),
             },
             &Caller::Orchestrator,
             &nobody,

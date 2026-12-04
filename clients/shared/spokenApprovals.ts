@@ -8,7 +8,18 @@
 // "never mind", the Never mind button and the window running out cancel it (`voice.cancel`).
 // The Confirm button is a tap on the request's own answer, under the card's arming, pinned to
 // the revision that was read back; the token is burned first, so voice can't answer it too.
-import { ECHO_TAIL_MS, isLikelyEcho, localCommand } from "./voice";
+//
+// It fails closed: only an utterance the capture vouches began inside the window, after a
+// read-back that was said to its end, reaches `voice.confirm`. A read-back cut short, Quiet,
+// a voice that can't play, a capture that can't say when an utterance began, a screen
+// reader: nothing is answered by voice.
+import {
+  ECHO_TAIL_MS,
+  isLikelyEcho,
+  localCommand,
+  monotonicNow,
+} from "./voice";
+import type { ConfirmUtterance } from "./voice";
 import { errorMessage } from "./errors";
 import type { OwnVoiceOutcome } from "./ownVoice";
 import type {
@@ -22,6 +33,7 @@ import type {
 /** Where this device keeps the setting (off unless turned on here). */
 export const SPOKEN_APPROVALS_KEY = "twr.voice.spokenApprovals";
 const CHANGED = "twr:spoken-approvals";
+const PROBLEM = "twr:spoken-approvals-problem";
 
 export function readSpokenApprovals(): boolean {
   try {
@@ -49,9 +61,32 @@ export function onSpokenApprovals(listener: (on: boolean) => void) {
   return () => globalThis.removeEventListener?.(CHANGED, handler);
 }
 
+let lastProblem: string | undefined;
+/** Why spoken approvals can't be used now, if they can't (Settings › Voice says it). */
+export function spokenApprovalsProblem() {
+  return lastProblem;
+}
+/** Calls `listener` when that changes. */
+export function onSpokenApprovalsProblem(
+  listener: (problem: string | undefined) => void,
+) {
+  const handler = (event: Event) =>
+    listener((event as CustomEvent<string | undefined>).detail);
+  globalThis.addEventListener?.(PROBLEM, handler);
+  return () => globalThis.removeEventListener?.(PROBLEM, handler);
+}
+
 /** The setting's one sentence, in Settings › Voice and the dock's menu. */
 export const SPOKEN_APPROVALS_DETAIL =
   "Answer a request by voice: twr reads it back, and only the two words “confirm allow” (or “confirm deny”) answer it. Deletions and mode changes stay on screen.";
+
+/** Why a screen reader turns spoken approvals off for the session (desktop). */
+export const SCREEN_READER_PROBLEM =
+  "A screen reader is on: its voice could say the confirmation, so spoken approvals are off and requests are answered with their buttons.";
+
+/** Why a capture that can't vouch for when an utterance began turns them off. */
+export const UNATTESTED_PROBLEM =
+  "This device's recognizer can't tell when each thing you said began, so spoken approvals are off here; answer on screen.";
 
 /** How long this device listens for the confirmation once it finished the read-back. */
 export const CONFIRM_WINDOW_MS = 10_000;
@@ -66,7 +101,7 @@ export interface ApprovalState {
   /** `reading`: the read-back is being said (and its echo gap); `open`: listening for the
    * confirmation; `answering`: it was given, by voice or by the button. */
   phase: ApprovalPhase;
-  /** When listening for it ends (ms since the epoch), once `open`. */
+  /** When listening for it ends (ms since the epoch, for the countdown), once `open`. */
   closesAt?: number;
   /** The client's window: 10 s. */
   windowMs: number;
@@ -75,17 +110,38 @@ export interface ApprovalState {
 export interface SpokenApprovalsDeps {
   rpc(method: string, params?: Json): Promise<Json>;
   /** Says twr's own words on this device (OwnVoice); `readback` keeps hands-free deaf
-   * through it. Resolves once said (at once where nothing can be said), with how it ended:
-   * only a read-back `said` to its end opens the window. */
+   * through it. Resolves with how it ended (a rejection counts as `failed`): only
+   * `completed` opens the window. */
   say(text: string, kind: "readback" | "notice"): Promise<OwnVoiceOutcome>;
+  /** Stops the read-back being said (a proposal that ended while it was). */
+  stopReadback?(): void;
+  /** The Confirming chime, as the read-back ends (in its echo gap). */
+  chime?(): void;
   /** Shows a sentence for a screen reader and on screen (the dock's live region). */
   notice(text: string): void;
   onChange(): void;
+  /** A monotonic clock in ms, the one utterances' `startedAt` are on
+   * (`performance.now()`). */
   now?(): number;
 }
 
 /** What a hand-back of a spoken message became. */
 export type HandBackOutcome = "confirming" | "screen" | "lost";
+
+/** Why a proposal was dropped (`cancel`). */
+export type CancelReason =
+  /** "never mind", said or the button. */
+  | "never mind"
+  /** The window ran out. */
+  | "timeout"
+  /** Hands-free stopped or failed, the page, workspace or hub changed, a briefing began. */
+  | "left"
+  /** The request was answered or changed elsewhere. */
+  | "resolved"
+  /** The setting was turned off, or spoken approvals were turned off here. */
+  | "off"
+  /** The read-back wasn't said to its end (Quiet, no voice, something else said). */
+  | "unread";
 
 /** The sentence a refusal of `voice.confirm` says: the hub's own message, as it is. */
 export function spokenRefusal(error: unknown): string {
@@ -99,6 +155,18 @@ export function spokenRefusal(error: unknown): string {
 export function confirmLabel(proposal: VoiceProposal) {
   const phrase = proposal.confirm_phrase.trim();
   return phrase.charAt(0).toUpperCase() + phrase.slice(1);
+}
+
+/** The read-back as a screen reader is given it: the confirmation phrase never in it (a
+ * screen reader's voice saying it could answer the request). */
+export function neutralReadback(proposal: VoiceProposal) {
+  const phrase = proposal.confirm_phrase.trim();
+  if (!phrase) return proposal.readback;
+  const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return proposal.readback.replace(
+    new RegExp(escaped.replace(/\s+/g, "\\s+"), "gi"),
+    "the confirmation phrase on screen",
+  );
 }
 
 /** What is said once the Confirm button answered: "Allowed web." */
@@ -117,10 +185,15 @@ export class SpokenApprovals {
   private generation = 0;
   private timer?: ReturnType<typeof setTimeout>;
   private hubTimer?: ReturnType<typeof setTimeout>;
-  private openedAt = 0;
+  /** When the window opened, and when it closes (the monotonic clock). */
+  private openedAt = Infinity;
+  private deadline = -Infinity;
   private s?: ApprovalState;
-  /** Why spoken approvals can't be used with this hub (`voice.session` refused). */
-  problem?: string;
+  /** The capture vouches for when each utterance began (`VoiceCaptureStatus.utterances`). */
+  private attests = false;
+  /** Why spoken approvals are off here whatever the setting (a screen reader). */
+  private suppressed?: string;
+  private sessionProblem?: string;
   /** Requests the hub said are answered on screen only, by attn_id: their reason. */
   readonly screenOnly = new Map<string, string>();
   /** Called as a proposal ends (answered, cancelled, replaced): the hub's speaker paused
@@ -131,7 +204,7 @@ export class SpokenApprovals {
   onOutcome?: (outcome: "confirmed" | "refused" | "screen") => void;
   constructor(private deps: SpokenApprovalsDeps) {}
   private now() {
-    return this.deps.now?.() ?? Date.now();
+    return this.deps.now?.() ?? monotonicNow();
   }
   get state(): ApprovalState | undefined {
     return this.s;
@@ -139,8 +212,24 @@ export class SpokenApprovals {
   get on() {
     return this.enabled;
   }
+  /** Why spoken approvals can't be used now (a screen reader, a recognizer that can't vouch
+   * for its utterances, `voice.session` refused): shown in the dock's menu and Settings. */
+  get problem(): string | undefined {
+    if (!this.enabled) return undefined;
+    return this.suppressed ?? this.sessionProblem;
+  }
+  private publishProblem() {
+    const problem = this.problem;
+    if (problem === lastProblem) return;
+    lastProblem = problem;
+    globalThis.dispatchEvent?.(new CustomEvent(PROBLEM, { detail: problem }));
+  }
   private set(state: ApprovalState | undefined) {
     this.s = state;
+    this.deps.onChange();
+  }
+  private changed() {
+    this.publishProblem();
     this.deps.onChange();
   }
   /** The device's setting. Off: no session, nothing waits, `voice_confirm` is never sent. */
@@ -151,14 +240,32 @@ export class SpokenApprovals {
       void this.cancel("off");
       this.forget();
     }
-    this.deps.onChange();
+    this.changed();
+  }
+  /**
+   * What the capture says of itself (`VoiceCaptureStatus.utterances`): without it, nothing
+   * it hears can confirm, so no message asks for a read-back at all.
+   */
+  setCapture(capture: { utterances: boolean }) {
+    if (capture.utterances === this.attests) return;
+    this.attests = capture.utterances;
+    if (!this.attests) void this.cancel("off");
+    this.changed();
+  }
+  /** Turns spoken approvals off here for now, whatever the setting, saying why (a screen
+   * reader); undefined: on again as the setting says. */
+  suppress(reason: string | undefined) {
+    if (reason === this.suppressed) return;
+    this.suppressed = reason;
+    if (reason) void this.cancel("off");
+    this.changed();
   }
   /** Asks the hub for a session now (hands-free started), so the first message has one. */
   prepare() {
-    if (this.enabled) void this.ensure();
+    if (this.enabled && !this.suppressed) void this.ensure();
   }
   private ensure(): Promise<string | undefined> {
-    if (!this.enabled) return Promise.resolve(undefined);
+    if (!this.enabled || this.suppressed) return Promise.resolve(undefined);
     if (this.session) return Promise.resolve(this.session);
     if (this.asking) return this.asking;
     const generation = this.generation;
@@ -171,33 +278,59 @@ export class SpokenApprovals {
         if (generation !== this.generation || !this.enabled || !session)
           return undefined;
         this.session = session;
-        this.problem = undefined;
+        if (this.sessionProblem) {
+          this.sessionProblem = undefined;
+          this.changed();
+        }
         return session;
       })
       .catch((error) => {
         if (this.asking === asking) this.asking = undefined;
         if (generation !== this.generation) return undefined;
-        this.problem = `Spoken approvals are off for this hub: ${errorMessage(error)}`;
-        this.deps.onChange();
+        this.sessionProblem = `Spoken approvals are off for this hub: ${errorMessage(error)}`;
+        this.changed();
         return undefined;
       });
     this.asking = asking;
     return asking;
   }
-  /** `say`'s `voice_confirm` for a hands-free message: only with the setting on and a
-   * session of this client's. */
+  /** `say`'s `voice_confirm` for a hands-free message: only with the setting on, a capture
+   * that vouches for its utterances, no screen reader, and a session of this client's. */
   async param(): Promise<{ session: string } | undefined> {
+    if (!this.attests) {
+      if (this.enabled && this.sessionProblem !== UNATTESTED_PROBLEM) {
+        this.sessionProblem = UNATTESTED_PROBLEM;
+        this.changed();
+      }
+      return undefined;
+    }
+    if (this.sessionProblem === UNATTESTED_PROBLEM) {
+      this.sessionProblem = undefined;
+      this.changed();
+    }
     const session = await this.ensure();
-    return session ? { session } : undefined;
+    return session && this.attests && !this.suppressed
+      ? { session }
+      : undefined;
   }
   /** The session is gone (hands-free stopped, a reconnect, another hub or workspace): what
    * waits is cancelled, and the next message asks for a new one. */
   forget() {
     this.generation++;
+    // Ended at the hub too, with anything waiting in it (an older hub without
+    // `voice.session_end` ends it with the app's last connection).
+    const session = this.session;
+    if (session)
+      void this.deps
+        .rpc("voice.session_end", { session })
+        .catch(() => undefined);
     this.session = undefined;
     this.asking = undefined;
-    this.problem = undefined;
     this.screenOnly.clear();
+    if (this.sessionProblem) {
+      this.sessionProblem = undefined;
+      this.publishProblem();
+    }
   }
   /**
    * A spoken message the hub handed back (`say`'s `{action: "confirm"}`). A proposal: its
@@ -212,7 +345,7 @@ export class SpokenApprovals {
       this.prepare();
       return "lost";
     }
-    if (!this.enabled) return undefined;
+    if (!this.enabled || this.suppressed || !this.attests) return undefined;
     if (back.proposal && typeof back.proposal.token === "string") {
       this.start(back.proposal, heard);
       return "confirming";
@@ -238,6 +371,8 @@ export class SpokenApprovals {
     this.clearTimers();
     if (this.s) this.onEnd?.();
     const generation = ++this.generation;
+    this.openedAt = Infinity;
+    this.deadline = -Infinity;
     const received = this.now();
     const hubWindow =
       Number.isFinite(proposal.window_ms) && proposal.window_ms > 0
@@ -259,26 +394,41 @@ export class SpokenApprovals {
     const open = () => {
       if (generation !== this.generation || this.s?.phase !== "reading") return;
       const now = this.now();
+      const closes = Math.min(now + CONFIRM_WINDOW_MS, hubDeadline);
+      if (closes <= now) {
+        void this.cancel("timeout");
+        return;
+      }
       this.openedAt = now;
-      const closesAt = Math.min(now + CONFIRM_WINDOW_MS, hubDeadline);
-      this.set({ ...this.s, phase: "open", closesAt });
+      this.deadline = closes;
+      this.set({
+        ...this.s,
+        phase: "open",
+        closesAt: Date.now() + (closes - now),
+      });
       this.timer = setTimeout(
         () => generation === this.generation && void this.cancel("timeout"),
-        Math.max(0, closesAt - now),
+        closes - now,
       );
     };
-    void this.deps
-      .say(proposal.readback, "readback")
+    // Said at once: hands-free goes deaf before its first word.
+    let saying: Promise<OwnVoiceOutcome>;
+    try {
+      saying = Promise.resolve(this.deps.say(proposal.readback, "readback"));
+    } catch {
+      saying = Promise.resolve("failed");
+    }
+    void saying
       .catch((): OwnVoiceOutcome => "failed")
       .then((outcome) => {
         if (generation !== this.generation) return;
-        // Cut short (Quiet, something else said over it) or not said at all (the voice
-        // failed, or voice ended off screen): what was heard can't be checked against it,
-        // so nothing listens for a confirmation.
-        if (outcome !== "said") {
-          void this.cancel("cut");
+        // Cut short, quieted, never played, or something else said over it: the request was
+        // not heard in full, so nothing may answer it by voice.
+        if (outcome !== "completed") {
+          void this.cancel("unread");
           return;
         }
+        this.deps.chime?.();
         // Its echo is still in the room: the window opens after the same gap hands-free
         // keeps after any of this device's speech.
         this.timer = setTimeout(open, ECHO_TAIL_MS);
@@ -287,25 +437,31 @@ export class SpokenApprovals {
   /**
    * A transcript heard while a proposal waits. Returns false when no proposal waits (it is
    * an ordinary message). Otherwise it is this proposal's: dropped while the read-back
-   * plays and in its echo gap, or when it began before the window opened, or reads as the
-   * read-back heard back; "never mind" cancels; anything else goes to the hub as heard,
-   * which answers only the exact phrase (and uses the proposal up either way).
-   * `startedAt`: when the utterance began (ms since the epoch); `whilePlaying`: this
-   * device's voice played while it was said.
+   * plays and in its echo gap, when the capture can't say it began inside the window (or it
+   * began before), or when it was said over this device's own voice and reads as the
+   * read-back heard back; "never mind" cancels; past the window, it ran out; anything else
+   * goes to the hub as heard, which answers only the exact phrase (and uses the proposal up
+   * either way).
    */
   async heard(
     text: string,
-    utterance: { startedAt?: number; whilePlaying?: boolean } = {},
+    utterance: Partial<ConfirmUtterance> = {},
   ): Promise<"dropped" | "cancelled" | "sent" | false> {
     const s = this.s;
     if (!s) return false;
     if (s.phase !== "open") return "dropped";
+    if (this.now() >= this.deadline) {
+      await this.cancel("timeout");
+      return "cancelled";
+    }
+    // Only positive evidence that it began inside the window counts.
     if (
-      utterance.startedAt !== undefined &&
+      typeof utterance.startedAt !== "number" ||
+      !Number.isFinite(utterance.startedAt) ||
       utterance.startedAt < this.openedAt
     )
       return "dropped";
-    if (utterance.whilePlaying && isLikelyEcho(text, [s.proposal.readback]))
+    if (utterance.overOwnVoice && isLikelyEcho(text, [s.proposal.readback]))
       return "dropped";
     if (localCommand(text) === "cancel") {
       await this.cancel("never mind");
@@ -320,6 +476,11 @@ export class SpokenApprovals {
     if (!s || s.phase !== "open") return;
     if (!this.session) {
       await this.cancel("left");
+      return;
+    }
+    // Checked as it goes, not by the timer: a timer late to fire never stretches it.
+    if (this.now() >= this.deadline) {
+      await this.cancel("timeout");
       return;
     }
     const generation = ++this.generation;
@@ -351,7 +512,9 @@ export class SpokenApprovals {
   /**
    * The Confirm button: the request is answered as a tap on its own button would, at the
    * revision that was read back (`answer`, under the card's arming), once the proposal is
-   * burned so no transcript can answer it too.
+   * burned at the hub so no transcript can answer it too. Nothing is answered unless the hub
+   * says it cancelled it, nor once anything else ended it meanwhile (the user left, the
+   * request changed). `answer`'s failure is thrown, for the caller to show.
    */
   async confirmByButton(
     answer: (item: Attention) => Promise<void>,
@@ -364,45 +527,61 @@ export class SpokenApprovals {
       item.revision !== s.proposal.revision
     )
       throw new Error("That request changed; look at the screen.");
-    ++this.generation;
+    const generation = ++this.generation;
     this.clearTimers();
     this.set({ ...s, phase: "answering" });
     const session = this.session;
+    let cancelled = false;
     if (session)
-      await this.deps
-        .rpc("voice.cancel", { token: s.proposal.token, session })
-        .catch(() => {});
+      try {
+        const result = await this.deps.rpc("voice.cancel", {
+          token: s.proposal.token,
+          session,
+        });
+        cancelled = result?.cancelled === true;
+      } catch {
+        cancelled = false;
+      }
+    // Ended meanwhile (left, turned off, the request changed): answers nothing.
+    if (generation !== this.generation) return;
+    if (!cancelled) {
+      this.end();
+      const words =
+        "That confirmation couldn't be withdrawn at the hub, so nothing was answered; answer on the request's card.";
+      this.deps.notice(words);
+      throw new Error(words);
+    }
     try {
       await answer({ ...item, revision: s.proposal.revision });
     } finally {
-      this.end();
+      if (generation === this.generation) this.end();
     }
+    if (generation !== this.generation) return;
     const said = answeredWords(s.proposal);
     this.deps.notice(said);
     void this.deps.say(said, "notice");
   }
   private end() {
     this.clearTimers();
+    this.openedAt = Infinity;
+    this.deadline = -Infinity;
     const had = !!this.s;
     this.s = undefined;
     this.deps.onChange();
     if (had) this.onEnd?.();
   }
   /**
-   * Drops what waits and burns it at the hub. `never mind` (said or the button), `timeout`,
-   * `left` (hands-free stopped or failed, the page, workspace or hub changed), `resolved`
-   * (answered or changed elsewhere), `off` (the setting), `cut` (the read-back was cut
-   * short or couldn't be said). Says why where it helps; on screen only where speaking
-   * would be unwanted (left, off, Quiet) or can't be done.
+   * Drops what waits and burns it at the hub (`CancelReason`), stopping the read-back if it
+   * is still being said. Says why where it helps.
    */
-  async cancel(
-    reason: "never mind" | "timeout" | "left" | "resolved" | "off" | "cut",
-  ) {
+  async cancel(reason: CancelReason) {
     const s = this.s;
     if (!s) return;
     ++this.generation;
     const session = this.session;
+    const reading = s.phase === "reading";
     this.end();
+    if (reading) this.deps.stopReadback?.();
     if (session)
       void this.deps
         .rpc("voice.cancel", { token: s.proposal.token, session })
@@ -414,11 +593,16 @@ export class SpokenApprovals {
           ? "That took too long, so nothing was answered; look at the screen."
           : reason === "resolved"
             ? "That request was answered or changed elsewhere; nothing was answered by voice."
-            : reason === "cut"
+            : reason === "unread"
               ? "The request wasn't read back in full, so nothing was answered; look at the screen."
               : "Spoken confirmation cancelled; nothing was answered.";
     this.deps.notice(words);
-    if (reason !== "left" && reason !== "off" && reason !== "cut")
+    // Said only where it helps and nothing stopped this device's voice on purpose.
+    if (
+      reason === "never mind" ||
+      reason === "timeout" ||
+      reason === "resolved"
+    )
       void this.deps.say(words, "notice");
   }
   /** The open requests changed: a proposal whose request went or was raised again ends. */

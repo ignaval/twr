@@ -4,15 +4,27 @@
 // to the next line, Repeat says the line again and Quiet stops it, by button or by voice.
 // Hands-free doesn't listen while it speaks (VoiceSession.ownVoice): for a read-back, not
 // even with Listen while speaking on, since it says the confirmation phrase itself.
+//
+// Each reading ends with how it ended (`OwnVoiceOutcome`): only `completed` means every
+// line was said to its end. A spoken approval's window opens on that alone.
 import type { LocalSpeech } from "./localSpeech";
 
 export type OwnVoiceKind = "readback" | "briefing" | "notice";
+
+/**
+ * How a reading ended. `completed`: every line was said to its end. `stopped`: Quiet, or the
+ * platform cut it short (another app's audio, the speaker stopped). `failed`: nothing can be
+ * said here (no voice, the engine failed). `preempted`: something else of twr's was said
+ * instead.
+ */
+export type OwnVoiceOutcome = "completed" | "stopped" | "failed" | "preempted";
 
 export interface OwnVoiceState {
   /** Saying something now. */
   playing: boolean;
   kind?: OwnVoiceKind;
-  /** What is said is a read-back: hands-free stays deaf through it whatever its options. */
+  /** Hands-free stays deaf through it whatever its options: a read-back, or a briefing read
+   * while spoken approvals are on. */
   strict: boolean;
   /** Which reading (a briefing's id), the line being said, and how many there are. */
   id?: string;
@@ -25,20 +37,17 @@ export interface OwnVoiceState {
 
 export type OwnVoiceControl = "quiet" | "pause" | "resume" | "skip" | "repeat";
 
-/** How a text or a reading ended: `said` to its end (or there was nothing to say, or no
- * voice here: it is all on screen), `cut` short (Quiet, Skip, or something else said
- * instead), or `failed` (the voice stopped: the host's speech refused, or voice ended). A
- * spoken approval's window opens only after a read-back that was `said`. */
-export type OwnVoiceOutcome = "said" | "cut" | "failed";
-
 interface Job {
   kind: OwnVoiceKind;
+  strict: boolean;
   id?: string;
   lines: string[];
   index: number;
   paused: boolean;
   /** What a control asked of the line being said (it was cut short for it). */
   next?: "skip" | "repeat" | "stop" | "pause";
+  /** A line was skipped: it was not all said. */
+  skipped?: boolean;
   resolve(outcome: OwnVoiceOutcome): void;
   wake?: () => void;
 }
@@ -76,7 +85,7 @@ export class OwnVoice {
     this.set({
       playing: !job.paused,
       kind: job.kind,
-      strict: job.kind === "readback",
+      strict: job.strict,
       id: job.id,
       index: job.index,
       count: job.lines.length,
@@ -88,19 +97,19 @@ export class OwnVoice {
   get reading() {
     return !!this.job && this.job.kind === "briefing";
   }
-  /** Says one text. Resolves once said, cut short, replaced by something else, or failed:
-   * which, as `OwnVoiceOutcome` (it never rejects). */
-  say(text: string, kind: OwnVoiceKind = "notice"): Promise<OwnVoiceOutcome> {
+  /** Says one text. Resolves with how it ended (`OwnVoiceOutcome`). */
+  say(text: string, kind: OwnVoiceKind = "notice") {
     return this.read([text], { kind });
   }
   /**
-   * Says `lines` in turn, replacing whatever it was saying. Resolves once they were said,
-   * or the reading was stopped, replaced or failed (`OwnVoiceOutcome`). Without a voice
-   * here, at once, as said.
+   * Says `lines` in turn, replacing whatever it was saying (which ends `preempted`).
+   * Resolves with how it ended: `completed` once all were said to their end; without a
+   * voice here, `failed` at once. `strict`: hands-free stays deaf through it whatever its
+   * options (always for a read-back).
    */
   read(
     lines: string[],
-    options: { kind: OwnVoiceKind; id?: string },
+    options: { kind: OwnVoiceKind; id?: string; strict?: boolean },
   ): Promise<OwnVoiceOutcome> {
     this.stop(false);
     const said = lines.map((l) => l.trim()).filter(Boolean);
@@ -108,11 +117,12 @@ export class OwnVoice {
       const restore = this.restore;
       this.restore = undefined;
       restore?.();
-      return Promise.resolve("said");
+      return Promise.resolve(this.speech ? "completed" : "failed");
     }
     return new Promise<OwnVoiceOutcome>((resolve) => {
       const job: Job = {
         kind: options.kind,
+        strict: options.kind === "readback" || !!options.strict,
         id: options.id,
         lines: said,
         index: 0,
@@ -144,12 +154,12 @@ export class OwnVoice {
       }
       this.publish(job);
       job.next = undefined;
+      let end: unknown;
       try {
-        await speech.say(job.lines[job.index]);
+        end = await speech.say(job.lines[job.index]);
       } catch {
-        // Nothing more can be said (the voice failed, or ended with voice on the phone):
-        // what was asked stays on screen, and nothing plays any more.
-        this.finish(job, false, "failed");
+        // Nothing more can be said: what was asked stays on screen.
+        this.finish(job, "failed");
         return;
       }
       if (this.job !== job) return;
@@ -160,19 +170,32 @@ export class OwnVoice {
         job.paused = true;
         continue;
       }
+      if (next === "skip") {
+        job.skipped = true;
+        job.index++;
+        continue;
+      }
+      if (end !== "completed") {
+        // Cut short by something else than its own controls (the platform's voice stopped,
+        // another app took the audio, an older host that doesn't say): it ends here.
+        this.finish(job, "stopped");
+        return;
+      }
       job.index++;
     }
-    if (this.job === job) this.finish(job, false, "said");
+    if (this.job === job)
+      this.finish(job, job.skipped ? "stopped" : "completed");
   }
-  private finish(job: Job, quieted: boolean, outcome: OwnVoiceOutcome) {
+  private finish(job: Job, outcome: OwnVoiceOutcome) {
     if (this.job !== job) return;
     this.job = undefined;
     job.wake?.();
     job.resolve(outcome);
     this.set(idle);
+    // Not Quiet (which goes through `stop`): what it paused goes on.
     const restore = this.restore;
     this.restore = undefined;
-    if (!quieted) restore?.();
+    restore?.();
   }
   /** A control said or pressed while it reads. False: nothing of its own was playing. */
   control(control: OwnVoiceControl): boolean {
@@ -185,8 +208,9 @@ export class OwnVoice {
       case "skip":
         if (job.paused) {
           job.index++;
+          job.skipped = true;
           job.paused = false;
-          if (job.index >= job.lines.length) this.finish(job, false, "cut");
+          if (job.index >= job.lines.length) this.finish(job, "stopped");
           else job.wake?.();
           return true;
         }
@@ -214,14 +238,15 @@ export class OwnVoice {
         return true;
     }
   }
-  /** Stops what it says. `quieted` (the user's Quiet): what it quieted stays quiet; else
-   * (something else is to be said) the promise to resume it passes on. */
+  /** Stops what it says. `quieted` (the user's Quiet, or leaving): it ends `stopped`, and
+   * what it quieted stays quiet; else (something else is to be said) it ends `preempted`,
+   * and the promise to resume what it quieted passes on. */
   stop(quieted = true) {
     const job = this.job;
     if (!job) return;
     this.job = undefined;
     job.wake?.();
-    job.resolve("cut");
+    job.resolve(quieted ? "stopped" : "preempted");
     this.speech?.stop();
     if (quieted) this.restore = undefined;
     this.set(idle);

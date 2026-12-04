@@ -4937,6 +4937,10 @@ button.voice-orb:hover:not(:disabled) {
   color: var(--muted);
   font-size: 0.884615rem;
 }
+.voice-confirm-question {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
 .voice-confirm-readback {
   margin: 0;
   font-size: 1rem;

@@ -23,12 +23,16 @@ export type VoicePhase =
   | "error";
 
 export interface VoiceCaptureEvents {
-  /** Speech began: the device's own voice is paused at once (barge-in). */
-  speechStart(): void;
+  /**
+   * Speech began: the device's own voice is paused at once (barge-in). `utterance`: its id,
+   * which its `final` names too (a capture with `VoiceCaptureStatus.utterances`).
+   */
+  speechStart(utterance?: number): void;
   /** A transcript in progress (native recognizers only). */
   partial?(text: string): void;
-  /** One utterance, recognized. Empty: nothing was said. */
-  final(text: string): void;
+  /** One utterance, recognized. Empty: nothing was said. `utterance`: the id its
+   * `speechStart` gave. */
+  final(text: string, utterance?: number): void;
   /** The input level, 0 to 1, a few times per second. */
   level?(level: number): void;
   /**
@@ -37,7 +41,9 @@ export interface VoiceCaptureEvents {
    * Once, before its `final`; not when nothing was heard.
    */
   ended?(): void;
-  error(message: string): void;
+  /** Recognition failed. `terminal`: listening has ended for good (the app left the screen,
+   * an interruption took the microphone); the session ends with it. */
+  error(message: string, info?: { terminal?: boolean }): void;
 }
 
 export interface VoiceCaptureStatus {
@@ -52,6 +58,13 @@ export interface VoiceCaptureStatus {
   pauseMs?: number;
   /** `[voice] listen_while_speaking`: hands-free keeps listening while replies are read. */
   listenWhileSpeaking?: boolean;
+  /**
+   * The capture vouches for when each utterance began: every `final` names the utterance
+   * its `speechStart` began, and `setDeaf(true)` drops every recognition under way (no
+   * `final` ever comes for an utterance begun before it). Spoken approvals take a spoken
+   * confirmation only from such a capture (docs/voice.md, "In the apps").
+   */
+  utterances?: boolean;
 }
 
 /** What one capture does differently from the configuration (`VoiceCapture.start`). */
@@ -142,6 +155,12 @@ export interface NativeVoiceEvent {
   level?: number;
   message?: string;
   speaker?: SpeakerState & { running: boolean };
+  /** `speechStart`, `partial`, `final`: the utterance's id (`VoiceCaptureStatus.utterances`). */
+  utterance?: number;
+  /** `error`: it came from the app leaving the foreground; listening has ended. */
+  background?: boolean;
+  /** `error`: a call, Siri or another app's audio took the microphone; listening has ended. */
+  interrupted?: boolean;
 }
 
 /**
@@ -160,10 +179,16 @@ export interface NativeVoice {
   ): Promise<SpeakerState & { running: boolean }>;
   /**
    * Says `text` once with the platform's voice, from the phone's own words (a spoken
-   * approval's read-back, a briefing): resolves once said or stopped (`stopSaying`).
+   * approval's read-back, a briefing): resolves `completed` once said to its end, `stopped`
+   * when cut short (`stopSaying`, the gateway's voice, the speaker stopping); rejects when
+   * voice ended natively under it (a call, Stop on the lock screen) or it couldn't be said.
    */
-  say?(text: string): Promise<void>;
+  say?(text: string): Promise<"completed" | "stopped">;
   stopSaying?(): Promise<void>;
+  /** Hands-free stops hearing until called with false, dropping recognition under way
+   * (`VoiceCapture.setDeaf`); with `status().utterances`, no `final` comes for an utterance
+   * begun before. */
+  setDeaf?(deaf: boolean): Promise<void>;
   /** What only a phone has (mobile/src/voice.ts `phone`, docs/mobile.md "Voice in the
    * background"); the shared UI drives it from one place (phoneControls.ts). */
   phone?: NativePhone;
@@ -256,6 +281,8 @@ export interface NativePhone {
 /** A `VoiceCapture` over the platform's own recognizer. */
 export function createNativeCapture(native: NativeVoice): VoiceCapture {
   let unsubscribe: (() => void) | undefined;
+  const id = (value: unknown) =>
+    Number.isSafeInteger(value) ? (value as number) : undefined;
   return {
     status: () => native.status(),
     async start(mode, events, hint) {
@@ -265,11 +292,15 @@ export function createNativeCapture(native: NativeVoice): VoiceCapture {
         );
       unsubscribe?.();
       unsubscribe = native.onEvent((e) => {
-        if (e.type === "speechStart") events.speechStart();
+        if (e.type === "speechStart") events.speechStart(id(e.utterance));
         else if (e.type === "partial") events.partial?.(e.text || "");
-        else if (e.type === "final") events.final(e.text || "");
+        else if (e.type === "final")
+          events.final(e.text || "", id(e.utterance));
         else if (e.type === "level") events.level?.(e.level || 0);
-        else if (e.type === "error") events.error(e.message || "Voice failed");
+        else if (e.type === "error")
+          events.error(e.message || "Voice failed", {
+            terminal: e.background === true || e.interrupted === true,
+          });
       });
       await native.start({ mode, hint });
     },
@@ -279,6 +310,15 @@ export function createNativeCapture(native: NativeVoice): VoiceCapture {
       unsubscribe = undefined;
       await native.cancel();
     },
+    // Only where the platform can: without it, the session drops what was begun while deaf
+    // by itself, and nothing it hears can confirm a spoken approval (no `utterances`).
+    ...(native.setDeaf
+      ? {
+          setDeaf(deaf: boolean) {
+            void native.setDeaf!(deaf).catch(() => {});
+          },
+        }
+      : {}),
   };
 }
 
@@ -704,6 +744,8 @@ export function createWebCapture(
     chain: Promise<void>;
     finished?: Promise<void>;
     speculation?: Speculation;
+    /** The utterance under way (its `speechStart`'s id). */
+    utterance?: number;
   }
   let current: Run | undefined;
   let pauseMs = PAUSE_MS;
@@ -711,6 +753,10 @@ export function createWebCapture(
   let local = false;
   let deaf = false;
   let guard = false;
+  /** Utterance ids, for every capture of this one. */
+  let utterances = 0;
+  /** Bumped as it goes deaf: a recognition queued before never gives its `final`. */
+  let deafEpoch = 0;
   // Detach resources synchronously before awaiting close: an old close must never touch
   // the next run's microphone. Repeated stop/cancel calls share the same cleanup.
   const release = (run: Run): Promise<void> => {
@@ -742,8 +788,10 @@ export function createWebCapture(
       stale: false,
       text: Promise.resolve(undefined),
     };
+    const epoch = deafEpoch;
     speculation.text = run.chain.then(async () => {
-      if (current !== run || speculation.stale) return undefined;
+      if (current !== run || speculation.stale || epoch !== deafEpoch)
+        return undefined;
       try {
         return await transcribe(encodeWav(samples), run.hints, {
           speculative: true,
@@ -764,21 +812,27 @@ export function createWebCapture(
         ? speculation
         : undefined;
     if (speculation && !reuse) speculation.stale = true;
+    const utterance = run.utterance;
+    run.utterance = undefined;
+    // Going deaf drops it, even once queued: what was heard before the device's own voice
+    // never comes after it (docs/voice.md, "In the apps").
+    const epoch = deafEpoch;
+    const live = () => current === run && epoch === deafEpoch;
     // Each run has its own queue so a cancelled inference cannot block its replacement.
     run.chain = run.chain.then(async () => {
-      if (current !== run) return;
+      if (!live()) return;
       try {
         let text = reuse ? await reuse.text : undefined;
-        if (current !== run) return;
+        if (!live()) return;
         text ??=
           samples.length < MIN_RECOGNIZED
             ? ""
             : await transcribe(encodeWav(samples), run.hints, {
                 speculative: false,
               });
-        if (current === run) run.events.final(text);
+        if (live()) run.events.final(text, utterance);
       } catch (error) {
-        if (current === run) run.events.error(message(error));
+        if (live()) run.events.error(message(error));
       }
     });
     return run.chain;
@@ -800,7 +854,8 @@ export function createWebCapture(
       const s = await status();
       if (s.pauseMs) pauseMs = clampPause(s.pauseMs);
       local = s.local === true;
-      return s;
+      // Each final names its utterance, and going deaf drops what is queued.
+      return { ...s, utterances: true };
     },
     async start(mode, events, hint, options = {}) {
       const previous = current;
@@ -876,7 +931,8 @@ export function createWebCapture(
             if (current !== run || !run.listening) break;
             if (happened.start) {
               discard(run);
-              events.speechStart();
+              run.utterance = ++utterances;
+              events.speechStart(run.utterance);
             }
             if (current !== run || !run.listening) break;
             if (happened.resume) discard(run);
@@ -893,7 +949,10 @@ export function createWebCapture(
         source.connect(node);
         // A processor only runs connected to an output; it writes silence there.
         node.connect(context.destination);
-        if (mode === "push") events.speechStart();
+        if (mode === "push") {
+          run.utterance = ++utterances;
+          events.speechStart(run.utterance);
+        }
       } catch (error) {
         const live = current === run && run.listening;
         await release(run);
@@ -930,9 +989,14 @@ export function createWebCapture(
       if (current) current.vad.guard = playing;
     },
     setDeaf(on) {
-      if (on && !deaf && current) {
-        current.vad.reset();
-        discard(current);
+      if (on && !deaf) {
+        // What was heard so far never comes: the utterance under way, and any queued.
+        deafEpoch++;
+        if (current) {
+          current.vad.reset();
+          current.utterance = undefined;
+          discard(current);
+        }
       }
       deaf = on;
     },
@@ -959,6 +1023,19 @@ export interface VoiceSubmitResult {
  * false, no approval waits after all. */
 export type ConfirmHeard = "dropped" | "cancelled" | "sent" | false;
 
+/** What a spoken approval is told of the utterance it hears (`confirmHeard`). */
+export interface ConfirmUtterance {
+  /** When it began (a monotonic clock, `performance.now()`); undefined when the capture
+   * can't vouch for it, which a spoken approval takes as before its window. */
+  startedAt?: number;
+  /** This device's own words (a read-back, a briefing, a notice) were being said while it
+   * was: its echo may be in it. */
+  overOwnVoice: boolean;
+}
+
+/** The clock utterances and spoken approvals' windows are measured with. */
+export const monotonicNow = () => performance.now();
+
 /** This device saying twr's own words (OwnVoice): a read-back, a briefing. */
 export interface OwnVoiceLike {
   /** A control said while it reads; false: nothing of its own was being said. */
@@ -979,6 +1056,11 @@ export interface VoiceSessionDeps {
   hint(): string[];
   /** What was read aloud lately (the orchestrator's last messages), for echo checks. */
   spoken(): string[];
+  /** What this device said lately in twr's own words (read-backs, briefings): echoes only
+   * of an utterance said while it spoke. */
+  ownSpoken?(): string[];
+  /** A monotonic clock in ms (`performance.now()`): when utterances began. */
+  now?(): number;
   onChange(state: VoiceSessionState): void;
   /**
    * A hand-back of a spoken message (`say`'s `{action: "confirm"}`): true when it became a
@@ -989,10 +1071,13 @@ export interface VoiceSessionDeps {
   /** Whether a spoken approval waits for its confirmation now. */
   confirming?(): boolean;
   /** A transcript while one waits: only the confirmation, "never mind", Quiet and "stop
-   * listening" mean anything then (SpokenApprovals.heard). */
+   * listening" mean anything then (SpokenApprovals.heard). `startedAt` (the `now` clock):
+   * when the utterance began, only where the capture vouches for it (its `speechStart`
+   * named the same utterance as its `final`); `overOwnVoice`: this device's own words were
+   * being said while it was. */
   confirmHeard?(
     text: string,
-    utterance: { startedAt?: number; whilePlaying: boolean },
+    utterance: ConfirmUtterance,
   ): Promise<ConfirmHeard>;
   /** "Catch me up", "what needs me" said alone: a briefing, never a message. */
   briefing?(kind: "catchUp" | "needsMe"): void;
@@ -1070,8 +1155,15 @@ export class VoiceSession {
   };
   /** Utterances begun (speech started) and not yet handled: the hold lasts until none is. */
   private pending = 0;
-  /** When each utterance begun and not yet recognized started (ms, `Date.now()`). */
-  private starts: number[] = [];
+  /** Each utterance begun and not yet recognized: its id (from a capture that names them)
+   * and when it began (`now`). */
+  private starts: { id?: number; at: number }[] = [];
+  /** Utterances (by id) begun while deaf, or cut as it went deaf: their finals are dropped. */
+  private droppedIds = new Set<number>();
+  /** When it last heard again after being deaf (`now`): nothing begun before counts. */
+  private lastDeafEnd = -Infinity;
+  /** Whether this device's own words were being said while these utterances were. */
+  private heardOverOwn = false;
   /** This device says twr's own words (OwnVoice); `ownStrict`: a read-back, which keeps
    * hands-free deaf whatever its options, and for the echo tail after (`strictTail`). */
   private ownPlaying = false;
@@ -1091,6 +1183,9 @@ export class VoiceSession {
   /** Invalidates callbacks and queued recognition when the context ends. */
   private generation = 0;
   constructor(private deps: VoiceSessionDeps) {}
+  private now() {
+    return this.deps.now?.() ?? monotonicNow();
+  }
   get state() {
     return this.s;
   }
@@ -1180,11 +1275,14 @@ export class VoiceSession {
       this.deafUntil = Infinity;
       if (this.ownPlaying && this.starts.length) {
         // Utterances under way as its own words start are cut: a capture that goes deaf
-        // drops them (no transcript follows); one that can't has theirs dropped as they come.
-        const cut = this.starts.length;
+        // drops them (no transcript follows); one that can't has theirs dropped as they come
+        // (by their id where it names them).
+        const cut = this.starts;
         this.starts = [];
-        this.pending = Math.max(0, this.pending - cut);
-        if (!this.deps.capture.setDeaf) this.dropping += cut;
+        this.pending = Math.max(0, this.pending - cut.length);
+        for (const start of cut)
+          if (start.id !== undefined) this.droppedIds.add(start.id);
+          else if (!this.deps.capture.setDeaf) this.dropping++;
       }
       this.deps.capture.setDeaf?.(true);
       if (!this.s.deaf)
@@ -1209,6 +1307,7 @@ export class VoiceSession {
     this.strictTail = false;
     clearTimeout(this.deafTimer);
     this.deafTimer = undefined;
+    if (this.deafUntil !== 0) this.lastDeafEnd = this.now();
     this.deafUntil = 0;
     this.deps.capture.setDeaf?.(false);
     if (this.s.deaf) this.set({ deaf: false });
@@ -1220,8 +1319,8 @@ export class VoiceSession {
     const generation = this.generation;
     const current = () => generation === this.generation;
     return {
-      speechStart: () => {
-        if (current()) this.speechStarted();
+      speechStart: (utterance) => {
+        if (current()) this.speechStarted(utterance);
       },
       partial: (text) => {
         if (current() && this.dropping === 0 && !this.deaf)
@@ -1230,40 +1329,81 @@ export class VoiceSession {
       level: (level) => {
         if (current()) this.set({ level: this.deaf ? 0 : level });
       },
-      final: (text) => {
+      final: (text, utterance) => {
         if (!current()) return;
-        // An utterance begun while deaf: the device's own voice, or the end of it.
-        if (this.dropping > 0) {
-          this.dropping--;
+        const start = this.startOf(utterance);
+        if (start === "drop") return;
+        // Begun before it last heard again, or (a counted one) heard while deaf: like any
+        // utterance begun while deaf, dropped; its count goes.
+        if (start && (start.at < this.lastDeafEnd || this.deaf)) {
+          this.busy = this.busy.then(() => {
+            if (current()) return this.done({});
+          });
           return;
         }
-        const startedAt = this.starts.shift();
         this.busy = this.busy.then(() => {
-          if (current()) return this.heard(text, generation, startedAt);
+          if (current())
+            return this.heard(text, generation, {
+              // Only a start the capture tied to this utterance vouches for when it began.
+              startedAt:
+                start && start.id !== undefined && start.id === utterance
+                  ? start.at
+                  : undefined,
+              overOwnVoice: this.heardOverOwn,
+            });
         });
       },
-      error: (message) => {
+      error: (message, info) => {
         if (!current()) return;
         if (this.dropping > 0) this.dropping--;
         else this.starts.shift();
         this.busy = this.busy.then(() => {
-          if (current()) return this.failed(message);
+          if (current()) return this.failed(message, info?.terminal === true);
         });
       },
     };
   }
-  private speechStarted() {
+  /**
+   * Which begun utterance a final is: by its id where the capture names it, else the oldest.
+   * "drop": begun (or still heard) while deaf, or cut as it went deaf, or no utterance of
+   * this session's: the device's own voice, or the end of it.
+   */
+  private startOf(
+    utterance: number | undefined,
+  ): { id?: number; at: number } | undefined | "drop" {
+    if (utterance !== undefined) {
+      if (this.droppedIds.delete(utterance)) return "drop";
+      const at = this.starts.findIndex((s) => s.id === utterance);
+      if (at < 0) return "drop";
+      return this.starts.splice(at, 1)[0];
+    }
+    // A capture that names its utterances never gives an unnamed final: no utterance of
+    // this session's, and it takes no other one's start.
+    if (this.starts[0]?.id !== undefined) return "drop";
+    // A capture that doesn't name them: one dropped for each begun while deaf.
+    if (this.dropping > 0) {
+      this.dropping--;
+      return "drop";
+    }
+    // Heard while deaf, with nothing begun while deaf to count against: no utterance of
+    // this session's (it began before, and was cut).
+    if (this.deaf) return "drop";
+    return this.starts.shift();
+  }
+  private speechStarted(utterance?: number) {
     if (this.deaf || this.dropping > 0) {
-      this.dropping++;
+      if (utterance !== undefined) this.droppedIds.add(utterance);
+      else this.dropping++;
       return;
     }
     this.pending++;
-    this.starts.push(Date.now());
+    this.starts.push({ id: utterance, at: this.now() });
     const sp = this.s.speaker;
     // A speaker this device can't see (another one of this computer speaks for it) may be
     // playing: it is paused all the same, and what is heard is checked for its echo.
     const playing = Boolean(sp?.unknown) || Boolean(sp?.playing && !sp.paused);
-    if (playing || this.ownPlaying) this.heardWhilePlaying = true;
+    if (playing) this.heardWhilePlaying = true;
+    if (this.ownPlaying) this.heardOverOwn = true;
     if (playing && !this.held && this.deps.speaker) {
       this.held = true;
       this.barged = true;
@@ -1284,26 +1424,44 @@ export class VoiceSession {
       await this.letGo(this.sentWhileHeld);
       this.sentWhileHeld = false;
       this.heardWhilePlaying = false;
+      this.heardOverOwn = false;
     }
     if (generation !== this.generation) return;
     this.set({ partial: "", ...patch, phase: patch.phase || this.after() });
     if (this.s.phase === "off") this.listenAgain();
   }
-  private async failed(message: string) {
+  private async failed(message: string, terminal = false) {
     if (this.s.mode === "push") {
       const generation = ++this.generation;
       await this.deps.capture.cancel().catch(() => {});
       if (generation !== this.generation) return;
     }
+    if (terminal && this.s.mode === "hands-free") {
+      // Listening ended for good (the app left the screen, an interruption): so does the
+      // session, and what waited on it (a spoken approval) with it.
+      await this.end();
+      this.set({ error: message });
+      return;
+    }
     await this.done({ phase: "error", error: message });
   }
-  private async heard(raw: string, generation: number, startedAt?: number) {
+  private async heard(
+    raw: string,
+    generation: number,
+    utterance: ConfirmUtterance = { overOwnVoice: false },
+  ) {
     const text = raw.trim();
     if (!text) {
       await this.done({ heard: undefined });
       return;
     }
-    if (this.heardWhilePlaying && isLikelyEcho(text, this.deps.spoken())) {
+    // The replies read aloud heard back (a speaker of this computer it can't see too), and
+    // this device's own words, only by an utterance said while they were.
+    if (
+      (this.heardWhilePlaying && isLikelyEcho(text, this.deps.spoken())) ||
+      (utterance.overOwnVoice &&
+        isLikelyEcho(text, this.deps.ownSpoken?.() ?? []))
+    ) {
       await this.done({ heard: { text, outcome: "echo" } });
       return;
     }
@@ -1323,10 +1481,7 @@ export class VoiceSession {
       control !== "quiet" &&
       control !== "end"
     ) {
-      const outcome = await this.deps.confirmHeard(text, {
-        startedAt,
-        whilePlaying: this.heardWhilePlaying,
-      });
+      const outcome = await this.deps.confirmHeard(text, utterance);
       if (generation !== this.generation) return;
       if (outcome !== false) {
         await this.done({
@@ -1559,6 +1714,7 @@ export class VoiceSession {
     });
     this.dropping = 0;
     this.starts = [];
+    this.droppedIds.clear();
     this.listenAgain();
     try {
       if (this.deps.prepare && !(await this.deps.prepare())) {
@@ -1610,6 +1766,7 @@ export class VoiceSession {
       this.pending = 0;
       this.dropping = 0;
       this.starts = [];
+      this.droppedIds.clear();
       this.releaseKept();
       this.sentWhileHeld = false;
       await this.letGo(false);

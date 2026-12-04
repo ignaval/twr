@@ -160,7 +160,11 @@ export interface BriefingLine {
   thread: string | null;
   thread_name: string | null;
   state: BriefingState;
+  /** The line as shown: a finished worker's includes the first sentence of its report. */
   text: string;
+  /** The line in the hub's own words only (no report sentence): what is said aloud while
+   * spoken approvals are on. Older hubs leave it out. */
+  spoken?: string;
   attn_id?: string;
   count?: number;
 }
@@ -361,10 +365,11 @@ export interface DesktopAPI {
   screenReader?(): Promise<boolean>;
   /**
    * Says `text` once on this computer (`twr voices try` with the read-aloud voice): a
-   * spoken approval's read-back, a briefing's lines. Resolves once it was said or stopped
-   * (`voiceSayStop`); rejects when it can't be said (shared/localSpeech.ts).
+   * spoken approval's read-back, a briefing's lines. Resolves `completed` once it was said
+   * to its end, `stopped` when cut short (`voiceSayStop`, another text); rejects when it
+   * can't be said (shared/localSpeech.ts).
    */
-  voiceSay?(text: string): Promise<void>;
+  voiceSay?(text: string): Promise<"completed" | "stopped">;
   voiceSayStop?(): Promise<void>;
   /** Voice mode with the platform's own recognizer and voice (mobile). */
   nativeVoice?: import("./voice").NativeVoice;

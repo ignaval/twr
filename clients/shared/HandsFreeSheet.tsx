@@ -113,10 +113,15 @@ export function HandsFreeSheet({
   attention,
   confirm,
   headset,
+  announce,
   onQuiet,
   onLeave,
 }: {
   model: DockModel;
+  /** What its live region announces (VoiceDock's `dockAnnouncement`): while a spoken approval
+   * is under way, a neutral sentence; the large words (the read-back) are then not read out,
+   * since a screen reader saying the phrase could answer the request. */
+  announce?: string;
   /** The microphone's level, 0 to 1: the listening ring grows with it. */
   level: number;
   /** The workspace, beside the title. */
@@ -189,7 +194,14 @@ export function HandsFreeSheet({
         >
           {orbIcons[model.state]}
         </div>
-        <div className="hands-free-words" role="status" aria-live="polite">
+        <span className="sr-only" role="status" aria-live="polite">
+          {announce ??
+            (model.detail ? `${model.title}: ${model.detail}` : model.title)}
+        </span>
+        <div
+          className="hands-free-words"
+          aria-hidden={model.state === "confirming" || undefined}
+        >
           <p className="hands-free-state">{model.title}</p>
           {model.detail && <p className="hands-free-say">{model.detail}</p>}
         </div>

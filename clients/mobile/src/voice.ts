@@ -78,6 +78,9 @@ export interface VoicePluginEvent {
   message?: string;
   /** The utterance (`spoken`, `speakError`). */
   id?: number;
+  /** `speechStart`, `partial`, `final`: the recognized utterance's id, the same for each of
+   * one utterance (`status().utterances`). */
+  utterance?: number;
   /**
    * `error`: it came from the app leaving the foreground, and voice mode ends. `background`:
    * whether twr is in the background now.
@@ -109,6 +112,9 @@ export interface VoicePlugin {
   start(options: { mode: VoiceMode; hint: string[] }): Promise<void>;
   stop(): Promise<void>;
   cancel(): Promise<void>;
+  /** Hands-free stops hearing until called with false, dropping recognition under way: no
+   * `final` for an utterance begun before (shared/voice.ts `NativeVoice.setDeaf`). */
+  setDeaf?(options: { deaf: boolean }): Promise<void>;
   /**
    * Says an utterance; `spoken` or `speakError` with its id follows. Without `voice` (or one
    * the phone doesn't have), a voice of `lang`.
@@ -425,11 +431,12 @@ export function createMobileVoice(
   let activityRequest:
     { status: VoiceStatus; resolve(started: boolean): void } | undefined;
   // twr's own words said by the phone (a spoken approval's read-back, a briefing): negative
-  // ids like a preview's, never acked to the gateway; each resolves once said, and rejects
-  // (`VOICE_ENDED`) when voice ends under it.
+  // ids like a preview's, never acked to the gateway; each resolves `completed` once said,
+  // `stopped` once cut short (`endOwnWords`), and rejects (`VOICE_ENDED`) when voice ends
+  // under it.
   const ownWords = new Map<
     number,
-    { resolve(): void; reject(e: Error): void }
+    { resolve(end: "completed" | "stopped"): void; reject(e: Error): void }
   >();
   // The plugin's last word on the background (`background` events).
   let away = { background: false, kept: false };
@@ -543,11 +550,13 @@ export function createMobileVoice(
     lastSpoke = Date.now();
     refresh();
     if (error) waiting.reject(new Error(error));
-    else waiting.resolve();
+    else waiting.resolve("completed");
     return true;
   };
   /**
-   * Settles every word of twr's own still waiting: resolved when stopped or replaced here,
+   * Settles every word of twr's own still waiting: `stopped` when stopped or replaced here,
+   * or cut short by anything that stops the platform's voice without an event of it (the
+   * speaker paused, skipped, silenced or stopped, the gateway's utterance taking the voice);
    * rejected (`VOICE_ENDED`) when voice ended under them, so a read-back cut off by a call
    * never counts as said.
    */
@@ -559,7 +568,7 @@ export function createMobileVoice(
     refresh();
     for (const w of waiting) {
       if (ended) w.reject(new Error(VOICE_ENDED));
-      else w.resolve();
+      else w.resolve("stopped");
     }
   };
   const ack = (id: number, error?: string) => {
@@ -579,6 +588,7 @@ export function createMobileVoice(
     if (op === "pause" || op === "skip" || op === "silence" || op === "stop") {
       void plugin.stopSpeaking({}).catch(() => {});
       saying(undefined);
+      endOwnWords();
     }
     const state = speakerState(
       await gateway.request("voice-speaker", { op }, SPEAKER_TIMEOUT),
@@ -648,14 +658,19 @@ export function createMobileVoice(
       case "error":
         // A recognition error ends hands-free (the session hears it as one). Leaving the app,
         // a call or the plugin giving up in the background end voice altogether, this
-        // phone's speaker too.
+        // phone's speaker too; the error says which, so the session ends for good.
         if (event.background || event.interrupted) endedNatively();
         else {
           epoch++;
           setHandsFree(false);
           sync();
         }
-        emit({ type: "error", message: event.message || "Voice failed" });
+        emit({
+          type: "error",
+          message: event.message || "Voice failed",
+          ...(event.background === true ? { background: true } : {}),
+          ...(event.interrupted === true ? { interrupted: true } : {}),
+        });
         return;
       case "speechStart":
       case "partial":
@@ -665,6 +680,9 @@ export function createMobileVoice(
           type: event.type,
           text: event.text,
           level: event.level,
+          ...(Number.isSafeInteger(event.utterance)
+            ? { utterance: event.utterance }
+            : {}),
         });
     }
   });
@@ -691,6 +709,9 @@ export function createMobileVoice(
     if (value.type === "voice-speak") {
       const id = value.id;
       if (!Number.isSafeInteger(id) || typeof value.text !== "string") return;
+      // The gateway's utterance takes the platform's voice: what the phone said of its own
+      // is cut short.
+      endOwnWords();
       saying(id);
       refresh();
       plugin
@@ -712,6 +733,7 @@ export function createMobileVoice(
       )
         return;
       if (value.seq === 0) {
+        endOwnWords();
         saying(id);
         refresh();
       }
@@ -746,6 +768,7 @@ export function createMobileVoice(
       if (!state.running) {
         void plugin.stopSpeaking({}).catch(() => {});
         saying(undefined);
+        endOwnWords();
       }
       refresh();
       emit({ type: "speaker", speaker: state });
@@ -800,18 +823,21 @@ export function createMobileVoice(
       for (const old of ownWords.keys())
         void plugin.stopSpeaking({ id: old }).catch(() => {});
       endOwnWords();
-      const done = new Promise<void>((resolve, reject) =>
+      const done = new Promise<"completed" | "stopped">((resolve, reject) =>
         ownWords.set(id, { resolve, reject }),
       );
       refresh();
       try {
         await plugin.speak({ id, text, voice: null, lang: "en" });
       } catch (error) {
-        said(id);
+        ownWords.delete(id);
+        refresh();
         throw error;
       }
       return done;
     },
+    setDeaf: (deaf) =>
+      plugin.setDeaf ? plugin.setDeaf({ deaf }) : Promise.resolve(),
     async stopSaying() {
       const ids = [...ownWords.keys()];
       endOwnWords();

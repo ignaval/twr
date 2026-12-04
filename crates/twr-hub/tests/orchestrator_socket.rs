@@ -376,6 +376,7 @@ async fn the_orchestrator_calls_only_its_methods() {
         "voice.session",
         "voice.confirm",
         "voice.cancel",
+        "voice.session_end",
     ] {
         assert!(outside.contains(&m), "{m}");
     }

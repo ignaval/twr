@@ -121,7 +121,10 @@ describe("browser one-shot capture", () => {
     expect(r.first.stop).toHaveBeenCalledOnce();
     await flush();
     expect(e.speechStart).toHaveBeenCalledOnce();
-    expect(e.final).toHaveBeenCalledExactlyOnceWith("run the tests");
+    expect(e.final).toHaveBeenCalledExactlyOnceWith(
+      "run the tests",
+      expect.any(Number),
+    );
     expect(r.transcribe.mock.calls[0][1]).toEqual(["api"]);
     expect(
       new DataView(r.transcribe.mock.calls[0][0].buffer).getUint32(24, true),
@@ -144,7 +147,10 @@ describe("browser one-shot capture", () => {
     r.feed(audio(120, 0.001));
     await flush();
     expect(e.ended).toHaveBeenCalledOnce();
-    expect(e.final).toHaveBeenCalledExactlyOnceWith("run the tests");
+    expect(e.final).toHaveBeenCalledExactlyOnceWith(
+      "run the tests",
+      expect.any(Number),
+    );
   });
   it("says nothing ended when a capture stops before speech", async () => {
     const r = rig();
@@ -256,7 +262,10 @@ describe("browser one-shot capture", () => {
     } as unknown as AudioProcessingEvent);
     r.utterance();
     await flush();
-    expect(next.final).toHaveBeenCalledExactlyOnceWith("run the tests");
+    expect(next.final).toHaveBeenCalledExactlyOnceWith(
+      "run the tests",
+      expect.any(Number),
+    );
     expect(r.transcribe.mock.calls[1][1]).toEqual(["web"]);
     result.resolve("stale text");
     await flush();
@@ -337,7 +346,10 @@ describe("existing browser modes", () => {
     expect(r.first.stop).not.toHaveBeenCalled();
     first.resolve("first");
     await flush();
-    expect(e.final.mock.calls).toEqual([["first"], ["run the tests"]]);
+    expect(e.final.mock.calls.map((c) => c[0])).toEqual([
+      "first",
+      "run the tests",
+    ]);
     await r.capture.stop();
     expect(r.first.stop).toHaveBeenCalledOnce();
   });
@@ -427,7 +439,10 @@ describe("end of speech and speculative recognition", () => {
     r.feed(audio(700, 0.001));
     expect(r.first.stop).toHaveBeenCalledOnce();
     await flush();
-    expect(e.final).toHaveBeenCalledExactlyOnceWith("open the api thread");
+    expect(e.final).toHaveBeenCalledExactlyOnceWith(
+      "open the api thread",
+      expect.any(Number),
+    );
     expect(r.transcribe).toHaveBeenCalledOnce();
     // The speech (its first frames are the pre-roll here) and 300 ms of the pause after it.
     expect(calls(r)[0].samples).toBe((600 + 300) * 16);
@@ -444,7 +459,10 @@ describe("end of speech and speculative recognition", () => {
     expect(e.final).not.toHaveBeenCalled();
     result.resolve("slow but right");
     await flush();
-    expect(e.final).toHaveBeenCalledExactlyOnceWith("slow but right");
+    expect(e.final).toHaveBeenCalledExactlyOnceWith(
+      "slow but right",
+      expect.any(Number),
+    );
     expect(r.transcribe).toHaveBeenCalledOnce();
   });
   it("drops the speculation when speech resumes, and never delivers it", async () => {
@@ -465,7 +483,7 @@ describe("end of speech and speculative recognition", () => {
     expect(e.final).not.toHaveBeenCalled();
     r.feed(audio(1400, 0.001));
     await flush();
-    expect(e.final.mock.calls).toEqual([["whole sentence"]]);
+    expect(e.final.mock.calls.map((c) => c[0])).toEqual(["whole sentence"]);
     const [a, b] = calls(r);
     expect(a.speculative).toBe(true);
     // The second pause's speculation, of the whole utterance, is the one delivered.
@@ -484,7 +502,7 @@ describe("end of speech and speculative recognition", () => {
     await flush();
     r.feed(audio(400));
     await r.capture.stop();
-    expect(e.final.mock.calls).toEqual([["whole sentence"]]);
+    expect(e.final.mock.calls.map((c) => c[0])).toEqual(["whole sentence"]);
     expect(calls(r).map((c) => c.speculative)).toEqual([true, false]);
     expect(calls(r)[1].samples).toBeGreaterThan(calls(r)[0].samples);
   });
@@ -510,7 +528,10 @@ describe("end of speech and speculative recognition", () => {
     await flush();
     await flush();
     expect(e.error).not.toHaveBeenCalled();
-    expect(e.final).toHaveBeenCalledExactlyOnceWith("second try");
+    expect(e.final).toHaveBeenCalledExactlyOnceWith(
+      "second try",
+      expect.any(Number),
+    );
     expect(calls(r).map((c) => c.speculative)).toEqual([true, false]);
     expect(calls(r)[0].samples).toBe(calls(r)[1].samples);
   });
@@ -548,7 +569,10 @@ describe("end of speech and speculative recognition", () => {
     a.resolve("first");
     await flush();
     await flush();
-    expect(e.final.mock.calls).toEqual([["first"], ["second"]]);
+    expect(e.final.mock.calls).toEqual([
+      ["first", 1],
+      ["second", 2],
+    ]);
     expect(calls(r).map((c) => c.speculative)).toEqual([true, true]);
     expect(r.first.stop).not.toHaveBeenCalled();
     await r.capture.cancel();
@@ -562,13 +586,38 @@ describe("end of speech and speculative recognition", () => {
     r.feed(audio(800, 0.001));
     r.feed(audio(600));
     r.feed(audio(700, 0.001));
-    // The device's own voice starts: what is under way is dropped.
+    // The device's own voice starts: what is under way is dropped, and so is the utterance
+    // that ended before it and is still being recognized (its final would come after the
+    // read-back, looking like an answer to it).
     r.capture.setDeaf!(true);
     a.resolve("first");
     await flush();
     await flush();
-    expect(e.final.mock.calls).toEqual([["first"]]);
-    expect(r.transcribe).toHaveBeenCalledOnce();
+    expect(e.final).not.toHaveBeenCalled();
+    // Not even sent to the recognizer: it went deaf before its turn came.
+    expect(r.transcribe).not.toHaveBeenCalled();
+    await r.capture.cancel();
+  });
+  it("names each utterance in its speechStart and its final, and never gives a final across deafness", async () => {
+    const r = rig();
+    const a = deferred<string>();
+    r.transcribe.mockReturnValueOnce(a.promise).mockResolvedValueOnce("after");
+    const e = await r.start("hands-free", events(), [], { speculate: false });
+    r.utterance();
+    await flush();
+    // Recognized while the device's own voice starts and ends again.
+    r.capture.setDeaf!(true);
+    r.capture.setDeaf!(false);
+    a.resolve("confirm allow");
+    await flush();
+    expect(e.final).not.toHaveBeenCalled();
+    // The next one is heard, with its own id.
+    r.utterance();
+    await flush();
+    await flush();
+    expect(e.speechStart.mock.calls).toEqual([[1], [2]]);
+    expect(e.final.mock.calls).toEqual([["after", 2]]);
+    expect((await r.capture.status()).utterances).toBe(true);
     await r.capture.cancel();
   });
   it("push and speculate: false never speculate", async () => {

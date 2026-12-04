@@ -39,14 +39,35 @@ export const briefingStateWords: Record<BriefingState, string> = {
 };
 
 /** What is said, in order: the summary first, then each line. Index 0 is the summary,
- * line `i` is index `i + 1` (`readingLine`). */
-export function briefingSpeech(briefing: Briefing): string[] {
+ * line `i` is index `i + 1` (`readingLine`). `trusted` (spoken approvals are on): only the
+ * hub's own words are said, never a worker's report (it stays on screen), so nothing read
+ * aloud can pass for an answer (docs/voice.md#briefings). */
+export function briefingSpeech(
+  briefing: Briefing,
+  options: { trusted?: boolean } = {},
+): string[] {
   return [
     briefing.summary,
     ...briefing.lines.map((line) =>
-      line.state === "idle" && !line.thread ? idleWords(line) : line.text,
+      options.trusted
+        ? trustedWords(line)
+        : line.state === "idle" && !line.thread
+          ? idleWords(line)
+          : line.text,
     ),
   ];
+}
+
+/** A line in the hub's own words: its `spoken`; from an older hub without it, the line with
+ * no report (a finished worker's "web finished: …" said "web finished."). */
+function trustedWords(line: BriefingLine) {
+  if (typeof line.spoken === "string") return line.spoken;
+  if (line.state === "idle" && !line.thread) return idleWords(line);
+  if (line.state === "finished") {
+    const cut = line.text.indexOf(":");
+    return cut < 0 ? line.text : `${line.text.slice(0, cut).trimEnd()}.`;
+  }
+  return line.text;
 }
 
 /** "+4 idle" said as words. */

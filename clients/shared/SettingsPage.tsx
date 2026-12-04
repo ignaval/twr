@@ -1,8 +1,10 @@
 import {
   SPOKEN_APPROVALS_DETAIL,
   onSpokenApprovals,
+  onSpokenApprovalsProblem,
   readSpokenApprovals,
   saveSpokenApprovals,
+  spokenApprovalsProblem,
 } from "./spokenApprovals";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { FolderOpen, Save } from "lucide-react";
@@ -440,6 +442,9 @@ export function BackgroundVoiceOptions({
 function SpokenApprovalsOptions() {
   const [on, setOn] = useState(readSpokenApprovals);
   useEffect(() => onSpokenApprovals(setOn), []);
+  // Why they can't be used now (a screen reader, the hub, this device's recognizer).
+  const [problem, setProblem] = useState(spokenApprovalsProblem);
+  useEffect(() => onSpokenApprovalsProblem(setProblem), []);
   return (
     <section className="settings-section">
       <h2>Spoken approvals</h2>
@@ -453,6 +458,7 @@ function SpokenApprovalsOptions() {
           saveSpokenApprovals(value);
         }}
       />
+      {on && problem && <p className="muted">{problem}</p>}
     </section>
   );
 }

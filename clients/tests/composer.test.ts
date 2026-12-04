@@ -113,6 +113,8 @@ type HostOptions = {
   phone?: boolean;
   /** The phone's background voice, headset buttons, haptics and Live Activity. */
   nativePhone?: Json;
+  /** The phone's own words (`NativeVoice.say`): a read-back, a briefing. */
+  nativeSay?: (text: string) => Promise<"completed" | "stopped">;
 };
 
 function fakeHost(options: HostOptions = {}) {
@@ -151,6 +153,9 @@ function fakeHost(options: HostOptions = {}) {
         }
       : {}),
     ...(options.nativePhone ? { phone: options.nativePhone } : {}),
+    ...(options.nativeSay
+      ? { say: options.nativeSay, stopSaying: async () => {} }
+      : {}),
   };
   const host = {
     sent,
@@ -5590,6 +5595,14 @@ describe("a phone's voice controls", () => {
       phone: true,
       voice: true,
       nativePhone: phone,
+      // A phone whose voice support names its utterances: spoken approvals can be on.
+      voiceStatus: async () => ({
+        available: true,
+        local: true,
+        utterances: true,
+      }),
+      // The read-back is still being said when voice ends.
+      nativeSay: () => new Promise(() => {}),
       local: { "twr.voice.spokenApprovals": "1" },
       rpc: (method, params) => {
         if (!method.startsWith("voice.") && method !== "say") return undefined;
@@ -5614,8 +5627,8 @@ describe("a phone's voice controls", () => {
     await app().click(talk());
     await app().settle();
     expect(phone.calls).toContain("activity:start:listening");
-    await voiceEvent({ type: "speechStart" });
-    await voiceEvent({ type: "final", text: "allow it" });
+    await voiceEvent({ type: "speechStart", utterance: 1 });
+    await voiceEvent({ type: "final", text: "allow it", utterance: 1 });
     expect(calls.find((c) => c.method === "say")?.params.voice_confirm).toEqual(
       { session: "s-1" },
     );
@@ -5626,10 +5639,11 @@ describe("a phone's voice controls", () => {
     // session fails, but the sheet stays to say so.
     phone.calls.length = 0;
     await voiceEvent({ type: "error", message: "Voice ended" });
-    expect(calls.at(-1)).toEqual({
-      method: "voice.cancel",
-      params: { token: "tok-1", session: "s-1" },
-    });
+    // Cancelled at the hub, and the session let go.
+    expect(calls.slice(-2)).toEqual([
+      { method: "voice.cancel", params: { token: "tok-1", session: "s-1" } },
+      { method: "voice.session_end", params: { session: "s-1" } },
+    ]);
     expect(app().find(".phone-voice").getAttribute("data-state")).not.toBe(
       "confirming",
     );

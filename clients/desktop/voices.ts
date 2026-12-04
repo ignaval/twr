@@ -356,6 +356,9 @@ export class DesktopVoices {
   }
 
   private saying?: ChildProcess;
+  /** Bumped by each `say` and `stopSaying`: a say still choosing its voice when another
+   * began, or it was stopped, never starts. */
+  private sayGeneration = 0;
   private sayVoices?: { at: number; listing: Promise<VoiceListing> };
 
   /** The voice twr's own words are said with: the read-aloud voice chosen for their
@@ -377,13 +380,17 @@ export class DesktopVoices {
   /**
    * Says `text` once (`twr voices try <voice> <text>`), as a speaker of this computer would:
    * a spoken approval's read-back, a briefing's line. Another one in progress is stopped
-   * first. Resolves once it was said or stopped.
+   * first. Resolves `completed` once it was said to its end, `stopped` once stopped (or
+   * replaced, even before it began).
    */
-  async say(text: unknown): Promise<void> {
+  async say(text: unknown): Promise<"completed" | "stopped"> {
     const words = z.string().min(1).max(2000).parse(text);
     this.stopSaying();
+    const generation = this.sayGeneration;
     const voice = await this.sayVoice(words);
-    await new Promise<void>((resolve, reject) => {
+    // Stopped, or another say began, while the voice was chosen: it never plays.
+    if (generation !== this.sayGeneration) return "stopped";
+    return new Promise<"completed" | "stopped">((resolve, reject) => {
       const child = spawn(this.twr(), ["voices", "try", voice, words], {
         env: this.env(),
         stdio: ["ignore", "ignore", "pipe"],
@@ -395,15 +402,16 @@ export class DesktopVoices {
       child.stderr!.on("data", (c: string) => {
         stderr = (stderr + c).slice(-2000);
       });
-      const finish = (error?: Error) => {
+      const finish = (error?: Error, stopped = false) => {
         this.children.delete(child);
         if (this.saying === child) this.saying = undefined;
         if (error) reject(error);
-        else resolve();
+        else resolve(stopped ? "stopped" : "completed");
       };
       child.on("error", (e) => finish(e));
       child.on("close", (code, signal) => {
-        if (code === 0 || signal) finish();
+        if (signal) finish(undefined, true);
+        else if (code === 0) finish();
         else
           finish(
             new Error(
@@ -419,6 +427,7 @@ export class DesktopVoices {
   }
 
   stopSaying() {
+    this.sayGeneration++;
     this.saying?.kill("SIGTERM");
     this.saying = undefined;
   }

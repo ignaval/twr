@@ -123,7 +123,14 @@ export function PhoneTalk({
   catchUp?: () => void;
   /** A briefing being read aloud: the line said, where it is, and Skip. The row is then a
    * mini voice bar (Quiet, Skip). */
-  briefing?: { text: string; at: number; of: number; skip(): void };
+  briefing?: {
+    text: string;
+    at: number;
+    of: number;
+    skip(): void;
+    /** Hands-free hears its words ("skip", "repeat", "stop") now; else only taps work. */
+    listening?: boolean;
+  };
   /** Confirming: what is confirmed, its countdown and its buttons (VoiceDock's). */
   confirm?: ReactNode;
   onType(): void;
@@ -227,12 +234,16 @@ export function PhoneTalk({
         ? "Talk: tap for hands-free, hold to dictate"
         : "Talk: dictate a message";
   // Idle says what a press does here (the dock's own words name its wave button).
+  // A live region: while a spoken approval waits, never its phrase (a screen reader saying
+  // it could answer the request); the confirm row shows it.
   const hint =
-    model.state === "idle" && model.detail === handsFreeHint("", true)
-      ? canHandsFree
-        ? "Hold to talk · tap for hands-free"
-        : "Hold to talk · tap to dictate"
-      : model.detail;
+    model.state === "confirming"
+      ? "Waiting for your confirmation"
+      : model.state === "idle" && model.detail === handsFreeHint("", true)
+        ? canHandsFree
+          ? "Hold to talk · tap for hands-free"
+          : "Hold to talk · tap to dictate"
+        : model.detail;
   // Dictation by an ordinary activation: Talk's tap is hands-free here, its hold needs a
   // finger that can stay down.
   const dictate = canHandsFree && (
@@ -293,7 +304,9 @@ export function PhoneTalk({
           </div>
           <p className="phone-voice-hint" role="status" aria-live="polite">
             <span className="phone-voice-detail">
-              Say “skip”, “repeat” or “stop”
+              {briefing.listening
+                ? "Say “skip”, “repeat” or “stop”"
+                : "Tap Quiet or Skip"}
             </span>
           </p>
         </>

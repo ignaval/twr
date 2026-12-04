@@ -40,6 +40,7 @@ import { ReadAloudControl } from "./ReadAloudControl";
 import type { BriefingKind, DesktopAPI, Json } from "./types";
 import type { OwnVoice, OwnVoiceState } from "./ownVoice";
 import {
+  SCREEN_READER_PROBLEM,
   SPOKEN_APPROVALS_DETAIL,
   type ApprovalState,
   type SpokenApprovals,
@@ -63,6 +64,7 @@ import {
   setAutoLive,
   spaceQuiets,
   voiceShortcut,
+  dockAnnouncement,
   type DockConfirm,
   type DockModel,
 } from "./voiceDockState";
@@ -345,8 +347,11 @@ export function VoiceDock(props: VoiceDockProps) {
               });
             },
             hint: () => latest.current.hint,
-            // What may come back as an echo: the replies, and this device's own words.
-            spoken: () => [...latest.current.spoken(), ...ownSaid.current],
+            // What may come back as an echo: the replies (also from a speaker of this
+            // computer it can't see), and this device's own words, only of what was said
+            // while they were (a read-back says the confirmation phrase itself).
+            spoken: () => latest.current.spoken(),
+            ownSpoken: () => ownSaid.current,
             prepare: () => readyRef.current(),
             onChange: setState,
             handBack: (result, text) =>
@@ -421,6 +426,12 @@ export function VoiceDock(props: VoiceDockProps) {
       approvals.onEnd = undefined;
     };
   }, [approvals, session]);
+  // A screen reader's voice can't be told from the user's, and it would say the read-back
+  // and the phrase on screen: spoken approvals are off while one runs (desktop; a phone's
+  // can't be told, so what is announced never has the phrase).
+  useEffect(() => {
+    approvals?.suppress(screenReader ? SCREEN_READER_PROBLEM : undefined);
+  }, [approvals, screenReader]);
 
   // The session hears of the speaker as it reports, at once (it gates the microphone), and
   // starts from what it did before the dock was on screen: a reply read while another page
@@ -475,6 +486,9 @@ export function VoiceDock(props: VoiceDockProps) {
     )
       return false;
     setStatus(s);
+    // Spoken approvals take a confirmation only from a capture that vouches for when each
+    // utterance began.
+    latest.current.approvals?.setCapture({ utterances: s.utterances === true });
     if (!s.available) return false;
     if (desktopVoice) setListenWhileSpeaking(Boolean(s.listenWhileSpeaking));
     session?.setOptions({
@@ -744,8 +758,13 @@ export function VoiceDock(props: VoiceDockProps) {
     deaf: state.deaf,
     heard: state.heard,
     speaking: playing || ownPlaying,
+    // A read-back's words are the confirmation card's (out of any live region).
     reading:
-      ownPlaying && own?.text ? `“${own.text}”` : (sentence ?? readingWords),
+      ownPlaying && own?.text
+        ? own.kind === "readback"
+          ? "Reading the request back"
+          : `“${own.text}”`
+        : (sentence ?? readingWords),
     awaiting: awaiting?.text,
     confirming: confirming && {
       what: confirming.what,
@@ -766,6 +785,13 @@ export function VoiceDock(props: VoiceDockProps) {
             "Orchestrator replies, on this computer, while live reading is on",
         }
       : modelled;
+
+  // What the live regions announce: never the read-back or the phrase.
+  const announced = dockAnnouncement(
+    model,
+    approval?.phase,
+    own?.kind === "readback" && own.playing,
+  );
 
   const start = async () => {
     if (!session) return;
@@ -1019,7 +1045,8 @@ export function VoiceDock(props: VoiceDockProps) {
           {
             key: "spoken-approvals",
             label: "Spoken approvals",
-            hint: SPOKEN_APPROVALS_DETAIL,
+            // Why they can't be used now, when they can't (a screen reader, the hub).
+            hint: props.approvals?.problem || SPOKEN_APPROVALS_DETAIL,
             pressed: props.spokenApprovals.on,
             onSelect: () =>
               props.spokenApprovals!.set(!props.spokenApprovals!.on),
@@ -1149,6 +1176,7 @@ export function VoiceDock(props: VoiceDockProps) {
             ? "Headphones · talk any time to interrupt"
             : undefined
         }
+        announce={announced}
         onQuiet={quiet}
         onLeave={() => void toggleHandsFree()}
       />
@@ -1175,6 +1203,8 @@ export function VoiceDock(props: VoiceDockProps) {
               at: (briefingRead.index ?? 0) + 1,
               of: briefingRead.count ?? 1,
               skip: skipBriefing,
+              // Its words work only while hands-free hears them.
+              listening: handsFreeActive && !briefingRead.strict,
             }
           }
           confirm={
@@ -1203,18 +1233,14 @@ export function VoiceDock(props: VoiceDockProps) {
       {!sheet && review}
       {/* Kept mounted, and quiet while the hands-free sheet announces the same words. */}
       <span className="sr-only" role="status" aria-live="polite">
-        {sheet
-          ? ""
-          : model.detail
-            ? `${model.title}: ${model.detail}`
-            : model.title}
+        {sheet ? "" : announced}
       </span>
       <div className="voice-dock-row">
         {model.state === "speaking" ? (
           <button
             type="button"
             className="voice-dock-main voice-quiet"
-            aria-label={`Quiet: stop reading aloud. ${model.detail}`}
+            aria-label={`Quiet: stop reading aloud. ${approval ? "" : model.detail}`}
             title="Quiet: stop reading aloud · Space"
             onClick={quiet}
           >

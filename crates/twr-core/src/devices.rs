@@ -555,6 +555,7 @@ pub const METHOD_SCOPES: &[(&str, &[&str])] = &[
             "voice.session",
             "voice.confirm",
             "voice.cancel",
+            "voice.session_end",
             "message.withdraw",
             "message.send_now",
             "orchestrator.watch",

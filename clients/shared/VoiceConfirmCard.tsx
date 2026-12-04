@@ -9,7 +9,11 @@ import { Lock, Volume2 } from "lucide-react";
 import { mayAnswer, pressAllows, type Press } from "./arming";
 import { canRespond } from "./attention";
 import { errorMessage } from "./errors";
-import { confirmLabel, type ApprovalState } from "./spokenApprovals";
+import {
+  confirmLabel,
+  neutralReadback,
+  type ApprovalState,
+} from "./spokenApprovals";
 import { useSheetCovered } from "./sheetCovered";
 import { uncovered, useArming } from "./useArming";
 import type { Attention } from "./types";
@@ -189,13 +193,24 @@ export function VoiceConfirmCard({
         </span>
       </header>
       <p className="voice-confirm-heard">Heard: “{approval.heard}”</p>
-      <p
-        className={`voice-confirm-readback ${variant === "sheet" ? "sr-only" : ""}`}
-        id={`${ids}-readback`}
-      >
-        <Volume2 size={13} aria-hidden="true" /> “
-        {readbackParts(proposal.readback, proposal.confirm_phrase)}”
+      {kind === "question" && item?.summary && (
+        // A question's read-back never says its text (the agent wrote it): it is here.
+        <p className="voice-confirm-question">
+          <span className="muted">The question: </span>
+          {item.summary}
+        </p>
+      )}
+      {/* A screen reader is given the read-back without the phrase: its voice saying it
+          could answer the request. */}
+      <p className="sr-only" id={`${ids}-readback`}>
+        {neutralReadback(proposal)}
       </p>
+      {variant !== "sheet" && (
+        <p className="voice-confirm-readback" aria-hidden="true">
+          <Volume2 size={13} aria-hidden="true" /> “
+          {readbackParts(proposal.readback, proposal.confirm_phrase)}”
+        </p>
+      )}
       <span
         className="voice-confirm-bar"
         role="progressbar"
@@ -244,6 +259,8 @@ export function VoiceConfirmCard({
           className="voice-confirm-yes"
           disabled={locked}
           aria-disabled={waiting || undefined}
+          // Its name for a screen reader never is the phrase itself.
+          aria-label={`${proposal.verb.charAt(0).toUpperCase()}${proposal.verb.slice(1)} by tap`}
           data-voice-confirm
           onClick={(event) => void confirm(event.currentTarget)}
         >

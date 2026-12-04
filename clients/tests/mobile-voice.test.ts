@@ -362,9 +362,11 @@ describe("mobile voice", () => {
       background: true,
     });
     await flush();
+    // Said to be the end of listening, so the session (and a spoken approval) ends with it.
     expect(r.events).toContainEqual({
       type: "error",
       message: "Voice mode stops while the app is in the background",
+      background: true,
     });
     expect(r.request).toHaveBeenLastCalledWith(
       "voice-speaker",
@@ -798,7 +800,7 @@ describe("mobile voice", () => {
     });
     const id = (r.plugin.speak.mock.calls.at(-1) as any)[0].id;
     r.native({ type: "spoken", id });
-    await expect(briefing).resolves.toBeUndefined();
+    await expect(briefing).resolves.toBe("completed");
     expect(active()).toBe(false);
     expect(r.voice.phone.remoteState()).toMatchObject({
       speaking: false,
@@ -824,13 +826,70 @@ describe("mobile voice", () => {
     const quieted = r.voice.say!("Approve?");
     await flush();
     await r.voice.stopSaying!();
-    await expect(quieted).resolves.toBeUndefined();
+    await expect(quieted).resolves.toBe("stopped");
     // Letting go of the hub ends them.
     const last = r.voice.say!("Approve?");
     await flush();
     r.voice.dispose();
     expect(isVoiceEnded(await last.catch((e) => e))).toBe(true);
     expect(isVoiceEnded(new Error("other"))).toBe(false);
+  });
+
+  it("settles twr's own words as stopped when the platform's voice is stopped without an event", async () => {
+    const r = rig();
+    await flush();
+    // The speaker paused (or skipped, silenced, stopped).
+    const paused = r.voice.say!("Approve the push?");
+    await flush();
+    await r.voice.speaker!("pause");
+    await expect(paused).resolves.toBe("stopped");
+    // The gateway's utterance takes the voice.
+    const spoken = r.voice.say!("Approve the push?");
+    await flush();
+    r.gateway({ type: "voice-speak", id: 7, text: "Done." });
+    await expect(spoken).resolves.toBe("stopped");
+    // Its audio does, from its first chunk.
+    const played = r.voice.say!("Approve the push?");
+    await flush();
+    r.gateway({
+      type: "voice-audio",
+      id: 8,
+      seq: 0,
+      pcm: "",
+      rate: 24_000,
+    });
+    await expect(played).resolves.toBe("stopped");
+    // The speaker stopped at the gateway.
+    const ended = r.voice.say!("Approve the push?");
+    await flush();
+    r.gateway({
+      type: "voice-device-speaker",
+      speaker: { running: false, playing: false, paused: false, queued: 0 },
+    });
+    await expect(ended).resolves.toBe("stopped");
+    // Said to its end, it completes.
+    const said = r.voice.say!("Approve the push?");
+    await flush();
+    r.native({
+      type: "spoken",
+      id: (r.plugin.speak.mock.calls.at(-1) as any)[0].id,
+    });
+    await expect(said).resolves.toBe("completed");
+    r.voice.dispose();
+  });
+
+  it("passes on a recognition error's background and interrupted flags", async () => {
+    const r = rig();
+    await flush();
+    r.native({ type: "error", message: "A call", interrupted: true });
+    r.native({ type: "error", message: "Left", background: true });
+    r.native({ type: "error", message: "No speech" });
+    expect(r.events.filter((e) => e.type === "error")).toEqual([
+      { type: "error", message: "A call", interrupted: true },
+      { type: "error", message: "Left", background: true },
+      { type: "error", message: "No speech" },
+    ]);
+    r.voice.dispose();
   });
 
   it("stops this phone's speaker when the notification's Stop ends voice", async () => {
@@ -946,9 +1005,11 @@ describe("mobile voice", () => {
     ][];
     const after = calls.findIndex((call) => call[0].active === false);
     expect(calls.slice(after).every((call) => !call[0].active)).toBe(true);
+    // The error keeps its flag: the session ends for good.
     expect(r.events).toContainEqual({
       type: "error",
       message: "Voice stopped from its notification",
+      background: true,
     });
     r.voice.dispose();
   });

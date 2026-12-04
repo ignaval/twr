@@ -273,6 +273,23 @@ export function setAutoLive(workspace: string, on: boolean) {
   } catch {}
 }
 
+/**
+ * What the dock's (and the hands-free sheet's) live region announces: the dock's words, but
+ * while a spoken approval is under way (`approval`: its phase) or its read-back is said, a
+ * neutral sentence with no answer word in it. A screen reader's voice saying "confirm allow"
+ * aloud could answer the request; the phrase stays on screen, out of any live region.
+ */
+export function dockAnnouncement(
+  model: DockModel,
+  approval?: "reading" | "open" | "answering",
+  readback = false,
+): string {
+  if (approval === "open") return "Waiting for your confirmation";
+  if (approval === "answering") return "Answering";
+  if (approval === "reading" || readback) return "Reading the request back";
+  return model.detail ? `${model.title}: ${model.detail}` : model.title;
+}
+
 /** The words of an output device that is worn: no sound comes back to the microphone. */
 const WORN =
   /head(?:phone|set)|ear(?:phone|bud|pod)|airpods|buds\b|beats|bluetooth|hands-?free/i;

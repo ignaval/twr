@@ -217,6 +217,7 @@ pub fn allowed_method(method: &str) -> bool {
             | "voice.session"
             | "voice.confirm"
             | "voice.cancel"
+            | "voice.session_end"
             | "briefing"
             | "message.withdraw"
             | "message.send_now"

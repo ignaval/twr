@@ -33,16 +33,29 @@
 //! (`AttentionItem::screen_only`, [`twr_core::spoken::classify`], and where the worker's folder
 //! is known, [`twr_core::spoken::describe`]): the hand-back says so.
 //!
+//! A client ends its sessions itself with `voice.session_end` (hands-free stopping, or the
+//! gateway when a phone's connection closes while its companion keeps the hub connection up:
+//! [`Hub::voice_session_end`]).
+//!
+//! # Where a request's paths are
+//!
+//! A path is said only inside the worker's folder ([`twr_core::spoken::describe`] checks its
+//! words). The hub, which runs where a local worker's folder is, also resolves it
+//! ([`checked_folder`]): the deepest part of each path that exists, symlinks followed, must be
+//! inside the folder as resolved, or the request is answered on screen. A worker on another
+//! box, or a folder that can't be resolved here, has no folder a path may be in.
+//!
 //! Sessions and proposals live in memory only: a restarted hub has none, and a token it never
 //! issued is `voice_unknown`.
 
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use twr_core::proto::{codes, RpcError};
 use twr_decisions::code::command::Scene;
-use twr_decisions::code::voice::{self, Item, NoProposal, Within};
+use twr_decisions::code::voice::{self, Item, NoProposal, SpokenRequest, TargetKind, Within};
 
 use super::attention::Provenance;
 use super::{rpc, AnswerFor, Caller, Core, Hub, Response};
@@ -207,6 +220,21 @@ impl VoiceState {
         self.open.retain(|_, p| p.owner != *owner);
     }
 
+    /// Ends `owner`'s session `session`, or every session of `owner` without one, and their
+    /// proposals: how many sessions ended. Another client's session is left as it is.
+    fn end_sessions(&mut self, owner: &VoiceOwner, session: Option<&str>) -> usize {
+        let ended: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(id, s)| s.owner == *owner && session.is_none_or(|w| w == id.as_str()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ended {
+            self.end_session(id);
+        }
+        ended.len()
+    }
+
     /// Ends session `id` and its proposals.
     fn end_session(&mut self, id: &str) {
         self.sessions.remove(id);
@@ -299,6 +327,94 @@ pub fn valid_session(session: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// The box a worker runs on this hub's host: the only one whose folder the hub can resolve.
+pub(super) const LOCAL_BOX: &str = "local";
+
+/// The folder `s`'s paths must be in, as [`twr_core::spoken::describe`] takes it (module docs,
+/// "Where a request's paths are"): `folder` (the worker's worktree, or its repository) when
+/// the worker is `local` to this host, the folder resolves, and every path of `s` (a file it
+/// reads or changes, the folder it runs or searches in, a Glob pattern's fixed leading
+/// parts) resolves inside it; None (no folder: every path is outside, a command with none is
+/// still said) when the worker is on another box or its folder can't be resolved here;
+/// [`voice::reasons::OUTSIDE`] when a path resolves elsewhere, through a symlink too, or can't
+/// be resolved (a dangling link, a part that can't be read).
+pub(super) fn checked_folder(
+    folder: Option<&str>,
+    local: bool,
+    s: &SpokenRequest,
+) -> Result<Option<String>, &'static str> {
+    let Some(folder) = folder.filter(|_| local) else {
+        return Ok(None);
+    };
+    let Ok(root) = std::fs::canonicalize(folder) else {
+        return Ok(None);
+    };
+    let mut paths: Vec<&str> = Vec::new();
+    if let Some(t) = s.target.as_deref() {
+        match s.kind {
+            TargetKind::Path => paths.push(t),
+            // A Glob pattern names files; a Grep pattern is what it looks for.
+            TargetKind::Pattern if s.tool == "Glob" => paths.push(glob_base(t)),
+            _ => {}
+        }
+    }
+    paths.extend(s.path.as_deref());
+    for p in paths {
+        // `~` is no path the hub resolves: `describe` says it is outside.
+        if p.is_empty() || p.starts_with('~') {
+            continue;
+        }
+        let full = Path::new(folder).join(p);
+        if !resolved(&full).is_some_and(|r| r.starts_with(&root)) {
+            return Err(voice::reasons::OUTSIDE);
+        }
+    }
+    Ok(Some(folder.to_string()))
+}
+
+/// The parts of a search pattern before its first wildcard (`src/**/*.rs`: `src`), the folder
+/// it searches under.
+fn glob_base(pattern: &str) -> &str {
+    let Some(wild) = pattern.find(['*', '?', '[', '{']) else {
+        return pattern;
+    };
+    match pattern[..wild].rfind('/') {
+        Some(slash) => &pattern[..slash],
+        None => "",
+    }
+}
+
+/// `path` (absolute) with every symlink followed: the deepest part of it that exists,
+/// resolved, and the parts below it that don't (yet) as they are. None when a part that
+/// exists can't be resolved (a dangling or looping link, a folder that can't be read) or a
+/// part is `..` (never resolved by hand).
+fn resolved(path: &Path) -> Option<PathBuf> {
+    if path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut at = path;
+    loop {
+        match std::fs::canonicalize(at) {
+            Ok(mut real) => {
+                for part in missing.iter().rev() {
+                    real.push(part);
+                }
+                return Some(real);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A link whose target is missing exists itself: it is not followed by hand.
+                if std::fs::symlink_metadata(at).is_ok() {
+                    return None;
+                }
+                missing.push(at.file_name()?);
+                at = at.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 impl Core {
     /// What `say` hands back with `message`, a transcript that reads as a command, beside
     /// `heard` and `reason` (module docs). Nothing unless the client opted in: `session` its
@@ -381,11 +497,23 @@ impl Core {
             (None, true) => Some(voice::reasons::HUB.to_string()),
             (None, false) => None,
         };
-        // Where its paths must be: the worker's worktree, or its repository without one.
-        let folder = self
-            .registry
-            .get(&item.thread)
-            .and_then(|v| v.worktree.clone().or_else(|| v.repo.clone()));
+        // Where its paths must be: the worker's worktree, or its repository without one, as
+        // resolved on this host (module docs, "Where a request's paths are").
+        let view = self.registry.get(&item.thread);
+        let folder = view.and_then(|v| v.worktree.clone().or_else(|| v.repo.clone()));
+        let local = view.is_some_and(|v| v.box_name == LOCAL_BOX);
+        let folder = match item.spoken.as_ref() {
+            Some(s) => match checked_folder(folder.as_deref(), local, s) {
+                Ok(f) => f,
+                Err(why) => {
+                    return Ok(Offer::ScreenOnly {
+                        attn_id: item.attn_id,
+                        why: why.to_string(),
+                    })
+                }
+            },
+            None => folder,
+        };
         let name = self.thread_name(&item.thread);
         let proposed = voice::propose(
             &name,
@@ -469,6 +597,15 @@ pub struct CancelParams {
     pub session: String,
 }
 
+/// `voice.session_end` parameters.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionEndParams {
+    /// The session to end; without it, every session of the calling client.
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
 /// The longest token looked up (a token is 64 hex digits).
 const TOKEN_MAX: usize = 128;
 
@@ -505,6 +642,35 @@ impl Hub {
         };
         let session = self.inner.core().voice.open_session(client.conn, owner)?;
         Ok(json!({ "session": session }))
+    }
+
+    /// `voice.session_end {session?}`: ends the calling client's session `session`, or every
+    /// session of it without one, and every proposal bound to them (module docs, "Sessions"):
+    /// `{ended}`, how many ended (another client's session is left as it is, and counts
+    /// none). Hands-free calls it as it stops; the gateway calls it through a phone's
+    /// companion when the phone's connection closes, since the companion keeps its own
+    /// connection to the hub open for a while after. The orchestrator: `relay_forbidden`.
+    pub fn voice_session_end(
+        &self,
+        p: SessionEndParams,
+        caller: &Caller,
+        client: &VoiceClient,
+    ) -> Result<Value, RpcError> {
+        if caller.is_orchestrator() {
+            return Err(rpc(
+                codes::RELAY_FORBIDDEN,
+                "only the user's clients end spoken-approval sessions",
+            ));
+        }
+        let ended = match client.owner.as_ref() {
+            Some(owner) => self
+                .inner
+                .core()
+                .voice
+                .end_sessions(owner, p.session.as_deref()),
+            None => 0,
+        };
+        Ok(json!({ "ended": ended }))
     }
 
     /// `voice.confirm {token, session, phrase}`: answers the proposal's item with its option,
@@ -752,6 +918,136 @@ mod tests {
             .collect();
         assert!(!v.owns(&desk, &mine[0]));
         assert!(mine[1..].iter().all(|s| v.owns(&desk, s)));
+    }
+
+    /// `voice.session_end`: the client's own sessions only, one or all, with their proposals.
+    #[test]
+    fn a_client_ends_its_own_sessions() {
+        let mut v = VoiceState::default();
+        let phone = owner("user:device:p", 3);
+        let desk = owner("user:desktop", 1);
+        v.connect(1, Some(phone.clone()));
+        v.connect(2, Some(desk.clone()));
+        let a = v.open_session(1, &phone).unwrap();
+        let b = v.open_session(1, &phone).unwrap();
+        let d = v.open_session(2, &desk).unwrap();
+        let ta = v.issue(pending(&phone, &a)).unwrap();
+        let td = v.issue(pending(&desk, &d)).unwrap();
+        assert_eq!(v.end_sessions(&phone, Some(&d)), 0, "not its own");
+        assert_eq!(v.end_sessions(&phone, Some(&b)), 1);
+        assert!(v.owns(&phone, &a) && !v.owns(&phone, &b));
+        assert_eq!(v.end_sessions(&phone, None), 1);
+        assert!(!v.owns(&phone, &a) && !v.open.contains_key(&ta));
+        assert!(v.owns(&desk, &d) && v.open.contains_key(&td));
+    }
+
+    fn edit(target: &str) -> SpokenRequest {
+        SpokenRequest {
+            tool: "Edit".into(),
+            kind: TargetKind::Path,
+            target: Some(target.into()),
+            ..Default::default()
+        }
+    }
+
+    /// A path is inside the worker's folder as resolved: a symlink in it that leads out is
+    /// outside, however its words read.
+    #[cfg(unix)]
+    #[test]
+    fn paths_are_resolved_inside_the_folder() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        let away = dir.path().join("away");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::create_dir_all(&away).unwrap();
+        std::fs::write(away.join("secret"), "x").unwrap();
+        std::fs::write(wt.join("src/app.rs"), "x").unwrap();
+        symlink(&away, wt.join("out")).unwrap();
+        symlink(away.join("secret"), wt.join("src/notes.rs")).unwrap();
+        symlink(away.join("missing"), wt.join("dangling")).unwrap();
+        symlink(wt.join("src/app.rs"), wt.join("src/alias.rs")).unwrap();
+        let folder = wt.to_str().unwrap();
+        let ok = |t: &str| checked_folder(Some(folder), true, &edit(t));
+        // Inside: a file, a file not made yet, a link to a file inside.
+        for t in [
+            "src/app.rs",
+            "src/new/deep/file.rs",
+            &format!("{folder}/src/app.rs"),
+            "src/alias.rs",
+        ] {
+            assert_eq!(ok(t), Ok(Some(folder.to_string())), "{t}");
+        }
+        // Through a link that leads out, a dangling link, a new file under a link out.
+        for t in [
+            "out/secret",
+            "out/new.rs",
+            "src/notes.rs",
+            "dangling",
+            &format!("{folder}/out/x"),
+            "/etc/passwd",
+        ] {
+            assert_eq!(ok(t), Err(voice::reasons::OUTSIDE), "{t}");
+        }
+        // A search under a link out, by its folder or its pattern.
+        let mut grep = SpokenRequest {
+            tool: "Grep".into(),
+            kind: TargetKind::Pattern,
+            target: Some("TODO".into()),
+            path: Some(format!("{folder}/out")),
+            ..Default::default()
+        };
+        assert_eq!(
+            checked_folder(Some(folder), true, &grep),
+            Err(voice::reasons::OUTSIDE)
+        );
+        grep.path = Some(folder.into());
+        assert_eq!(
+            checked_folder(Some(folder), true, &grep),
+            Ok(Some(folder.into()))
+        );
+        let glob = SpokenRequest {
+            tool: "Glob".into(),
+            kind: TargetKind::Pattern,
+            target: Some("out/**/*.rs".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            checked_folder(Some(folder), true, &glob),
+            Err(voice::reasons::OUTSIDE)
+        );
+        // The same request end to end: the read-back is refused.
+        let within = Within::Folder(folder);
+        assert!(voice::describe(&edit("out/secret"), within).is_ok());
+        // Another box, a folder that isn't here, no folder: no folder to be in.
+        assert_eq!(
+            checked_folder(Some(folder), false, &edit("src/app.rs")),
+            Ok(None)
+        );
+        assert_eq!(
+            checked_folder(Some("/no/such/folder"), true, &edit("src/app.rs")),
+            Ok(None)
+        );
+        assert_eq!(checked_folder(None, true, &edit("src/app.rs")), Ok(None));
+        // A command with no path is not placed.
+        let cmd = SpokenRequest {
+            tool: "Bash".into(),
+            kind: TargetKind::Command,
+            target: Some("cargo test".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            checked_folder(Some(folder), true, &cmd),
+            Ok(Some(folder.into()))
+        );
+    }
+
+    #[test]
+    fn glob_bases() {
+        assert_eq!(glob_base("src/**/*.rs"), "src");
+        assert_eq!(glob_base("*.rs"), "");
+        assert_eq!(glob_base("out/x"), "out/x");
+        assert_eq!(glob_base("a/b?/c"), "a");
     }
 
     #[test]

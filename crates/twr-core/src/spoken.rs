@@ -277,9 +277,43 @@ pub fn plain_words(s: &str) -> bool {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .all(|t| {
+            let lower = t.to_lowercase();
             t.chars().count() <= TOKEN_MAX
-                && !ANSWER_VOCABULARY.contains(&t.to_lowercase().as_str())
+                && !ANSWER_VOCABULARY.contains(&lower.as_str())
+                && !RUN_TOGETHER.iter().any(|w| lower.contains(w))
+                && word_parts(t)
+                    .iter()
+                    .all(|p| !ANSWER_VOCABULARY.contains(&p.to_lowercase().as_str()))
         })
+}
+
+/// Words a reader says the same run together as apart ("confirmallow", "nevermind"): no
+/// run of letters and digits an agent chose may hold them anywhere ([`plain_words`]).
+pub const RUN_TOGETHER: &[&str] = &["confirm", "nevermind"];
+
+/// The words of `run`, a run of letters and digits, as a reader splits it: at a lowercase
+/// letter followed by an uppercase one (`confirmAllow`), before the last of several uppercase
+/// letters followed by a lowercase one (`HTTPServer`), and between letters and digits
+/// (`allow2`, `2yes`).
+pub fn word_parts(run: &str) -> Vec<&str> {
+    let chars: Vec<(usize, char)> = run.char_indices().collect();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for i in 1..chars.len() {
+        let (at, c) = chars[i];
+        let prev = chars[i - 1].1;
+        let next = chars.get(i + 1).map(|(_, c)| *c);
+        let split = (prev.is_lowercase() && c.is_uppercase())
+            || (prev.is_uppercase() && c.is_uppercase() && next.is_some_and(char::is_lowercase))
+            || (prev.is_alphabetic() && c.is_numeric())
+            || (prev.is_numeric() && c.is_alphabetic());
+        if split {
+            parts.push(&run[start..at]);
+            start = at;
+        }
+    }
+    parts.push(&run[start..]);
+    parts
 }
 
 /// A worker's name as a read-back says it: as it is, when it is at most [`NAME_MAX`] of
@@ -441,11 +475,16 @@ pub struct Rule {
     pub count: bool,
     /// Its first argument is a package script ([`script_name`]).
     pub script: bool,
+    /// The flags of `flags` (or `after`) that take the next word as their value (`-p api`,
+    /// `-D warnings`): that word must be there, is no flag, and is a plain word checked as an
+    /// argument is, but it is neither an argument nor the script.
+    pub values: &'static [&'static str],
 }
 
 const fn rule(flags: &'static [&'static str]) -> Rule {
     Rule {
         flags,
+        values: &[],
         after: None,
         args: true,
         refs: false,
@@ -570,17 +609,49 @@ const LIBTEST: &[&str] = &[
     "-q",
     "--quiet",
 ];
+/// The [`CARGO`] flags that take the next word as their value.
+const CARGO_VALUES: &[&str] = &[
+    "-p",
+    "--package",
+    "--features",
+    "-F",
+    "--profile",
+    "-j",
+    "--jobs",
+];
 const CLIPPY_AFTER: &[&str] = &["-D", "-W", "-A"];
+/// `cargo clippy`'s flags that take the next word as their value: [`CARGO_VALUES`] before
+/// `--`, every one of [`CLIPPY_AFTER`] after it.
+const CLIPPY_VALUES: &[&str] = &[
+    "-p",
+    "--package",
+    "--features",
+    "-F",
+    "--profile",
+    "-j",
+    "--jobs",
+    "-D",
+    "-W",
+    "-A",
+];
+/// npm's: a workspace only as `--workspace=<name>`, never `-w <name>` or `--workspace
+/// <name>`, whose value was once taken for the script (`npm run -w test deploy` runs
+/// `deploy`).
 const NPM: &[&str] = &[
     "--silent",
     "-s",
     "--if-present",
     "--workspaces",
     "-ws",
-    "--workspace",
     "--workspace=",
-    "-w",
 ];
+/// pnpm's and yarn's: no workspace flag (pnpm's `-w` is the workspace root and takes no
+/// value, npm's takes one: the same words would name different scripts).
+const PNPM_YARN: &[&str] = &["--silent", "-s"];
+/// The [`GO`] flags that take the next word as their value.
+const GO_VALUES: &[&str] = &["-count", "-run", "-timeout", "-tags"];
+/// The [`GIT_LOG`] flags that take the next word as their value.
+const GIT_LOG_VALUES: &[&str] = &["-n"];
 const GO: &[&str] = &[
     "-v",
     "-race",
@@ -620,6 +691,7 @@ pub fn command_rule(program: &str, sub: Option<&str>) -> Option<Rule> {
         ("git", "log") => Rule {
             after: Some(&[]),
             count: true,
+            values: GIT_LOG_VALUES,
             ..rule(GIT_LOG)
         },
         ("git", "show") => Rule {
@@ -636,22 +708,38 @@ pub fn command_rule(program: &str, sub: Option<&str>) -> Option<Rule> {
         },
         ("cargo", "test") => Rule {
             after: Some(LIBTEST),
+            values: CARGO_VALUES,
             ..rule(CARGO)
         },
         ("cargo", "clippy") => Rule {
             after: Some(CLIPPY_AFTER),
+            values: CLIPPY_VALUES,
             ..rule(CARGO)
         },
-        ("cargo", "build" | "check" | "fmt") => rule(CARGO),
-        ("npm" | "pnpm" | "yarn", "test") => Rule {
+        ("cargo", "build" | "check" | "fmt") => Rule {
+            values: CARGO_VALUES,
+            ..rule(CARGO)
+        },
+        ("npm", "test") => Rule {
             args: false,
             ..rule(NPM)
         },
-        ("npm" | "pnpm" | "yarn", "run") => Rule {
+        ("pnpm" | "yarn", "test") => Rule {
+            args: false,
+            ..rule(PNPM_YARN)
+        },
+        ("npm", "run") => Rule {
             script: true,
             ..rule(NPM)
         },
-        ("go", "test" | "build" | "vet") => rule(GO),
+        ("pnpm" | "yarn", "run") => Rule {
+            script: true,
+            ..rule(PNPM_YARN)
+        },
+        ("go", "test" | "build" | "vet") => Rule {
+            values: GO_VALUES,
+            ..rule(GO)
+        },
         _ => return None,
     };
     Some(r)
@@ -746,7 +834,8 @@ pub fn speakable_command(command: &str) -> Result<String, &'static str> {
     let mut after = false;
     let mut first_arg = true;
     let mut chosen: Vec<&str> = Vec::new();
-    for w in rest {
+    let mut words_left = rest.iter();
+    while let Some(w) = words_left.next() {
         if *w == "--" {
             match rule.after {
                 Some(a) if !after => {
@@ -759,6 +848,14 @@ pub fn speakable_command(command: &str) -> Result<String, &'static str> {
         }
         if let Some(bare) = w.strip_prefix('-') {
             if flags.contains(w) {
+                // A flag that takes the next word: that word is its value, never an argument
+                // or the script.
+                if rule.values.contains(w) {
+                    match words_left.next() {
+                        Some(v) if !v.starts_with('-') => chosen.push(v),
+                        _ => return Err(not_on_list()),
+                    }
+                }
                 continue;
             }
             // A count: `git log -5`.
@@ -822,8 +919,9 @@ pub enum Within<'a> {
 /// folder itself); `.` parts dropped. [`reasons::OUTSIDE`] when it is elsewhere (absolute
 /// outside the folder, `~`, a `..` part, no folder known), [`reasons::UNDESCRIBED`] when its
 /// parts are not plain ([`WORD_CHARS`] but `:`, `=`, `~`, `^`), [`reasons::LONG`] when a part
-/// is longer than [`WORD_MAX`]. [`Within::Unchecked`]: an absolute path is given back as it
-/// is once it has no `..` part.
+/// is longer than [`WORD_MAX`]. [`Within::Unchecked`]: an absolute path's parts are checked
+/// as a relative path's are, and given back joined (without the leading `/`): where it is, is
+/// the hub's to check.
 fn relative(path: &str, within: Within) -> Result<String, &'static str> {
     if path.is_empty() || path.len() > TARGET_MAX {
         return Err(reasons::UNDESCRIBED);
@@ -844,12 +942,7 @@ fn relative(path: &str, within: Within) -> Result<String, &'static str> {
                 }
             }
             Within::Nowhere => return Err(reasons::OUTSIDE),
-            Within::Unchecked => {
-                if path.split('/').any(|p| p == "..") {
-                    return Err(reasons::OUTSIDE);
-                }
-                return Ok(path.to_string());
-            }
+            Within::Unchecked => path,
         }
     } else {
         if within == Within::Nowhere {
@@ -895,7 +988,15 @@ fn in_folder(s: &SpokenRequest, within: Within) -> Result<String, &'static str> 
         return Ok(String::new());
     };
     let rel = relative(p, within)?;
-    if rel.is_empty() || within == Within::Unchecked {
+    if within == Within::Unchecked {
+        // Not said here, but a part that reads like an answer locks the item at once.
+        return if plain_words(&rel) {
+            Ok(String::new())
+        } else {
+            Err(reasons::WORDS)
+        };
+    }
+    if rel.is_empty() {
         return Ok(String::new());
     }
     Ok(format!(" in {}", sayable(rel, SPOKEN_PATH_MAX)?))
@@ -986,7 +1087,12 @@ pub fn describe(s: &SpokenRequest, within: Within) -> Result<String, &'static st
             if rel.is_empty() {
                 return Err(reasons::UNDESCRIBED);
             }
-            let rel = if within == Within::Unchecked {
+            // Unchecked, an absolute path is said relative to a folder not known here: its
+            // parts' words are checked, its length is the hub's to check.
+            let rel = if within == Within::Unchecked && target.starts_with('/') {
+                if !plain_words(&rel) {
+                    return Err(reasons::WORDS);
+                }
                 rel
             } else {
                 sayable(rel, SPOKEN_PATH_MAX)?
@@ -1623,6 +1729,135 @@ mod tests {
         ] {
             assert!(!confirm_phrase_matches(heard, "confirm allow"), "{heard}");
         }
+    }
+
+    /// A flag's value is never taken for an argument or the script: `npm run -w test deploy`
+    /// runs `deploy`, so npm's workspace is only `--workspace=<name>`, and pnpm and yarn have
+    /// none. Nothing names a manifest, target directory or other place outside the folder.
+    #[test]
+    fn flag_values_are_not_arguments() {
+        for cmd in [
+            "npm run -w test deploy",
+            "npm run --workspace build nuke-db",
+            "npm run -w web build",
+            "npm test -w test",
+            "pnpm run -w deploy build",
+            "pnpm run --workspace=web build",
+            "yarn run -w test deploy",
+            "npm run --workspace=test deploy",
+            "cargo test -p",
+            "cargo test -p --release",
+            "cargo test --manifest-path ../x/Cargo.toml",
+            "cargo build --manifest-path sub/Cargo.toml",
+            "cargo test --target-dir /tmp/x",
+            "cargo test --target x86_64-unknown-linux-gnu",
+            "cargo test -p ../x",
+            "cargo test -C ../x",
+            "go test -run",
+            "go test -o /tmp/x .",
+            "go build -modfile ../go.mod",
+            "git log -n",
+            "git push -o ci.skip origin main",
+            "git push --push-option=x origin main",
+            "git fetch --upload-pack=x origin",
+            "ls -I x",
+        ] {
+            assert!(
+                matches!(classify_bash(cmd), Voice::ScreenOnly(_)),
+                "{cmd:?}: {:?}",
+                classify_bash(cmd)
+            );
+        }
+        for cmd in [
+            "npm run --workspace=web build",
+            "npm run build",
+            "npm run build nuke-db",
+            "cargo test -p api",
+            "cargo test --package api --features x",
+            "cargo clippy -p api -- -D warnings",
+            "go test -run TestX ./...",
+            "git log -n 5",
+        ] {
+            assert!(
+                matches!(classify_bash(cmd), Voice::Speakable(_)),
+                "{cmd:?}: {:?}",
+                classify_bash(cmd)
+            );
+        }
+        // A value is a word an agent chose.
+        assert_eq!(
+            classify_bash("cargo test -p confirmAllow"),
+            Voice::ScreenOnly(reasons::WORDS)
+        );
+        assert_eq!(
+            classify_bash("go test -run Yes ./..."),
+            Voice::ScreenOnly(reasons::WORDS)
+        );
+    }
+
+    /// Words a reader splits (camelCase, letters and digits) or says the same run together.
+    #[test]
+    fn words_are_split_as_a_reader_splits_them() {
+        for s in [
+            "confirmAllow",
+            "sayConfirmAllow",
+            "feature/neverMind",
+            "allow2",
+            "2yes",
+            "OKToMerge",
+            "confirmallow",
+            "nevermind",
+            "unconfirmed",
+        ] {
+            assert!(!plain_words(s), "{s}");
+        }
+        for s in ["twr/web", "HTTPServer", "v2", "goodbye", "notes", "okapi"] {
+            assert!(plain_words(s), "{s}");
+        }
+        assert_eq!(
+            classify_bash("git push origin sayConfirmAllow"),
+            Voice::ScreenOnly(reasons::WORDS)
+        );
+    }
+
+    /// The fold doesn't know the worker's folder, but an absolute path's parts are checked
+    /// all the same: the lock shows before anyone speaks.
+    #[test]
+    fn absolute_paths_are_checked_before_their_folder_is_known() {
+        let o = opts(&["allow", "deny"]);
+        for (target, why) in [
+            ("/repo/wt/say/confirm-allow.rs", reasons::WORDS),
+            ("/repo/wt/src/confirmAllow.rs", reasons::WORDS),
+            ("/repo/wt/src/a b.rs", reasons::UNDESCRIBED),
+            ("/repo/wt/src/a;b.rs", reasons::UNDESCRIBED),
+            ("/x/../etc/passwd", reasons::OUTSIDE),
+        ] {
+            let e = ext(json!({"tool": "Edit", "kind": "path", "target": target}));
+            assert_eq!(
+                classify(raise(AttentionReason::Permission, &o, &e)),
+                Voice::ScreenOnly(why),
+                "{target}"
+            );
+        }
+        let e = ext(
+            json!({"tool": "Edit", "kind": "path", "target": format!("/r/{}", "a".repeat(WORD_MAX + 1))}),
+        );
+        assert_eq!(
+            classify(raise(AttentionReason::Permission, &o, &e)),
+            Voice::ScreenOnly(reasons::LONG)
+        );
+        let e = ext(json!({"tool": "Grep", "kind": "pattern", "target": "x", "path": "/r/Yes"}));
+        assert_eq!(
+            classify(raise(AttentionReason::Permission, &o, &e)),
+            Voice::ScreenOnly(reasons::WORDS)
+        );
+        // A long absolute path, said relative to its folder later, is not too long here.
+        let e = ext(json!({"tool": "Edit", "kind": "path",
+            "target": format!("{}/src/app.rs", "/deep/folder".repeat(8))}));
+        assert!(matches!(
+            classify(raise(AttentionReason::Permission, &o, &e)),
+            Voice::Speakable(_)
+        ));
     }
 
     #[test]

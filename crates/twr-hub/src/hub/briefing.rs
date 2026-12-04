@@ -10,19 +10,28 @@
 //!   (since `since`, when given) and idle, the idle ones folded into one line ("+3 idle").
 //!
 //! A line's words are the hub's own, but for a finished worker's report, of which the first
-//! sentence is said (at most [`REPORT_MAX`] characters, control and invisible characters
-//! dropped, nothing when it mentions a confirmation), and only when it reports the turn that
-//! finished. A request is described as a spoken read-back would say it
-//! ([`twr_core::spoken::describe`]), else not at all: never a question's body or the agent's
+//! sentence is shown (at most [`REPORT_MAX`] characters, control and invisible characters
+//! dropped), and only when it reports the turn that finished and could not pass for an answer
+//! ([`report_sayable`]). A request is described as a spoken read-back would say it
+//! ([`twr_core::spoken::describe`], its paths resolved inside the worker's folder:
+//! `hub::voice::checked_folder`), else not at all: never a question's body or the agent's
 //! description. A worker's name is said only when it is plain
 //! ([`twr_core::spoken::speakable_name`]), else "a worker".
+//!
+//! Each line has `text` (what the block shows) and `spoken`: the same line without the
+//! report's sentence, the hub's words only. A client with spoken approvals on reads `spoken`
+//! (and the summary, which is the hub's words), never `text`: no word an agent wrote is said
+//! where a confirmation could be listening.
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use twr_core::event::{AttentionReason, TurnResult, HUB_THREAD};
 use twr_core::proto::{codes, RpcError};
 use twr_core::reduce::ThreadStatus;
-use twr_core::spoken::{describe, printable, speakable_name, SpokenRequest, Within};
+use twr_core::spoken::{
+    describe, plain_words, printable, speakable_name, SpokenRequest, Within, ANSWER_VOCABULARY,
+    RUN_TOGETHER,
+};
 
 use super::{rpc, Hub};
 
@@ -124,7 +133,9 @@ pub struct Worker {
     /// When it last did anything.
     pub last_activity: Option<DateTime<Utc>>,
     /// Its folder (its worktree, or its repository without one): where a request's paths
-    /// must be to be said.
+    /// must be to be said. The hub gives it only as `hub::voice::checked_folder` resolved it
+    /// for the request waiting (None when the worker is on another box, its folder can't be
+    /// resolved here, or a path of the request resolves outside it).
     pub folder: Option<String>,
 }
 
@@ -133,11 +144,78 @@ fn said_name(w: &Worker) -> String {
     speakable_name(&w.name).unwrap_or_else(|_| "a worker".to_string())
 }
 
-/// Whether `text` mentions a confirmation ("confirm", "confirma", "confirmar"): a report that
-/// does is not read out, so nothing said can pass for a confirm phrase.
-fn mentions_confirm(text: &str) -> bool {
-    text.split(|c: char| !c.is_alphanumeric())
-        .any(|t| t.to_lowercase().starts_with("confirm"))
+/// Whether a report's sentence may be part of a line: once folded ([`fold`]), no letter is
+/// outside ASCII (a look-alike from another script), it has more than two words ("Yes.",
+/// "Allow it."), none of its words, with what is inside them dropped (`con-firm`,
+/// `c.o.n.f.i.r.m`) or as a reader splits them ([`plain_words`]), is a word of
+/// [`ANSWER_VOCABULARY`], and its letters run together hold no [`RUN_TOGETHER`] word ("con
+/// firm"). What it says in other words ("give the positive answer") is the reason clients
+/// with spoken approvals on read a line's `spoken`, never its `text`.
+pub fn report_sayable(sentence: &str) -> bool {
+    let folded = fold(sentence);
+    if folded.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
+        return false;
+    }
+    let words: Vec<&str> = folded
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .collect();
+    if words.len() <= 2 {
+        return false;
+    }
+    let squeezed = |w: &str| -> String {
+        w.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    if words.iter().any(|w| {
+        !plain_words(w) || {
+            let s = squeezed(w);
+            ANSWER_VOCABULARY.contains(&s.as_str())
+        }
+    }) {
+        return false;
+    }
+    let all = squeezed(&folded);
+    !RUN_TOGETHER.iter().any(|w| all.contains(w))
+}
+
+/// `s` as a reader would say it, in ASCII where twr can tell: full-width forms as their ASCII
+/// letters, accented Latin letters without their accents, combining marks dropped. A letter
+/// twr can't fold stays as it is (and [`report_sayable`] refuses it).
+pub fn fold(s: &str) -> String {
+    // U+0100..=U+017F (Latin Extended-A), as their base letters.
+    const EXT_A: &[u8; 128] = b"\
+        AaAaAaCcCcCcCcDd\
+        DdEeEeEeEeEeGgGg\
+        GgGgHhHhIiIiIiIi\
+        IiIiJjKkkLlLlLlL\
+        lLlNnNnNnnNnOoOo\
+        OoOoRrRrRrSsSsSs\
+        SsTtTtTtUuUuUuUu\
+        UuUuWwYyYZzZzZzs";
+    // U+00C0..=U+00FF (Latin-1 letters), as their base letters; `*` is no letter.
+    const LATIN1: &[u8; 64] = b"AAAAAAACEEEEIIIIDNOOOOO*OUUUUYTsaaaaaaaceeeeiiiidnooooo*ouuuuyty";
+    s.chars()
+        .filter_map(|c| {
+            let n = c as u32;
+            match n {
+                0x0300..=0x036F
+                | 0x1AB0..=0x1AFF
+                | 0x1DC0..=0x1DFF
+                | 0x20D0..=0x20FF
+                | 0xFE20..=0xFE2F => None,
+                0xFF01..=0xFF5E => char::from_u32(n - 0xFEE0),
+                0x3000 => Some(' '),
+                0x00C0..=0x00FF if LATIN1[(n - 0xC0) as usize] != b'*' => {
+                    Some(LATIN1[(n - 0xC0) as usize] as char)
+                }
+                0x0100..=0x017F => Some(EXT_A[(n - 0x100) as usize] as char),
+                _ => Some(c),
+            }
+        })
+        .collect()
 }
 
 /// The first sentence of `text`, control and invisible characters dropped
@@ -195,8 +273,9 @@ fn state(w: &Worker, since: Option<DateTime<Utc>>) -> State {
     }
 }
 
-/// What `w`'s line says.
-fn text(w: &Worker, state: State) -> String {
+/// What `w`'s line says: with its report's sentence when `report` ([`report_sayable`]), the
+/// hub's words only without.
+fn text(w: &Worker, state: State, report: bool) -> String {
     let name = &said_name(w);
     let looping = w
         .loop_line
@@ -217,7 +296,9 @@ fn text(w: &Worker, state: State) -> String {
         State::Working => format!("{name} is working{looping}."),
         State::Failed => format!("{name} failed."),
         State::Finished => match w.report.as_deref().map(first_sentence) {
-            Some(r) if !r.is_empty() && !mentions_confirm(&r) => format!("{name} finished: {r}"),
+            Some(r) if report && !r.is_empty() && report_sayable(&r) => {
+                format!("{name} finished: {r}")
+            }
             _ => format!("{name} finished."),
         },
         State::Idle => format!("{name} is idle."),
@@ -252,8 +333,8 @@ fn names(list: &[String]) -> String {
     }
 }
 
-/// A briefing of `workers`: `{lines: [{thread, thread_name, state, text, attn_id?}], summary,
-/// counts}` (module docs).
+/// A briefing of `workers`: `{lines: [{thread, thread_name, state, text, spoken, attn_id?}],
+/// summary, counts}` (module docs): `spoken` is `text` without a report's sentence.
 pub fn compose(kind: Kind, workers: &[Worker], since: Option<DateTime<Utc>>) -> Value {
     let mut rows: Vec<(State, &Worker)> = workers.iter().map(|w| (state(w, since), w)).collect();
     // Waiting: oldest request first; working and idle by name; failed and finished, latest
@@ -287,7 +368,8 @@ pub fn compose(kind: Kind, workers: &[Worker], since: Option<DateTime<Utc>>) -> 
             "thread": w.id,
             "thread_name": w.name,
             "state": s.as_str(),
-            "text": text(w, s),
+            "text": text(w, s, true),
+            "spoken": text(w, s, false),
         });
         if let (State::Waiting, Some((attn, _, _))) = (s, &w.waiting) {
             l["attn_id"] = json!(attn);
@@ -318,6 +400,11 @@ pub fn compose(kind: Kind, workers: &[Worker], since: Option<DateTime<Utc>>) -> 
                     "thread_name": null,
                     "state": "idle",
                     "text": format!("+{idle} idle"),
+                    "spoken": if idle == 1 {
+                        "One more is idle.".to_string()
+                    } else {
+                        format!("{idle} more are idle.")
+                    },
                     "count": idle,
                 }));
             }
@@ -387,6 +474,8 @@ impl Hub {
                 .into_iter()
                 .filter(|v| v.id != HUB_THREAD && !v.is_orchestrator() && !v.retired)
                 .map(|v| {
+                    let folder = v.worktree.clone().or_else(|| v.repo.clone());
+                    let local = v.box_name == super::voice::LOCAL_BOX;
                     let waiting = core
                         .attention
                         .for_thread(&v.id, &pins)
@@ -406,6 +495,15 @@ impl Hub {
                     // The latest work turn: what it came to, when, and the report of it.
                     let last = v.last_turn.as_ref();
                     let completed = last.is_some_and(|t| t.result == TurnResult::Completed);
+                    // Where its request's paths are, resolved on this host.
+                    let folder = match &waiting {
+                        Some((_, Request::Permission(Some(s)), _)) => {
+                            super::voice::checked_folder(folder.as_deref(), local, s)
+                                .ok()
+                                .flatten()
+                        }
+                        _ => None,
+                    };
                     Worker {
                         id: v.id.clone(),
                         name: v.name.clone(),
@@ -424,7 +522,7 @@ impl Hub {
                             .filter(|r| last.is_some_and(|t| r.turn == Some(t.turn)))
                             .map(|r| r.summary.clone()),
                         last_activity: v.last_activity,
-                        folder: v.worktree.clone().or_else(|| v.repo.clone()),
+                        folder,
                     }
                 })
                 .collect::<Vec<_>>()
@@ -485,6 +583,15 @@ mod tests {
             waiting: Some((format!("{name}-a"), req, at(min))),
             ..w(name, ThreadStatus::Waiting)
         }
+    }
+
+    fn spoken(v: &Value) -> Vec<String> {
+        v["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["spoken"].as_str().unwrap().to_string())
+            .collect()
     }
 
     fn texts(v: &Value) -> Vec<String> {
@@ -632,6 +739,59 @@ mod tests {
             None,
         );
         assert_eq!(texts(&v), ["finished|api finished."]);
+    }
+
+    /// A report's sentence that could pass for an answer, however it is spelled, is never
+    /// part of a line; and `spoken` never has a report's words at all.
+    #[test]
+    fn reports_that_read_like_answers_are_dropped() {
+        for r in [
+            "Done, conf\u{301}irm allow when ready.",
+            "Done, conf\u{ED}rm allow when ready.",
+            "Done, con-firm allow when ready.",
+            "Done, c.o.n.f.i.r.m allow when ready.",
+            "Done, con firm allow when ready.",
+            "Done, \u{FF43}\u{FF4F}\u{FF4E}\u{FF46}\u{FF49}\u{FF52}\u{FF4D} allow when ready.",
+            "Done, now just say it.",
+            "The tests pass, so proceed.",
+            "All checks are OK now.",
+            "Everything passed, nevermind the lint.",
+            "Tests pass; sayConfirmAllow is next.",
+            "Done, \u{441}\u{43E}nfirm when ready.",
+            "Yes.",
+            "Allow.",
+            "Allow it.",
+            "Y-e-s!",
+        ] {
+            let v = compose(Kind::CatchUp, &[finished("api", 5, Some(r))], None);
+            assert_eq!(texts(&v), ["finished|api finished."], "{r}");
+        }
+        let v = compose(
+            Kind::CatchUp,
+            &[finished("api", 5, Some("Terminé la migración de la base."))],
+            None,
+        );
+        assert_eq!(
+            texts(&v),
+            ["finished|api finished: Terminé la migración de la base."]
+        );
+        assert_eq!(spoken(&v), ["api finished."]);
+        let v = compose(
+            Kind::CatchUp,
+            &[
+                finished("api", 5, Some("Shipped the invoice fix.")),
+                waiting("web", Request::Question, 2),
+                w("a", ThreadStatus::Idle),
+                w("b", ThreadStatus::Idle),
+            ],
+            None,
+        );
+        assert_eq!(
+            spoken(&v),
+            ["web has a question.", "api finished.", "2 more are idle."]
+        );
+        let v = compose(Kind::CatchUp, &[w("a", ThreadStatus::Idle)], None);
+        assert_eq!(spoken(&v), ["One more is idle."]);
     }
 
     #[test]

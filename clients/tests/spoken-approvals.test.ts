@@ -9,8 +9,8 @@ import {
   spokenRefusal,
 } from "../shared/spokenApprovals";
 import { ECHO_TAIL_MS } from "../shared/voice";
-import type { Attention, Json, VoiceProposal } from "../shared/types";
 import type { OwnVoiceOutcome } from "../shared/ownVoice";
+import type { Attention, Json, VoiceProposal } from "../shared/types";
 
 const proposal = (over: Partial<VoiceProposal> = {}): VoiceProposal => ({
   token: "tok-1",
@@ -44,12 +44,14 @@ function rig(
   options: {
     confirm?: (params: Json) => Promise<Json>;
     session?: () => Promise<Json>;
+    cancel?: (params: Json) => Promise<Json>;
   } = {},
 ) {
   const calls: { method: string; params?: Json }[] = [];
   const said: { text: string; kind: string }[] = [];
   const notices: string[] = [];
-  let finishSay: ((outcome?: OwnVoiceOutcome) => void) | undefined;
+  const log: string[] = [];
+  let finishSay: ((how: OwnVoiceOutcome) => void) | undefined;
   let failSay: ((error: Error) => void) | undefined;
   const approvals = new SpokenApprovals({
     async rpc(method, params) {
@@ -60,6 +62,8 @@ function rig(
         return options.confirm
           ? options.confirm(params!)
           : { applied: true, said: "Allowed web." };
+      if (method === "voice.cancel")
+        return options.cancel ? options.cancel(params!) : { cancelled: true };
       return {};
     },
     say(text, kind) {
@@ -67,29 +71,40 @@ function rig(
       // The read-back takes as long as the test says; anything else is said at once.
       if (kind === "readback")
         return new Promise<OwnVoiceOutcome>((resolve, reject) => {
-          finishSay = (outcome = "said") => resolve(outcome);
+          finishSay = resolve;
           failSay = reject;
         });
-      return Promise.resolve("said");
+      return Promise.resolve("completed" as const);
     },
+    stopReadback: () => void log.push("stop readback"),
+    chime: () => void log.push("chime"),
     notice: (text) => void notices.push(text),
     onChange: () => {},
+    // The clock utterances are measured with (performance.now() in the apps).
+    now: () => Date.now(),
   });
+  // A capture that names its utterances (the apps' web capture; a phone's once its native
+  // side does).
+  approvals.setCapture({ utterances: true });
   const methods = () => calls.map((c) => c.method);
   /** The read-back finished; then its echo gap passes. */
   const readBack = async () => {
-    finishSay?.();
+    finishSay?.("completed");
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(ECHO_TAIL_MS);
   };
+  /** An utterance begun now, inside the window, not over this device's voice. */
+  const now = () => ({ startedAt: Date.now(), overOwnVoice: false });
   return {
     approvals,
     calls,
     said,
     notices,
+    log,
     methods,
     readBack,
-    finish: (outcome?: OwnVoiceOutcome) => finishSay?.(outcome),
+    now,
+    finish: (how: OwnVoiceOutcome = "completed") => finishSay?.(how),
     fail: (error: Error) => failSay?.(error),
   };
 }
@@ -158,7 +173,11 @@ describe("spoken approvals setting", () => {
     // Hands-free stopped (or a reconnect, another hub or workspace): a new one next time.
     r.approvals.forget();
     expect(await r.approvals.param()).toEqual({ session: "s-1" });
-    expect(r.methods()).toEqual(["voice.session", "voice.session"]);
+    expect(r.methods()).toEqual([
+      "voice.session",
+      "voice.session_end",
+      "voice.session",
+    ]);
   });
   it("a hub that can't identify the process: no session, and says why", async () => {
     const r = rig({
@@ -225,7 +244,7 @@ describe("confirming a spoken answer", () => {
     const r = rig();
     await proposed(r);
     await r.readBack();
-    expect(await r.approvals.heard("Confirm allow.")).toBe("sent");
+    expect(await r.approvals.heard("Confirm allow.", r.now())).toBe("sent");
     expect(r.calls.at(-1)).toEqual({
       method: "voice.confirm",
       params: { token: "tok-1", session: "s-1", phrase: "Confirm allow." },
@@ -245,14 +264,14 @@ describe("confirming a spoken answer", () => {
     });
     await proposed(r);
     await r.readBack();
-    await r.approvals.heard("confirm allows");
+    await r.approvals.heard("confirm allows", r.now());
     expect(r.said.at(-1)?.text).toBe(
       "I heard confirm allows. Nothing was answered; look at the screen.",
     );
     expect(r.methods().filter((m) => m === "voice.confirm")).toHaveLength(1);
     expect(r.approvals.state).toBeUndefined();
     // Used up: a second try reaches nothing.
-    expect(await r.approvals.heard("confirm allow")).toBe(false);
+    expect(await r.approvals.heard("confirm allow", r.now())).toBe(false);
   });
   it("drops the read-back heard back, and what began before the window opened", async () => {
     const r = rig();
@@ -263,21 +282,119 @@ describe("confirming a spoken answer", () => {
     expect(
       await r.approvals.heard("allow it, say confirm allow, or never mind", {
         startedAt: Date.now(),
-        whilePlaying: true,
+        overOwnVoice: true,
       }),
     ).toBe("dropped");
     // An utterance that began during the read-back.
     expect(
-      await r.approvals.heard("confirm allow", { startedAt: before }),
+      await r.approvals.heard("confirm allow", {
+        startedAt: before,
+        overOwnVoice: false,
+      }),
     ).toBe("dropped");
     expect(r.methods()).not.toContain("voice.confirm");
     expect(r.approvals.state?.phase).toBe("open");
+  });
+  it("fails closed on an utterance the capture can't say began inside the window", async () => {
+    const r = rig();
+    await proposed(r);
+    await r.readBack();
+    // A final with no start (finalized audio from before, a stray platform final).
+    expect(await r.approvals.heard("confirm allow")).toBe("dropped");
+    expect(
+      await r.approvals.heard("confirm allow", { overOwnVoice: false }),
+    ).toBe("dropped");
+    expect(
+      await r.approvals.heard("confirm allow", {
+        startedAt: Number.NaN,
+        overOwnVoice: false,
+      }),
+    ).toBe("dropped");
+    expect(r.methods()).not.toContain("voice.confirm");
+  });
+  it("hears the confirmation over another speaker: only its own voice's echo is checked", async () => {
+    const r = rig();
+    await proposed(r);
+    await r.readBack();
+    // Said while a speaker of this computer it can't see may play, not over its own voice:
+    // "confirm allow" is in the read-back, but it was never said over it.
+    expect(await r.approvals.heard("confirm allow", r.now())).toBe("sent");
+    expect(r.methods()).toContain("voice.confirm");
+  });
+  it("checks the window itself, not only its timer", async () => {
+    const r = rig();
+    await proposed(r);
+    await r.readBack();
+    // The timer is late (a busy page, a sleeping device): the clock says it is over.
+    vi.setSystemTime(Date.now() + CONFIRM_WINDOW_MS + 1);
+    expect(await r.approvals.heard("confirm allow", r.now())).toBe("cancelled");
+    expect(r.methods()).not.toContain("voice.confirm");
+    expect(r.methods()).toContain("voice.cancel");
+    expect(r.notices.at(-1)).toMatch(/took too long/);
+  });
+  for (const how of ["stopped", "failed", "preempted"] as const)
+    it(`a read-back that ended ${how} opens no window, and answers nothing`, async () => {
+      const r = rig();
+      await proposed(r);
+      r.finish(how);
+      await vi.advanceTimersByTimeAsync(ECHO_TAIL_MS + 10);
+      expect(r.approvals.state).toBeUndefined();
+      expect(r.methods()).toEqual(["voice.session", "voice.cancel"]);
+      expect(r.notices.at(-1)).toMatch(/wasn't read back in full/);
+      // Nothing more is said: Quiet, or no voice, or something else of twr's speaks.
+      expect(r.said).toHaveLength(1);
+      expect(r.log).not.toContain("chime");
+      expect(await r.approvals.heard("confirm allow", r.now())).toBe(false);
+    });
+  it("chimes as the read-back ends, before its echo gap", async () => {
+    const r = rig();
+    await proposed(r);
+    r.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.log).toEqual(["chime"]);
+    expect(r.approvals.state?.phase).toBe("reading");
+  });
+  it("stops the read-back when it ends while being said", async () => {
+    const r = rig();
+    await proposed(r);
+    await r.approvals.cancel("left");
+    expect(r.log).toEqual(["stop readback"]);
+    // Once it was said, there is nothing to stop.
+    await proposed(r);
+    await r.readBack();
+    await r.approvals.cancel("left");
+    expect(r.log).toEqual(["stop readback", "chime"]);
+  });
+  it("is off while a screen reader runs, and with a capture that can't vouch for its utterances", async () => {
+    const r = rig();
+    await proposed(r);
+    r.approvals.suppress("A screen reader is on");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.approvals.state).toBeUndefined();
+    expect(r.methods()).toContain("voice.cancel");
+    expect(await r.approvals.param()).toBeUndefined();
+    expect(r.approvals.problem).toBe("A screen reader is on");
+    expect(
+      r.approvals.handBack(
+        { action: "confirm", proposal: proposal() },
+        "allow it",
+      ),
+    ).toBeUndefined();
+    r.approvals.suppress(undefined);
+    expect(await r.approvals.param()).toEqual({ session: "s-1" });
+    // A recognizer that can't say when each utterance began.
+    r.approvals.setCapture({ utterances: false });
+    expect(await r.approvals.param()).toBeUndefined();
+    expect(r.approvals.problem).toMatch(/can't tell when/);
+    r.approvals.setCapture({ utterances: true });
+    expect(await r.approvals.param()).toEqual({ session: "s-1" });
+    expect(r.approvals.problem).toBeUndefined();
   });
   it("cancels on “never mind”, with voice.cancel", async () => {
     const r = rig();
     await proposed(r);
     await r.readBack();
-    expect(await r.approvals.heard("Never mind.")).toBe("cancelled");
+    expect(await r.approvals.heard("Never mind.", r.now())).toBe("cancelled");
     expect(r.calls.at(-1)).toEqual({
       method: "voice.cancel",
       params: { token: "tok-1", session: "s-1" },
@@ -285,10 +402,11 @@ describe("confirming a spoken answer", () => {
     expect(r.said.at(-1)?.text).toBe("Nothing was answered.");
     expect(r.approvals.state).toBeUndefined();
   });
-  it("never opens the window after a read-back that was cut short or not said", async () => {
-    for (const end of ["cut", "failed", "rejected"] as const) {
+  it("never opens the window after a read-back that was cut short, not said, or rejected", async () => {
+    for (const end of ["stopped", "failed", "rejected"] as const) {
       const r = rig();
       await proposed(r);
+      // Rejected: voice ended under it on the phone (VOICE_ENDED).
       if (end === "rejected") r.fail(new Error("Voice ended"));
       else r.finish(end);
       await vi.advanceTimersByTimeAsync(0);
@@ -303,7 +421,7 @@ describe("confirming a spoken answer", () => {
       // Its echo gap passing opens nothing, and a confirmation is not taken.
       await vi.advanceTimersByTimeAsync(ECHO_TAIL_MS + CONFIRM_WINDOW_MS);
       expect(r.approvals.state).toBeUndefined();
-      expect(await r.approvals.heard("confirm allow")).toBe(false);
+      expect(await r.approvals.heard("confirm allow", r.now())).toBe(false);
       expect(r.methods()).not.toContain("voice.confirm");
     }
   });
@@ -365,6 +483,59 @@ describe("confirming a spoken answer", () => {
     expect(answer).not.toHaveBeenCalled();
     expect(r.approvals.state?.phase).toBe("reading");
   });
+  for (const [label, cancel] of [
+    ["says it cancelled nothing", async () => ({ cancelled: false })],
+    [
+      "fails",
+      async () => {
+        throw new Error("box_offline");
+      },
+    ],
+  ] as const)
+    it(`the Confirm button answers nothing when the hub ${label}`, async () => {
+      const r = rig({ cancel });
+      await proposed(r);
+      await r.readBack();
+      const answer = vi.fn(async () => {});
+      await expect(r.approvals.confirmByButton(answer, item())).rejects.toThrow(
+        /nothing was answered/,
+      );
+      expect(answer).not.toHaveBeenCalled();
+      expect(r.approvals.state).toBeUndefined();
+    });
+  it("the Confirm button answers nothing once the user left meanwhile", async () => {
+    const waiting: (() => void)[] = [];
+    const release = () => waiting.splice(0).forEach((go) => go());
+    const r = rig({
+      cancel: () =>
+        new Promise((resolve) =>
+          waiting.push(() => resolve({ cancelled: true })),
+        ),
+    });
+    await proposed(r);
+    await r.readBack();
+    const answer = vi.fn(async () => {});
+    const pressed = r.approvals.confirmByButton(answer, item());
+    await vi.advanceTimersByTimeAsync(0);
+    // Hands-free stopped, another workspace: it ends while the hub is asked.
+    await r.approvals.cancel("left");
+    release();
+    await pressed;
+    expect(answer).not.toHaveBeenCalled();
+    expect(r.said.map((s) => s.text)).not.toContain("Allowed web.");
+  });
+  it("the Confirm button's failure to answer reaches its caller", async () => {
+    const r = rig();
+    await proposed(r);
+    await r.readBack();
+    await expect(
+      r.approvals.confirmByButton(async () => {
+        throw new Error("conflict: revision 3 is gone");
+      }, item()),
+    ).rejects.toThrow(/revision 3/);
+    expect(r.approvals.state).toBeUndefined();
+    expect(r.said.map((s) => s.text)).not.toContain("Allowed web.");
+  });
   it("a screen-only request: says so and marks it", async () => {
     const r = rig();
     r.approvals.setEnabled(true);
@@ -397,14 +568,14 @@ describe("how a spoken answer went (a phone's haptic)", () => {
     taken.approvals.onOutcome = (o) => void outcomes.push(o);
     await proposed(taken);
     await taken.readBack();
-    await taken.approvals.heard("confirm allow");
+    await taken.approvals.heard("confirm allow", taken.now());
     const refused = rig({
       confirm: () => Promise.reject(new Error("voice_mismatch: Not that.")),
     });
     refused.approvals.onOutcome = (o) => void outcomes.push(o);
     await proposed(refused);
     await refused.readBack();
-    await refused.approvals.heard("confirm allows");
+    await refused.approvals.heard("confirm allows", refused.now());
     const screen = rig();
     screen.approvals.onOutcome = (o) => void outcomes.push(o);
     screen.approvals.setEnabled(true);
@@ -417,7 +588,7 @@ describe("how a spoken answer went (a phone's haptic)", () => {
     cancelled.approvals.onOutcome = (o) => void outcomes.push(o);
     await proposed(cancelled);
     await cancelled.readBack();
-    await cancelled.approvals.heard("never mind");
+    await cancelled.approvals.heard("never mind", cancelled.now());
     expect(outcomes).toEqual(["confirmed", "refused", "screen"]);
   });
 });

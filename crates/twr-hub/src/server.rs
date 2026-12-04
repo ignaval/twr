@@ -57,7 +57,8 @@
 //! | `voice.confirm`     | `{token, session, phrase}` (users only)             | `{applied: true, attn_id, revision, thread, option, verb, said, event}`: answers a spoken proposal's item as a tap would, recorded with `ext.twr.voice`; the token is used up either way; `voice_unknown`, `voice_expired`, `voice_mismatch`, `voice_changed` (`hub::voice`) |
 //! | `voice.cancel`      | `{token, session}` (users only)                     | `{cancelled}`: burns the caller's own proposal ("never mind") |
 //! | `voice.session`     | - (users only)                                      | `{session}`: a spoken-approval session for this client (its identity and the process that opened its connection), to name in `say` `voice_confirm`, `voice.confirm` and `voice.cancel`; it ends when the client's last connection closes (`hub::voice`) |
-//! | `briefing`          | `{workspace?, kind?: "catch_up" \| "needs_me", since?}` | `{workspace, kind, generated_at, since?, lines: [{thread, thread_name, state, text, attn_id?}], summary, counts}`, composed by the hub, nothing recorded (`hub::briefing`) |
+//! | `voice.session_end` | `{session?}` (users only)                           | `{ended}`: ends the caller's own session `session`, or all of its sessions without one, with their proposals (hands-free stopping; the gateway for a phone whose connection closed) |
+//! | `briefing`          | `{workspace?, kind?: "catch_up" \| "needs_me", since?}` | `{workspace, kind, generated_at, since?, lines: [{thread, thread_name, state, text, spoken, attn_id?}], summary, counts}`, composed by the hub, nothing recorded (`hub::briefing`) |
 //! | `report.write`      | `{thread, turn?, summary, grade}`                   | `{thread, turn, report, decision, review, summary}` |
 //! | `attach.begin`      | `{thread, force?}`                                  | `{thread, lease, argv, cwd, env, session_id, runtime, box?, trust_prompt?}` |
 //! | `attach.child`      | `{thread, pid, start_time}` (on the connection that attached) | `{thread}` |
@@ -830,6 +831,7 @@ pub const METHODS: &[&str] = &[
     "voice.confirm",
     "voice.cancel",
     "voice.session",
+    "voice.session_end",
     "briefing",
     "report.write",
     "attach.begin",
@@ -3447,6 +3449,9 @@ fn call(
         "voice.session" => hub.voice_session(caller, &conn.voice_client(caller)),
         "voice.confirm" => hub.voice_confirm(params(p)?, caller, &conn.voice_client(caller)),
         "voice.cancel" => hub.voice_cancel(params(p)?, caller, &conn.voice_client(caller)),
+        "voice.session_end" => {
+            hub.voice_session_end(params(p)?, caller, &conn.voice_client(caller))
+        }
         // Composed by the hub from its state; nothing recorded (`hub::briefing`).
         "briefing" => hub.briefing(params(p)?),
         "attention.respond" => {
