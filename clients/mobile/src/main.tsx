@@ -115,6 +115,8 @@ function Mobile() {
   const folderGeneration = useRef(0);
   const host = useRef<RemoteHost>(null);
   const voice = useRef<ReturnType<typeof mobileVoice>>(undefined);
+  /** The app is on screen (Capacitor's `appStateChange`). */
+  const appActive = useRef(true);
   const switchTail = useRef<Promise<unknown>>(Promise.resolve());
   function queueSwitch<T>(job: () => Promise<T>): Promise<T> {
     const pending = switchTail.current.catch(() => {}).then(job);
@@ -240,9 +242,15 @@ function Mobile() {
       // for their save's delay are saved now.
       if (!isActive) void saveNow();
       if (isActive) void clearDeliveredNotifications();
+      appActive.current = isActive;
       if (host.current) {
-        host.current.setForeground(isActive);
-        if (isActive) {
+        // Voice kept on in the background (docs/mobile.md) needs the hub: its connection
+        // stays as on screen until voice ends there (`onBackground` below), and the hub
+        // hears that nobody is looking.
+        const kept = !isActive && !!voice.current?.phone.keepsInBackground();
+        host.current.setForeground(isActive || kept);
+        if (kept) host.current.setLooking(false);
+        else if (isActive) {
           const remote = host.current;
           const hubId = activeHub.current?.id;
           void remote
@@ -444,6 +452,17 @@ function Mobile() {
       if (voice.current) {
         api.nativeVoice = voice.current;
         api.readAloudVoices = voice.current.voices;
+        // Voice that went on in the background has ended there: the connection closes after
+        // its grace, as it does when twr leaves the screen.
+        voice.current.phone.onBackground(({ background, kept }) => {
+          if (
+            background &&
+            !kept &&
+            !appActive.current &&
+            host.current === started
+          )
+            started.setForeground(false);
+        });
       }
       window.twr = api;
       document.documentElement.dataset.mobile = "true";

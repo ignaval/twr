@@ -9,6 +9,7 @@ vi.mock("@capacitor/core", () => ({
 import {
   createMobileVoice,
   mobileVoice,
+  remoteAction,
   speakerState,
   type VoicePlugin,
   type VoicePluginEvent,
@@ -49,8 +50,14 @@ const hubVoices = {
 };
 
 function rig(
-  options: { speakFails?: string; audioFails?: string; hub?: any } = {},
+  options: {
+    speakFails?: string;
+    audioFails?: string;
+    hub?: any;
+    background?: boolean;
+  } = {},
 ) {
+  let backgroundEnabled = options.background === true;
   let native: ((event: VoicePluginEvent) => void) | undefined;
   const removed = vi.fn(async () => {});
   const plugin = {
@@ -95,6 +102,24 @@ function rig(
         },
       ],
     })),
+    capabilities: vi.fn(async () => ({
+      background: true,
+      backgroundEnabled,
+      backgroundActive: false,
+      headsetControls: true,
+      headsetLongPress: false,
+      haptics: true,
+      liveActivity: true,
+    })),
+    setBackground: vi.fn(async ({ enabled }: { enabled: boolean }) => {
+      backgroundEnabled = enabled;
+      return { enabled };
+    }),
+    setSession: vi.fn(async () => {}),
+    haptic: vi.fn(async () => {}),
+    liveActivityStart: vi.fn(async () => ({ started: true })),
+    liveActivityUpdate: vi.fn(async () => {}),
+    liveActivityEnd: vi.fn(async () => {}),
     addListener: vi.fn(async (_name: "voice", callback) => {
       native = callback;
       return { remove: removed };
@@ -555,5 +580,164 @@ describe("mobile voice", () => {
       install: { model: "piper-en", phase: "error", error: "disk full" },
     });
     await expect(failing).rejects.toThrow("disk full");
+  });
+
+  it("tells the plugin when a session is on, with the dock's words only", async () => {
+    const r = rig();
+    await flush();
+    expect(r.plugin.setSession).not.toHaveBeenCalled();
+    await r.voice.start({ mode: "hands-free", hint: [] });
+    expect(r.plugin.setSession).toHaveBeenLastCalledWith({
+      active: true,
+      state: "idle",
+      waiting: 0,
+    });
+    r.voice.phone.show({ state: "listening", waiting: 2.7 });
+    expect(r.plugin.setSession).toHaveBeenLastCalledWith({
+      active: true,
+      state: "listening",
+      waiting: 2,
+    });
+    // Nothing changed, nothing sent.
+    const calls = r.plugin.setSession.mock.calls.length;
+    r.voice.phone.show({ state: "listening" });
+    expect(r.plugin.setSession.mock.calls.length).toBe(calls);
+    // Hands-free ends but the phone's speaker still reads: still on.
+    r.gateway({
+      type: "voice-device-speaker",
+      speaker: { running: true, playing: true, paused: false, queued: 0 },
+    });
+    await r.voice.cancel();
+    expect(r.plugin.setSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({ active: true }),
+    );
+    r.gateway({
+      type: "voice-device-speaker",
+      speaker: { running: false, playing: false, paused: false, queued: 0 },
+    });
+    expect(r.plugin.setSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({ active: false }),
+    );
+    r.voice.dispose();
+  });
+
+  it("keeps voice in the background only with the setting on and a session", async () => {
+    const r = rig();
+    await flush();
+    await r.voice.start({ mode: "hands-free", hint: [] });
+    expect(r.voice.phone.keepsInBackground()).toBe(false);
+    const caps = await r.voice.phone.setBackground(true);
+    expect(r.plugin.setBackground).toHaveBeenCalledWith({ enabled: true });
+    expect(caps.backgroundEnabled).toBe(true);
+    expect(r.voice.phone.keepsInBackground()).toBe(true);
+    // A recognition error ends hands-free: nothing is kept.
+    r.native({ type: "error", message: "Speech recognition stopped" });
+    expect(r.voice.phone.keepsInBackground()).toBe(false);
+    expect(r.plugin.setSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({ active: false }),
+    );
+    r.voice.dispose();
+  });
+
+  it("reads the saved setting from the phone at start", async () => {
+    const r = rig({ background: true });
+    await flush();
+    await r.voice.start({ mode: "hands-free", hint: [] });
+    expect(r.voice.phone.keepsInBackground()).toBe(true);
+    await r.voice.stop();
+    expect(r.voice.phone.keepsInBackground()).toBe(false);
+    r.voice.dispose();
+  });
+
+  it("passes background and media control events on, and keeps them from the composer", async () => {
+    const r = rig();
+    await flush();
+    const background: unknown[] = [];
+    const remote: unknown[] = [];
+    const offBackground = r.voice.phone.onBackground((state) =>
+      background.push(state),
+    );
+    r.voice.phone.onRemote((command, source) => remote.push([command, source]));
+    r.native({ type: "background", background: true, kept: true });
+    r.native({ type: "remote", command: "togglePlayPause", source: "media" });
+    r.native({ type: "remote", command: "stop", source: "notification" });
+    r.native({ type: "remote" });
+    offBackground();
+    r.native({ type: "background", background: false, kept: false });
+    expect(background).toEqual([{ background: true, kept: true }]);
+    expect(remote).toEqual([
+      ["togglePlayPause", "media"],
+      ["stop", "notification"],
+    ]);
+    expect(r.events).toEqual([]);
+    r.voice.dispose();
+  });
+
+  it("stops this phone's speaker when the notification's Stop ends voice", async () => {
+    const r = rig();
+    await flush();
+    r.native({ type: "remote", command: "stop", source: "media" });
+    r.native({ type: "remote", command: "stop", source: "notification" });
+    expect(r.request).not.toHaveBeenCalled();
+    r.gateway({
+      type: "voice-device-speaker",
+      speaker: { running: true, playing: true, paused: false, queued: 0 },
+    });
+    r.native({ type: "remote", command: "stop", source: "notification" });
+    expect(r.request).toHaveBeenCalledWith(
+      "voice-speaker",
+      { op: "stop" },
+      expect.any(Number),
+    );
+    r.voice.dispose();
+  });
+
+  it("drives haptics and the Live Activity with counts and a state", async () => {
+    const r = rig();
+    await flush();
+    r.voice.phone.show({ waiting: 3 });
+    expect(await r.voice.phone.liveActivity.start({ state: "listening" })).toBe(
+      true,
+    );
+    expect(r.plugin.liveActivityStart).toHaveBeenCalledWith({
+      state: "listening",
+      waiting: 3,
+    });
+    r.voice.phone.liveActivity.update({ state: "speaking", waiting: 1 });
+    expect(r.plugin.liveActivityUpdate).toHaveBeenCalledWith({
+      state: "speaking",
+      waiting: 1,
+    });
+    r.voice.phone.liveActivity.end();
+    expect(r.plugin.liveActivityEnd).toHaveBeenCalled();
+    r.voice.phone.haptic("confirm");
+    expect(r.plugin.haptic).toHaveBeenCalledWith({ kind: "confirm" });
+    r.plugin.liveActivityStart.mockRejectedValueOnce(new Error("not here"));
+    expect(await r.voice.phone.liveActivity.start()).toBe(false);
+    r.voice.dispose();
+    // Letting go of the hub ends the session and the Live Activity.
+    expect(r.plugin.liveActivityEnd).toHaveBeenCalledTimes(2);
+  });
+
+  it("maps media controls to what voice does", () => {
+    const idle = { speaking: false, handsFree: false };
+    const speaking = { speaking: true, handsFree: true };
+    const listening = { speaking: false, handsFree: true };
+    expect(remoteAction("togglePlayPause", idle)).toBe("startHandsFree");
+    expect(remoteAction("togglePlayPause", speaking)).toBe("quiet");
+    expect(remoteAction("togglePlayPause", listening)).toBe("endHandsFree");
+    expect(remoteAction("play", idle)).toBe("startHandsFree");
+    expect(remoteAction("play", listening)).toBeUndefined();
+    expect(remoteAction("pause", speaking)).toBe("quiet");
+    expect(remoteAction("pause", listening)).toBe("endHandsFree");
+    expect(remoteAction("pause", idle)).toBeUndefined();
+    expect(remoteAction("stop", idle)).toBe("stop");
+    expect(remoteAction("talkStart", idle)).toBe("talkStart");
+    expect(
+      remoteAction("talkStart", { speaking: true, handsFree: false }),
+    ).toBe("quiet");
+    expect(remoteAction("talkStart", listening)).toBeUndefined();
+    expect(remoteAction("talkEnd", { ...idle, talking: true })).toBe("talkEnd");
+    expect(remoteAction("talkEnd", idle)).toBeUndefined();
   });
 });

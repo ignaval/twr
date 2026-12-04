@@ -1,22 +1,34 @@
 package tools.twr.mobile.dev;
 
 import android.Manifest;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
+import android.media.MediaMetadata;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.util.Base64;
+import android.view.HapticFeedbackConstants;
+import android.view.KeyEvent;
+import android.view.View;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
+import androidx.core.app.NotificationManagerCompat;
 import androidx.lifecycle.Lifecycle;
 import com.getcapacitor.*;
 import com.getcapacitor.annotation.CapacitorPlugin;
@@ -41,13 +53,22 @@ import java.util.Set;
  * offline, and the audio may go to its service ({@code status} says {@code local: false}).
  * Android has no continuous recognition: hands-free restarts the recognizer after each result,
  * no-match or speech timeout, after a short backoff, so a word said in that gap can be missed.
- * Foreground only: pausing the app ends recognition and the voice (an {@code error} event with
- * {@code background: true}). Every event is one {@code voice} listener call with a {@code type};
- * recognizer calls and state stay on the main thread, AudioTrack calls on its own thread.
+ * Foreground only by default: pausing the app ends recognition and the voice (an {@code error}
+ * event with {@code background: true}). With "Keep voice on in the background"
+ * ({@code setBackground}, off by default) and a session the JS side reported on
+ * ({@code setSession}), {@link TwrVoiceService} keeps it going: a hands-free session begun on
+ * screen keeps listening and the voice keeps reading, with an ongoing notification and Stop
+ * ({@link VoiceBackgroundPolicy}). While a session is on, a media session takes the headset's
+ * buttons ({@link VoiceMediaKeys}) and reports them as {@code remote} events. Every event is
+ * one {@code voice} listener call with a {@code type}; recognizer calls and state stay on the
+ * main thread, AudioTrack calls on its own thread.
  */
 @CapacitorPlugin(
         name = "TwrVoice",
-        permissions = {@Permission(alias = "microphone", strings = {Manifest.permission.RECORD_AUDIO})})
+        permissions = {
+            @Permission(alias = "microphone", strings = {Manifest.permission.RECORD_AUDIO}),
+            @Permission(alias = "notifications", strings = {Manifest.permission.POST_NOTIFICATIONS})
+        })
 public class TwrVoicePlugin extends Plugin {
     private static final long RESTART_AFTER_RESULT = 250, RESTART_AFTER_SILENCE = 500, RESTART_WHEN_BUSY = 1000;
     private static final long FINAL_WAIT = 3000;
@@ -110,6 +131,18 @@ public class TwrVoicePlugin extends Plugin {
     private Handler audio;
     private Clip clip;
 
+    /** Settings › Voice › Keep voice on in the background, kept on the phone (off by default). */
+    private static final String PREFS = "twr-voice", BACKGROUND = "background";
+    /** A hands-free session or reading aloud is on, as the JS session last said ({@code setSession}). */
+    private boolean voiceOn;
+    private String voiceState = "idle";
+    private int waiting;
+    /** twr is in the background and voice went on there. */
+    private boolean keptInBackground;
+    /** The headset's buttons, while voice is on. */
+    private MediaSession media;
+    private final VoiceMediaKeys keys = new VoiceMediaKeys();
+
     private void emit(JSObject data) {
         notifyListeners("voice", data);
     }
@@ -120,6 +153,7 @@ public class TwrVoicePlugin extends Plugin {
 
     @Override
     public void load() {
+        TwrVoiceService.onStop = () -> main.post(this::stopFromNotification);
         audioThread = new HandlerThread("twr-voice-audio");
         audioThread.start();
         audio = new Handler(audioThread.getLooper());
@@ -210,6 +244,8 @@ public class TwrVoicePlugin extends Plugin {
             return;
         }
         if ("push".equals(mode)) speechStarted();
+        // A hands-free session under a service of media playback only: now of type microphone.
+        syncService();
         call.resolve();
     }
 
@@ -414,15 +450,43 @@ public class TwrVoicePlugin extends Plugin {
     protected void handleOnPause() {
         main.post(() -> {
             boolean active = listening || recognizer != null || speaking != null || clip != null;
+            boolean keep = VoiceBackgroundPolicy.keepVoice(backgroundEnabled(), voiceOn, TwrVoiceService.running);
+            if (keep) {
+                keptInBackground = true;
+                // The microphone stays on only for a hands-free session begun on screen, under a
+                // service of type microphone; a push recording ends here with what it heard.
+                if (!VoiceBackgroundPolicy.keepMicrophone(true, handsFreeListening(), TwrVoiceService.microphone)) {
+                    boolean push = "push".equals(mode) && listening;
+                    String heard = partial;
+                    teardown();
+                    if (push) emit(event("final").put("text", heard));
+                }
+                emit(event("background").put("background", true).put("kept", true));
+                return;
+            }
             teardown();
             stopVoice();
+            emit(event("background").put("background", true).put("kept", false));
             if (active) emit(event("error").put("message", "Voice mode stops while twr is in the background").put("background", true));
+        });
+    }
+
+    @Override
+    protected void handleOnResume() {
+        main.post(() -> {
+            keptInBackground = false;
+            emit(event("background").put("background", false).put("kept", false));
+            // A service that could not start while twr was away starts now.
+            syncService();
         });
     }
 
     @Override
     protected void handleOnDestroy() {
         main.post(() -> {
+            TwrVoiceService.onStop = null;
+            TwrVoiceService.stop(getContext());
+            releaseMedia();
             teardown();
             stopPlayback();
             if (audioThread != null) audioThread.quitSafely();
@@ -692,7 +756,7 @@ public class TwrVoicePlugin extends Plugin {
         long limit = (long) MAX_QUEUED * sampleRate;
         final Clip c;
         if (seq == 0) {
-            if (!resumed()) {
+            if (!resumed() && !keptInBackground) {
                 call.reject("Voice mode works while twr is open");
                 return;
             }
@@ -871,5 +935,244 @@ public class TwrVoicePlugin extends Plugin {
             c.track.release();
             c.track = null;
         }
+    }
+
+    // ---- Background, headset controls, haptics
+
+    private SharedPreferences prefs() {
+        return getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    private boolean backgroundEnabled() {
+        return prefs().getBoolean(BACKGROUND, false);
+    }
+
+    private boolean handsFreeListening() {
+        return listening && "hands-free".equals(mode);
+    }
+
+    private String notificationsState() {
+        return NotificationManagerCompat.from(getContext()).areNotificationsEnabled() ? "granted" : "denied";
+    }
+
+    private boolean hasVibrator() {
+        Vibrator vibrator = vibrator();
+        return vibrator != null && vibrator.hasVibrator();
+    }
+
+    private Vibrator vibrator() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            VibratorManager manager = getContext().getSystemService(VibratorManager.class);
+            return manager == null ? null : manager.getDefaultVibrator();
+        }
+        return (Vibrator) getContext().getSystemService(Context.VIBRATOR_SERVICE);
+    }
+
+    @PluginMethod
+    public void capabilities(PluginCall call) {
+        main.post(() -> call.resolve(new JSObject()
+                .put("background", true)
+                .put("backgroundEnabled", backgroundEnabled())
+                .put("backgroundActive", keptInBackground)
+                .put("headsetControls", true)
+                .put("headsetLongPress", true)
+                .put("haptics", hasVibrator())
+                // Android's equivalent is the background notification.
+                .put("liveActivity", false)
+                .put("notifications", notificationsState())));
+    }
+
+    /**
+     * Settings › Voice › Keep voice on in the background. Turning it on asks for notifications
+     * on Android 13+ (the service's notification; voice goes on without it, unseen in the
+     * shade). It applies at once to a session that is on.
+     */
+    @PluginMethod
+    public void setBackground(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+        prefs().edit().putBoolean(BACKGROUND, enabled).apply();
+        if (enabled && Build.VERSION.SDK_INT >= 33 && getPermissionState("notifications") != PermissionState.GRANTED) {
+            requestPermissionForAlias("notifications", call, "notificationsAnswered");
+            return;
+        }
+        main.post(() -> {
+            syncService();
+            call.resolve(new JSObject().put("enabled", enabled).put("notifications", notificationsState()));
+        });
+    }
+
+    @PermissionCallback
+    private void notificationsAnswered(PluginCall call) {
+        main.post(() -> {
+            syncService();
+            call.resolve(new JSObject().put("enabled", backgroundEnabled()).put("notifications", notificationsState()));
+        });
+    }
+
+    /**
+     * What the JS session does: {@code active} while a hands-free session or reading aloud is on
+     * (what may go on in the background, and what the headset's buttons control), {@code state}
+     * and {@code waiting}, the requests waiting on the user (the notification's words).
+     */
+    @PluginMethod
+    public void setSession(PluginCall call) {
+        boolean active = Boolean.TRUE.equals(call.getBoolean("active", false));
+        String state = VoiceStatusText.state(call.getString("state"));
+        int count = VoiceStatusText.waiting(call.getInt("waiting"));
+        main.post(() -> {
+            voiceOn = active;
+            voiceState = state;
+            waiting = count;
+            if (active) registerMedia();
+            else releaseMedia();
+            if (!active && keptInBackground) {
+                // Voice ended while twr was away: nothing goes on listening or playing.
+                keptInBackground = false;
+                teardown();
+                stopVoice();
+                emit(event("background").put("background", true).put("kept", false));
+            }
+            syncService();
+            call.resolve();
+        });
+    }
+
+    /**
+     * Runs, retypes, updates or stops {@link TwrVoiceService} as the setting and the session
+     * say. It starts (or gains the microphone type) only while twr is on screen.
+     */
+    private void syncService() {
+        Context context = getContext();
+        if (!VoiceBackgroundPolicy.wantService(backgroundEnabled(), voiceOn)) {
+            if (TwrVoiceService.running) TwrVoiceService.stop(context);
+            return;
+        }
+        String text = VoiceStatusText.notification(voiceState, waiting);
+        boolean mic = VoiceBackgroundPolicy.serviceMicrophone(handsFreeListening(),
+                getPermissionState("microphone") == PermissionState.GRANTED);
+        if (resumed() && (!TwrVoiceService.running || (mic && !TwrVoiceService.microphone))) {
+            TwrVoiceService.start(context, text, mic);
+        } else {
+            TwrVoiceService.update(context, text);
+        }
+    }
+
+    /** The notification's Stop: voice ends now, whatever JS does next. */
+    private void stopFromNotification() {
+        boolean away = !resumed();
+        keptInBackground = false;
+        voiceOn = false;
+        releaseMedia();
+        teardown();
+        stopVoice();
+        emit(event("remote").put("command", "stop").put("source", "notification"));
+        emit(event("error").put("message", "Voice stopped from its notification").put("background", away));
+    }
+
+    /**
+     * The headset's buttons (and a watch's, the lock screen's media controls) while voice is on,
+     * as {@code remote} events: JS decides what they do. Released when voice ends, so twr never
+     * takes the media keys otherwise. Android sends them to the app that played audio last.
+     */
+    private void registerMedia() {
+        if (media == null) {
+            MediaSession session = new MediaSession(getContext(), "twr-voice");
+            session.setCallback(new MediaSession.Callback() {
+                @Override
+                public boolean onMediaButtonEvent(Intent intent) {
+                    KeyEvent key = Build.VERSION.SDK_INT >= 33
+                            ? intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent.class)
+                            : intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                    if (key == null || !VoiceMediaKeys.handles(key.getKeyCode())) return super.onMediaButtonEvent(intent);
+                    remote(keys.onKey(key.getAction() == KeyEvent.ACTION_DOWN, key.getKeyCode(), key.getRepeatCount(),
+                            (key.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0));
+                    return true;
+                }
+                @Override public void onPlay() { remote("play"); }
+                @Override public void onPause() { remote("pause"); }
+                @Override public void onStop() { remote("stop"); }
+            }, main);
+            session.setPlaybackState(new PlaybackState.Builder()
+                    .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+                            | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP)
+                    .setState(PlaybackState.STATE_PLAYING, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f)
+                    .build());
+            session.setActive(true);
+            media = session;
+        }
+        // Now Playing says "twr" and the state, nothing else.
+        media.setMetadata(new MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, "twr")
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, VoiceStatusText.label(voiceState))
+                .build());
+    }
+
+    private void releaseMedia() {
+        remote(keys.reset());
+        if (media == null) return;
+        media.setActive(false);
+        media.release();
+        media = null;
+    }
+
+    private void remote(String command) {
+        if (command != null) emit(event("remote").put("command", command).put("source", "media"));
+    }
+
+    @PluginMethod
+    public void haptic(PluginCall call) {
+        String kind = call.getString("kind", "");
+        if (!VoiceStatusText.HAPTICS.contains(kind)) {
+            call.reject("A haptic is one of " + String.join(", ", VoiceStatusText.HAPTICS));
+            return;
+        }
+        main.post(() -> {
+            View view = getBridge() == null ? null : getBridge().getWebView();
+            int feedback;
+            switch (kind) {
+                case "tick": feedback = HapticFeedbackConstants.CLOCK_TICK; break;
+                case "listening": feedback = Build.VERSION.SDK_INT >= 30 ? HapticFeedbackConstants.GESTURE_START : HapticFeedbackConstants.VIRTUAL_KEY; break;
+                case "confirm": feedback = Build.VERSION.SDK_INT >= 30 ? HapticFeedbackConstants.CONFIRM : HapticFeedbackConstants.LONG_PRESS; break;
+                default: feedback = Build.VERSION.SDK_INT >= 30 ? HapticFeedbackConstants.REJECT : HapticFeedbackConstants.LONG_PRESS; break;
+            }
+            // The web view's haptics follow the phone's touch feedback setting; without a view
+            // on screen, the vibrator's own short effects.
+            if (view != null && view.isAttachedToWindow()) view.performHapticFeedback(feedback);
+            else vibrate(kind);
+            call.resolve();
+        });
+    }
+
+    private void vibrate(String kind) {
+        Vibrator vibrator = vibrator();
+        if (vibrator == null || !vibrator.hasVibrator()) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                int effect = "tick".equals(kind) ? VibrationEffect.EFFECT_TICK
+                        : "listening".equals(kind) ? VibrationEffect.EFFECT_CLICK
+                        : "confirm".equals(kind) ? VibrationEffect.EFFECT_DOUBLE_CLICK : VibrationEffect.EFFECT_HEAVY_CLICK;
+                vibrator.vibrate(VibrationEffect.createPredefined(effect));
+            } else if (Build.VERSION.SDK_INT >= 26) {
+                vibrator.vibrate(VibrationEffect.createOneShot(20, VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                vibrator.vibrate(20);
+            }
+        } catch (RuntimeException ignored) {}
+    }
+
+    /** iOS's Live Activity; Android's equivalent is the background notification. */
+    @PluginMethod
+    public void liveActivityStart(PluginCall call) {
+        call.resolve(new JSObject().put("started", false));
+    }
+
+    @PluginMethod
+    public void liveActivityUpdate(PluginCall call) {
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void liveActivityEnd(PluginCall call) {
+        call.resolve();
     }
 }

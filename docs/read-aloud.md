@@ -108,6 +108,12 @@ turn completion, provided it came after the last tool call or result. Commentary
 maintenance turns and withdrawn turns are silent. A running follow ends with the turn.
 A new follow of a completed turn can also read qualifying finals stored after it ended.
 
+Claude Code is one of those. Its text streams, but nothing in it says whether it is the
+answer until it has all arrived: a model message often has text and then a tool call, and only
+the message's end (`stop_reason`) tells the two apart, after the last word. Even
+`end_turn` is not final, as a Stop hook can send the turn on. Reading its text as it streams
+would read commentary as the answer, so it is read once the turn ends.
+
 Stop ends a follow, skip drops the rest of the current message, and pause works as for
 other messages. A targeted follow affects only the speaker it reaches. With live reading
 on, follow takes over playback of that turn's reply so it is read once. See

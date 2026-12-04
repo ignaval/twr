@@ -273,6 +273,23 @@ describe("saying a text on this device", () => {
       stopSpeaking: vi.fn(async () => {}),
       playAudio: vi.fn(async () => {}),
       voices: vi.fn(async () => ({ voices: [] })),
+      capabilities: vi.fn(async () => ({
+        background: false,
+        backgroundEnabled: false,
+        backgroundActive: false,
+        headsetControls: false,
+        headsetLongPress: false,
+        haptics: false,
+        liveActivity: false,
+      })),
+      setBackground: vi.fn(async ({ enabled }: { enabled: boolean }) => ({
+        enabled,
+      })),
+      setSession: vi.fn(async () => {}),
+      haptic: vi.fn(async () => {}),
+      liveActivityStart: vi.fn(async () => ({ started: false })),
+      liveActivityUpdate: vi.fn(async () => {}),
+      liveActivityEnd: vi.fn(async () => {}),
       addListener: vi.fn(async (_name: "voice", callback) => {
         native = callback;
         return { remove: async () => {} };

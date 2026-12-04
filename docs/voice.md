@@ -629,8 +629,12 @@ Speech framework, Android's `SpeechRecognizer`), on the device where the platfor
 and the replies are said with the platform's voice. The phone can't run `twr speak`, so the
 mobile gateway runs a speaker for it on the hub's machine and sends it each sentence to say;
 pausing, skipping and stopping act on the phone at once. Voice works while the app is in the
-foreground. See [mobile.md](mobile.md#voice) for permissions, which platforms recognize on the
-device, and Android's limits on hands-free listening.
+foreground; with **Keep voice on in the background** (off by default) a hands-free session
+started on screen, or the phone reading aloud, goes on with the screen locked, and the
+headset's play/pause is Quiet while twr speaks and hands-free on or off otherwise
+([mobile.md](mobile.md#voice-in-the-background)). See [mobile.md](mobile.md#voice) for
+permissions, which platforms recognize on the device, and Android's limits on hands-free
+listening.
 
 ## Limits
 
@@ -642,4 +646,10 @@ device, and Android's limits on hands-free listening.
   hands-free session may hear twr: its own voice is dropped when recognized as such, but
   headphones are the reliable way.
 - The TUI has no microphone: voice mode is in the desktop and mobile apps.
-- Phones listen only in the foreground; locking the screen or switching apps ends the session.
+- Phones listen only in the foreground unless **Keep voice on in the background** is on, and
+  then only for a hands-free session started on screen: locking the screen or switching apps
+  ends any other session, and nothing starts listening in the background. Whether iOS keeps
+  the app's page running there has not been checked on a phone
+  ([mobile.md](mobile.md#voice-in-the-background)).
+- A headset's button held is push to talk only on Android, and only where the headset sends
+  the key's repeats; iOS gives apps no long press.

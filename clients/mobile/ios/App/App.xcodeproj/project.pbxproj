@@ -28,6 +28,11 @@
 		A00000000000000000000011 /* TwrArgon2 in Frameworks */ = {isa = PBXBuildFile; productRef = A00000000000000000000010 /* TwrArgon2 */; };
 		B00000000000000000000002 /* TwrOfflinePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000001 /* TwrOfflinePlugin.swift */; };
 		B00000000000000000000004 /* TwrVoicePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000003 /* TwrVoicePlugin.swift */; };
+		C00000000000000000000002 /* TwrVoiceActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000001 /* TwrVoiceActivity.swift */; };
+		C00000000000000000000003 /* TwrVoiceActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000001 /* TwrVoiceActivity.swift */; };
+		C00000000000000000000005 /* TwrWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000004 /* TwrWidgets.swift */; };
+		C00000000000000000000008 /* TwrWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C00000000000000000000007 /* TwrWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		C00000000000000000000015 /* VoiceBackgroundTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000014 /* VoiceBackgroundTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -38,7 +43,28 @@
 			remoteGlobalIDString = 504EC3031FED79650016851F;
 			remoteInfo = App;
 		};
+		C0000000000000000000000F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 504EC2FC1FED79650016851F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C0000000000000000000000A;
+			remoteInfo = TwrWidgets;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		C0000000000000000000000E /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				C00000000000000000000008 /* TwrWidgets.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		2FAD9762203C412B000D30F8 /* config.xml */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = config.xml; sourceTree = "<group>"; };
@@ -64,6 +90,11 @@
 		F4820369321EAA82AE6FB0F8 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		B00000000000000000000001 /* TwrOfflinePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TwrOfflinePlugin.swift; sourceTree = "<group>"; };
 		B00000000000000000000003 /* TwrVoicePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TwrVoicePlugin.swift; sourceTree = "<group>"; };
+		C00000000000000000000001 /* TwrVoiceActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TwrVoiceActivity.swift; sourceTree = "<group>"; };
+		C00000000000000000000004 /* TwrWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TwrWidgets.swift; sourceTree = "<group>"; };
+		C00000000000000000000006 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		C00000000000000000000007 /* TwrWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = TwrWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		C00000000000000000000014 /* VoiceBackgroundTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceBackgroundTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -85,6 +116,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		C0000000000000000000000C /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -93,6 +131,7 @@
 			children = (
 				C5EBBAA87D679AA598C77C2E /* RemoteHubTests.swift */,
 				A0000000000000000000000B /* PairingLogicTests.swift */,
+				C00000000000000000000014 /* VoiceBackgroundTests.swift */,
 			);
 			name = AppTests;
 			path = AppTests;
@@ -106,6 +145,7 @@
 				504EC3051FED79650016851F /* Products */,
 				6BB82D02C80B0360E47D6DD9 /* Frameworks */,
 				0B2363634EFDAC660F6D13B3 /* AppTests */,
+				C00000000000000000000009 /* TwrWidgets */,
 			);
 			sourceTree = "<group>";
 		};
@@ -114,6 +154,7 @@
 			children = (
 				504EC3041FED79650016851F /* App.app */,
 				98173195A97DA5C058CCA517 /* AppTests.xctest */,
+				C00000000000000000000007 /* TwrWidgets.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -130,6 +171,7 @@
 				A00000000000000000000007 /* TwrPairing.swift */,
 				B00000000000000000000001 /* TwrOfflinePlugin.swift */,
 				B00000000000000000000003 /* TwrVoicePlugin.swift */,
+				C00000000000000000000001 /* TwrVoiceActivity.swift */,
 				504EC30B1FED79650016851F /* Main.storyboard */,
 				504EC30E1FED79650016851F /* Assets.xcassets */,
 				504EC3101FED79650016851F /* LaunchScreen.storyboard */,
@@ -158,6 +200,15 @@
 			name = iOS;
 			sourceTree = "<group>";
 		};
+		C00000000000000000000009 /* TwrWidgets */ = {
+			isa = PBXGroup;
+			children = (
+				C00000000000000000000004 /* TwrWidgets.swift */,
+				C00000000000000000000006 /* Info.plist */,
+			);
+			path = TwrWidgets;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -168,10 +219,12 @@
 				504EC3001FED79650016851F /* Sources */,
 				504EC3011FED79650016851F /* Frameworks */,
 				504EC3021FED79650016851F /* Resources */,
+				C0000000000000000000000E /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				C00000000000000000000010 /* PBXTargetDependency */,
 			);
 			name = App;
 			packageProductDependencies = (
@@ -202,6 +255,23 @@
 			productName = AppTests;
 			productReference = 98173195A97DA5C058CCA517 /* AppTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		C0000000000000000000000A /* TwrWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C00000000000000000000011 /* Build configuration list for PBXNativeTarget "TwrWidgets" */;
+			buildPhases = (
+				C0000000000000000000000B /* Sources */,
+				C0000000000000000000000C /* Frameworks */,
+				C0000000000000000000000D /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = TwrWidgets;
+			productName = TwrWidgets;
+			productReference = C00000000000000000000007 /* TwrWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -238,6 +308,7 @@
 			targets = (
 				504EC3031FED79650016851F /* App */,
 				74B08C753FC4A9F05AB610AC /* AppTests */,
+				C0000000000000000000000A /* TwrWidgets */,
 			);
 		};
 /* End PBXProject section */
@@ -264,6 +335,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		C0000000000000000000000D /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -273,6 +351,7 @@
 			files = (
 				6545EACED6CEB8A5A9E9D073 /* RemoteHubTests.swift in Sources */,
 				A0000000000000000000000C /* PairingLogicTests.swift in Sources */,
+				C00000000000000000000015 /* VoiceBackgroundTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -287,7 +366,17 @@
 				A00000000000000000000008 /* TwrPairing.swift in Sources */,
 				B00000000000000000000002 /* TwrOfflinePlugin.swift in Sources */,
 				B00000000000000000000004 /* TwrVoicePlugin.swift in Sources */,
+				C00000000000000000000002 /* TwrVoiceActivity.swift in Sources */,
 				9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0000000000000000000000B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C00000000000000000000005 /* TwrWidgets.swift in Sources */,
+				C00000000000000000000003 /* TwrVoiceActivity.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -299,6 +388,11 @@
 			name = App;
 			target = 504EC3031FED79650016851F /* App */;
 			targetProxy = DB1ADF94C0D64234EE9C9D43 /* PBXContainerItemProxy */;
+		};
+		C00000000000000000000010 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C0000000000000000000000A /* TwrWidgets */;
+			targetProxy = C0000000000000000000000F /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -510,6 +604,50 @@
 			};
 			name = Debug;
 		};
+		C00000000000000000000012 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				INFOPLIST_FILE = TwrWidgets/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.7.0;
+				PRODUCT_BUNDLE_IDENTIFIER = tools.twr.mobile.dev.widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		C00000000000000000000013 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				INFOPLIST_FILE = TwrWidgets/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.7.0;
+				PRODUCT_BUNDLE_IDENTIFIER = tools.twr.mobile.widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -536,6 +674,15 @@
 			buildConfigurations = (
 				EC572C61F268AD76F9A1B198 /* Release */,
 				F0E696460F212AB2FA61E06A /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C00000000000000000000011 /* Build configuration list for PBXNativeTarget "TwrWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C00000000000000000000012 /* Debug */,
+				C00000000000000000000013 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
