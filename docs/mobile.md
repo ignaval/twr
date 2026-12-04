@@ -157,7 +157,7 @@ words are literal text. See [voice.md](voice.md) for routing and review details.
 | Voice | `AVSpeechSynthesizer`, or twr's natural voices as audio (`AVAudioEngine`) | `TextToSpeech`, or twr's natural voices as audio (`AudioTrack`) |
 
 Active voice status and errors appear in the voice dock, without an idle ready popup.
-The dock says whether recognition stays on the device; a denied permission shows how to allow it in Settings. Hands-free ends an utterance after about 2 s of silence, so a pause mid-sentence doesn't send half of it. It doesn't listen while the phone reads a reply aloud, nor for 0.8 s after, so the reply heard back is never sent; while a reply is read the whole dock is a **Quiet** button: tap it to cut the reply short. Hands-free on a phone always stops listening while it speaks: the phone doesn't say what audio route it plays to, so the dock never offers talking over replies (`[voice] listen_while_speaking` is the desktop's). Nor can the app tell whether VoiceOver or TalkBack runs (the web view tells the page nothing), so hands-free turns live reading on as usual; turn it off with `/read off`. If you are already talking when a reply starts, it waits until what you said is sent. Push to talk works while a reply is read: the phone's voice pauses at once. Android has no continuous recognition: hands-free restarts the recognizer after each result, no-match or timeout, with a short pause in which a word can be missed, and some phones play a sound at each restart. Voice is foreground only on both platforms: leaving the app stops listening and the voice, and ends a hands-free session. On iOS, voice mode gives the audio session back once it stops listening and speaking, so music or a podcast it paused resumes. A call, Siri or another app's audio stops listening and the voice, and the dock says so; a hands-free session listens again when the interruption ends, if iOS says it may resume. Plugging in or removing headphones restarts the microphone in hands-free, and ends a push-to-talk recording with what it heard.
+The dock says whether recognition stays on the device; a denied permission shows how to allow it in Settings. Hands-free ends an utterance after about 2 s of silence, so a pause mid-sentence doesn't send half of it. It doesn't listen while the phone reads a reply aloud, nor for 0.8 s after, so the reply heard back is never sent; while a reply is read the whole dock is a **Quiet** button: tap it to cut the reply short. Hands-free on a phone always stops listening while it speaks: the phone doesn't say what audio route it plays to, so the dock never offers talking over replies (`[voice] listen_while_speaking` is the desktop's). Nor can the app tell whether VoiceOver or TalkBack runs (the web view tells the page nothing), so hands-free turns live reading on as usual; turn it off with `/read off`. If you are already talking when a reply starts, it waits until what you said is sent. Push to talk works while a reply is read: the phone's voice pauses at once. Android has no continuous recognition: hands-free restarts the recognizer after each result, no-match or timeout, with a short pause in which a word can be missed, and some phones play a sound at each restart. By default voice is foreground only: leaving the app stops listening and the voice, and ends a hands-free session; **Keep voice on in the background** can keep it on ([Voice in the background](#voice-in-the-background)). On iOS, voice mode gives the audio session back once it stops listening and speaking, so music or a podcast it paused resumes. A call, Siri or another app's audio ends voice (listening, the voice, the session), and the dock says so; nothing comes back by itself when the interruption ends: start voice again on screen. Plugging in or removing headphones restarts the microphone in hands-free on screen, and ends a push-to-talk recording with what it heard; with twr in the background it ends voice instead (iOS).
 
 ### The phone's speaker
 
@@ -207,18 +207,20 @@ dismiss it or start hands-free again. The same line, without the hint, tells of 
 went on in the background and then ended there (a call, the system).
 
 - **What goes on.** Only what was on when twr left the screen, and only while it stays on: a
-  hands-free session keeps listening and sending, and the reply being read is read to its
-  end. The microphone stays on only for a hands-free session you started on screen; a
+  hands-free session keeps listening and sending, and the reply being read (or a briefing) is
+  read to its end. The microphone stays on only for a hands-free session you started on screen; a
   push-to-talk recording ends there with what it heard, and nothing starts recording in the
   background (starting voice still needs twr open). Reading aloud merely turned on is not a
   session: reading counts from a reply's first sentence until 15 seconds after its last, so
   when a reply ends with nothing else on, voice in the background ends and the phone may
   suspend twr.
-- **What ends it.** ✕ or "stop listening", a recognition error, the notification's Stop, a
-  call or another app taking the audio, or turning the setting off: the microphone and the
-  audio stop at once, the phone's speaker stops (later replies are not read until voice is
-  started again on screen), and the phone may suspend twr. Nothing comes back by itself after
-  a call. Whatever ends the page that owns the session ends voice natively too: a reload,
+- **What ends it.** ✕ or "stop listening", a recognition error, Stop (the notification's, or
+  a media control's: the lock screen, a watch, a headset), a call or another app taking the
+  audio: the microphone and the audio stop at once, natively, whether or not the page runs
+  then; the phone's speaker stops (later replies are not read until voice is started again on
+  screen), twr's own words being said stop, and the phone may suspend twr. Nothing comes back
+  by itself after a call. Turning the setting off while voice is on, on screen, ends nothing
+  there (voice on screen needs no setting): voice then stops as twr leaves the screen. Whatever ends the page that owns the session ends voice natively too: a reload,
   the web view's process ending (iOS's WebContent process, Android's renderer), the app's
   activity going, or (Android) swiping twr away from Recents.
 - **The hub connection** stays open while voice goes on, and closes 30 seconds after it ends,
@@ -230,23 +232,29 @@ went on in the background and then ended there (a call, the system).
   connected), and the orange microphone indicator shows; reading aloud alone is `.playback`
   (`.spokenAudio`), so AirPods and other headsets stay on A2DP. Between a reply's sentences
   the playback engine keeps running, silent, so iOS keeps twr running until the next sentence
-  comes, for 20 seconds at most; then voice in the background ends. A call or Siri ends
-  voice.
+  comes, for 20 seconds at most; then voice in the background ends. It starts as soon as the
+  phone's own voice finishes a sentence, so iOS has no moment without audio to suspend twr in.
+  A call or Siri ends voice, and so does an audio route change in the background (a headset
+  disconnected with the screen locked): the microphone never opens again there.
 - **Android:** a foreground service (`TwrVoiceService`), of type `microphone` while a
-  hands-free session listens and `mediaPlayback` otherwise (it drops the microphone type when
+  hands-free session listens (Android 11 and later; before, any foreground service may record)
+  and `mediaPlayback` otherwise (it drops the microphone type when
   listening ends), started while twr is on screen (Android 14 allows a microphone service only
   then). Its ongoing notification says what voice does and how many requests wait, never
   what they say: "twr is listening · 2 waiting". Its **Stop** ends voice at once, before the
   page hears of it. Voice holds audio focus while it listens or speaks (other apps' audio
-  ducks); a call (the phone's audio mode), or another app taking the audio for good, ends it.
+  ducks); a call (the phone's audio mode), or another app taking the audio, for good or for a
+  while (a navigation prompt, a voice message), ends it, and starting again is yours once the
+  audio is back. The one brief loss that goes on is the speech recognizer's own, as each
+  recognition pass starts (within 3 seconds).
   Turning the setting on asks for notifications on Android 13 and later, without ending a
   session that is on. Without notifications voice still goes on, but its notification and
   Stop don't show: stop it with the headset's button, by coming back to twr, or from the
   quick settings' list of active apps, which still lists twr. If Android refuses or ends the
   service, voice stops with the app as before.
 
-**Headset controls.** While a hands-free session listens or a reply is being read, and only
-then, twr takes the media buttons (iOS `MPRemoteCommandCenter`, Android a `MediaSession`,
+**Headset controls.** While a hands-free session listens, a reply is being read or twr says
+its own words (a briefing, a read-back), and only then, twr takes the media buttons (iOS `MPRemoteCommandCenter`, Android a `MediaSession`,
 playing while voice does something and paused while it is idle), so it never takes them from
 a music app otherwise. The plugin only reports each press, and only while the session is on;
 the page decides (`remoteAction`):
@@ -257,7 +265,7 @@ the page decides (`remoteAction`):
 | Pause (the lock screen's, a watch's) | Quiet, or hands-free off |
 | Play | nothing (headsets send it as they connect) |
 | Held (Android) | push to talk while held, when hands-free is off |
-| Stop, the notification's Stop | voice off |
+| Stop, the notification's Stop | voice off, natively at once (the page need not run) |
 
 Nothing turns the microphone on from the headset with twr in the background, or within two
 seconds of twr falling silent (a Quiet pressed late). A press while no voice session is on
@@ -273,13 +281,16 @@ a watch) says "twr" and the state ("Listening"), nothing else.
 starts, a success as a spoken answer waits for its confirmation and again when it is taken,
 and a warning when it is refused or kept for the screen. `haptic` plays them with `UIImpactFeedbackGenerator` and
 `UINotificationFeedbackGenerator` on iOS (allowed while the microphone records), the web view's
-`performHapticFeedback` on Android (it follows the phone's touch feedback setting), the
-vibrator's own short effects when no view is on screen.
+`performHapticFeedback` on Android (it follows the phone's touch feedback setting) while twr is
+on screen and focused, the vibrator's own short effects otherwise (locked, another app, a prompt
+over it).
 
 **Live Activity (iOS).** The app's widget extension (`TwrWidgets`, ActivityKit, iOS 17.4 and
 later) shows a hands-free session on the lock screen and in the Dynamic Island: "twr" and
 "3 waiting · Listening", with a shape per state, never content. It starts only while
-hands-free listens and twr is on screen (iOS requires it), follows the dock's state and the
+hands-free listens and twr is on screen (iOS requires it): one asked for while hands-free is
+still starting (the permission prompts, the microphone opening) starts once it listens, if twr
+is still on screen. It follows the dock's state and the
 count of requests waiting, and ends with hands-free however that ends, natively too, and when
 the page goes away; one an earlier run left is ended at launch. twr renews it every two
 minutes while the session lasts: if twr is killed or suspended it goes stale within five and
@@ -293,24 +304,28 @@ The bridge (`clients/mobile/src/voice.ts`, the adapter's `phone`): `capabilities
 `haptics`, `liveActivity`, and on Android `notifications`); `setBackground(enabled)`;
 `show({state, waiting})`, the dock's state (`idle`, `listening`, `thinking`, `speaking`,
 `confirming`) and count for the notification and Now Playing, while the adapter tells the
-plugin itself whether a session is on (hands-free it started, or a reply being read);
+plugin itself whether a session is on (hands-free it started, a reply being read, or twr's
+own words being said: a briefing, a spoken approval's read-back);
 `haptic(kind)` (`tick`, `listening`, `confirm`, `warning`); `liveActivity.start/update/end`
-(`start` is false unless hands-free listens; hands-free ending ends it); `onRemote(command,
+(`start` is false unless hands-free listens or is starting, and then waits for it;
+hands-free ending ends it); `onRemote(command,
 source)` (`togglePlayPause`, `play`, `pause`, `stop`, `talkStart`, `talkEnd`);
 `remoteState()`, what the adapter knows for `remoteAction(command, now)` (`speaking`,
 `handsFree`, `reading`, `recentlySpoke`, `background`; the dock adds `talking`), which maps a
 press to what voice does; `onBackground({background, kept})`, where `kept: false` after
 `kept: true` means voice ended in the background and the adapter has ended its session and
 the phone's speaker; `keepsInBackground()`, the plugin's own word once it has said. When the
-plugin ends voice (an `error` with `background` or `interrupted`, the notification's Stop,
-voice ending in the background), the adapter ends hands-free and reading at once, tells the
-plugin once, and stops the phone's speaker once. A `start` that resolves after `stop` or
+plugin ends voice (an `error` with `background` or `interrupted`, a `remote` Stop from the
+notification or a media control, voice ending in the background), the adapter ends
+hands-free and reading at once, tells the plugin once, and stops the phone's speaker once;
+twr's own words still waiting (`say`) reject with `VOICE_ENDED` (`isVoiceEnded`), never
+resolve, so a read-back cut off by a call can't open the confirmation window. A `start` that resolves after `stop` or
 `cancel` is dropped. The page's side is `clients/shared/phoneControls.ts`: it shows the
 dock's state, plays the haptics, keeps the Live Activity and hands each press to the dock's
 own actions, following the table above when an adapter has no `remoteAction`. The plugin's own events are `background` and `remote` on its `voice`
 listener.
 
-Not verified on hardware: real microphone input, recognition, on-device availability, echo cancellation, the platform voices and the playback of natural voices' audio have only been built (iOS Simulator and Android debug builds), not exercised; Simulators and emulators have no usable microphone path in this repository's QA. Voice in the background has been built and unit tested (`AppTests` `VoiceBackgroundTests`, Android's `VoiceBackgroundTest`, `tests/mobile-voice.test.ts`) and not exercised on a phone, in particular: whether iOS keeps the web view's scripts running in the background while twr's audio runs (the page receives each sentence and sends each utterance; if WebKit suspends it, voice stalls until twr is back on screen, and the fix is to move that loop into the plugin), recognition with the screen locked on both platforms, the switch between the call and media audio routes, calls and other apps' audio interrupting voice (iOS interruptions, Android's audio focus and audio mode, including whether the speech recognizer's own focus requests are told apart from a call), a reload or a renderer crash ending voice, swiping twr from Recents, the Bluetooth and AirPods routes and their buttons, Android's routing of media buttons, battery use, and the Live Activity on a real lock screen, including going stale (the extension builds and embeds for the Simulator; a store build needs its App ID, `tools.twr.mobile.widgets`, which Xcode's automatic signing creates).
+Not verified on hardware: real microphone input, recognition, on-device availability, echo cancellation, the platform voices and the playback of natural voices' audio have only been built (iOS Simulator and Android debug builds), not exercised; Simulators and emulators have no usable microphone path in this repository's QA. Voice in the background has been built and unit tested (`AppTests` `VoiceBackgroundTests`, Android's `VoiceBackgroundTest`, `tests/mobile-voice.test.ts`) and not exercised on a phone, in particular: whether iOS keeps the web view's scripts running in the background while twr's audio runs (the page receives each sentence and sends each utterance; if WebKit suspends it, voice stalls until twr is back on screen, and the fix is to move that loop into the plugin), recognition with the screen locked on both platforms, the switch between the call and media audio routes, calls and other apps' audio interrupting voice (iOS interruptions, Android's audio focus and audio mode, including whether the speech recognizer's own brief focus loss comes within 3 seconds of each pass starting, as assumed: later, hands-free would end as for another app), a reload or a renderer crash ending voice, swiping twr from Recents, the Bluetooth and AirPods routes and their buttons, Android's routing of media buttons, battery use, and the Live Activity on a real lock screen, including going stale (the extension builds and embeds for the Simulator; a store build needs its App ID, `tools.twr.mobile.widgets`, which Xcode's automatic signing creates).
 
 ## Notifications
 

@@ -618,7 +618,8 @@ there. The end of stdin quits it.
 - **On a phone, never without its page.** The phone's microphone opens only on screen, for
   the page that asked; it stays on in the background only for a hands-free session begun on
   screen with **Keep voice on in the background**, and the native side ends it at once when
-  that page goes (a reload, its process ending), on a call, or when the session ends. The
+  that page goes (a reload, its process ending), on a call, on Stop, or when the session ends;
+  off screen it never opens again (an audio route change there ends voice). The
   lock screen, the notification and the Live Activity show a state and a count, never what
   was said or asked ([mobile.md](mobile.md#voice-in-the-background)).
 
@@ -647,9 +648,9 @@ pausing, skipping and stopping act on the phone at once. Voice works while the a
 foreground; with **Keep voice on in the background** (off by default) a hands-free session
 started on screen, or a reply being read aloud, goes on with the screen locked, and the
 headset's play/pause is Quiet while twr speaks or reads and hands-free off or on otherwise
-(never on from the background, from a bare play, or just after twr fell silent). A call, the
-notification's Stop or the page that owns the session going ends it, and nothing comes back
-by itself ([mobile.md](mobile.md#voice-in-the-background)). See [mobile.md](mobile.md#voice)
+(never on from the background, from a bare play, or just after twr fell silent). A call or
+another app taking the audio, Stop (the notification's or a media control's) or the page that
+owns the session going ends it natively at once, and nothing comes back by itself ([mobile.md](mobile.md#voice-in-the-background)). See [mobile.md](mobile.md#voice)
 for permissions, which platforms recognize on the device, and Android's limits on hands-free
 listening.
 

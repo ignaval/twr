@@ -63,13 +63,27 @@ public class VoiceBackgroundTest {
         assertFalse(VoiceBackgroundPolicy.inCall(-2));
         assertFalse(VoiceBackgroundPolicy.inCall(-1));
         // Another app taking the audio for good ends voice.
-        assertTrue(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS, false));
-        // A brief loss ends it only during a call (the recognizer's own focus doesn't).
-        assertTrue(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS_TRANSIENT, true));
-        assertFalse(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS_TRANSIENT, false));
-        assertFalse(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS_TRANSIENT_CAN_DUCK, true));
+        assertTrue(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS, false, false));
+        assertTrue(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS, false, true));
+        // Another app taking it for a while (a navigation prompt, a voice message) ends it too.
+        assertTrue(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS_TRANSIENT, false, false));
+        // The recognizer's own brief loss as a pass starts goes on, unless a call is under way.
+        assertFalse(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS_TRANSIENT, false, true));
+        assertTrue(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS_TRANSIENT, true, true));
+        // Ducking goes on.
+        assertFalse(VoiceBackgroundPolicy.focusLossEnds(VoiceBackgroundPolicy.FOCUS_LOSS_TRANSIENT_CAN_DUCK, true, false));
         // Gaining focus is no loss.
-        assertFalse(VoiceBackgroundPolicy.focusLossEnds(1, true));
+        assertFalse(VoiceBackgroundPolicy.focusLossEnds(1, true, false));
+    }
+
+    @Test
+    public void onlyAPassThatJustStartedExplainsABriefLoss() {
+        assertTrue(VoiceBackgroundPolicy.recognizerStarting(true, 0));
+        assertTrue(VoiceBackgroundPolicy.recognizerStarting(true, VoiceBackgroundPolicy.RECOGNIZER_FOCUS_MS - 1));
+        assertFalse(VoiceBackgroundPolicy.recognizerStarting(true, VoiceBackgroundPolicy.RECOGNIZER_FOCUS_MS));
+        // Nothing recognizing (reading aloud alone): any brief loss is another app's.
+        assertFalse(VoiceBackgroundPolicy.recognizerStarting(false, 0));
+        assertFalse(VoiceBackgroundPolicy.recognizerStarting(true, -5));
     }
 
     @Test

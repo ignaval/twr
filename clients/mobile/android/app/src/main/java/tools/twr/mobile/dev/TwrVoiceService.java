@@ -45,7 +45,10 @@ public class TwrVoiceService extends Service {
     static volatile boolean wanted;
     /** The service is in the foreground now. */
     static volatile boolean running;
-    /** Of type microphone. */
+    /**
+     * Running for a session that listens: of type microphone on Android 11 and later, where
+     * that type is what lets it record; any foreground service records before.
+     */
     static volatile boolean microphone;
     static volatile Listener listener;
     /** The running service, for changing its type or words without a new start. */
@@ -131,7 +134,9 @@ public class TwrVoiceService extends Service {
         try {
             ServiceCompat.startForeground(this, NOTIFICATION, notification(this, text == null ? VoiceStatusText.notification(null, 0) : text), type);
             running = true;
-            microphone = mic && Build.VERSION.SDK_INT >= 30;
+            // Before Android 11 a foreground service of any type may record (there is no
+            // microphone type to ask for): the microphone is on whenever a session listens.
+            microphone = mic;
         } catch (RuntimeException e) {
             // Not allowed now (from the background, or the microphone not granted): no service,
             // and voice stops with the app as before.

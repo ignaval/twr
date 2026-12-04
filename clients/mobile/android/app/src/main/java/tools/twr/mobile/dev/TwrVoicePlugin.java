@@ -64,8 +64,10 @@ import java.util.Set;
  * screen keeps listening and the voice keeps reading, with an ongoing notification and Stop
  * ({@link VoiceBackgroundPolicy}). While a session is on, a media session takes the headset's
  * buttons ({@link VoiceMediaKeys}) and reports them as {@code remote} events. While it listens
- * or speaks it holds audio focus; a call, or another app taking the audio for good, ends voice
- * (an {@code error} with {@code interrupted: true}) and nothing restarts by itself. A new page
+ * or speaks it holds audio focus; a call, or another app taking the audio (for good or for a
+ * while), ends voice (an {@code error} with {@code interrupted: true}) and nothing restarts by
+ * itself. Stop from a media control or the notification ends voice here too, whatever the page
+ * does next. A new page
  * (a reload), the web view's renderer ending, the activity going or twr swiped from Recents
  * end voice too ({@link #endVoice}): nothing listens or plays for a page that isn't there.
  * Every event is one {@code voice} listener call with a {@code type}; recognizer calls and
@@ -257,14 +259,19 @@ public class TwrVoicePlugin extends Plugin {
     @PluginMethod
     public void start(PluginCall call) {
         call.getData().put(STOPS, stops);
-        if (getPermissionState("microphone") != PermissionState.GRANTED) {
-            main.post(() -> {
+        main.post(() -> {
+            // Off screen nothing starts, and no prompt comes up (`begin` checks again after one).
+            if (!resumed()) {
+                call.reject("Voice mode works while twr is open");
+                return;
+            }
+            if (getPermissionState("microphone") != PermissionState.GRANTED) {
                 asking = true;
                 requestPermissionForAlias("microphone", call, "microphoneAnswered");
-            });
-            return;
-        }
-        main.post(() -> begin(call));
+                return;
+            }
+            begin(call);
+        });
     }
 
     @PermissionCallback
@@ -692,13 +699,16 @@ public class TwrVoicePlugin extends Plugin {
     }
 
     /**
-     * Another app took the audio for good, or a call took it for a while: voice ends, and
-     * nothing restarts by itself. A brief loss otherwise (the recognizer's own, a navigation
-     * prompt) goes on, checked again in a moment in case it was a call ringing.
+     * Another app took the audio, for good or for a while (a call, a navigation prompt, a voice
+     * message): voice ends, and nothing restarts by itself when the audio comes back. The one
+     * brief loss that goes on is the recognizer's own as a pass starts (it takes the audio to
+     * listen), checked again in a moment in case it was a call ringing.
      */
     private void focusChanged(int change) {
         if (!hasFocus) return;
-        if (VoiceBackgroundPolicy.focusLossEnds(change, inCall())) {
+        boolean recognizerStarting = VoiceBackgroundPolicy.recognizerStarting(
+                recognizer != null && listening, System.currentTimeMillis() - passStarted);
+        if (VoiceBackgroundPolicy.focusLossEnds(change, inCall(), recognizerStarting)) {
             if (change == VoiceBackgroundPolicy.FOCUS_LOSS) hasFocus = false;
             endVoice("Voice mode stopped for a call or another app's audio", true);
         } else if (change == VoiceBackgroundPolicy.FOCUS_LOSS_TRANSIENT) {
@@ -1237,7 +1247,9 @@ public class TwrVoicePlugin extends Plugin {
     /**
      * Settings › Voice › Keep voice on in the background. Turning it on asks for notifications
      * on Android 13+ (the service's notification; voice goes on without it, unseen in the
-     * shade). It applies at once to a session that is on.
+     * shade). It applies at once to a session that is on: turned off, the service stops, and
+     * on screen voice goes on without it until twr leaves ({@code leftScreen}); voice kept on
+     * off screen ends at once.
      */
     @PluginMethod
     public void setBackground(PluginCall call) {
@@ -1378,9 +1390,12 @@ public class TwrVoicePlugin extends Plugin {
 
     private void remote(String command) {
         // A press that comes after the session ended is nobody's.
-        if (command != null && (voiceOn || "talkEnd".equals(command))) {
-            emit(event("remote").put("command", command).put("source", "media"));
-        }
+        if (command == null || !(voiceOn || "talkEnd".equals(command))) return;
+        emit(event("remote").put("command", command).put("source", "media"));
+        // Stop ends voice here, whatever the page does next (it may not run with the screen
+        // locked); JS stops the gateway's speaker on the event. After this callback: ending
+        // voice releases the media session that called it.
+        if ("stop".equals(command)) main.post(() -> endVoice(null, false));
     }
 
     @PluginMethod
@@ -1399,9 +1414,10 @@ public class TwrVoicePlugin extends Plugin {
                 case "confirm": feedback = Build.VERSION.SDK_INT >= 30 ? HapticFeedbackConstants.CONFIRM : HapticFeedbackConstants.LONG_PRESS; break;
                 default: feedback = Build.VERSION.SDK_INT >= 30 ? HapticFeedbackConstants.REJECT : HapticFeedbackConstants.LONG_PRESS; break;
             }
-            // The web view's haptics follow the phone's touch feedback setting; without a view
-            // on screen, the vibrator's own short effects.
-            if (view != null && view.isAttachedToWindow()) view.performHapticFeedback(feedback);
+            // The web view's haptics follow the phone's touch feedback setting while it is on
+            // screen and focused; otherwise (locked, another app, a prompt over it) the view
+            // stays attached but its haptics do nothing: the vibrator's own short effects.
+            if (view != null && resumed() && view.hasWindowFocus()) view.performHapticFeedback(feedback);
             else vibrate(kind);
             call.resolve();
         });

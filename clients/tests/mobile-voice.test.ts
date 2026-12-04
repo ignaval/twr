@@ -8,6 +8,7 @@ vi.mock("@capacitor/core", () => ({
 }));
 import {
   createMobileVoice,
+  isVoiceEnded,
   mobileVoice,
   QUIET_GRACE_MS,
   READING_GRACE_MS,
@@ -675,6 +676,163 @@ describe("mobile voice", () => {
     r.voice.dispose();
   });
 
+  it("ends voice natively for a media control's Stop as for the notification's", async () => {
+    const r = rig();
+    await flush();
+    await r.voice.start({ mode: "hands-free", hint: [] });
+    r.gateway({
+      type: "voice-device-speaker",
+      speaker: { running: true, playing: true, paused: false, queued: 1 },
+    });
+    r.native({ type: "remote", command: "stop", source: "media" });
+    expect(r.request).toHaveBeenCalledWith(
+      "voice-speaker",
+      { op: "stop" },
+      expect.any(Number),
+    );
+    expect(r.voice.phone.remoteState().handsFree).toBe(false);
+    expect(r.plugin.setSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({ active: false }),
+    );
+    r.voice.dispose();
+  });
+
+  it("starts the Live Activity once a hands-free start that was still under way listens", async () => {
+    const r = rig();
+    await flush();
+    let resolveStart!: () => void;
+    r.plugin.start.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (resolveStart = resolve)),
+    );
+    const starting = r.voice.start({ mode: "hands-free", hint: [] });
+    // The dock shows listening before the microphone is open.
+    r.voice.phone.show({ state: "listening", waiting: 1 });
+    const activity = r.voice.phone.liveActivity.start({ state: "listening" });
+    await flush();
+    expect(r.plugin.liveActivityStart).not.toHaveBeenCalled();
+    r.voice.phone.show({ waiting: 2 });
+    resolveStart();
+    await starting;
+    expect(await activity).toBe(true);
+    expect(r.plugin.liveActivityStart).toHaveBeenCalledWith({
+      state: "listening",
+      waiting: 2,
+    });
+    r.voice.phone.liveActivity.update({ state: "speaking" });
+    expect(r.plugin.liveActivityUpdate).toHaveBeenCalled();
+    r.voice.dispose();
+  });
+
+  it("drops a Live Activity asked for while hands-free starts if it never listens", async () => {
+    const r = rig();
+    await flush();
+    const deferStart = () => {
+      const control: { resolve(): void; reject(e: Error): void } = {
+        resolve: () => {},
+        reject: () => {},
+      };
+      r.plugin.start.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            control.resolve = resolve;
+            control.reject = reject;
+          }),
+      );
+      return control;
+    };
+    // Stopped while it started.
+    let start = deferStart();
+    let starting = r.voice.start({ mode: "hands-free", hint: [] });
+    let activity = r.voice.phone.liveActivity.start();
+    await r.voice.stop();
+    expect(await activity).toBe(false);
+    start.resolve();
+    await starting;
+    // Cancelled.
+    start = deferStart();
+    starting = r.voice.start({ mode: "hands-free", hint: [] });
+    activity = r.voice.phone.liveActivity.start();
+    await r.voice.cancel();
+    expect(await activity).toBe(false);
+    start.resolve();
+    await starting;
+    // The start failed.
+    start = deferStart();
+    starting = r.voice.start({ mode: "hands-free", hint: [] });
+    activity = r.voice.phone.liveActivity.start();
+    start.reject(new Error("No microphone"));
+    await expect(starting).rejects.toThrow("No microphone");
+    expect(await activity).toBe(false);
+    // Voice ended natively (a call) while it started.
+    start = deferStart();
+    starting = r.voice.start({ mode: "hands-free", hint: [] });
+    activity = r.voice.phone.liveActivity.start();
+    r.native({ type: "error", message: "A call", interrupted: true });
+    expect(await activity).toBe(false);
+    start.resolve();
+    await starting;
+    // twr left the screen before it listened: iOS starts none off screen.
+    start = deferStart();
+    starting = r.voice.start({ mode: "hands-free", hint: [] });
+    activity = r.voice.phone.liveActivity.start();
+    r.native({ type: "background", background: true, kept: true });
+    start.resolve();
+    await starting;
+    expect(await activity).toBe(false);
+    expect(r.plugin.liveActivityStart).not.toHaveBeenCalled();
+    r.voice.dispose();
+  });
+
+  it("rejects twr's own words cut off when voice ends, and counts them as a session", async () => {
+    const r = rig();
+    await flush();
+    const active = () =>
+      (r.plugin.setSession.mock.calls.at(-1) as any)?.[0]?.active === true;
+    // A briefing is a session: the background and the headset's Quiet hold for it.
+    const briefing = r.voice.say!("Two threads wait.");
+    await flush();
+    expect(active()).toBe(true);
+    expect(r.voice.phone.remoteState()).toMatchObject({
+      speaking: true,
+      reading: true,
+    });
+    const id = (r.plugin.speak.mock.calls.at(-1) as any)[0].id;
+    r.native({ type: "spoken", id });
+    await expect(briefing).resolves.toBeUndefined();
+    expect(active()).toBe(false);
+    expect(r.voice.phone.remoteState()).toMatchObject({
+      speaking: false,
+      recentlySpoke: true,
+    });
+    // A call ends voice under a read-back: it never counts as said.
+    const readBack = r.voice.say!("Approve the push?");
+    await flush();
+    r.native({
+      type: "error",
+      message: "Voice mode stopped for a call",
+      interrupted: true,
+    });
+    const error = await readBack.catch((e) => e);
+    expect(isVoiceEnded(error)).toBe(true);
+    expect(active()).toBe(false);
+    // Stop ends them too.
+    const stopped = r.voice.say!("Approve?");
+    await flush();
+    r.native({ type: "remote", command: "stop", source: "media" });
+    expect(isVoiceEnded(await stopped.catch((e) => e))).toBe(true);
+    // Stopping them on purpose resolves.
+    const quieted = r.voice.say!("Approve?");
+    await flush();
+    await r.voice.stopSaying!();
+    await expect(quieted).resolves.toBeUndefined();
+    // Letting go of the hub ends them.
+    const last = r.voice.say!("Approve?");
+    await flush();
+    r.voice.dispose();
+    expect(isVoiceEnded(await last.catch((e) => e))).toBe(true);
+    expect(isVoiceEnded(new Error("other"))).toBe(false);
+  });
+
   it("stops this phone's speaker when the notification's Stop ends voice", async () => {
     const r = rig();
     await flush();
@@ -1010,6 +1168,10 @@ describe("mobile voice", () => {
     ).toBe("endHandsFree");
     expect(
       remoteAction("talkStart", { ...idle, background: true }),
+    ).toBeUndefined();
+    // A hold just after twr fell silent is a late Quiet, never push to talk.
+    expect(
+      remoteAction("talkStart", { ...idle, recentlySpoke: true }),
     ).toBeUndefined();
     expect(remoteAction("talkStart", { ...reading, background: true })).toBe(
       "quiet",

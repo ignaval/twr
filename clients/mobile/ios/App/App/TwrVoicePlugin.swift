@@ -34,7 +34,10 @@ import UIKit
 /// - The session is given back (`.notifyOthersOnDeactivation`) once nothing listens or speaks,
 ///   so other apps' audio resumes. A call or Siri ends voice altogether (an `error` event with
 ///   `interrupted: true`), and nothing comes back by itself after it. An audio route change
-///   restarts the engine in hands-free and ends a push recording with what it heard.
+///   restarts the engine in hands-free on screen and ends a push recording with what it heard;
+///   off screen it ends voice (the microphone never opens again there).
+/// - Stop from a media control (the lock screen, a watch, a headset) ends voice here at once,
+///   whatever the page does next: it may be suspended with the screen locked.
 /// - Whatever ends the page that owns a session (a reload, WebKit's process ending) ends voice
 ///   here too (`pageReset`): nothing listens or plays for a page that isn't there.
 /// Every event is one `voice` listener call with a `type`; all state lives on the main queue.
@@ -290,19 +293,7 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     private func releaseSessionIfIdle() {
         guard sessionActive, idle else { return }
         if keptInBackground && voiceOn {
-            // In the background the app runs only while its audio does: an engine that runs
-            // (silent) keeps it here for the reply's next sentence, which comes over the
-            // network. Only for so long: then voice in the background ends.
-            guard holdTimer == nil else { return }
-            do { try holdPlayback() } catch {
-                endVoice("The phone's audio stopped in the background: \(error.localizedDescription)")
-                return
-            }
-            holdTimer = Timer.scheduledTimer(withTimeInterval: TwrBackgroundPolicy.holdLimit, repeats: false) { [weak self] _ in
-                guard let self else { return }
-                self.holdTimer = nil
-                if self.keptInBackground && self.idle { self.endVoice(nil) }
-            }
+            holdInBackground()
             return
         }
         cancelHold()
@@ -310,6 +301,22 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         if playback.isRunning { playback.stop() }
         sessionActive = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    /// In the background the app runs only while its audio does: an engine that runs (silent)
+    /// keeps it here for the reply's next sentence, which comes over the network. Only for so
+    /// long: then voice in the background ends.
+    private func holdInBackground() {
+        guard holdTimer == nil else { return }
+        do { try holdPlayback() } catch {
+            endVoice("The phone's audio stopped in the background: \(error.localizedDescription)")
+            return
+        }
+        holdTimer = Timer.scheduledTimer(withTimeInterval: TwrBackgroundPolicy.holdLimit, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.holdTimer = nil
+            if self.keptInBackground && self.idle { self.endVoice(nil) }
+        }
     }
 
     private func cancelHold() {
@@ -342,9 +349,16 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
 
     /// The input or output route changed (headphones, Bluetooth, a dock) and the engine stopped
     /// itself. What the current pass heard is delivered; hands-free starts the engine again with
-    /// the new input format, push mode ends its recording there.
+    /// the new input format, push mode ends its recording there. Off screen (a headset
+    /// disconnected with the phone locked) the microphone never opens again: voice ends there
+    /// (`error`, then `background` with `kept: false`), the gateway's speaker with it.
     private func engineConfigurationChanged() {
         guard listening, !audio.isRunning else { return }
+        guard TwrBackgroundPolicy.mayRestartMicrophone(inBackground: UIApplication.shared.applicationState == .background,
+                                                       kept: keptInBackground) else {
+            endVoice("The microphone stopped after the audio route changed")
+            return
+        }
         let now = Date()
         engineRestarts = engineRestarts.filter { now.timeIntervalSince($0) < 10 } + [now]
         guard mode == "hands-free", engineRestarts.count <= 3 else {
@@ -736,7 +750,8 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     }
 
     /// Settings › Voice › Keep voice on in the background. It applies from the next time twr
-    /// leaves the screen.
+    /// leaves the screen: on screen, voice goes on without it (`enteredBackground` reads the
+    /// setting as twr leaves). Voice kept on off screen ends at once.
     @objc func setBackground(_ call: CAPPluginCall) {
         let enabled = call.getBool("enabled") ?? false
         DispatchQueue.main.async {
@@ -802,9 +817,15 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     }
 
     /// A press while a session is on goes to JS; one that comes after it ended is refused.
+    /// Stop ends voice here too (listening, the voice, the hold, the Live Activity), so it works
+    /// with the page suspended; JS stops the gateway's speaker on the event.
     private func remoteCommand(_ name: String) -> MPRemoteCommandHandlerStatus {
         guard voiceOn, !commandTargets.isEmpty else { return .commandFailed }
         emit(["type": "remote", "command": name, "source": "media"])
+        if name == "stop" {
+            // After this handler returns: ending voice removes the command's own target.
+            DispatchQueue.main.async { [weak self] in self?.endVoice(nil) }
+        }
         return .success
     }
 
@@ -1111,8 +1132,15 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
             if let id = self.utterances.removeValue(forKey: ObjectIdentifier(utterance)) {
                 self.emit(["type": "spoken", "id": id])
             }
-            // The next sentence usually follows at once; the session goes back if none does.
-            if self.utterances.isEmpty { self.scheduleRelease(after: 2) }
+            guard self.utterances.isEmpty else { return }
+            if self.keptInBackground && self.voiceOn {
+                // Off screen nothing else plays now: the silent engine holds twr at once, or
+                // iOS may suspend it before the reply's next sentence arrives.
+                self.holdInBackground()
+            } else {
+                // The next sentence usually follows at once; the session goes back if none does.
+                self.scheduleRelease(after: 2)
+            }
         }
     }
 
@@ -1333,6 +1361,13 @@ enum TwrBackgroundPolicy {
     /// goes on there: one that ended there never comes back from a late call.
     static func sessionOn(active: Bool, inBackground: Bool, kept: Bool) -> Bool {
         active && (!inBackground || kept)
+    }
+
+    /// A capture engine the system stopped (an audio route change) starts again only on screen:
+    /// off screen the microphone never opens again, even for a session kept on there (it stayed
+    /// open as twr left; nothing reopens it).
+    static func mayRestartMicrophone(inBackground: Bool, kept: Bool) -> Bool {
+        !inBackground && !kept
     }
 
     /// `.playAndRecord` while the microphone is used; otherwise `.playback`, except that an

@@ -64,13 +64,24 @@ final class VoiceBackgroundPolicy {
     }
 
     /**
-     * Losing audio focus ends voice when another app takes it for good, or for a while during a
-     * call. A brief loss otherwise (the speech recognizer's own, a navigation prompt) and
-     * ducking go on.
+     * How long after a recognition pass starts a brief loss of audio focus is the recognizer's
+     * own: it takes the audio as it starts listening, every pass.
      */
-    static boolean focusLossEnds(int change, boolean inCall) {
+    static final long RECOGNIZER_FOCUS_MS = 3000;
+
+    /** A recognition pass started less than {@link #RECOGNIZER_FOCUS_MS} ago. */
+    static boolean recognizerStarting(boolean recognizing, long sincePassStart) {
+        return recognizing && sincePassStart >= 0 && sincePassStart < RECOGNIZER_FOCUS_MS;
+    }
+
+    /**
+     * Losing audio focus ends voice when another app takes it, for good or for a while (a call,
+     * a navigation prompt, a voice message): starting again is the user's. The recognizer's own
+     * brief loss as a pass starts goes on, unless a call is under way; ducking goes on.
+     */
+    static boolean focusLossEnds(int change, boolean inCall, boolean recognizerStarting) {
         if (change == FOCUS_LOSS) return true;
-        return change == FOCUS_LOSS_TRANSIENT && inCall;
+        return change == FOCUS_LOSS_TRANSIENT && (inCall || !recognizerStarting);
     }
 
     /** The media session plays while voice does something, and is paused while it is idle. */

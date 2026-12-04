@@ -29,6 +29,15 @@ final class VoiceBackgroundTests: XCTestCase {
         XCTAssertFalse(TwrBackgroundPolicy.sessionOn(active: false, inBackground: true, kept: true))
     }
 
+    func testARouteChangeOffScreenNeverReopensTheMicrophone() {
+        XCTAssertTrue(TwrBackgroundPolicy.mayRestartMicrophone(inBackground: false, kept: false))
+        // A headset disconnected with the phone locked: voice ends instead.
+        XCTAssertFalse(TwrBackgroundPolicy.mayRestartMicrophone(inBackground: true, kept: true))
+        XCTAssertFalse(TwrBackgroundPolicy.mayRestartMicrophone(inBackground: true, kept: false))
+        // Kept on and not yet marked back on screen (`willEnterForeground` clears it).
+        XCTAssertFalse(TwrBackgroundPolicy.mayRestartMicrophone(inBackground: false, kept: true))
+    }
+
     func testTheCallRouteIsOnlyForTheMicrophone() {
         XCTAssertTrue(TwrBackgroundPolicy.recordCategory(recording: true, playing: false, currentlyRecord: false))
         // Reading aloud alone plays as media (AirPods stay on A2DP).
