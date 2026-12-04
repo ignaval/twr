@@ -59,10 +59,12 @@ export interface VoiceCaptureStatus {
   /** `[voice] listen_while_speaking`: hands-free keeps listening while replies are read. */
   listenWhileSpeaking?: boolean;
   /**
-   * The capture vouches for when each utterance began: every `final` names the utterance
-   * its `speechStart` began, and `setDeaf(true)` drops every recognition under way (no
-   * `final` ever comes for an utterance begun before it). Spoken approvals take a spoken
-   * confirmation only from such a capture (docs/voice.md, "In the apps").
+   * The capture vouches for when each utterance began: every `final` that names an
+   * utterance follows the `speechStart` that began it, and `setDeaf(true)` drops every
+   * recognition under way (no `final` ever comes for an utterance begun before it). A
+   * `final` that names none (words a phone's recognizer gave with no start) is heard as a
+   * message, never as a confirmation. Spoken approvals take a spoken confirmation only from
+   * such a capture (docs/voice.md, "In the apps").
    */
   utterances?: boolean;
 }
@@ -155,7 +157,8 @@ export interface NativeVoiceEvent {
   level?: number;
   message?: string;
   speaker?: SpeakerState & { running: boolean };
-  /** `speechStart`, `partial`, `final`: the utterance's id (`VoiceCaptureStatus.utterances`). */
+  /** `speechStart`, `partial`, `final`, `error`: the utterance's id
+   * (`VoiceCaptureStatus.utterances`). */
   utterance?: number;
   /** `error`: it came from the app leaving the foreground; listening has ended. */
   background?: boolean;

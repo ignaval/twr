@@ -57,6 +57,13 @@ import java.util.Set;
  * offline, and the audio may go to its service ({@code status} says {@code local: false}).
  * Android has no continuous recognition: hands-free restarts the recognizer after each result,
  * no-match or speech timeout, after a short backoff, so a word said in that gap can be missed.
+ * Each utterance has an id ({@code utterance}) on its {@code speechStart}, {@code partial},
+ * {@code final} and recognition {@code error}, and every {@code final} that names one follows
+ * its {@code speechStart} ({@code status} says so: {@code utterances: true}). A {@code final}
+ * with no id is text recognized with no start to tie it to (JS never takes it as a spoken
+ * confirmation); a pass that heard nothing gives none ({@link VoiceUtterancePolicy}).
+ * {@code setDeaf} drops the recognition under way, so no {@code final} comes for an utterance
+ * begun before it, and listens again once called with false.
  * Foreground only by default: pausing the app ends recognition and the voice (an {@code error}
  * event with {@code background: true}). With "Keep voice on in the background"
  * ({@code setBackground}, off by default) and a session the JS side reported on
@@ -88,7 +95,11 @@ public class TwrVoicePlugin extends Plugin {
     private SpeechRecognizer recognizer;
     private boolean onDevice;
     private boolean listening;
-    private boolean heardSpeech;
+    /** The utterance under way, once its {@code speechStart} was sent; ids only grow. */
+    private Integer utterance;
+    private int lastUtterance;
+    /** Hands-free hears nothing until {@code setDeaf(false)}: no pass runs (twr's own voice plays). */
+    private boolean deaf;
     private String mode = "push";
     private ArrayList<String> hints = new ArrayList<>();
     private String partial = "";
@@ -248,7 +259,10 @@ public class TwrVoicePlugin extends Plugin {
             JSObject result = new JSObject()
                     .put("available", available)
                     .put("local", local)
-                    .put("engine", local ? "Android speech recognition (on this device)" : "Android speech recognition (its service may use the network)");
+                    .put("engine", local ? "Android speech recognition (on this device)" : "Android speech recognition (its service may use the network)")
+                    // Each final names the utterance its speechStart began, and setDeaf drops
+                    // recognition under way (spoken approvals take a confirmation only so).
+                    .put("utterances", true);
             if (!available) result.put("problem", "This phone has no speech recognition service. Install or enable one (Google's speech services) in Settings.");
             call.resolve(result);
         });
@@ -383,7 +397,7 @@ public class TwrVoicePlugin extends Plugin {
                     partial = text;
                     quickFailures = 0;
                     speechStarted();
-                    emit(event("partial").put("text", text));
+                    emit(event("partial").put("text", text).put("utterance", (int) utterance));
                 }
             }
             @Override public void onEvent(int type, Bundle params) {}
@@ -396,10 +410,32 @@ public class TwrVoicePlugin extends Plugin {
         return found == null || found.isEmpty() || found.get(0) == null ? "" : found.get(0).trim();
     }
 
+    /** The utterance under way begins ({@code speechStart} with its id), once. */
     private void speechStarted() {
-        if (heardSpeech) return;
-        heardSpeech = true;
-        emit(event("speechStart"));
+        if (utterance != null) return;
+        utterance = ++lastUtterance;
+        emit(event("speechStart").put("utterance", (int) utterance));
+    }
+
+    /**
+     * Sends the utterance's {@code final} and ends it: named by its id after its
+     * {@code speechStart}; unnamed for words recognized with no start; none when nothing began
+     * and nothing was heard.
+     */
+    private void emitFinal(String text) {
+        Integer id = utterance;
+        utterance = null;
+        partial = "";
+        switch (VoiceUtterancePolicy.finalOf(id, text)) {
+            case VoiceUtterancePolicy.NAMED:
+                emit(event("final").put("text", text).put("utterance", (int) id));
+                break;
+            case VoiceUtterancePolicy.UNNAMED:
+                emit(event("final").put("text", text));
+                break;
+            default:
+                break;
+        }
     }
 
     private void level(float rms) {
@@ -411,10 +447,7 @@ public class TwrVoicePlugin extends Plugin {
 
     /** One utterance recognized: its `final`, then (hands-free) the next one. */
     private void result(String text) {
-        final String said = text.isEmpty() ? partial : text;
-        heardSpeech = false;
-        partial = "";
-        emit(event("final").put("text", said));
+        emitFinal(text.isEmpty() ? partial : text);
         next(RESTART_AFTER_RESULT);
     }
 
@@ -422,7 +455,7 @@ public class TwrVoicePlugin extends Plugin {
         final int pass = ++generation;
         if ("hands-free".equals(mode) && listening) {
             main.postDelayed(() -> {
-                if (pass != generation || !listening) return;
+                if (pass != generation || !listening || deaf) return;
                 // A call came: the microphone stays off, and voice ends.
                 if (inCall()) {
                     endVoice("Voice mode stopped for a call", true);
@@ -443,7 +476,7 @@ public class TwrVoicePlugin extends Plugin {
         if (silent) {
             // Heard nothing usable: what partial text there was is the utterance; hands-free
             // listening goes on.
-            if (heardSpeech || "push".equals(mode)) result(partial);
+            if (utterance != null || "push".equals(mode)) result(partial);
             else next(RESTART_AFTER_SILENCE);
             return;
         }
@@ -454,16 +487,14 @@ public class TwrVoicePlugin extends Plugin {
                 stopWith(describe(error));
                 return;
             }
-            if (heardSpeech) result(partial);
+            if (utterance != null) result(partial);
             else next(RESTART_WHEN_BUSY);
             return;
         }
         String message = describe(error);
-        if (heardSpeech || "push".equals(mode)) {
-            heardSpeech = false;
-            emit(event("final").put("text", partial));
-        }
-        stopWith(message);
+        Integer ended = utterance;
+        if (ended != null || "push".equals(mode)) emitFinal(partial);
+        stopWith(message, ended);
     }
 
     private static String describe(int error) {
@@ -487,8 +518,15 @@ public class TwrVoicePlugin extends Plugin {
     }
 
     private void stopWith(String message) {
+        stopWith(message, utterance);
+    }
+
+    /** Recognition failed for good: it stops, and the error names the utterance it ended. */
+    private void stopWith(String message, Integer ended) {
         teardown();
-        emit(event("error").put("message", message));
+        JSObject error = event("error").put("message", message);
+        if (ended != null) error.put("utterance", (int) ended);
+        emit(error);
     }
 
     @PluginMethod
@@ -511,7 +549,7 @@ public class TwrVoicePlugin extends Plugin {
                 // Its result follows; a recognizer that never answers still ends the utterance.
                 main.postDelayed(() -> { if (pass == generation) result(partial); }, FINAL_WAIT);
             } else {
-                main.postDelayed(() -> { if (pass == generation) { if (heardSpeech) result(partial); else teardown(); } }, FINAL_WAIT);
+                main.postDelayed(() -> { if (pass == generation) { if (utterance != null) result(partial); else teardown(); } }, FINAL_WAIT);
             }
             call.resolve();
         });
@@ -526,6 +564,38 @@ public class TwrVoicePlugin extends Plugin {
         });
     }
 
+    /**
+     * Hands-free stops hearing while twr's own voice plays (shared/voice.ts
+     * {@code NativeVoice.setDeaf}): the recognition under way is cancelled and its late results
+     * dropped, so no {@code final} comes for an utterance begun before; the next pass starts
+     * once it is called with false.
+     */
+    @PluginMethod
+    public void setDeaf(PluginCall call) {
+        final boolean on = Boolean.TRUE.equals(call.getBoolean("deaf", false));
+        main.post(() -> {
+            deafen(on);
+            call.resolve();
+        });
+    }
+
+    private void deafen(boolean on) {
+        if (on == deaf) return;
+        deaf = on;
+        // A push recording is the user's, held: it is never cut (JS goes deaf in hands-free).
+        if (!handsFreeListening()) return;
+        if (on) {
+            generation++;
+            utterance = null;
+            partial = "";
+            if (recognizer != null) {
+                try { recognizer.cancel(); } catch (RuntimeException ignored) {}
+            }
+        } else {
+            next(0);
+        }
+    }
+
     private void destroyRecognizer() {
         if (recognizer != null) {
             try { recognizer.cancel(); } catch (RuntimeException ignored) {}
@@ -538,7 +608,8 @@ public class TwrVoicePlugin extends Plugin {
     private void teardown() {
         generation++;
         listening = false;
-        heardSpeech = false;
+        utterance = null;
+        deaf = false;
         partial = "";
         destroyRecognizer();
         syncService();
@@ -609,10 +680,9 @@ public class TwrVoicePlugin extends Plugin {
         // The microphone stays on only for a hands-free session begun on screen, under a
         // service of type microphone; a push recording ends here with what it heard.
         if (!VoiceBackgroundPolicy.keepMicrophone(true, handsFreeListening(), TwrVoiceService.microphone)) {
-            boolean push = "push".equals(mode) && listening;
-            String heard = partial;
+            // A push recording ends with what it heard, before recognition is dropped.
+            if ("push".equals(mode) && listening) emitFinal(partial);
             teardown();
-            if (push) emit(event("final").put("text", heard));
         }
         emit(event("background").put("background", true).put("kept", true));
     }

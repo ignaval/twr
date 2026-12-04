@@ -264,9 +264,12 @@ nothing.
   begins and as it is recognized, and going deaf drops everything under way, recognized or
   not: what you (or the speakers) said before or during the read-back never comes back after
   it as a confirmation, however long it takes to recognize. A transcript whose start the app
-  can't tie to it counts for nothing. A phone whose voice support doesn't name its utterances
-  has spoken approvals off (Settings and the dock's Voice settings say why), and its requests
-  are answered on screen. A transcript said while this device's own voice spoke, that reads as
+  can't tie to it counts for nothing. The phone apps' recognizers (iOS Speech, Android's
+  SpeechRecognizer) name their utterances too and drop what they were recognizing as the
+  read-back starts; words a phone's recognizer gives with no start (some Android services
+  skip it) are taken as a message, never as a confirmation. A recognizer that doesn't name its
+  utterances has spoken approvals off (Settings and the dock's Voice settings say why), and
+  its requests are answered on screen. A transcript said while this device's own voice spoke, that reads as
   the read-back heard back, is dropped; one said while another speaker of this computer reads
   replies is not (the read-back is not that speaker's).
 - **While it waits, only four things are heard:** the confirmation, "never mind" (or

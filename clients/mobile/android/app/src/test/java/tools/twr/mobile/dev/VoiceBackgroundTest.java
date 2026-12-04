@@ -149,4 +149,16 @@ public class VoiceBackgroundTest {
         assertEquals("Listening", VoiceStatusText.label("listening"));
         assertEquals("Voice on", VoiceStatusText.label(null));
     }
+
+    @Test
+    public void aFinalNamesTheUtteranceItsStartBegan() {
+        // A pass whose speechStart was sent: its final names it, even with nothing in it.
+        assertEquals(VoiceUtterancePolicy.NAMED, VoiceUtterancePolicy.finalOf(3, "confirm allow"));
+        assertEquals(VoiceUtterancePolicy.NAMED, VoiceUtterancePolicy.finalOf(3, ""));
+        // Results with no onBeginningOfSpeech: a message, never a confirmation.
+        assertEquals(VoiceUtterancePolicy.UNNAMED, VoiceUtterancePolicy.finalOf(null, "confirm allow"));
+        // Nothing began and nothing was heard: no final.
+        assertEquals(VoiceUtterancePolicy.NONE, VoiceUtterancePolicy.finalOf(null, ""));
+        assertEquals(VoiceUtterancePolicy.NONE, VoiceUtterancePolicy.finalOf(null, null));
+    }
 }

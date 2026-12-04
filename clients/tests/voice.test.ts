@@ -1918,6 +1918,23 @@ describe("only an utterance begun inside the window can confirm (fail closed)", 
       { text: "never mind", startedAt: expect.any(Number), over: false },
     ]);
   });
+  it("words a phone's recognizer gives with no start (no id) can't say when they began", async () => {
+    const r = confirmRig();
+    await r.session.begin();
+    r.events().speechStart(1);
+    await r.say("allow it", 1);
+    // Results with no speechStart (a recognizer that skipped it): an unnamed final.
+    await r.say("confirm allow");
+    expect(r.heard).toEqual([
+      { text: "allow it", startedAt: expect.any(Number), over: false },
+      { text: "confirm allow", startedAt: undefined, over: false },
+    ]);
+    // With nothing waiting for a confirmation, the same words are a message.
+    const m = rig();
+    await m.session.begin();
+    await m.say("ask the api thread");
+    expect(m.sent).toEqual(["ask the api thread"]);
+  });
   it("checks only what was said over this device's own voice for its echo", async () => {
     const r = confirmRig();
     await r.session.begin();

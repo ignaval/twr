@@ -72,6 +72,17 @@ final class VoiceBackgroundTests: XCTestCase {
         XCTAssertEqual(TwrVoiceStatus.haptics, ["tick", "listening", "confirm", "warning"])
     }
 
+    func testAFinalNamesTheUtteranceItsStartBegan() {
+        // A pass whose speechStart was sent: its final names it, even with nothing in it (the
+        // noise that ended it held no words).
+        XCTAssertEqual(TwrUtterancePolicy.final(utterance: 3, text: "confirm allow"), .named(3))
+        XCTAssertEqual(TwrUtterancePolicy.final(utterance: 3, text: ""), .named(3))
+        // Words with no start to tie them to: a message, never a confirmation.
+        XCTAssertEqual(TwrUtterancePolicy.final(utterance: nil, text: "confirm allow"), .unnamed)
+        // A pass that heard nothing (silence, "no speech detected", its time running out): no final.
+        XCTAssertEqual(TwrUtterancePolicy.final(utterance: nil, text: ""), .nothing)
+    }
+
     func testTheLiveActivityStateRoundTrips() throws {
         let state = TwrVoiceAttributes.ContentState(state: "listening", waiting: 2)
         let decoded = try JSONDecoder().decode(TwrVoiceAttributes.ContentState.self, from: JSONEncoder().encode(state))

@@ -14,6 +14,12 @@ import UIKit
 /// - Recognition is on the device when the recognizer supports it
 ///   (`requiresOnDeviceRecognition`); otherwise the audio goes to Apple's servers, and
 ///   `status` says so (`local: false`).
+/// - Each utterance has an id (`utterance`) on its `speechStart`, `partial`, `final` and
+///   recognition `error`, and every `final` that names one follows its `speechStart`
+///   (`status` says so: `utterances: true`). A `final` with no id is text recognized with no
+///   start to tie it to (JS never takes it as a spoken confirmation); a pass that heard nothing
+///   gives none. `setDeaf` drops every recognition under way, so no `final` comes for an
+///   utterance begun before it, and listens again (a new pass) once called with false.
 /// - Push mode records until `stop`; hands-free keeps listening, ends an utterance after
 ///   2 s of silence (shared/voice.ts `PAUSE_MS`), and starts a new recognition task for the next (a task lasts
 ///   about a minute at most, so a long silence restarts it too).
@@ -46,7 +52,7 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     let identifier = "TwrVoicePlugin"
     let jsName = "TwrVoice"
     let pluginMethods: [CAPPluginMethod] = [
-        "status", "start", "stop", "cancel", "voices", "speak", "playAudio", "stopSpeaking",
+        "status", "start", "stop", "cancel", "setDeaf", "voices", "speak", "playAudio", "stopSpeaking",
         "capabilities", "setBackground", "setSession", "haptic",
         "liveActivityStart", "liveActivityUpdate", "liveActivityEnd",
     ].map {
@@ -69,13 +75,15 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     /// can't fill the phone's memory.
     private static let maxQueued: TimeInterval = 180
 
-    /// One recognition task: what it heard, and whether its `final` was sent.
+    /// One recognition task: what it heard, its utterance (once its `speechStart` was sent),
+    /// and whether its `final` was sent.
     private final class Pass {
         let generation: Int
         init(generation: Int) { self.generation = generation }
         let request = SFSpeechAudioBufferRecognitionRequest()
         var task: SFSpeechRecognitionTask?
         var text = ""
+        var utterance: Int?
         var delivered = false
         var ending = false
         let started = Date()
@@ -84,8 +92,15 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     private let audio = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
     private var pass: Pass?
+    /// Passes whose audio ended, waiting for their final result: kept here until it is sent
+    /// (their tasks' callbacks hold them weakly).
+    private var endingPasses: [Pass] = []
     /// Cancelling invalidates every unfinished pass, including earlier hands-free utterances.
     private var recognitionGeneration = 0
+    /// The last utterance id given (`speechStart`): ids only grow.
+    private var lastUtterance = 0
+    /// Hands-free hears nothing until `setDeaf(false)`: no pass runs (twr's own voice plays).
+    private var deaf = false
     /// Read by the audio thread: the request buffers go to.
     private let bufferLock = NSLock()
     private var bufferTarget: SFSpeechAudioBufferRecognitionRequest?
@@ -97,7 +112,6 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     }
     private var mode = "push"
     private var hints: [String] = []
-    private var heardSpeech = false
     private var silenceTimer: Timer?
     private var limitTimer: Timer?
     private var lastLevel: TimeInterval = 0
@@ -227,6 +241,9 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
                 "available": self.problem() == nil,
                 "local": local,
                 "engine": local ? "iOS Speech (on this device)" : "iOS Speech (Apple's servers)",
+                // Each final names the utterance its speechStart began, and setDeaf drops
+                // recognition under way (spoken approvals take a confirmation only so).
+                "utterances": true,
             ]
             if let problem = self.problem() { result["problem"] = problem }
             call.resolve(result)
@@ -414,6 +431,7 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
                     self.teardown(release: false)
                     self.cancelHold()
                     self.engineRestarts = []
+                    self.deaf = false
                     self.mode = mode
                     self.hints = Array(hints)
                     self.quickFailures = 0
@@ -421,7 +439,7 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
                     try self.startAudio()
                     self.listening = true
                     self.beginPass()
-                    if mode == "push" { self.speechStarted() }
+                    if mode == "push", let pass = self.pass { self.speechStarted(pass) }
                     call.resolve()
                 } catch {
                     self.teardown()
@@ -467,15 +485,21 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
             emit(["type": "level", "level": Double(min(1, level * 4))])
         }
         let threshold: Float = synthesizer.isSpeaking || clip != nil ? 0.08 : 0.025
-        if !heardSpeech && level > threshold { speechStarted() }
+        // By loudness alone, a new utterance begins only once the last one's final is out (the
+        // end of the last one, still loud); words heard begin one at once (`recognized`).
+        if let pass, !pass.ending, pass.utterance == nil, endingPasses.isEmpty, level > threshold {
+            speechStarted(pass)
+        }
     }
 
-    private func speechStarted() {
-        guard !heardSpeech else { return }
-        heardSpeech = true
-        emit(["type": "speechStart"])
+    /// `pass` heard speech: its utterance begins (`speechStart` with its id), once.
+    private func speechStarted(_ pass: Pass) {
+        guard pass.utterance == nil, pass.generation == recognitionGeneration, !pass.delivered else { return }
+        lastUtterance += 1
+        pass.utterance = lastUtterance
+        emit(["type": "speechStart", "utterance": lastUtterance])
         // Words re-arm this with the shorter end-of-speech silence (`recognized`).
-        if mode == "hands-free", let pass, pass.text.isEmpty {
+        if mode == "hands-free", pass === self.pass, pass.text.isEmpty {
             silenceTimer?.invalidate()
             silenceTimer = Timer.scheduledTimer(withTimeInterval: Self.noWords, repeats: false) { [weak self, weak pass] _ in
                 guard let self, let pass, pass === self.pass, pass.text.isEmpty else { return }
@@ -485,7 +509,7 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     }
 
     private func beginPass() {
-        guard let recognizer, listening else { return }
+        guard let recognizer, listening, !deaf else { return }
         let pass = Pass(generation: recognitionGeneration)
         pass.request.shouldReportPartialResults = true
         pass.request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
@@ -517,8 +541,10 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
                 pass.text = text
                 if !text.isEmpty {
                     quickFailures = 0
-                    speechStarted()
-                    emit(["type": "partial", "text": text])
+                    speechStarted(pass)
+                    if let utterance = pass.utterance {
+                        emit(["type": "partial", "text": text, "utterance": utterance])
+                    }
                 }
                 if mode == "hands-free" && !text.isEmpty {
                     silenceTimer?.invalidate()
@@ -544,17 +570,23 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
                 // Tasks failing as they start would restart forever: three in a row end it.
                 quickFailures += 1
                 if quickFailures >= 3 {
+                    let utterance = pass.utterance
                     teardown()
-                    emit(["type": "error", "message": "Speech recognition stopped: \(error.localizedDescription)"])
+                    emit(recognitionError(error, utterance: utterance))
                     return
                 }
             }
             let report = pass.text.isEmpty && mode == "push" && pass === self.pass && code != 1110 && code != 216
+            let utterance = pass.utterance
             deliver(pass)
-            if report {
-                emit(["type": "error", "message": "Speech recognition stopped: \(error.localizedDescription)"])
-            }
+            if report { emit(recognitionError(error, utterance: utterance)) }
         }
+    }
+
+    private func recognitionError(_ error: Error, utterance: Int?) -> [String: Any] {
+        var event: [String: Any] = ["type": "error", "message": "Speech recognition stopped: \(error.localizedDescription)"]
+        if let utterance { event["utterance"] = utterance }
+        return event
     }
 
     /// Ends `pass`'s audio; its final result follows (or what it heard, after a moment).
@@ -563,6 +595,7 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         pass.ending = true
         silenceTimer?.invalidate()
         pass.request.endAudio()
+        if !endingPasses.contains(where: { $0 === pass }) { endingPasses.append(pass) }
         if self.pass === pass {
             bufferLock.lock()
             bufferTarget = nil
@@ -576,13 +609,20 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         }
     }
 
-    /// Sends `pass`'s `final` once.
+    /// Sends `pass`'s `final` once: named by its utterance, after its `speechStart`; unnamed
+    /// for words recognized with no start; none for a pass that heard nothing
+    /// (`TwrUtterancePolicy`).
     private func deliver(_ pass: Pass) {
         guard pass.generation == recognitionGeneration, !pass.delivered else { return }
         pass.delivered = true
         pass.task?.cancel()
-        heardSpeech = false
-        emit(["type": "final", "text": pass.text.trimmingCharacters(in: .whitespacesAndNewlines)])
+        endingPasses.removeAll { $0 === pass }
+        let text = pass.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch TwrUtterancePolicy.final(utterance: pass.utterance, text: text) {
+        case .named(let utterance): emit(["type": "final", "text": text, "utterance": utterance])
+        case .unnamed: emit(["type": "final", "text": text])
+        case .nothing: break
+        }
         if pass === self.pass {
             if mode == "hands-free" && listening {
                 beginPass()
@@ -599,7 +639,8 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     @objc func stop(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
             guard let pass = self.pass else {
-                // Nothing to recognize: the composer still hears the end of the utterance.
+                // Nothing to recognize: the composer still hears the end of the utterance (a
+                // final of no utterance, with nothing in it).
                 let wasListening = self.listening
                 self.teardown()
                 if wasListening { self.emit(["type": "final", "text": ""]) }
@@ -619,6 +660,40 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         }
     }
 
+    /// Hands-free stops hearing while twr's own voice plays (shared/voice.ts
+    /// `NativeVoice.setDeaf`): every recognition under way is dropped, the current pass and
+    /// those waiting for their final alike, so no `final` comes for an utterance begun before.
+    /// The engine stays on (levels go on); a new pass starts once it is called with false.
+    @objc func setDeaf(_ call: CAPPluginCall) {
+        let on = call.getBool("deaf") ?? false
+        DispatchQueue.main.async {
+            self.deafen(on)
+            call.resolve()
+        }
+    }
+
+    private func deafen(_ on: Bool) {
+        guard on != deaf else { return }
+        deaf = on
+        // A push recording is the user's, held: it is never cut (JS goes deaf in hands-free).
+        guard listening, mode == "hands-free" else { return }
+        if on {
+            silenceTimer?.invalidate()
+            limitTimer?.invalidate()
+            for dropped in endingPasses + [pass].compactMap({ $0 }) {
+                dropped.delivered = true
+                dropped.task?.cancel()
+            }
+            endingPasses = []
+            pass = nil
+            bufferLock.lock()
+            bufferTarget = nil
+            bufferLock.unlock()
+        } else if pass == nil {
+            beginPass()
+        }
+    }
+
     private func stopAudio() {
         bufferLock.lock()
         bufferTarget = nil
@@ -634,12 +709,13 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         listening = false
         silenceTimer?.invalidate()
         limitTimer?.invalidate()
-        if let pass {
-            pass.delivered = true
-            pass.task?.cancel()
+        for dropped in endingPasses + [pass].compactMap({ $0 }) {
+            dropped.delivered = true
+            dropped.task?.cancel()
         }
+        endingPasses = []
         pass = nil
-        heardSpeech = false
+        deaf = false
         stopAudio()
         if release { releaseSessionIfIdle() }
     }
@@ -1349,6 +1425,24 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
 }
 
 /// When voice goes on as twr leaves the screen (docs/mobile.md, Voice in the background).
+/// What a recognition pass's `final` is (TwrVoicePlugin `deliver`).
+enum TwrUtterancePolicy {
+    enum Final: Equatable {
+        /// Named by the utterance its `speechStart` began.
+        case named(Int)
+        /// Words recognized with no `speechStart` to tie them to: sent without an id, so JS
+        /// takes them as a message but never as a spoken confirmation.
+        case unnamed
+        /// Nothing began and nothing was heard: no `final`.
+        case nothing
+    }
+
+    static func final(utterance: Int?, text: String) -> Final {
+        if let utterance { return .named(utterance) }
+        return text.isEmpty ? .nothing : .unnamed
+    }
+}
+
 enum TwrBackgroundPolicy {
     /// The silent engine keeps twr running between sentences in the background this long at
     /// most; then voice in the background ends (the page's reading grace is shorter).

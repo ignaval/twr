@@ -17,7 +17,11 @@ import {
   type VoicePlugin,
   type VoicePluginEvent,
 } from "../mobile/src/voice";
-import { createNativeCapture, type NativeVoiceEvent } from "../shared/voice";
+import {
+  createNativeCapture,
+  type NativeVoiceEvent,
+  type VoiceCaptureStatus,
+} from "../shared/voice";
 import type { DesktopEvent } from "../shared/types";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -64,7 +68,10 @@ function rig(
   let native: ((event: VoicePluginEvent) => void) | undefined;
   const removed = vi.fn(async () => {});
   const plugin = {
-    status: vi.fn(async () => ({ available: true, local: true })),
+    status: vi.fn(async (): Promise<VoiceCaptureStatus> => ({
+      available: true,
+      local: true,
+    })),
     start: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
     cancel: vi.fn(async () => {}),
@@ -227,6 +234,59 @@ describe("mobile voice", () => {
     await capture.cancel();
     expect(r.plugin.cancel).toHaveBeenCalled();
     expect(await r.voice.status()).toEqual({ available: true, local: true });
+  });
+
+  it("names each utterance from start to final, and passes setDeaf to the plugin", async () => {
+    const r = rig();
+    await flush();
+    const setDeaf = vi.fn(async (_options: { deaf: boolean }) => {});
+    r.plugin.status.mockResolvedValueOnce({
+      available: true,
+      local: true,
+      utterances: true,
+    });
+    (r.plugin as VoicePlugin).setDeaf = setDeaf;
+    // The phone's recognizer vouches for its utterances: spoken approvals can be on.
+    expect(await r.voice.status()).toMatchObject({ utterances: true });
+    const capture = createNativeCapture(r.voice);
+    const heard: string[] = [];
+    await capture.start(
+      "hands-free",
+      {
+        speechStart: (u) => heard.push(`start:${u}`),
+        partial: (text) => heard.push(`partial:${text}`),
+        final: (text, u) => heard.push(`final:${text}:${u}`),
+        error: (message) => heard.push(`error:${message}`),
+      },
+      [],
+    );
+    r.native({ type: "speechStart", utterance: 4 });
+    r.native({ type: "partial", text: "confirm", utterance: 4 });
+    r.native({ type: "final", text: "confirm allow", utterance: 4 });
+    // Words with no start to tie them to: no id, so never a confirmation.
+    r.native({ type: "final", text: "allow it" });
+    // An id that isn't one is dropped.
+    r.native({ type: "final", text: "x", utterance: 1.5 });
+    r.native({ type: "error", message: "Busy", utterance: 5 });
+    expect(heard).toEqual([
+      "start:4",
+      "partial:confirm",
+      "final:confirm allow:4",
+      "final:allow it:undefined",
+      "final:x:undefined",
+      "error:Busy",
+    ]);
+    expect(r.events.at(-1)).toEqual({
+      type: "error",
+      message: "Busy",
+      utterance: 5,
+    });
+    // Going deaf reaches the plugin, which drops the recognition under way.
+    capture.setDeaf!(true);
+    capture.setDeaf!(false);
+    await flush();
+    expect(setDeaf.mock.calls).toEqual([[{ deaf: true }], [{ deaf: false }]]);
+    r.voice.dispose();
   });
 
   it("says the gateway's utterances and acks each one", async () => {

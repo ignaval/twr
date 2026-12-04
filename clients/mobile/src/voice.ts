@@ -78,8 +78,9 @@ export interface VoicePluginEvent {
   message?: string;
   /** The utterance (`spoken`, `speakError`). */
   id?: number;
-  /** `speechStart`, `partial`, `final`: the recognized utterance's id, the same for each of
-   * one utterance (`status().utterances`). */
+  /** `speechStart`, `partial`, `final`, `error`: the recognized utterance's id, the same for
+   * each of one utterance; a `final` that has one follows its `speechStart`
+   * (`status().utterances`). A `final` without one is words with no start to tie them to. */
   utterance?: number;
   /**
    * `error`: it came from the app leaving the foreground, and voice mode ends. `background`:
@@ -670,6 +671,9 @@ export function createMobileVoice(
           message: event.message || "Voice failed",
           ...(event.background === true ? { background: true } : {}),
           ...(event.interrupted === true ? { interrupted: true } : {}),
+          ...(Number.isSafeInteger(event.utterance)
+            ? { utterance: event.utterance }
+            : {}),
         });
         return;
       case "speechStart":
