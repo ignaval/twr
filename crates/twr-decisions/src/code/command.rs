@@ -1063,95 +1063,61 @@ pub fn is_command(message: &str, threads: &[ThreadInfo]) -> bool {
 // Spoken answers
 // ---------------------------------------------------------------------------------------------
 
-/// The most words after a spoken answer's target that [`read_spoken`] passes over ("allow web
-/// to push", "deny the api migration").
-pub const MAX_SPOKEN_TAIL: usize = 5;
+/// The one courtesy word a spoken answer may end with ([`read_spoken`]): "allow web please",
+/// "yes, please".
+pub const SPOKEN_PLEASE: &str = "please";
 
-/// Words that change what an answer means: never passed over after a spoken answer's target
-/// ("allow web unless it pushes", "allow api but not web").
-const SPOKEN_TAIL_STOPS: &str = "\
-    no not never don't dont nor neither none nothing if unless until when only except but or \
-    without instead isn't aren't won't can't cannot shouldn't wouldn't didn't doesn't haven't \
-    sin nunca ni tampoco salvo excepto menos cuando solo sólo hasta pero aunque si o u";
-
-/// Whether `w` may be passed over after a spoken answer's target ([`read_spoken`]): a plain
-/// word that is no thread reference, answer word, quantifier, joiner, mode, qualifier or word
-/// of [`SPOKEN_TAIL_STOPS`].
-fn spoken_tail_word(w: &str, names: &Names) -> bool {
-    let words = |list: &str| list.split_whitespace().any(|x| x == w);
-    w.chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '\'' | '/' | '_'))
-        && !w.is_empty()
-        && names.matches(w).is_none_or(|hits| hits.is_empty())
-        && !APPROVE.iter().any(|a| a.split(' ').any(|x| x == w))
-        && !DENY.contains(&w)
-        && !BOTH.contains(&w)
-        && !ALL.contains(&w)
-        && !CLAUSE_JOINERS.contains(&w)
-        && !TARGET_JOINERS.contains(&w)
-        && !MODE_WORDS.contains(&w)
-        && mode_word(w).is_none()
-        && w != "them"
-        && w != "si"
-        && !words(SPOKEN_TAIL_STOPS)
-        && !words(QUALIFIERS)
-        && !words(RESERVED)
+/// `message` without one trailing [`SPOKEN_PLEASE`] (any case, after spaces or a `,`, before
+/// an optional end `.` or `!`), or as it is. Only spaces count: after a line break it stays,
+/// and the message is no command.
+fn without_please(message: &str) -> &str {
+    let t = message.trim_matches(' ');
+    let core = t
+        .strip_suffix(['.', '!'])
+        .unwrap_or(t)
+        .trim_end_matches(' ');
+    let n = SPOKEN_PLEASE.len();
+    if core.len() <= n
+        || !core.is_char_boundary(core.len() - n)
+        || !core[core.len() - n..].eq_ignore_ascii_case(SPOKEN_PLEASE)
+    {
+        return message;
+    }
+    let head = &core[..core.len() - n];
+    if !head.ends_with([' ', ',']) {
+        return message;
+    }
+    let head = head.trim_end_matches(' ');
+    let head = head.strip_suffix(',').unwrap_or(head).trim_end_matches(' ');
+    if head.is_empty() {
+        message
+    } else {
+        head
+    }
 }
 
 /// Reads a transcript of the user's speech as one answer to one item, for a spoken
-/// confirmation (`code::voice`): the single action of the command it is ([`read`]), when that
-/// is an answer covering exactly one item; or, when the whole message is no command, a single
-/// answer clause naming one thread (`AW [PREP] [the] REF [one]`, no "both" or "all", not a lone
-/// answer) followed by at most [`MAX_SPOKEN_TAIL`] plain words that say nothing more of the
-/// answer ([`spoken_tail_word`]: "allow web to push", "deny the api migration"). The words
-/// passed over never decide anything: the hub reads back what the item itself asks, and only
-/// the user's confirm phrase answers it. A message sent with files is never read so.
+/// confirmation (`code::voice`): the WHOLE message, but for one trailing "please"
+/// ([`SPOKEN_PLEASE`]), must be a command of the grammar ([`read`]) that is a single answer
+/// covering exactly one item: `AW [PREP] TARGET` naming one thread ("allow web", "deny the api
+/// one", "yes @web"), or a lone `AW` / `AW it` with exactly one item open. Nothing else: a word
+/// more ("allow web after tests pass", "allow web to run tests", "deny the api migration") is
+/// no answer, and the hub hands the message back without a proposal, so no condition or
+/// operation the user said is ever dropped from what they confirm. A message sent with files
+/// is never read so.
 pub fn read_spoken(scene: &Scene) -> Option<Action> {
-    let single = |actions: Vec<Action>| -> Option<Action> {
-        let mut it = actions.into_iter();
-        let a = it.next()?;
-        (it.next().is_none() && matches!(a.act, Act::Answer(_)) && a.targets.len() == 1)
-            .then_some(a)
-    };
-    let (text, files) = typed(scene.message);
-    if files {
+    if typed(scene.message).1 {
         return None;
     }
-    if let Some(actions) = read(scene) {
-        return single(actions);
-    }
-    let toks = tokens(&text)?;
-    let names = Names::new(scene.threads);
-    let n = toks.len();
-    let mut k = n;
-    while k > 2 && n - k < MAX_SPOKEN_TAIL {
-        k -= 1;
-        if !spoken_tail_word(&toks[k], &names) {
-            return None;
-        }
-        let head = &toks[..k];
-        let mut p = Parser::new(head, scene.threads);
-        let (count, parse) = p.parses(0, 1);
-        if count != 1 {
-            continue;
-        }
-        let Some(clause) = parse.and_then(|mut c| c.pop()) else {
-            continue;
-        };
-        if !matches!(clause.act, Act::Answer(_))
-            || clause.groups.len() != 1
-            || !matches!(clause.groups[0], Group::Ref(_))
-        {
-            continue;
-        }
-        let targets = resolve_clause(scene, &clause)?;
-        return (targets.len() == 1).then_some(Action {
-            act: clause.act,
-            targets,
-            lone: false,
-        });
-    }
-    None
+    let message = without_please(scene.message);
+    let actions = read(&Scene {
+        message,
+        threads: scene.threads,
+        waiting: scene.waiting,
+    })?;
+    let mut it = actions.into_iter();
+    let a = it.next()?;
+    (it.next().is_none() && matches!(a.act, Act::Answer(_)) && a.targets.len() == 1).then_some(a)
 }
 
 #[cfg(test)]

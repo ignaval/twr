@@ -125,44 +125,82 @@ and dictated drafts remain editable, saved with their spoken origin, until recon
 ### Confirming a spoken answer
 
 A spoken message still never answers by itself. With spoken approvals turned on for the
-device (off by default), one that reads as exactly one answer to exactly one open request
-("allow web", "deny the api migration", "yes web") gets one more step instead of only being
-handed back: the hub reads the request back, and only a second, exact phrase answers it.
+device (off by default), one that is, as a whole, exactly one answer to exactly one open
+request gets one more step instead of only being handed back: the hub reads the request back,
+and only a second, exact phrase answers it.
 
-- **The read-back is the hub's, not the agent's.** It is composed from the request's
-  structured fields only: the thread's name, the tool and its target ("web wants to run git
-  push origin twr/web", a file's last two path parts, a URL's host). Nothing the agent wrote
-  is said: not a tool's description, not a comment in a command, not a question's text ("web
-  asks a question. To answer yes, say confirm yes, or never mind."). A question's answers are
-  said only when they are answer words (yes, no, allow, deny and the like).
+- **Only a whole, plain answer.** The message must be one answer of the
+  [short-command grammar](orchestrator.md#short-commands) to one request and nothing else:
+  "allow web", "deny the api one", "yes @web", "no" or "allow it" with one request open, with
+  one "please" at the end at most ("allow web, please"). Any other word, and there is no
+  read-back, only the usual hand-back: "allow web after tests pass" or "allow web to run
+  tests" says more than a yes, and the hub never confirms less than you said.
+- **The read-back is the hub's, never the agent's.** It is built from words twr trusts: the
+  answer, what the request does as twr reads it from the request's structured fields, and the
+  worker's name ("web wants to run git push origin twr/web"). A question is only "web asks a
+  question. To answer yes, say confirm yes, or never mind.": its text is never said. Nothing
+  the agent wrote is said: not a tool's description, not a comment, not a question's text. A
+  part an agent or the orchestrator could choose (an argument, a file name, a URL's host, the
+  worker's name) is said only when no word in it is an answer word or "confirm", "say",
+  "never", "mind" (a branch named `say-confirm-allow`, a worker renamed `confirm-allow`), and
+  no word is longer than 40 letters; otherwise the request is answered on screen.
+- **What is read back is a short list.** A command is read back only when it is one plain
+  command twr knows, said whole (at most 80 characters, never cut):
+
+  | Program | Read back |
+  |---|---|
+  | `git` | `status`, `diff`, `log`, `show`, `fetch`, `push` (no option before the subcommand; for `push` and `fetch` no force, delete, mirror, prune or `--no-verify`, no `+ref` or `src:dst` refspec, not even inside combined flags like `-uf`) |
+  | `cargo` | `test`, `build`, `check`, `clippy`, `fmt` (no `--config`, `-Z`, `--manifest-path`, `--fix`) |
+  | `npm`, `pnpm`, `yarn` | `test`, `run` with a `test`, `build`, `lint`, `check`, `typecheck`, `tsc`, `format` or `fmt` script (`test:unit`, `build-web`) |
+  | `go` | `test`, `build`, `vet` |
+  | `ls`, `pwd` | |
+
+  Each flag must be one twr lists for that command, and each argument a plain word (letters,
+  digits and `._/:@=+~^-`, no `..` part, not absolute, no `~`). A second command (`;`, `&&`,
+  `|`, a newline), a redirect, a quote, a variable, a subshell, a glob, a comment, a
+  `VAR=value` prefix or a wrapper (`env`, `command`, `nohup`, `sudo`, ...) never passes, so
+  `rm` behind any of them is answered on screen. A file is read back relative to the worker's
+  folder (its worktree): "web wants to edit src/app.rs". A file outside it (an absolute path
+  elsewhere, `..`, `~`), a search of a folder outside it, a command run elsewhere, or a request
+  the runtime itself flags as reaching outside what it may touch, is answered on screen. A URL
+  is read back as its host and path (no user, query or fragment).
 - **The confirmation is two words,** "confirm" and the answer: "confirm allow", "confirm
-  deny", "confirm yes". Said exactly (case, spaces and end punctuation aside), it answers the
-  request as a tap on that button would, as you, and the log records that it was spoken
-  (`ext.twr.voice` on the `attention.resolved` event: what was heard, the phrase and the
-  read-back). Anything else, and "never mind", answers nothing.
-- **It is bound and short-lived.** The confirmation belongs to the device and the hands-free
-  session it was read to, and to the request as it was read back: if the request is answered
-  on screen, withdrawn or raised again meanwhile, nothing is answered. It can be used once;
-  any failure, or "never mind", uses it up. The hub keeps it for 20 s from when it hands the
-  read-back out. The app keeps its own, tighter window on top: 10 s from when it finishes
-  saying the read-back, plus the 0.8 s it doesn't listen after speaking (its own voice), so a
-  slow read-back doesn't eat the time to answer; the hub's 20 s bounds the whole exchange
-  whatever the app does.
-- **Some requests are answered on screen only.** No read-back is offered for: deleting or
-  overwriting something (`rm`, `git push --force`, `git reset --hard`, a thread's deletion),
-  changing a permission mode or the sandbox (plan mode, bypass), a request with settings
-  beyond its command (extra sandbox or network grants), one twr can't describe exactly (an
-  MCP tool, a request without its structured fields), one whose answers can't be said safely
-  (a question with several parts, labels that aren't answer words), the orchestrator's
-  proposals and twr's own cards. The hub says why (`screen_only_reason`, also on the request
-  itself), and the app says "look at the screen".
-- **Only you confirm.** The orchestrator can neither confirm nor cancel a spoken approval:
-  its connection can't call either, and its MCP server has no tool for them.
+  deny", "confirm yes". Said exactly (any case, spaces between the words, and a `.` or `!` at
+  the end at most: "confirm, allow" is not it), it answers the request as a tap on that button
+  would, as you, and the log records that it was spoken (`ext.twr.voice` on the
+  `attention.resolved` event: what was heard, the phrase and the read-back). Anything else, and
+  "never mind", answers nothing.
+- **It is bound and short-lived.** The app asks the hub for a session when spoken approvals
+  start (`voice.session`). The hub ties it to the app: its identity and the process on your
+  machine that connected, so the app's own connections share it and no other program can use
+  it, even one that calls itself the same name. It ends when the app's last connection to the
+  hub closes, with any confirmation waiting in it. A confirmation belongs to that session and to
+  the request as it was read back: if the request is answered on screen, withdrawn or raised
+  again meanwhile, or the worker was created or renamed after you last looked, nothing is
+  answered. It can be used once; any failure, or "never mind", uses it up. The hub keeps it for
+  20 s from when it hands the read-back out. The app keeps its own, tighter window on top: 10 s
+  from when it finishes saying the read-back, plus the 0.8 s it doesn't listen after speaking
+  (its own voice), so a slow read-back doesn't eat the time to answer; the hub's 20 s bounds
+  the whole exchange whatever the app does.
+- **Some requests are answered on screen only.** No read-back is offered for anything not
+  read back above, and in particular for: deleting or overwriting something (`rm`, `git push
+  --force`, `git reset --hard`, a thread's deletion), changing a permission mode or the sandbox
+  (plan mode, bypass), a request with settings beyond its command (extra sandbox or network
+  grants), one outside the worker's folder, one twr can't describe exactly (an MCP tool, a
+  patch, a request without its structured fields), one whose answers can't be said safely
+  (a question with several parts, any option that isn't an answer word, two options of the same
+  kind), the orchestrator's proposals and twr's own cards. The hub says why
+  (`screen_only_reason`, also on the request itself when it can tell without knowing the
+  worker's folder), and the app says "look at the screen".
+- **Only you confirm.** The orchestrator can neither open a session, confirm nor cancel a
+  spoken approval: its connection is refused those calls (`unauthorized`), and its MCP server
+  has no tool for them.
 
 When the hub refuses a confirmation, it says why in a sentence the app can read out: "That
 took too long, so nothing was answered; look at the screen.", "I didn't hear confirm allow,
 so nothing was answered; look at the screen.", "That request changed; look at the screen."
-The protocol is in [SKILL.md](../SKILL.md) (`say`, `voice.confirm`, `voice.cancel`).
+The protocol is in [SKILL.md](../SKILL.md) (`say`, `voice.session`, `voice.confirm`,
+`voice.cancel`).
 
 Without spoken approvals, answer a request by voice by asking the orchestrator in your own
 words ("let the api worker run the migration"): the orchestrator relays it under the usual
@@ -173,13 +211,15 @@ rules ([orchestrator.md](orchestrator.md)), or use the request's buttons.
 "Catch me up" and "what needs me" are answered by the hub itself, from the workers' state,
 without a model and without writing to the orchestrator (`briefing` in
 [SKILL.md](../SKILL.md)). Each worker gets one short line, in this order: waiting for you
-("web wants to run git push origin twr/web."), working, failed, finished (since a time the
-app gives, or every last turn that completed without one), then the idle ones folded into
-one "+4 idle" line. The summary is one sentence: "web needs you, 2 working, auth failed, 1
-finished, 4 idle." "What needs me" says only the waiting ones: "Only auth needs you right
-now.", "Nothing needs you.", or "3 need you: api, auth and web." The same read-back rule
-applies: a waiting worker's line names its request from structured fields, never the agent's
-words; a finished worker's line uses the first sentence of its report.
+("web wants to run git push origin twr/web."), working (a loop counts while it runs, between
+its steps too), failed, finished (its latest turn completed, since a time the app gives, or
+whenever without one), then the idle ones folded into one "+4 idle" line. The summary is one
+sentence: "web needs you, 2 working, auth failed, 1 finished, 4 idle." "What needs me" says
+only the waiting ones: "Only auth needs you right now.", "Nothing needs you.", or "3 need you:
+api, auth and web." The read-back rules apply: a waiting worker's line names its request only
+as a read-back would ("web needs your permission." otherwise), and a worker's name only when
+it is plain ("a worker" otherwise); a finished worker's line adds the first sentence of its
+report of that turn, unless it mentions a confirmation.
 
 ## Setting up recognition
 

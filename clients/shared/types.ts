@@ -75,10 +75,23 @@ export interface SpokenRequest {
   tool: string;
   kind: "command" | "path" | "pattern" | "url" | "question";
   target?: string;
+  /** Where a command runs or a search looks (checked by the hub against the worker's
+   * folder). */
+  path?: string;
   /** Settings beyond the command (extra sandbox or network grants). */
   unusual?: boolean;
+  /** The runtime says it reaches outside what it may touch: screen only. */
+  blocked?: boolean;
   /** A question with several parts. */
   several?: boolean;
+}
+/** `voice.session {}`'s result: the client's spoken-approval session, bound to its identity
+ * and the process that connected; it ends when the client's last hub connection closes (ask
+ * again after a reconnect, or when `say` hands back `voice_session_lost`). */
+export interface VoiceSession {
+  /** 64 hex digits; name it in `say`'s `voice_confirm` and in `voice.confirm` /
+   * `voice.cancel`. */
+  session: string;
 }
 /** `say {voice: true, voice_confirm: {session}}`'s spoken-approval proposal (docs/voice.md):
  * speak `readback`, then send `voice.confirm` with what was heard. */
@@ -108,12 +121,16 @@ export interface SayVoiceHandBack {
   action: "confirm";
   heard: string;
   reason: string;
-  /** Present only with `voice_confirm` and one answer to one speakable item. */
+  /** Present only with `voice_confirm` (the client's live session) and one whole answer to
+   * one speakable item. */
   proposal?: VoiceProposal;
-  /** The item it answers is answered on screen only. */
+  /** The item it answers is answered on screen only (only with `voice_confirm`). */
   screen_only?: true;
   screen_only_reason?: string;
   attn_id?: string;
+  /** `voice_confirm.session` is not (or no longer) this client's: call `voice.session`
+   * again; nothing else of spoken approvals is in the hand-back. */
+  voice_session_lost?: true;
 }
 /** `voice.confirm {token, session, phrase}`'s result. Refusals are RPC errors whose message
  * is a sentence to say: `voice_unknown`, `voice_expired`, `voice_mismatch`, `voice_changed`. */

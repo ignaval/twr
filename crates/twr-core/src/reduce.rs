@@ -114,6 +114,9 @@ pub struct LastTurn {
     /// crash after it makes it a failed turn either (its message is not run again).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
+    /// When it ended (its `turn.ended`'s time; `None` in snapshots from before it was kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
 }
 
 /// One task still owned by the current runtime process.
@@ -936,6 +939,7 @@ impl ThreadView {
                     retry_of: retry,
                     withdrawn: self.current_turn == Some(n) && self.current_turn_withdrawn,
                     interrupted: self.current_turn == Some(n) && self.current_turn_interrupted,
+                    ended_at: Some(ev.ts),
                 });
                 self.last_turn_retry_of = retry;
                 if self.current_turn == Some(n) || ev.turn.is_none() {

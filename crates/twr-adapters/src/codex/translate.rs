@@ -1702,11 +1702,15 @@ impl Translator {
                 };
                 let what = if method.starts_with("item/commandExecution") {
                     // What a spoken confirmation may say of it (`twr_core::spoken`): the
-                    // command; a grant beyond it makes it unusual.
+                    // command and where it runs; a grant beyond it makes it unusual.
                     let text = command_text(p);
                     let mut spoken = json!({"tool": "shell", "kind": "command"});
                     if !text.trim().is_empty() && text.len() <= twr_core::spoken::TARGET_MAX {
                         spoken["target"] = json!(text);
+                    }
+                    // Where it runs: the hub checks it is inside the worker's folder.
+                    if let Some(cwd) = opt_str(p, "cwd") {
+                        spoken["path"] = json!(cwd);
                     }
                     if grant.is_some() {
                         spoken["unusual"] = json!(true);

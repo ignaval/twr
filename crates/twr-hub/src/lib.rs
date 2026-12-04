@@ -27,7 +27,9 @@ pub(crate) mod test_support;
 use std::path::PathBuf;
 
 pub use hub::briefing::{BriefingParams, Kind as BriefingKind};
-pub use hub::voice::{CancelParams as VoiceCancelParams, ConfirmParams as VoiceConfirmParams};
+pub use hub::voice::{
+    CancelParams as VoiceCancelParams, ConfirmParams as VoiceConfirmParams, VoiceClient, VoiceOwner,
+};
 pub use hub::{
     checkpoint_build, local_agent, lock_opened, prewarm_checkpoint, AgentJobBy, AttachGrant,
     Caller, Hub, HubOptions, HubState, JobStart, NewThread, Prewarm, Relay, SayOrigin, SendOutcome,

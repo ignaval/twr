@@ -637,21 +637,24 @@ impl Hub {
         caller: &Caller,
         origin: SayOrigin,
     ) -> Result<Value, RpcError> {
-        self.say_to_orchestrator_full(message, seen_gseq, caller, origin, None)
+        self.say_to_orchestrator_full(message, seen_gseq, caller, origin, None, None)
     }
 
     /// [`Hub::say_to_orchestrator_as`] for a transcript of the user's speech
-    /// ([`SayOrigin::Voice`]) from a device that opted in to spoken approvals in session
-    /// `voice_session` (`say` `voice_confirm.session`; `None`: not opted in): a transcript
-    /// that reads as a command is handed back as for any spoken message, and, when it reads as
-    /// exactly one answer to one item the user had seen, with a proposal to confirm by voice
-    /// or `screen_only` (`hub::voice`). Nothing is recorded either way.
+    /// ([`SayOrigin::Voice`]) from `client`, which opted in to spoken approvals with its
+    /// session `voice_session` (`say` `voice_confirm.session`, issued by `voice.session`;
+    /// `None`: not opted in): a transcript that reads as a command is handed back as for any
+    /// spoken message, and, when it reads as exactly one answer to one item the user had seen,
+    /// with a proposal to confirm by voice or `screen_only`; with `voice_session_lost` when the
+    /// session is not (or no longer) the client's (`hub::voice`). Nothing is recorded either
+    /// way.
     pub fn say_spoken(
         &self,
         message: &str,
         seen_gseq: Option<u64>,
         caller: &Caller,
         voice_session: Option<&str>,
+        client: &super::voice::VoiceClient,
     ) -> Result<Value, RpcError> {
         if let Some(s) = voice_session {
             if !super::voice::valid_session(s) {
@@ -664,7 +667,14 @@ impl Hub {
                 ));
             }
         }
-        self.say_to_orchestrator_full(message, seen_gseq, caller, SayOrigin::Voice, voice_session)
+        self.say_to_orchestrator_full(
+            message,
+            seen_gseq,
+            caller,
+            SayOrigin::Voice,
+            voice_session,
+            Some(client),
+        )
     }
 
     fn say_to_orchestrator_full(
@@ -674,6 +684,7 @@ impl Hub {
         caller: &Caller,
         origin: SayOrigin,
         voice_session: Option<&str>,
+        voice_client: Option<&super::voice::VoiceClient>,
     ) -> Result<Value, RpcError> {
         let suggested = origin != SayOrigin::Typed;
         if caller.is_orchestrator() {
@@ -739,7 +750,7 @@ impl Hub {
             });
             // With one request it answers: a proposal to confirm by voice, or why that
             // request is answered on screen only (`hub::voice`).
-            core.voice_offer(message, seen_gseq, caller, voice_session)?
+            core.voice_offer(message, seen_gseq, caller, voice_session, voice_client)?
                 .add_to(&mut out);
             return Ok(out);
         }

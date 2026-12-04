@@ -1800,8 +1800,9 @@ struct Core {
     /// What the user did with each resolved confirm card ("the user confirmed it. Applied:
     /// ..."), so that answering it again reports the original outcome (`hub::proposal`).
     card_outcomes: HashMap<String, String>,
-    /// The open spoken-approval proposals (`hub::voice`). Memory only.
-    voice: voice::Proposals,
+    /// Spoken approvals: the open proposals, the sessions they are bound to and the
+    /// connections that keep those sessions (`hub::voice`). Memory only.
+    voice: voice::VoiceState,
     /// Last `context.updated` hash per context file (`hub::context`).
     context_hashes: HashMap<String, String>,
     /// Last `context.updated` hash per project: remote threads' context.

@@ -1,23 +1,40 @@
 //! Spoken approvals (`docs/voice.md`, "Spoken messages never answer by themselves").
 //!
 //! A transcript of the user's speech (`say` with `voice: true`) never answers a request by
-//! itself: one that reads as a command is handed back (`hub::route`). When the device opted in
-//! (`say` `voice_confirm: {session}`) and the transcript reads as exactly one answer to exactly
-//! one open item the user had seen (`twr_decisions::code::voice::spoken_answer`), the hand-back
-//! also carries a proposal: a read-back the hub composed from structured fields only, a
-//! two-word confirm phrase, and a single-use token. Only `voice.confirm` with that token, from
-//! the same device (the caller's identity) and session, within [`WINDOW`] of the proposal,
-//! while the item is still open at the same revision, with the exact confirm phrase, answers
-//! the item: exactly as a tap on the option would, recorded with `ext.twr.voice`
-//! ([`twr_core::event::VOICE_KEY`]). Anything else burns the token, as does `voice.cancel`.
+//! itself: one that reads as a command is handed back (`hub::route`). When the client opted in
+//! (`say` `voice_confirm: {session}`, a session the hub issued it with `voice.session`) and
+//! the transcript reads, as a whole, as exactly one answer to exactly one open item the user
+//! had seen (`twr_decisions::code::voice::spoken_answer`), the hand-back also carries a
+//! proposal: a read-back the hub composed from trusted words only, a two-word confirm phrase,
+//! and a single-use token. Only `voice.confirm` with that token, from the same client and
+//! session, within [`WINDOW`] of the proposal, while the item is still open at the same
+//! revision, with the exact confirm phrase, answers the item: exactly as a tap on the option
+//! would, recorded with `ext.twr.voice` ([`twr_core::event::VOICE_KEY`]). Anything else burns
+//! the token, as does `voice.cancel`.
 //!
-//! The orchestrator never reaches this: `voice.confirm` and `voice.cancel` are not among its
-//! methods (`server::ORCHESTRATOR_METHODS`), nor tools of its MCP server, and both refuse it
-//! here too (`relay_forbidden`). Items the hub may not propose are screen only
-//! (`AttentionItem::screen_only`, [`twr_core::spoken::classify`]): the hand-back says so.
+//! # Sessions
 //!
-//! Proposals live in memory only: a restarted hub has none, and a token it never issued is
-//! `voice_unknown`.
+//! A session is the hub's: `voice.session` issues it (a random id) to the client that asks,
+//! known by its identity (`user:<client>`, `user:device:<id>`) AND the process that opened its
+//! connection (pid and start time, from the socket's peer credentials: [`VoiceOwner`]). Every
+//! later call naming it (`say`, `voice.confirm`, `voice.cancel`) must come from that same
+//! client, on any of its connections: the desktop bridge keeps a pool of connections, all
+//! opened by its one process, and `say` and `voice.confirm` may travel on different ones. A
+//! session ends, with every proposal bound to it, when the last connection of its client
+//! closes ([`Hub::voice_connection_closed`]): a client that reconnects, or another process
+//! that says `hello` with the same client name, has to ask for a new one, and a proposal
+//! never outlives the client it was read to. A connection whose opener can't be told (no peer
+//! credentials) gets no session.
+//!
+//! The orchestrator never reaches this: `voice.session`, `voice.confirm` and `voice.cancel`
+//! are not among its methods (`server::ORCHESTRATOR_METHODS`: its connection is refused with
+//! `unauthorized`), nor tools of its MCP server, and each refuses it here too
+//! (`relay_forbidden`). Items the hub may not propose are screen only
+//! (`AttentionItem::screen_only`, [`twr_core::spoken::classify`], and where the worker's folder
+//! is known, [`twr_core::spoken::describe`]): the hand-back says so.
+//!
+//! Sessions and proposals live in memory only: a restarted hub has none, and a token it never
+//! issued is `voice_unknown`.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -25,7 +42,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use twr_core::proto::{codes, RpcError};
 use twr_decisions::code::command::Scene;
-use twr_decisions::code::voice::{self, Item, NoProposal};
+use twr_decisions::code::voice::{self, Item, NoProposal, Within};
 
 use super::attention::Provenance;
 use super::{rpc, AnswerFor, Caller, Core, Hub, Response};
@@ -35,11 +52,20 @@ use super::{rpc, AnswerFor, Caller, Core, Hub, Response};
 /// (`docs/voice.md`); the hub's bound covers the read-back itself.
 pub(super) const WINDOW: Duration = Duration::from_secs(20);
 
-/// The most proposals open at once, across devices: the oldest goes first.
+/// The most proposals open at once, across clients: the oldest goes first.
 const MAX_OPEN: usize = 64;
+
+/// The most sessions one client holds at once: a new one ends its oldest.
+const SESSIONS_PER_CLIENT: usize = 4;
+
+/// The most sessions at once, across clients: the oldest goes first.
+const MAX_SESSIONS: usize = 256;
 
 /// The longest `session` a client may name (`say` `voice_confirm.session`).
 pub const SESSION_MAX: usize = 128;
+
+/// The longest phrase compared with a confirm phrase; a longer one is no match.
+const PHRASE_MAX: usize = 256;
 
 /// What the client may say when a confirmation fails, by error code.
 pub(super) mod said {
@@ -54,17 +80,41 @@ pub(super) mod said {
         "That request can't be answered right now, so nothing was answered; look at the screen.";
 }
 
+/// A client that may hold spoken-approval sessions (module docs, "Sessions"): its identity and
+/// the process that opened its connection. Two connections of one process under one identity
+/// (a pool) are one client; another process is another client, whatever its `hello` says.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VoiceOwner {
+    /// The caller's source (`user:desktop`, `user:device:<id>`).
+    pub source: String,
+    /// The pid of the process that opened the connection.
+    pub pid: u32,
+    /// Its start time, so a reused pid is another process.
+    pub start_time: u64,
+}
+
+/// Who a spoken-approval call comes from, as the server knows its connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceClient {
+    /// The connection (the server's id of it).
+    pub conn: u64,
+    /// The client, when it may hold sessions: none for the orchestrator, a thread's agent, or
+    /// a connection whose opener can't be told.
+    pub owner: Option<VoiceOwner>,
+}
+
 /// One open proposal.
 #[derive(Debug, Clone)]
 pub(super) struct Pending {
-    /// The caller it was issued to (`Caller::source`, as text): a paired device's identity,
-    /// or a local client's name.
-    owner: String,
-    /// The client's session (`say` `voice_confirm.session`).
+    /// The client it was issued to.
+    owner: VoiceOwner,
+    /// The session it is bound to (hub-issued, of `owner`).
     session: String,
     attn_id: String,
     revision: u64,
     thread: String,
+    /// The worker's name as the read-back said it.
+    thread_name: String,
     option: String,
     option_index: Option<usize>,
     verb: String,
@@ -75,21 +125,32 @@ pub(super) struct Pending {
     issued: Instant,
 }
 
-/// The open proposals, by token. Memory only.
-#[derive(Debug, Default)]
-pub(super) struct Proposals {
-    open: HashMap<String, Pending>,
+/// One session.
+#[derive(Debug, Clone)]
+struct Session {
+    owner: VoiceOwner,
+    issued: Instant,
 }
 
-impl Proposals {
+/// Spoken approvals' state (module docs). Memory only.
+#[derive(Debug, Default)]
+pub(super) struct VoiceState {
+    /// The open proposals, by token.
+    open: HashMap<String, Pending>,
+    /// The sessions, by id.
+    sessions: HashMap<String, Session>,
+    /// The client of each open connection that may hold sessions, by connection.
+    conns: HashMap<u64, VoiceOwner>,
+}
+
+impl VoiceState {
     /// Issues `p`: its token. Expired proposals go, and so does any other one of the same
-    /// device and session (one confirmation waits per session), and the oldest when
-    /// [`MAX_OPEN`] are open.
+    /// session (one confirmation waits per session), and the oldest when [`MAX_OPEN`] are
+    /// open.
     fn issue(&mut self, p: Pending) -> Result<String, RpcError> {
         let now = Instant::now();
-        self.open.retain(|_, o| {
-            now.duration_since(o.issued) < WINDOW && !(o.owner == p.owner && o.session == p.session)
-        });
+        self.open
+            .retain(|_, o| now.duration_since(o.issued) < WINDOW && o.session != p.session);
         while self.open.len() >= MAX_OPEN {
             let Some(oldest) = self
                 .open
@@ -110,13 +171,103 @@ impl Proposals {
     fn take(&mut self, token: &str) -> Option<Pending> {
         self.open.remove(token)
     }
+
+    /// Whether `session` is open and `owner`'s.
+    fn owns(&self, owner: &VoiceOwner, session: &str) -> bool {
+        self.sessions
+            .get(session)
+            .is_some_and(|s| s.owner == *owner)
+    }
+
+    /// Connection `conn` is now of `owner` (None: it may hold no session). The client it was
+    /// of before, if another, loses its sessions when that was its last connection.
+    fn connect(&mut self, conn: u64, owner: Option<VoiceOwner>) {
+        let before = match owner {
+            Some(o) => self.conns.insert(conn, o),
+            None => self.conns.remove(&conn),
+        };
+        if let Some(b) = before {
+            self.end_if_gone(&b);
+        }
+    }
+
+    /// Connection `conn` closed: its client loses its sessions when it was its last.
+    fn disconnect(&mut self, conn: u64) {
+        if let Some(o) = self.conns.remove(&conn) {
+            self.end_if_gone(&o);
+        }
+    }
+
+    /// Ends every session of `owner`, and its proposals, when no connection of it is open.
+    fn end_if_gone(&mut self, owner: &VoiceOwner) {
+        if self.conns.values().any(|o| o == owner) {
+            return;
+        }
+        self.sessions.retain(|_, s| s.owner != *owner);
+        self.open.retain(|_, p| p.owner != *owner);
+    }
+
+    /// Ends session `id` and its proposals.
+    fn end_session(&mut self, id: &str) {
+        self.sessions.remove(id);
+        self.open.retain(|_, p| p.session != id);
+    }
+
+    /// A new session of `owner`, on its connection `conn`: its id. The client's oldest goes
+    /// past [`SESSIONS_PER_CLIENT`], the oldest of all past [`MAX_SESSIONS`].
+    fn open_session(&mut self, conn: u64, owner: &VoiceOwner) -> Result<String, RpcError> {
+        if self.conns.get(&conn) != Some(owner) {
+            self.connect(conn, Some(owner.clone()));
+        }
+        loop {
+            let mine: Vec<(&String, &Session)> = self
+                .sessions
+                .iter()
+                .filter(|(_, s)| s.owner == *owner)
+                .collect();
+            if mine.len() < SESSIONS_PER_CLIENT {
+                break;
+            }
+            let Some(oldest) = mine
+                .iter()
+                .min_by_key(|(_, s)| s.issued)
+                .map(|(i, _)| (*i).clone())
+            else {
+                break;
+            };
+            self.end_session(&oldest);
+        }
+        while self.sessions.len() >= MAX_SESSIONS {
+            let Some(oldest) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, s)| s.issued)
+                .map(|(i, _)| i.clone())
+            else {
+                break;
+            };
+            self.end_session(&oldest);
+        }
+        let id = twr_core::runner::new_nonce().map_err(super::internal)?;
+        self.sessions.insert(
+            id.clone(),
+            Session {
+                owner: owner.clone(),
+                issued: Instant::now(),
+            },
+        );
+        Ok(id)
+    }
 }
 
 /// What `say` hands back with a spoken message that reads as a command ([`Core::voice_offer`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Offer {
-    /// Nothing more: no single item, or the device did not opt in.
+    /// Nothing more: no single item, or the client did not opt in.
     None,
+    /// The client opted in with a session that is not (or no longer) its own: it asks
+    /// `voice.session` again (`voice_session_lost: true`).
+    SessionLost,
     /// The item it answers is answered on screen only: its id and why.
     ScreenOnly { attn_id: String, why: String },
     /// A proposal (`say`'s `proposal`).
@@ -128,6 +279,7 @@ impl Offer {
     pub(super) fn add_to(self, out: &mut Value) {
         match self {
             Offer::None => {}
+            Offer::SessionLost => out["voice_session_lost"] = json!(true),
             Offer::ScreenOnly { attn_id, why } => {
                 out["screen_only"] = json!(true);
                 out["screen_only_reason"] = json!(why);
@@ -149,20 +301,33 @@ pub fn valid_session(session: &str) -> bool {
 
 impl Core {
     /// What `say` hands back with `message`, a transcript that reads as a command, beside
-    /// `heard` and `reason` (module docs): for exactly one answer to one item the user had
-    /// seen (at control position `seen`), a proposal when `session` is the device's opt-in
-    /// session and the item may be confirmed by voice, `ScreenOnly` when it may not; nothing
-    /// otherwise.
+    /// `heard` and `reason` (module docs). Nothing unless the client opted in: `session` its
+    /// own ([`Offer::SessionLost`] when it is not, or no longer). Then, for exactly one answer
+    /// to one item the user had seen (at control position `seen`), of a worker neither made
+    /// nor renamed since: a proposal when the item may be confirmed by voice, `ScreenOnly`
+    /// when it may not; nothing otherwise.
     pub(super) fn voice_offer(
         &mut self,
         message: &str,
         seen: Option<u64>,
         caller: &Caller,
         session: Option<&str>,
+        client: Option<&VoiceClient>,
     ) -> Result<Offer, RpcError> {
         if caller.is_orchestrator() {
             return Ok(Offer::None);
         }
+        // Opted in, with a session of its own, before anything else is said.
+        let Some(session) = session else {
+            return Ok(Offer::None);
+        };
+        let Some(owner) = client
+            .and_then(|c| c.owner.as_ref())
+            .filter(|o| self.voice.owns(o, session))
+            .cloned()
+        else {
+            return Ok(Offer::SessionLost);
+        };
         let Some(seen) = seen.map(|s| s.min(self.gseq)) else {
             return Ok(Offer::None);
         };
@@ -185,13 +350,21 @@ impl Core {
         let Ok(item) = self.open_item(&answer.attn_id) else {
             return Ok(Offer::None);
         };
+        // Nor an item whose worker was made or renamed since: a lone "allow it" names no
+        // thread, but the read-back would say the new name.
+        if item.thread != twr_core::event::HUB_THREAD
+            && self.orch.made_or_renamed(&item.thread, seen, self.gseq)
+        {
+            return Ok(Offer::None);
+        }
         if self
             .check_answer_basis(&answer.attn_id, &item, caller, AnswerFor::SeenBy(seen))
             .is_err()
         {
             return Ok(Offer::None);
         }
-        // The hub's own cards, whatever the fold made of them: answered on screen.
+        // The hub's own cards, whatever the fold made of them: answered on screen (with the
+        // fold's own reason when it has one).
         let id = item.attn_id.as_str();
         let hub_card = item.thread == twr_core::event::HUB_THREAD
             || self.hub_cards.contains_key(id)
@@ -203,11 +376,16 @@ impl Core {
             || self.idle_offer(id).is_some()
             || self.hung_card(id)
             || self.hub_questions.contains_key(id);
-        let screen_only = if hub_card {
-            Some(voice::reasons::HUB.to_string())
-        } else {
-            item.screen_only.clone()
+        let screen_only = match (&item.screen_only, hub_card) {
+            (Some(why), _) => Some(why.clone()),
+            (None, true) => Some(voice::reasons::HUB.to_string()),
+            (None, false) => None,
         };
+        // Where its paths must be: the worker's worktree, or its repository without one.
+        let folder = self
+            .registry
+            .get(&item.thread)
+            .and_then(|v| v.worktree.clone().or_else(|| v.repo.clone()));
         let name = self.thread_name(&item.thread);
         let proposed = voice::propose(
             &name,
@@ -216,6 +394,10 @@ impl Core {
                 options: &item.options,
                 spoken: item.spoken.as_ref(),
                 screen_only: screen_only.as_deref(),
+                within: match folder.as_deref() {
+                    Some(f) => Within::Folder(f),
+                    None => Within::Nowhere,
+                },
             },
             &answer.answer,
         );
@@ -229,17 +411,15 @@ impl Core {
             }
             Err(NoProposal::Unmatched) => return Ok(Offer::None),
         };
-        let Some(session) = session else {
-            return Ok(Offer::None);
-        };
         let expires_at = chrono::Utc::now()
             + chrono::Duration::from_std(WINDOW).unwrap_or_else(|_| chrono::Duration::seconds(20));
         let token = self.voice.issue(Pending {
-            owner: caller.source().to_string(),
+            owner,
             session: session.to_string(),
             attn_id: item.attn_id.clone(),
             revision: item.revision,
             thread: item.thread.clone(),
+            thread_name: rb.thread_name.clone(),
             option: rb.option.clone(),
             option_index: rb.option_index,
             verb: rb.verb.clone(),
@@ -253,7 +433,7 @@ impl Core {
             "attn_id": item.attn_id,
             "revision": item.revision,
             "thread": item.thread,
-            "thread_name": name,
+            "thread_name": rb.thread_name,
             "reason": item.reason,
             "option": rb.option,
             "option_index": rb.option_index,
@@ -274,7 +454,7 @@ pub struct ConfirmParams {
     pub token: String,
     /// The session the proposal was asked for in (`say` `voice_confirm.session`).
     pub session: String,
-    /// What the device heard: the confirm phrase, exactly (case, punctuation and spacing
+    /// What the client heard: the confirm phrase, exactly (case, spaces and end punctuation
     /// aside).
     pub phrase: String,
 }
@@ -289,43 +469,85 @@ pub struct CancelParams {
     pub session: String,
 }
 
-/// The longest token accepted (a token is 64 hex digits).
+/// The longest token looked up (a token is 64 hex digits).
 const TOKEN_MAX: usize = 128;
 
 impl Hub {
+    /// Connection `conn` is now of `owner`'s client (None: it may hold no spoken-approval
+    /// session): the server calls this when a connection opens and after each `hello`.
+    pub fn voice_connection(&self, conn: u64, owner: Option<VoiceOwner>) {
+        self.inner.core().voice.connect(conn, owner);
+    }
+
+    /// Connection `conn` closed: when it was its client's last, the client's sessions end, and
+    /// every proposal bound to them (module docs, "Sessions").
+    pub fn voice_connection_closed(&self, conn: u64) {
+        self.inner.core().voice.disconnect(conn);
+    }
+
+    /// `voice.session {}`: a new spoken-approval session for the calling client (module docs,
+    /// "Sessions"): `{session}`, to name in `say` `voice_confirm` and in `voice.confirm` /
+    /// `voice.cancel`. It lasts while the client keeps a connection open. `unsupported` for a
+    /// connection whose opening process twr can't tell; the orchestrator: `relay_forbidden`.
+    pub fn voice_session(&self, caller: &Caller, client: &VoiceClient) -> Result<Value, RpcError> {
+        if caller.is_orchestrator() {
+            return Err(rpc(
+                codes::RELAY_FORBIDDEN,
+                "only the user's clients confirm spoken approvals",
+            ));
+        }
+        let Some(owner) = client.owner.as_ref() else {
+            return Err(rpc(
+                codes::UNSUPPORTED,
+                "this connection can't hold a spoken-approval session: twr can't tell which \
+                 process opened it",
+            ));
+        };
+        let session = self.inner.core().voice.open_session(client.conn, owner)?;
+        Ok(json!({ "session": session }))
+    }
+
     /// `voice.confirm {token, session, phrase}`: answers the proposal's item with its option,
-    /// as the user (module docs). The token is used up whatever happens. Refused, nothing
-    /// answered, each with a sentence the client may say as its message:
-    /// `voice_unknown` (no such open token, or another device's or session's),
-    /// `voice_expired` (past [`WINDOW`]), `voice_mismatch` (not the confirm phrase),
-    /// `voice_changed` (the item was answered, withdrawn or raised again since); and as
-    /// `attention.respond` would refuse the answer (`conflict` when its runtime stopped,
-    /// `box_offline`, a device's scope: `forbidden`), with [`said::UNANSWERABLE`].
-    /// The orchestrator: `relay_forbidden`.
-    pub fn voice_confirm(&self, p: ConfirmParams, caller: &Caller) -> Result<Value, RpcError> {
+    /// as the user (module docs). A token the hub knows is used up whatever happens. Refused,
+    /// nothing answered, each with a sentence the client may say as its message:
+    /// `voice_unknown` (no such open token, or another client's or session's, or a session
+    /// that ended), `voice_expired` (past [`WINDOW`]), `voice_mismatch` (not the confirm
+    /// phrase, an overlong phrase included), `voice_changed` (the item was answered, withdrawn
+    /// or raised again since); and as `attention.respond` would refuse the answer (`conflict`
+    /// when its runtime stopped, `box_offline`, a device's scope: `forbidden`), with
+    /// [`said::UNANSWERABLE`]. The orchestrator: `relay_forbidden`.
+    pub fn voice_confirm(
+        &self,
+        p: ConfirmParams,
+        caller: &Caller,
+        client: &VoiceClient,
+    ) -> Result<Value, RpcError> {
         if caller.is_orchestrator() {
             return Err(rpc(
                 codes::RELAY_FORBIDDEN,
                 "only the user confirms a spoken approval",
             ));
         }
-        if p.token.len() > TOKEN_MAX || p.session.len() > SESSION_MAX || p.phrase.len() > 256 {
-            return Err(rpc(
-                codes::BAD_REQUEST,
-                "token, session or phrase is too long",
-            ));
+        if p.token.len() > TOKEN_MAX {
+            return Err(rpc(codes::VOICE_UNKNOWN, said::UNKNOWN));
         }
         let mut core = self.inner.core();
+        // Taken first: any refusal below has used it up.
         let Some(pending) = core.voice.take(&p.token) else {
             return Err(rpc(codes::VOICE_UNKNOWN, said::UNKNOWN));
         };
-        if pending.owner != caller.source().to_string() || pending.session != p.session {
+        let mine = client.owner.as_ref() == Some(&pending.owner)
+            && pending.session == p.session
+            && core.voice.owns(&pending.owner, &p.session);
+        if !mine {
             return Err(rpc(codes::VOICE_UNKNOWN, said::UNKNOWN));
         }
         if pending.issued.elapsed() >= WINDOW {
             return Err(rpc(codes::VOICE_EXPIRED, said::EXPIRED));
         }
-        if !voice::confirm_phrase_matches(&p.phrase, &pending.confirm_phrase) {
+        if p.phrase.len() > PHRASE_MAX
+            || !voice::confirm_phrase_matches(&p.phrase, &pending.confirm_phrase)
+        {
             return Err(rpc(
                 codes::VOICE_MISMATCH,
                 format!(
@@ -369,8 +591,8 @@ impl Hub {
                 RpcError::new(e.code, said::UNANSWERABLE)
             })?;
         let event = relay.into_json()?;
-        let name = core.thread_name(&pending.thread);
-        let name = voice::speakable_name(&name);
+        // The name the read-back said: the worker may have been renamed since.
+        let name = &pending.thread_name;
         let done = match pending.verb.as_str() {
             "allow" => format!("Allowed {name}."),
             "deny" => format!("Denied {name}."),
@@ -398,11 +620,23 @@ impl Hub {
         }
     }
 
+    /// Test hook: whether spoken-approval session `session` is open. Never used outside
+    /// tests.
+    #[doc(hidden)]
+    pub fn voice_session_open(&self, session: &str) -> bool {
+        self.inner.core().voice.sessions.contains_key(session)
+    }
+
     /// `voice.cancel {token, session}`: drops the proposal ("never mind", the client's Never
     /// mind button, its window closing): `{cancelled}`, false when no such proposal of this
-    /// device and session was open (another's is left as it is). The orchestrator:
+    /// client and session was open (another's is left as it is). The orchestrator:
     /// `relay_forbidden`.
-    pub fn voice_cancel(&self, p: CancelParams, caller: &Caller) -> Result<Value, RpcError> {
+    pub fn voice_cancel(
+        &self,
+        p: CancelParams,
+        caller: &Caller,
+        client: &VoiceClient,
+    ) -> Result<Value, RpcError> {
         if caller.is_orchestrator() {
             return Err(rpc(
                 codes::RELAY_FORBIDDEN,
@@ -410,12 +644,12 @@ impl Hub {
             ));
         }
         let mut core = self.inner.core();
-        let owner = caller.source().to_string();
-        let mine = core
-            .voice
-            .open
-            .get(&p.token)
-            .is_some_and(|o| o.owner == owner && o.session == p.session);
+        let mine = match (client.owner.as_ref(), core.voice.open.get(&p.token)) {
+            (Some(owner), Some(o)) => {
+                o.owner == *owner && o.session == p.session && core.voice.owns(owner, &p.session)
+            }
+            _ => false,
+        };
         if mine {
             core.voice.take(&p.token);
         }
@@ -427,13 +661,22 @@ impl Hub {
 mod tests {
     use super::*;
 
-    fn pending(owner: &str, session: &str) -> Pending {
+    fn owner(source: &str, pid: u32) -> VoiceOwner {
+        VoiceOwner {
+            source: source.into(),
+            pid,
+            start_time: 7,
+        }
+    }
+
+    fn pending(owner: &VoiceOwner, session: &str) -> Pending {
         Pending {
-            owner: owner.into(),
+            owner: owner.clone(),
             session: session.into(),
             attn_id: "a".into(),
             revision: 1,
             thread: "t".into(),
+            thread_name: "web".into(),
             option: "allow".into(),
             option_index: Some(0),
             verb: "allow".into(),
@@ -446,31 +689,69 @@ mod tests {
 
     #[test]
     fn one_proposal_per_session_and_tokens_are_single_use() {
-        let mut p = Proposals::default();
-        let a = p.issue(pending("user:desktop", "s1234567")).unwrap();
-        let b = p.issue(pending("user:desktop", "s1234567")).unwrap();
+        let mut v = VoiceState::default();
+        let desk = owner("user:desktop", 1);
+        let a = v.issue(pending(&desk, "s1234567")).unwrap();
+        let b = v.issue(pending(&desk, "s1234567")).unwrap();
         assert_ne!(a, b);
         assert!(
-            p.take(&a).is_none(),
+            v.take(&a).is_none(),
             "a later proposal of the session replaces it"
         );
-        let c = p.issue(pending("user:device:x", "s1234567")).unwrap();
-        assert!(p.take(&b).is_some());
-        assert!(p.take(&b).is_none(), "used up");
-        assert!(p.take(&c).is_some());
+        let c = v
+            .issue(pending(&owner("user:device:x", 2), "s7654321"))
+            .unwrap();
+        assert!(v.take(&b).is_some());
+        assert!(v.take(&b).is_none(), "used up");
+        assert!(v.take(&c).is_some());
     }
 
     #[test]
     fn the_oldest_goes_when_full() {
-        let mut p = Proposals::default();
-        let first = p.issue(pending("user:a", "session-0")).unwrap();
+        let mut v = VoiceState::default();
+        let a = owner("user:a", 1);
+        let first = v.issue(pending(&a, "session-0")).unwrap();
         for i in 1..MAX_OPEN {
-            p.issue(pending("user:a", &format!("session-{i}"))).unwrap();
+            v.issue(pending(&a, &format!("session-{i}"))).unwrap();
         }
-        assert!(p.open.contains_key(&first));
-        p.issue(pending("user:a", "session-new")).unwrap();
-        assert!(!p.open.contains_key(&first));
-        assert_eq!(p.open.len(), MAX_OPEN);
+        assert!(v.open.contains_key(&first));
+        v.issue(pending(&a, "session-new")).unwrap();
+        assert!(!v.open.contains_key(&first));
+        assert_eq!(v.open.len(), MAX_OPEN);
+    }
+
+    /// A session is its client's (identity and process), on any of its connections, and ends
+    /// with its client's last connection, taking its proposals with it.
+    #[test]
+    fn sessions_end_with_their_clients_last_connection() {
+        let mut v = VoiceState::default();
+        let desk = owner("user:desktop", 1);
+        v.connect(1, Some(desk.clone()));
+        v.connect(2, Some(desk.clone()));
+        let s = v.open_session(1, &desk).unwrap();
+        assert_eq!(s.len(), 64);
+        assert!(v.owns(&desk, &s));
+        // Another process with the same name, or another name in the same process: not its.
+        assert!(!v.owns(&owner("user:desktop", 9), &s));
+        assert!(!v.owns(&owner("user:phone", 1), &s));
+        let t = v.issue(pending(&desk, &s)).unwrap();
+        // One connection of the pool goes: the session stays.
+        v.disconnect(1);
+        assert!(v.owns(&desk, &s) && v.open.contains_key(&t));
+        // The last goes: the session and its proposal end.
+        v.disconnect(2);
+        assert!(!v.owns(&desk, &s) && !v.open.contains_key(&t));
+        // A connection that says `hello` as another client is no longer the old one's.
+        v.connect(3, Some(desk.clone()));
+        let s = v.open_session(3, &desk).unwrap();
+        v.connect(3, Some(owner("user:other", 1)));
+        assert!(!v.owns(&desk, &s));
+        // A client holds a few sessions at most: a new one ends its oldest.
+        let mine: Vec<String> = (0..=SESSIONS_PER_CLIENT)
+            .map(|_| v.open_session(4, &desk).unwrap())
+            .collect();
+        assert!(!v.owns(&desk, &mine[0]));
+        assert!(mine[1..].iter().all(|s| v.owns(&desk, s)));
     }
 
     #[test]

@@ -161,7 +161,7 @@ The orchestrator may pass on an answer to a permission or question only when all
 
 It can never answer an error, a review or a stalled card (it can annotate them), an item of its own, or a confirm card. Anything that breaks these rules is refused with `relay_forbidden`.
 
-A spoken answer confirmed with its read-back ([voice.md](voice.md#confirming-a-spoken-answer)) is yours, not a relay: the app answers it with `voice.confirm`, which the orchestrator can't call (`relay_forbidden`) and its MCP server has no tool for, and a spoken message is never applied as a short command either. Briefings ("catch me up") are composed by the hub and never pass through the orchestrator.
+A spoken answer confirmed with its read-back ([voice.md](voice.md#confirming-a-spoken-answer)) is yours, not a relay: the app answers it with `voice.confirm`, in a session only the app holds (`voice.session`); the orchestrator's connection is refused all three (`unauthorized`) and its MCP server has no tool for them, and a spoken message is never applied as a short command either. Briefings ("catch me up") are composed by the hub and never pass through the orchestrator.
 
 ### Short commands
 

@@ -1967,7 +1967,12 @@ impl Translator {
         let (subject, extras) = card_input(&tool, &input);
         claude.insert(
             twr_core::spoken::SPOKEN_KEY.into(),
-            spoken_request(&tool, &input, extras.is_some()),
+            spoken_request(
+                &tool,
+                &input,
+                extras.is_some(),
+                req.get("blocked_path").is_some_and(|v| !v.is_null()),
+            ),
         );
         let what = render_request(&subject, extras.as_ref(), PERMISSION_INPUT_MAX);
         if let Some(full) = &what.full {
@@ -2771,11 +2776,13 @@ pub fn card_input(tool: &str, input: &Value) -> (String, Option<Value>) {
 /// What a spoken confirmation may say of a `can_use_tool` request
 /// ([`twr_core::spoken::SpokenRequest`]), from its structured input only: the tool, and for a
 /// tool whose input names what an allow grants, that command, file, pattern or URL (none
-/// past [`twr_core::spoken::TARGET_MAX`] bytes). `extras`: the input has fields the card shows
-/// beside the subject ([`card_input`]); for `Bash` those change what runs (a sandbox bypass,
-/// a background run), so the request is `unusual`. Never a description or any other text the
-/// agent wrote about the call.
-pub fn spoken_request(tool: &str, input: &Value, extras: bool) -> Value {
+/// past [`twr_core::spoken::TARGET_MAX`] bytes), and a search's folder (`path`, which the hub
+/// checks is inside the worker's). `extras`: the input has fields the card shows beside the
+/// subject ([`card_input`]); for `Bash` those change what runs (a sandbox bypass, a background
+/// run), so the request is `unusual`. `blocked`: the request names a `blocked_path` (Claude
+/// Code asks because it reaches outside the folders it may touch), so it is `blocked`. Never a
+/// description or any other text the agent wrote about the call.
+pub fn spoken_request(tool: &str, input: &Value, extras: bool, blocked: bool) -> Value {
     let (kind, field) = match tool {
         "Bash" => ("command", "command"),
         "Read" | "Write" | "Edit" | "MultiEdit" => ("path", "file_path"),
@@ -2792,8 +2799,21 @@ pub fn spoken_request(tool: &str, input: &Value, extras: bool) -> Value {
     {
         out["target"] = json!(t);
     }
+    if matches!(tool, "Glob" | "Grep") {
+        // A folder too long to record is no folder twr can place: the hub says so.
+        match input.get("path") {
+            Some(Value::String(p)) if p.len() <= twr_core::spoken::TARGET_MAX => {
+                out["path"] = json!(p);
+            }
+            Some(Value::Null) | None => {}
+            Some(_) => out["blocked"] = json!(true),
+        }
+    }
     if tool == "Bash" && extras {
         out["unusual"] = json!(true);
+    }
+    if blocked {
+        out["blocked"] = json!(true);
     }
     out
 }
@@ -3219,6 +3239,28 @@ pub fn usage_read_windows(limits: &Value) -> Vec<UsageWindow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a spoken read-back may say: the target and a search's folder, from the input's
+    /// structured fields; a blocked path or a folder that is no string makes it `blocked`.
+    #[test]
+    fn spoken_requests() {
+        let grep = json!({"pattern": "fn main", "path": "/etc", "output_mode": "content"});
+        assert_eq!(
+            spoken_request("Grep", &grep, true, false),
+            json!({"tool": "Grep", "kind": "pattern", "target": "fn main", "path": "/etc"})
+        );
+        assert_eq!(
+            spoken_request("Glob", &json!({"pattern": "*.rs", "path": 3}), false, false)["blocked"],
+            true
+        );
+        let edit = json!({"file_path": "/x/a.rs", "old_string": "a", "new_string": "b"});
+        assert_eq!(
+            spoken_request("Edit", &edit, true, true),
+            json!({"tool": "Edit", "kind": "path", "target": "/x/a.rs", "blocked": true})
+        );
+        let bash = json!({"command": "ls", "dangerouslyDisableSandbox": true});
+        assert_eq!(spoken_request("Bash", &bash, true, false)["unusual"], true);
+    }
 
     #[test]
     fn summaries() {

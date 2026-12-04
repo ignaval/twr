@@ -550,7 +550,9 @@ pub const METHOD_SCOPES: &[(&str, &[&str])] = &[
             "attention.respond",
             "attention.dismiss",
             "attention.annotate",
-            // A spoken approval answers as `attention.respond` does (`hub::voice`).
+            // A spoken approval answers as `attention.respond` does (`hub::voice`); its
+            // session is what binds it to the device.
+            "voice.session",
             "voice.confirm",
             "voice.cancel",
             "message.withdraw",

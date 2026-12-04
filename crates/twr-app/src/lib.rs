@@ -214,6 +214,7 @@ pub fn allowed_method(method: &str) -> bool {
             | "attention.respond"
             | "attention.dismiss"
             | "attention.annotate"
+            | "voice.session"
             | "voice.confirm"
             | "voice.cancel"
             | "briefing"
