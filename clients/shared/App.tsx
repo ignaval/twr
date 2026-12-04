@@ -62,6 +62,7 @@ import {
   Eye,
   Gauge,
   AlertCircle,
+  Bell,
   Cpu,
   Pencil,
   CirclePause,
@@ -151,6 +152,7 @@ import {
   noAttention,
   storedList,
   type Confirmation,
+  type Setter,
 } from "./appHelpers";
 import { Sidebar } from "./Sidebar";
 import { AppHeader } from "./AppHeader";
@@ -173,7 +175,7 @@ import {
 import { OperationDialog, operationAction } from "./OperationDialog";
 import { useAppShortcuts } from "./useAppShortcuts";
 import { useAnnouncements } from "./useAnnouncements";
-import { useSidebar } from "./useSidebar";
+import { useMediaQuery, useSidebar } from "./useSidebar";
 
 export default function App({
   deviceScopes,
@@ -230,8 +232,16 @@ export default function App({
   const [connectionError, setConnectionError] = useState("");
   const [error, setError] = useState("");
   const [section, setSection] = useState<Section>("chat");
-  const { sidebar, setSidebar, narrow, sidebarRef, sidebarModal } =
-    useSidebar();
+  const {
+    sidebar,
+    setSidebar,
+    narrow,
+    sidebarRef,
+    sidebarModal,
+    sidebarShown,
+  } = useSidebar();
+  // At 1100 px and less the inspector lies over the conversation, not beside it.
+  const inspectorOverlays = useMediaQuery("(max-width:1100px)");
   /** The attention dock expanded: Needs you, every workspace's requests as cards (the
    * dock's own control, a phone's Needs you tab, the tray and notifications). */
   const [needsYou, setNeedsYou] = useState(false);
@@ -263,12 +273,14 @@ export default function App({
   );
   const [pins, setPins] = useState<string[]>(() => storedList("twr.pins"));
   const [selected, setSelected] = useState<string>();
-  const [opened, setDestination] = useState<string>();
-  // Opening a worker's conversation folds Needs you back into the dock: that conversation is
-  // what was asked for.
-  useEffect(() => {
-    if (opened) setNeedsYou(false);
-  }, [opened]);
+  const [opened, setOpened] = useState<string>();
+  /** Opens a conversation: a worker's, the orchestrator's (undefined), or again the one
+   * already open. Each folds Needs you back into the dock: that conversation is what was
+   * asked for. (What only keeps the destination valid uses `setOpened`.) */
+  const setDestination = useCallback<Setter<string | undefined>>((value) => {
+    setNeedsYou(false);
+    setOpened(value);
+  }, []);
   const detailsToggle = useRef<HTMLButtonElement>(null);
   const observedDestination = useRef<string | undefined>(undefined);
   // The message drafts, by destination: outside React state, so that typing re-renders
@@ -531,7 +543,7 @@ export default function App({
     opened !== undefined && opened === orchestrator?.id ? undefined : opened;
   useEffect(() => {
     if (opened !== undefined && opened === orchestrator?.id)
-      setDestination(undefined);
+      setOpened(undefined);
   }, [opened, orchestrator?.id]);
   // A switch of the orchestrator's model or effort gives it a new thread: its files stay
   // on its conversation, and those whose upload has not begun go to the new thread.
@@ -882,7 +894,8 @@ export default function App({
   }, [needsYou, connected, workspace, refreshInboxSources]);
   // The sidebar lists every workspace's threads, as the TUI's does: while it shows, the other
   // workspaces are re-read now and then, all of them from one `twr ws list --json --detail`.
-  const sidebarReads = sidebar && connected && workspaces.length > 1;
+  // (A foldable's left pane shows it all the time.)
+  const sidebarReads = sidebarShown && connected && workspaces.length > 1;
   useEffect(() => {
     if (!sidebarReads) return;
     const read = () => {
@@ -954,7 +967,9 @@ export default function App({
       setConnected(false);
       setConnecting(true);
       setConnectionError("");
+      // Another workspace: its orchestrator, Needs you folded and the drawer closed.
       setDestination(undefined);
+      setNeedsYou(false);
       setSelected(undefined);
       setEvents([]);
       setInfo(undefined);
@@ -964,7 +979,7 @@ export default function App({
       setShellCwd(undefined);
       setShellJobs([]);
       setSection("chat");
-      if (window.innerWidth <= 800) setSidebar(false);
+      setSidebar(false);
       try {
         const value = await hostApi.connect(name, { byId });
         if (generation !== connectGeneration.current) return;
@@ -1472,7 +1487,7 @@ export default function App({
       connected &&
       !connecting
     )
-      setDestination(undefined);
+      setOpened(undefined);
   }, [destination, view.threads, connected, connecting]);
   useAppShortcuts({
     connectionRef,
@@ -2557,7 +2572,8 @@ export default function App({
     setDestination(id);
     setSection("chat");
     setSelected(undefined);
-    if (window.innerWidth <= 800) setSidebar(false);
+    // From the drawer (or Enter on its card already selected): it closes, at any width.
+    setSidebar(false);
   }, []);
   const selectThread = useCallback(
     (id: string) => {
@@ -2605,13 +2621,14 @@ export default function App({
       after?: () => void,
     ) => {
       setSection("chat");
+      // Somewhere to go from the drawer: it closes, at any width.
+      setSidebar(false);
       if (!id) {
         setDestination(undefined);
         setSelected(undefined);
       } else if (toThread) {
         setDestination(id);
         setSelected(undefined);
-        if (window.innerWidth <= 800) setSidebar(false);
       } else setSelected(id);
       after?.();
     };
@@ -3364,6 +3381,15 @@ export default function App({
       onSelect: () => action("new"),
     },
     {
+      // Every workspace's and hub's requests, even with none here (no dock to expand).
+      key: "needs-you",
+      label: "Needs you",
+      icon: <Bell size={16} aria-hidden="true" />,
+      pressed: section === "chat" && needsYou,
+      onSelect: () =>
+        section === "chat" && needsYou ? setNeedsYou(false) : openNeedsYou(),
+    },
+    {
       key: "search",
       label: "Search conversations",
       icon: <Search size={16} aria-hidden="true" />,
@@ -3437,6 +3463,22 @@ export default function App({
     layout.crew === "rail" &&
     !narrow &&
     document.documentElement.dataset.mobile !== "true";
+  /** Something lies over the conversation: a modal dialog, the sidebar drawer, the command
+   * palette, or the inspector where it overlays it. The attention dock's and Needs you's
+   * cards answer nothing meanwhile, and their 600 ms start again once it is gone. */
+  const obscured =
+    sidebarModal ||
+    palette ||
+    !!operation ||
+    !!confirmation ||
+    workspaceModal ||
+    !!loopEditor ||
+    searchOpen ||
+    (inspectorOverlays && !!selectedThread);
+  /** What waits on you on other hubs (a phone's or a remote window's other connections). */
+  const otherHubsWaiting = inboxSources
+    .filter((source) => source.hubId !== hostId)
+    .reduce((sum, source) => sum + source.attention.length, 0);
   /** Needs you, every workspace's requests: the attention dock's expanded view. */
   const needsYouView = () => (
     <NeedsYouView
@@ -3451,7 +3493,8 @@ export default function App({
       inboxRefreshing={inboxRefreshing}
       refreshInboxSources={refreshInboxSources}
       connect={connect}
-      setSection={setSection}
+      openNeedsYou={openNeedsYou}
+      obscured={obscured}
       permitted={permitted}
       respond={respond}
       dismissAttention={dismissAttention}
@@ -3537,6 +3580,9 @@ export default function App({
             setQuery("");
             setPalette(true);
           }}
+          otherHubsWaiting={otherHubsWaiting}
+          needsYou={section === "chat" && needsYou}
+          openNeedsYou={openNeedsYou}
         />
         {section === "chat" && !crewRail && (
           <CrewStrip
@@ -3645,6 +3691,7 @@ export default function App({
                   expanded={needsYou}
                   setExpanded={setNeedsYou}
                   expandedView={needsYou ? needsYouView : undefined}
+                  obscured={obscured}
                 />
                 {usagePanel && (
                   <UsagePanel

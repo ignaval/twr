@@ -3,22 +3,21 @@ import {
   useId,
   useRef,
   useState,
-  type ReactNode,
+  type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from "react";
 import { AlertCircle, Check } from "lucide-react";
 import { DeleteBriefView } from "./DeleteBrief";
 import { NeedsYouInbox } from "./InboxSearch";
 import { LoopSetupCard } from "./LoopViews";
-import type { Section } from "./Managers";
 import type { OfflineJournal } from "./offline";
 import { mayAnswer } from "./arming";
 import { approvalShortcut, canRespond } from "./attention";
 import { attentionKindLabel } from "./connectivity";
 import { errorMessage } from "./errors";
 import { Markdown, Spinner } from "./ui";
-import { useArming } from "./useArming";
-import type { Permitted, Rpc, Setter } from "./appHelpers";
+import { uncovered, useArming } from "./useArming";
+import type { Permitted, Rpc } from "./appHelpers";
 import type { Attention, InboxSource, Json, Thread, ViewState } from "./types";
 
 type Respond = (
@@ -42,7 +41,8 @@ export function NeedsYouView({
   inboxRefreshing,
   refreshInboxSources,
   connect,
-  setSection,
+  openNeedsYou,
+  obscured = false,
   permitted,
   respond,
   dismissAttention,
@@ -60,7 +60,10 @@ export function NeedsYouView({
   inboxRefreshing: boolean;
   refreshInboxSources: () => Promise<void>;
   connect: (selector: string, options?: { byId?: boolean }) => Promise<void>;
-  setSection: Setter<Section>;
+  /** Shows Needs you again once `connect` has switched to the workspace opened from it. */
+  openNeedsYou: () => void;
+  /** Something covers Needs you (see AttentionCard's `obscured`). */
+  obscured?: boolean;
   permitted: Permitted;
   respond: Respond;
   dismissAttention: Dismiss;
@@ -106,9 +109,7 @@ export function NeedsYouView({
       onRefresh={() => void refreshInboxSources()}
       onOpenSource={(source) => {
         if (source.hubId === hostId)
-          void connect(source.workspace, { byId: true }).then(() =>
-            setSection("attention"),
-          );
+          void connect(source.workspace, { byId: true }).then(openNeedsYou);
         else
           window.dispatchEvent(
             new CustomEvent("twr:select-host", {
@@ -130,6 +131,7 @@ export function NeedsYouView({
           onDismiss={dismissAttention}
           rpc={rpc}
           fail={fail}
+          obscured={obscured}
         />
       )}
     />
@@ -140,8 +142,24 @@ export function NeedsYouView({
 export function typingTarget(target: EventTarget | null) {
   return (
     target instanceof Element &&
-    !!target.closest(
+    (!!target.closest(
       'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="textbox"], .terminal-surface',
+    ) ||
+      (target as HTMLElement).isContentEditable === true)
+  );
+}
+
+/** Whether a bare number key belongs to something other than the attention dock: it is
+ * typed (a field, an editor, an input method composing), it lands in the sidebar or the
+ * inspector, or a dialog or a menu is open over the page. */
+export function numberKeyElsewhere(event: KeyboardEvent) {
+  return (
+    event.isComposing ||
+    typingTarget(event.target) ||
+    (event.target instanceof Element &&
+      !!event.target.closest("#twr-sidebar, #twr-inspector")) ||
+    !!document.querySelector(
+      '[role="dialog"], [aria-modal="true"], dialog[open], [role="menu"], .actions-menu[open]',
     )
   );
 }
@@ -155,17 +173,23 @@ export function AttentionCard({
   rpc,
   fail,
   globalKeys = false,
-  accessory,
+  keysEngaged,
+  obscured = false,
 }: {
   item: Attention;
   readOnly?: boolean;
   thread?: Thread;
-  /** The attention dock's one card: 1 answers its first option and 2 its second wherever
-   * focus is, except in a field (or anything that types), another request or over a dialog
-   * or an open menu. The same 600 ms guard applies as to a click. */
+  /** The attention dock's one card: 1 answers its first option and 2 its second outside a
+   * field, once the person has engaged it (`keysEngaged`: focus went into it or its dock, or
+   * they stepped to it, since it appeared), never from another request's card, the sidebar
+   * or the inspector, nor over a dialog or an open menu. The same 600 ms guard applies as
+   * to a click. */
   globalKeys?: boolean;
-  /** Drawn at the end of the card's header (the dock's stepper and expand control). */
-  accessory?: ReactNode;
+  /** For `globalKeys`: whether the person has engaged this card since it appeared. */
+  keysEngaged?: () => boolean;
+  /** Something covers the card (a dialog, the sidebar drawer, an inspector over it): it
+   * answers nothing, and its 600 ms start again once it is uncovered. */
+  obscured?: boolean;
   /** Answers through App's live-view guard; rejects when it can't be answered now. */
   onRespond: (
     item: Attention,
@@ -185,17 +209,28 @@ export function AttentionCard({
   const [requestError, setRequestError] = useState("");
   const options = item.options || [];
   const ids = useId();
-  const response = useRef<HTMLDivElement>(null);
-  const arming = useArming(response, item.attn_id + ":" + item.revision);
+  // The decision buttons: what the guard watches, and what a click or key must reach.
+  const decisions = useRef<HTMLDivElement>(null);
+  const arming = useArming(
+    decisions,
+    item.attn_id + ":" + item.revision,
+    obscured,
+  );
+  const optionButtons = useRef<(HTMLButtonElement | null)[]>([]);
+  const answerButton = useRef<HTMLButtonElement>(null);
   const pending = useRef(false);
   const answered = useRef(false);
-  const settle = async (run: () => Promise<void>) => {
+  const settle = async (
+    run: () => Promise<void>,
+    button: Element | null | undefined,
+  ) => {
     // Clicks and keys that land before the options have been on screen for 600 ms were
     // meant for whatever was there before (a card that just slid away, the previous
-    // revision): they answer nothing.
+    // revision): they answer nothing. Nor does one whose button is covered or off screen now.
     if (
       pending.current ||
       answered.current ||
+      obscured ||
       !canRespond(item, busy) ||
       !mayAnswer({
         arming: arming.state(),
@@ -203,7 +238,8 @@ export function AttentionCard({
         busy,
         sent,
         readOnly,
-      })
+      }) ||
+      !uncovered(button)
     )
       return;
     pending.current = true;
@@ -220,8 +256,14 @@ export function AttentionCard({
       setBusy(false);
     }
   };
-  const respond = (value: string) =>
-    settle(() => onRespond(item, value, message || undefined));
+  const respond = (value: string, button: Element | null | undefined) =>
+    settle(() => onRespond(item, value, message || undefined), button);
+  /** A number key's answer, and the button it presses. */
+  const shortcut = (event: KeyboardEvent | ReactKeyboardEvent) => {
+    const value = approvalShortcut(item, busy, event);
+    if (value === undefined) return;
+    return { value, button: optionButtons.current[Number(event.key) - 1] };
+  };
   const locked = readOnly || busy || sent || !item.revision || item.incomplete;
   const waiting = !locked && !arming.armed;
   const card = useRef<HTMLElement>(null);
@@ -232,13 +274,11 @@ export function AttentionCard({
     if (
       event.defaultPrevented ||
       locked ||
+      obscured ||
       item.loop_setup ||
       event.repeat ||
       (event.key !== "1" && event.key !== "2") ||
-      typingTarget(event.target) ||
-      document.querySelector(
-        '[role="dialog"], [aria-modal="true"], .actions-menu[open]',
-      )
+      numberKeyElsewhere(event)
     )
       return;
     // A key in another request's card is that card's (the inspector's, Needs you's).
@@ -246,10 +286,13 @@ export function AttentionCard({
       event.target instanceof Element &&
       event.target.closest(".attention-card");
     if (other && other !== card.current) return;
-    const answer = approvalShortcut(item, busy, event);
-    if (answer === undefined) return;
+    // Only a card the person has turned to since it appeared: one that slid in where another
+    // was (that one answered elsewhere) waits until focus moves into it or they step to it.
+    if (!keysEngaged?.()) return;
+    const chosen = shortcut(event);
+    if (!chosen) return;
     event.preventDefault();
-    void respond(answer);
+    void respond(chosen.value, chosen.button);
   };
   useEffect(() => {
     if (!globalKeys) return;
@@ -282,15 +325,16 @@ export function AttentionCard({
         if (
           event.target !== event.currentTarget ||
           locked ||
+          event.nativeEvent.isComposing ||
           event.ctrlKey ||
           event.metaKey ||
           event.altKey
         )
           return;
-        const answer = approvalShortcut(item, busy, event);
-        if (answer !== undefined) {
+        const chosen = shortcut(event);
+        if (chosen) {
           event.preventDefault();
-          void respond(answer);
+          void respond(chosen.value, chosen.button);
         }
       }}
     >
@@ -300,7 +344,6 @@ export function AttentionCard({
           {attentionKindLabel(item)}
         </span>
         <span id={`${ids}-thread`}>{thread?.name || "twr"}</span>
-        {accessory}
       </header>
       <div className="attention-body">
         {item.incomplete && (
@@ -352,7 +395,7 @@ export function AttentionCard({
         {item.note && <p className="attention-note">{item.note}</p>}
       </div>
       {readOnly && <p className="muted">This device has read-only access.</p>}
-      <div className="attention-response" ref={response}>
+      <div className="attention-response">
         <input
           aria-label="Optional message with your decision"
           aria-describedby={requestError ? `${ids}-error` : undefined}
@@ -362,6 +405,7 @@ export function AttentionCard({
           disabled={readOnly || busy || sent}
         />
         <div
+          ref={decisions}
           className={`attention-options ${waiting ? "arming" : ""}`}
           data-armed={arming.armed && !locked ? "true" : "false"}
         >
@@ -370,8 +414,11 @@ export function AttentionCard({
               disabled={locked}
               aria-disabled={waiting || undefined}
               key={option + ":" + i}
+              ref={(node) => {
+                optionButtons.current[i] = node;
+              }}
               aria-keyshortcuts={String(i + 1)}
-              onClick={() => void respond(option)}
+              onClick={(event) => void respond(option, event.currentTarget)}
             >
               <kbd aria-hidden="true">{i + 1}</kbd>
               {option === "allow"
@@ -390,7 +437,7 @@ export function AttentionCard({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (answer.trim()) void respond(answer);
+                  if (answer.trim()) void respond(answer, answerButton.current);
                 }}
               >
                 <input
@@ -404,6 +451,7 @@ export function AttentionCard({
                   disabled={readOnly || busy || sent}
                 />
                 <button
+                  ref={answerButton}
                   disabled={locked || !answer.trim()}
                   aria-disabled={waiting || undefined}
                 >
@@ -416,7 +464,9 @@ export function AttentionCard({
               <button
                 disabled={locked}
                 aria-disabled={waiting || undefined}
-                onClick={() => void settle(() => onDismiss(item))}
+                onClick={(event) =>
+                  void settle(() => onDismiss(item), event.currentTarget)
+                }
               >
                 Dismiss
               </button>

@@ -10,6 +10,7 @@ import {
   Search,
   Settings2,
 } from "lucide-react";
+import { MODAL_KEEP } from "./a11y";
 import { workspaceStatus } from "./AppHeader";
 import type { Setter, nav } from "./appHelpers";
 import { PaneResize } from "./LayoutOptions";
@@ -104,6 +105,8 @@ export function Sidebar({
       <button
         className="sidebar-backdrop"
         aria-label="Close navigation"
+        // The drawer's scrim stays live while the page behind it is inert: a click closes it.
+        {...{ [MODAL_KEEP]: "" }}
         tabIndex={-1}
         onClick={() => setSidebar(false)}
         style={{ display: sidebar ? undefined : "none" }}
@@ -119,7 +122,7 @@ export function Sidebar({
           // A drawer: going somewhere closes it.
           if (
             (event.target as HTMLElement).closest(
-              ".thread-card,.workspace-orchestrator,.workspace-thread,.sidebar-secondary button,.sidebar-footer button",
+              ".thread-card,.thread-card-offer button,.workspace-orchestrator,.workspace-thread,.sidebar-secondary button,.sidebar-footer button",
             )
           )
             setSidebar(false);

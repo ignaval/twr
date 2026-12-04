@@ -1,10 +1,11 @@
 import { useEffect, type RefObject } from "react";
+import { closeMenus, openMenus } from "./ActionsMenu";
 import type { Act, Permitted, Setter } from "./appHelpers";
 import { stepTextSize, textSizeShortcut } from "./layoutPreferences";
 import type { Section } from "./Managers";
 
-/** The app's keyboard shortcuts (Esc, ⌘/Ctrl F, N, K, B, G, ⇧F, comma, text size), and an
- * open actions menu closing on Esc or a click outside it.
+/** The app's keyboard shortcuts (Esc, ⌘/Ctrl F, N, K, B, G, ⇧F, comma, text size), and the
+ * open actions menus closing on Esc, a click outside them or the drawer opening.
  *
  * Esc steps back toward the orchestrator's conversation: it closes the `/usage` panel, then
  * Needs you (the attention dock's expanded view), a thread's details, a worker's
@@ -71,12 +72,14 @@ export function useAppShortcuts({
           !toggleSidebar)
       )
         return;
-      const menu = document.querySelector<HTMLDetailsElement>(
-        ".actions-menu[open]",
-      );
-      if (event.key === "Escape" && menu) {
+      const menus = openMenus();
+      if (event.key === "Escape" && menus.length) {
         event.preventDefault();
-        menu.removeAttribute("open");
+        // The one focus is in (else the last opened) gives it back to its button.
+        const menu =
+          menus.find((open) => open.contains(document.activeElement)) ||
+          menus[menus.length - 1];
+        closeMenus();
         menu.querySelector<HTMLElement>("summary")?.focus();
         return;
       }
@@ -113,6 +116,8 @@ export function useAppShortcuts({
       }
       if (toggleSidebar) {
         event.preventDefault();
+        // The drawer opens over the page: a menu open on it closes.
+        closeMenus();
         setSidebar((v) => !v);
         return;
       }
@@ -156,14 +161,13 @@ export function useAppShortcuts({
         input.current?.focus();
       }
     };
-    const closeMenu = (event: PointerEvent) => {
-      if (
-        event.target instanceof Element &&
-        event.target.closest(".actions-menu")
-      )
-        return;
-      document.querySelector(".actions-menu[open]")?.removeAttribute("open");
-    };
+    // A press anywhere but in an open menu closes it: every one open, not only the first.
+    const closeMenu = (event: PointerEvent) =>
+      closeMenus(
+        event.target instanceof Element
+          ? event.target.closest(".actions-menu")
+          : null,
+      );
     window.addEventListener("keydown", keyboard);
     window.addEventListener("pointerdown", closeMenu);
     return () => {

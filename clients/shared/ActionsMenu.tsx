@@ -23,11 +23,24 @@ export interface MenuItem {
   className?: string;
 }
 
+/** The actions menus open now. */
+export function openMenus() {
+  return [
+    ...document.querySelectorAll<HTMLDetailsElement>(".actions-menu[open]"),
+  ];
+}
+
+/** Closes every open actions menu but `keep` (the one a press landed in, or just opened). */
+export function closeMenus(keep?: Element | null) {
+  for (const menu of openMenus())
+    if (menu !== keep) menu.removeAttribute("open");
+}
+
 /**
  * A "⋯" (or labelled) disclosure that holds less common actions. Keyboard: Enter, Space or
  * ↓ on the button opens it and focuses the first action; ↑/↓, Home and End move between
  * actions; Escape closes it and returns to the button (App's window handler), as does a
- * pointer press outside it. Choosing an action gives focus back to the button and closes
+ * pointer press outside it. Only one is open at a time. Choosing an action gives focus back to the button and closes
  * it before the action runs, so a dialog the action opens returns focus there. `inline`
  * lays the actions out in the flow under the button (the inspector) instead of over the
  * page.
@@ -57,6 +70,8 @@ export function ActionsMenu({
       className={`actions-menu ${inline ? "inline" : ""} ${className}`}
       onToggle={(event) => {
         const menu = event.currentTarget;
+        // One menu open at a time: opening this one closes any other.
+        if (menu.open) closeMenus(menu);
         // Keyboard users land on the first action; pointer users keep focus.
         if (menu.open && menu.dataset.keyboard === "true")
           menu

@@ -180,3 +180,57 @@ describe("the attention dock's order", () => {
     expect(dockIndex([], "b", 2)).toBe(0);
   });
 });
+
+describe("a crew chip with its words hidden", () => {
+  it("still names its state, and shows it as a shape of its own", async () => {
+    const { createElement } = await import("react");
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { CrewStrip } = await import("../shared/CrewStrip");
+    const workers = [
+      thread({ name: "web", status: "waiting" }),
+      thread({ name: "api", status: "running" }),
+      thread({ name: "db", status: "failed" }),
+      thread({ name: "ui", status: "done" }),
+      thread({ name: "ops", status: "idle", loop_line: "review round 2" }),
+      thread({ name: "old", status: "parked" }),
+    ];
+    // One strip each, so that none folds into `+N`.
+    const html = workers
+      .map((worker) =>
+        renderToStaticMarkup(
+          createElement(CrewStrip, {
+            workers: [worker],
+            attentionFor: (id: string) =>
+              id === "web" ? [item({ thread: "web" })] : [],
+            onOpen: () => {},
+            onMore: () => {},
+          }),
+        ),
+      )
+      .join("");
+    const chips = [
+      ...html.matchAll(
+        /<button[^>]*class="crew-chip crew-(\w+)[^"]*"[^>]*aria-label="([^"]*)"[^>]*>(.*?)<\/button>/g,
+      ),
+    ].map(([, kind, label, inside]) => ({
+      kind,
+      label,
+      // What a narrow strip keeps once it hides `.crew-words`: the icon.
+      icon: /<span class="crew-icon"[^>]*>(.*?)<\/span><span class="crew-words">/.exec(
+        inside,
+      )?.[1],
+    }));
+    expect(chips.map((chip) => chip.label)).toEqual([
+      "web, needs you: permission",
+      "api, working",
+      "db, failed",
+      "ui, done",
+      "ops, review round 2",
+      "old, parked",
+    ]);
+    // Each state's shape differs from the others'.
+    const icons = chips.map((chip) => chip.icon);
+    expect(icons.every(Boolean)).toBe(true);
+    expect(new Set(icons).size).toBe(icons.length);
+  });
+});

@@ -460,6 +460,35 @@ describe("styles that keep controls usable", () => {
       "background: var(--accent)",
     );
   });
+  it("gives the phone's workspace menu 44 points, over its own lower floor", () => {
+    // `.workspace-menu > summary.actions-menu-labelled` (30 px) outranks the phone's
+    // `details > summary`: the phone's rule names it as specifically.
+    expect(
+      rule(
+        mobile,
+        '[data-mobile="true"] .workspace-menu > summary.actions-menu-labelled',
+      ),
+    ).toContain("min-height: 44px");
+  });
+  it("lays the open drawer's scrim over the phone's tab bar", () => {
+    const tabs = Number(
+      /z-index: (\d+)/.exec(rule(mobile, ".mobile-tabs"))![1],
+    );
+    const scrim = rule(
+      mobile,
+      '  [data-mobile="true"] .app:not(.sidebar-hidden) > .sidebar-backdrop',
+    );
+    const drawer = mobile.slice(mobile.indexOf(scrim) + scrim.length);
+    expect(Number(/z-index: (\d+)/.exec(scrim)![1])).toBeGreaterThan(tabs);
+    expect(
+      Number(/\.sidebar \{\s*z-index: (\d+)/.exec(drawer)![1]),
+    ).toBeGreaterThan(Number(/z-index: (\d+)/.exec(scrim)![1]));
+  });
+  it("hides the conversation's jump to latest under Needs you expanded", () => {
+    expect(
+      rule(css, ".content-column:has(.attention-dock.expanded) .jump-latest"),
+    ).toContain("display: none");
+  });
   it("gives the phone's disclosure rows and the model picker's list switch 44 points", () => {
     expect(rule(mobile, '[data-mobile="true"] details > summary')).toContain(
       "min-height: 44px",

@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   CheckCircle2,
+  CirclePause,
   Circle,
   RefreshCw,
   XCircle,
@@ -23,13 +24,16 @@ export const statusIcon = (status: string) =>
     <Circle size={10} />
   );
 
-/** A crew state's shape (the crew chips, a worker's box and its drawer): a warning while it
- * waits on you, ↻ while a loop runs on it, else its status's. */
+/** A crew state's shape (the crew chips, a worker's box and its drawer), so a narrow strip
+ * that leaves out the words still tells states apart: a warning while it waits on you, ↻
+ * while a loop runs on it, ⏸ parked, else its status's. */
 export const crewIcon = (state: CrewState) =>
   state.kind === "waiting" ? (
     <AlertCircle size={12} />
   ) : state.loop && state.kind !== "failed" ? (
     <RefreshCw size={11} />
+  ) : state.kind === "parked" ? (
+    <CirclePause size={12} />
   ) : (
     statusIcon(state.kind === "working" ? "running" : state.kind)
   );

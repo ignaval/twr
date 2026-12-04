@@ -1094,6 +1094,20 @@ kbd {
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
+/* Requests waiting in other workspaces or hubs: opens Needs you (AppHeader.tsx). */
+.topbar-needs-you {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border-color: color-mix(in srgb, var(--warning) 45%, var(--border));
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-size: 0.884615rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
 .workspace-menu > div {
   left: 0;
   right: auto;
@@ -1297,6 +1311,7 @@ kbd {
   display: flex;
   flex-direction: column;
   flex: 0 1 auto;
+  position: relative;
   min-height: 0;
   max-height: 45%;
   width: calc(100% - 48px);
@@ -1325,11 +1340,27 @@ kbd {
 }
 .attention-dock .attention-card {
   margin: 0;
+  /* Its header stays at the top of the dock as the request scrolls, under the bar. */
+  overflow: visible;
 }
 .attention-dock .attention-card > header {
   justify-content: flex-start;
+  position: sticky;
+  top: 0;
+  z-index: 1;
   padding: 4px 6px 4px 14px;
   min-height: 36px;
+  border-radius: 7px 7px 0 0;
+  /* Opaque, as it scrolls over the request: the header's tint over the panel. */
+  background: linear-gradient(var(--warning-soft), var(--warning-soft))
+    var(--panel);
+}
+/* Room at the header's end for the bar over it: the expand control, and the stepper. */
+.attention-dock[data-bar="over"] .attention-card > header {
+  padding-inline-end: 44px;
+}
+.attention-dock[data-bar="over"][data-stepper] .attention-card > header {
+  padding-inline-end: calc(10.5em + 16px);
 }
 .attention-dock .attention-body {
   max-height: none;
@@ -1365,14 +1396,20 @@ kbd {
   padding: 4px 6px 4px 14px;
   border-bottom: 1px solid var(--border);
 }
-/* Expanded, over Needs you's heading, at its top right. */
+/* Over the card's header at its end; expanded, over Needs you's heading at its top right. */
 .attention-dock-bar.floating {
   position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 1;
+  top: 1px;
+  right: 10px;
+  z-index: 2;
+  min-height: 36px;
   padding: 0;
   border-bottom: 0;
+}
+.attention-dock.expanded > .attention-dock-bar.floating {
+  top: 8px;
+  right: 8px;
+  min-height: 0;
 }
 .attention-dock.expanded {
   position: relative;
@@ -1750,6 +1787,10 @@ kbd {
   padding: 16px;
   color: var(--muted);
   font-size: 0.923077rem;
+}
+/* Needs you, expanded over the conversation, hides the conversation's own way down. */
+.content-column:has(.attention-dock.expanded) .jump-latest {
+  display: none;
 }
 .jump-latest {
   position: sticky;

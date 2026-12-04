@@ -96,6 +96,26 @@ select {
 [data-mobile="true"] .icon-button {
   min-width: 44px;
 }
+/* The workspace menu's button is a 44-point target too (its own rule sets it lower). */
+[data-mobile="true"] .workspace-menu > summary.actions-menu-labelled {
+  min-height: 44px;
+}
+/* The attention dock's bar over its card's header: 44-point stepper and expand control. */
+[data-mobile="true"] .attention-dock .attention-card > header,
+[data-mobile="true"]
+  .attention-dock:not(.expanded)
+  > .attention-dock-bar.floating {
+  min-height: 46px;
+}
+[data-mobile="true"] .attention-dock[data-bar="over"] .attention-card > header {
+  padding-inline-end: 56px;
+}
+[data-mobile="true"]
+  .attention-dock[data-bar="over"][data-stepper]
+  .attention-card
+  > header {
+  padding-inline-end: calc(132px + 4em + 24px);
+}
 [data-mobile="true"] .topbar {
   min-height: max(48px, 2.4rem);
   height: auto;
@@ -811,6 +831,14 @@ select {
 @media (max-width: 799px) {
   [data-mobile="true"] .app:not(.sidebar-hidden) > .sidebar {
     bottom: var(--mobile-bottom);
+  }
+  /* The open drawer's scrim covers the tab bar too (inert under it while the drawer is
+   * modal): a tap there closes the drawer, as anywhere else outside it. */
+  [data-mobile="true"] .app:not(.sidebar-hidden) > .sidebar-backdrop {
+    z-index: 41;
+  }
+  [data-mobile="true"] .app:not(.sidebar-hidden) > .sidebar {
+    z-index: 42;
   }
   :root[data-mobile="true"][data-keyboard="true"]
     .app:not(.sidebar-hidden)

@@ -639,9 +639,18 @@ const auditTheme = async (unit) => {
   const audits = [];
   const focus = [];
   const add = async (screen) => audits.push(await auditScreen(page, screen));
-  // The orchestrator's conversation: the thread list, markdown with code, the composer.
+  // The sidebar drawer, open over the page: every workspace and its thread list (a thread
+  // waiting on a permission, one done, one with a loop's setup card), Manage, Settings.
   await toOrchestrator();
   await closeInspector();
+  await sidebarShown();
+  await threadItem("web-ui").waitFor();
+  await add("sidebar");
+  await keyboardFocus(threadItem("api").locator(".thread-card"));
+  focus.push(await focusRing(page, "thread-card-focus"));
+  await page.keyboard.press("Escape");
+  await page.locator("#twr-sidebar").waitFor({ state: "hidden" });
+  // The orchestrator's conversation: markdown with code, the composer.
   await page.locator(".markdown pre").first().waitFor();
   await page.evaluate(() => {
     const scroller = document.querySelector(".conversation-scroll");

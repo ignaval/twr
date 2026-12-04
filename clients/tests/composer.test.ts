@@ -176,7 +176,12 @@ function fakeHost(options: HostOptions = {}) {
     engineHubs: options.engineHubs
       ? async () => options.engineHubs || []
       : undefined,
-    inboxSources: async () => options.inboxSources || [],
+    /** How many times the app read every workspace's requests. */
+    inboxReads: 0,
+    inboxSources: async () => {
+      host.inboxReads++;
+      return options.inboxSources || [];
+    },
     rpc: async (method: string, params: Json = {}) => {
       const answer = options.rpc?.(method, params);
       if (answer !== undefined) return answer;
@@ -256,6 +261,8 @@ async function mount(
     /** The paired hub's id, as the mobile app marks it on the page. */
     hub?: string;
     mobile?: boolean;
+    /** A foldable's posture, as the phone's layout marks it on the page. */
+    fold?: string;
   } = {},
 ) {
   const document = installFakeDOM() as FakeDocument;
@@ -264,6 +271,7 @@ async function mount(
     localStorage.setItem(key, value);
   if (options.hub) document.documentElement.dataset.hub = options.hub;
   if (options.mobile) document.documentElement.dataset.mobile = "true";
+  if (options.fold) document.documentElement.dataset.fold = options.fold;
   const host = fakeHost(options);
   (window as any).twr = host;
   // react-dom looks for a DOM as it loads: import it once the stand-in is in place.
@@ -1353,6 +1361,171 @@ describe("the orchestrator-first shell", () => {
     await app().settle();
     expect(app().find(".topbar").className).not.toContain("diving");
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+  });
+
+  it("keeps the page behind the open drawer inert, all but its scrim", async () => {
+    const main = app().find(".main-shell") as any;
+    expect(main.inert).toBeFalsy();
+    await app().drawer();
+    expect(main.inert).toBe(true);
+    expect((app().find(".sidebar-backdrop") as any).inert).toBeFalsy();
+    expect((app().find("#twr-sidebar") as any).inert).toBeFalsy();
+    await app().click(app().find(".sidebar-backdrop"));
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+    expect(main.inert).toBe(false);
+  });
+
+  it("closes the drawer as you go somewhere from it, at any width", async () => {
+    // A wide window: the thread whose details are open, its card selected in the drawer.
+    expect(window.innerWidth).toBeGreaterThan(800);
+    await app().click(app().find(".crew .crew-chip", "builder"));
+    await app().drawer();
+    const card = app().find(".sidebar .thread-card", "builder");
+    expect(card.className).toContain("selected");
+    // Enter on it opens its conversation (no click reaches the drawer) and closes it.
+    await app().act(async () => {
+      press(card, "Enter");
+    });
+    await app().settle();
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message builder directly",
+    );
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+    // The orchestrator from it, too.
+    await app().drawer();
+    await app().click(
+      app().find("[data-workspace=default] .workspace-orchestrator"),
+    );
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+  });
+
+  it("opens Needs you from the ⋯ menu with nothing waiting here, and folds it as you go elsewhere", async () => {
+    const needsYou = () =>
+      app().find(".conversation-menu .actions-menu-items button", "Needs you");
+    // No request here: no dock to expand, but the menu opens Needs you all the same.
+    expect(app().all(".attention-dock")).toHaveLength(0);
+    await app().click(needsYou());
+    expect(app().all(".attention-dock.expanded .needs-inbox")).toHaveLength(1);
+    expect(needsYou().getAttribute("aria-pressed")).toBe("true");
+    await app().click(needsYou());
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    // Open over a worker's conversation: back to the orchestrator folds it.
+    await app().talkTo("builder");
+    await app().click(needsYou());
+    expect(app().all(".attention-dock.expanded")).toHaveLength(1);
+    await app().click(
+      app().find('.topbar [aria-label="Back to orchestrator"]'),
+    );
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    // Opening again the worker already open folds it.
+    await app().talkTo("builder");
+    await app().click(needsYou());
+    await app().talkTo("builder");
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    // So does the sidebar's Orchestrator, and a switch to another workspace.
+    await app().click(needsYou());
+    await app().drawer();
+    await app().click(
+      app().find("[data-workspace=default] .workspace-orchestrator"),
+    );
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    await app().click(needsYou());
+    await app().switchTo("other");
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+  });
+
+  it("names the page a worker's way back goes to", async () => {
+    await app().talkTo("builder");
+    expect(
+      app().all('.topbar [aria-label="Back to orchestrator"]'),
+    ).toHaveLength(1);
+    // The grid, opened over the worker's conversation, goes back to it.
+    await app().click(
+      app().find(
+        ".conversation-menu .actions-menu-items button",
+        "Thread grid",
+      ),
+    );
+    const back = app().find('.topbar [aria-label="Back to builder"]');
+    expect(back.textContent).toContain("builder");
+    await app().click(back);
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message builder directly",
+    );
+  });
+
+  it("keeps one header menu open at a time, and closes them as the drawer opens", async () => {
+    const workspaceMenu = app().find(".workspace-menu");
+    const moreMenu = app().find(".conversation-menu");
+    workspaceMenu.setAttribute("open", "");
+    // A press in the other menu closes the first.
+    await app().act(async () => {
+      moreMenu
+        .querySelector("summary")!
+        .dispatchEvent(new FakeEvent("pointerdown", { bubbles: true }));
+    });
+    expect(workspaceMenu.hasAttribute("open")).toBe(false);
+    // Esc closes every one open.
+    workspaceMenu.setAttribute("open", "");
+    moreMenu.setAttribute("open", "");
+    await keydown("Escape");
+    expect(workspaceMenu.hasAttribute("open")).toBe(false);
+    expect(moreMenu.hasAttribute("open")).toBe(false);
+    // Ctrl B opens the drawer over the page: a menu open on it closes.
+    moreMenu.setAttribute("open", "");
+    await keydown("b", { ctrlKey: true });
+    await app().settle();
+    expect(app().find("#twr-sidebar").getAttribute("role")).toBe("dialog");
+    expect(moreMenu.hasAttribute("open")).toBe(false);
+  });
+
+  it("points to requests waiting in other workspaces and hubs from the header", async () => {
+    await mounted.unmount();
+    mounted = await mount({
+      inboxSources: [
+        {
+          hubId: "composer-test",
+          hubName: "Test hub",
+          workspace: "other",
+          threads: views.other,
+          attention: [request({ attn_id: "x1", thread: "hub" })] as any,
+        },
+        {
+          hubId: "laptop",
+          hubName: "Laptop",
+          workspace: "default",
+          threads: [],
+          attention: [
+            request({ attn_id: "y1", thread: "hub" }),
+            request({ attn_id: "y2", thread: "hub" }),
+          ] as any,
+        },
+      ],
+    });
+    expect(app().all(".topbar-needs-you")).toHaveLength(0);
+    // The desktop's beat reads every workspace's requests.
+    await app().act(async () =>
+      app().host.emit({ type: "inbox-poll" } as DesktopEvent),
+    );
+    await app().settle();
+    const button = app().find(".topbar-needs-you");
+    expect(button.getAttribute("aria-label")).toBe(
+      "Needs you: 3 waiting in other workspaces and hubs",
+    );
+    await app().click(button);
+    expect(app().all(".attention-dock.expanded .needs-inbox")).toHaveLength(1);
+    expect(app().all(".topbar-needs-you")).toHaveLength(0);
+  });
+
+  it("reads the other workspaces while a foldable's left pane shows the sidebar", async () => {
+    await mounted.unmount();
+    mounted = await mount({ mobile: true, fold: "vertical" });
+    // Never opened as a drawer, yet on screen: it keeps every workspace current.
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+    expect(app().host.inboxReads).toBeGreaterThan(0);
+    expect(app().find("#twr-sidebar").getAttribute("role")).toBeNull();
   });
 
   it("keeps the phone's Needs you tab, as the dock's expanded view", async () => {

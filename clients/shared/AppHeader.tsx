@@ -2,6 +2,7 @@ import type { ReactNode, RefObject } from "react";
 import {
   AlertCircle,
   ArrowLeft,
+  Bell,
   ChevronDown,
   Menu,
   PanelRightClose,
@@ -39,11 +40,12 @@ export function workspaceStatus(entry: WorkspaceEntry) {
 
 /**
  * The app's one header: the sidebar drawer's button, the workspace (a menu that switches
- * it, with what waits on you in every workspace), who the conversation is with, read aloud
+ * it, with what waits on you in every workspace, and beside it a way to Needs you while
+ * requests wait in other workspaces or hubs), who the conversation is with, read aloud
  * and usage, the command palette and the actions menu (`menu`: the conversation's actions,
- * New thread, search, the thread grid and the shell). A worker's conversation, opened in
- * full, tints the header in the thread's colour and offers the way back (Esc); so does any
- * other page.
+ * New thread, Needs you, search, the thread grid and the shell). A worker's conversation,
+ * opened in full, tints the header in the thread's colour and offers the way back (Esc); so
+ * does any other page, named by where it goes back to.
  */
 export function AppHeader({
   sidebar,
@@ -67,6 +69,9 @@ export function AppHeader({
   setSelected,
   menu,
   openPalette,
+  otherHubsWaiting = 0,
+  needsYou = false,
+  openNeedsYou,
 }: {
   sidebar: boolean;
   setSidebar: Setter<boolean>;
@@ -90,6 +95,11 @@ export function AppHeader({
   setSelected: Setter<string | undefined>;
   menu: MenuItem[];
   openPalette: () => void;
+  /** Requests waiting on other hubs (Needs you lists them with this one's workspaces). */
+  otherHubsWaiting?: number;
+  /** Needs you is open. */
+  needsYou?: boolean;
+  openNeedsYou?: () => void;
 }) {
   const current = entries.find((entry) => entry.current);
   const name = current?.name || workspace;
@@ -98,8 +108,22 @@ export function AppHeader({
     .filter((entry) => !entry.current && entry.running !== false)
     .reduce((sum, entry) => sum + entry.waiting, 0);
   const waiting = here + elsewhere;
+  // Outside this workspace: what the dock, which shows this one's, never gets to.
+  const away = elsewhere + otherHubsWaiting;
+  const where =
+    elsewhere && otherHubsWaiting
+      ? "other workspaces and hubs"
+      : otherHubsWaiting
+        ? "other hubs"
+        : "other workspaces";
   const diving = section === "chat" && !!destination && !!target;
   const shown = diving && selected === target?.id;
+  // Where the way back goes: from a page, the conversation it was opened over (a worker's
+  // when one was open); from a worker's conversation, the orchestrator.
+  const backTo =
+    section !== "chat" && destination && target && !target.is_orchestrator
+      ? target.name
+      : undefined;
   const back = () => {
     if (section !== "chat") setSection("chat");
     else setDestination(undefined);
@@ -161,17 +185,29 @@ export function AppHeader({
             },
           ]}
         />
+        {away > 0 && !needsYou && openNeedsYou && (
+          <button
+            type="button"
+            className="topbar-needs-you"
+            aria-label={`Needs you: ${away} waiting in ${where}`}
+            title={`${away} waiting in ${where}: open Needs you`}
+            onClick={openNeedsYou}
+          >
+            <Bell size={13} aria-hidden="true" />
+            {away}
+          </button>
+        )}
         {section !== "chat" || diving ? (
           <button
             className="topbar-back"
-            aria-label="Back to orchestrator"
+            aria-label={`Back to ${backTo ?? "orchestrator"}`}
             aria-keyshortcuts="Escape"
-            title="Back to orchestrator (Esc)"
+            title={`Back to ${backTo ?? "orchestrator"} (Esc)`}
             onClick={back}
           >
             <ArrowLeft size={15} aria-hidden="true" />
             <span className="topbar-back-text" aria-hidden="true">
-              Orchestrator
+              {backTo ?? "Orchestrator"}
             </span>
             <kbd aria-hidden="true">Esc</kbd>
           </button>

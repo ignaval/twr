@@ -417,13 +417,25 @@ archive.commit()
     document.documentElement.dataset.platform = "linux";
     return value;
   });
+  // The focus filter's toggle is in the sidebar drawer, which a thread card's click closed.
+  // Its shortcut works with the drawer closed (open, it is a dialog that keeps every key but
+  // ⌘/Ctrl B): read the toggle's state in the drawer, then close it again for the shortcut.
   const focusFilter = page.getByRole("button", {
     name: "Toggle focus filter",
     exact: true,
   });
-  const focusClass = await focusFilter.getAttribute("class");
+  const focusState = async () => {
+    await page
+      .getByRole("button", { name: "Show sidebar", exact: true })
+      .click();
+    const state = await focusFilter.getAttribute("aria-pressed");
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#twr-sidebar")).toBeHidden();
+    return state;
+  };
+  const focusBefore = await focusState();
   await page.keyboard.press("Control+Shift+f");
-  await expect(focusFilter).not.toHaveClass(focusClass);
+  assert.notEqual(await focusState(), focusBefore);
   assert.equal(await page.getByRole("dialog").count(), 0);
   await page.keyboard.press("Control+f");
   await page
@@ -431,7 +443,7 @@ archive.commit()
     .waitFor();
   await page.getByRole("button", { name: "Close dialog", exact: true }).click();
   await page.keyboard.press("Control+Shift+f");
-  await expect(focusFilter).toHaveClass(focusClass);
+  assert.equal(await focusState(), focusBefore);
   await page.evaluate((platform) => {
     document.documentElement.dataset.platform = platform;
   }, platform);

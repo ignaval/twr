@@ -454,11 +454,30 @@ try {
       .all())
       if (await button.isVisible()) await button.click();
   };
-  /** Needs you's expanded dock at the narrow width (the dock's own control). */
-  const expandDock = () =>
-    page
+  /** Needs you's expanded dock at the narrow width (the dock's own control). There the
+   * inspector lies over the conversation and its dock: it is closed first. */
+  const expandDock = async () => {
+    for (const name of ["Hide thread details", "Close thread details"]) {
+      const hide = page.getByRole("button", { name, exact: true }).first();
+      if (await inspector.isHidden()) break;
+      if (await hide.isVisible()) await hide.click();
+    }
+    await inspector.waitFor({ state: "hidden" });
+    await page
       .getByRole("button", { name: "Show all requests", exact: true })
       .click();
+    await page.locator(".attention-dock.expanded").waitFor();
+  };
+  /** Back from Needs you expanded at the narrow width: folded, and the inspector again. */
+  const collapseAndSelect = async () => {
+    const collapse = page.getByRole("button", {
+      name: "Collapse Needs you",
+      exact: true,
+    });
+    if (await collapse.isVisible()) await collapse.click();
+    await page.locator(".attention-dock.expanded").waitFor({ state: "hidden" });
+    await select();
+  };
   /** WCAG contrast of an element's text on its own (opaque) background. */
   // Buttons ease their colours over 120 ms: a theme switch is measured once those
   // transitions have ended, never part-way, where text and fill pass through the same grey.
@@ -821,7 +840,7 @@ try {
   await ariaOf("04-setup-card", inspectorCard);
   await capture("04-setup-card", null, {
     narrow: expandDock,
-    restore: select,
+    restore: collapseAndSelect,
   });
   // In Needs you.
   await needsYou();
@@ -1250,7 +1269,7 @@ try {
   await layoutInPlace("The stuck loop's inspector");
   await capture("16-stuck", null, {
     narrow: expandDock,
-    restore: select,
+    restore: collapseAndSelect,
   });
   await stuck.scrollIntoViewIfNeeded();
   await stuck.locator('.attention-options[data-armed="true"]').waitFor();
