@@ -151,7 +151,8 @@ export interface VoiceCancelResult {
   cancelled: boolean;
 }
 export type BriefingKind = "catch_up" | "needs_me";
-export type BriefingState = "waiting" | "working" | "failed" | "finished" | "idle";
+export type BriefingState =
+  "waiting" | "working" | "failed" | "finished" | "idle";
 /** One line of a briefing; the idle ones fold into one line with `thread: null` and
  * `count`. */
 export interface BriefingLine {
