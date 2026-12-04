@@ -1022,6 +1022,14 @@ select {
   min-width: 0;
   max-width: 120px;
 }
+/* Quiet off the chat sits with the actions; its label is the aria-label. */
+.app.phone .topbar-actions > .speaking-indicator {
+  flex: none;
+  padding-inline: 8px;
+}
+.app.phone .topbar-actions > .speaking-indicator > span {
+  display: none;
+}
 /* The badge says what waits; the title is for screen readers. */
 .app.phone .workspace-menu-count {
   display: none;

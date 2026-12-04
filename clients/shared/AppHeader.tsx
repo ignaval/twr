@@ -67,6 +67,7 @@ export function AppHeader({
   manageWorkspaces,
   connected,
   headerAccessory,
+  speaking,
   hostApi,
   rpc,
   usageRevision,
@@ -95,6 +96,9 @@ export function AppHeader({
   manageWorkspaces: () => void;
   connected: boolean;
   headerAccessory?: ReactNode;
+  /** Quiet while this device reads aloud off the chat: on a phone it sits with the actions,
+   * apart from the hub and workspace pill. */
+  speaking?: ReactNode;
   hostApi: HostApi;
   rpc: Rpc;
   usageRevision: string;
@@ -282,10 +286,14 @@ export function AppHeader({
           </span>
         )}
       </div>
-      {!phone && headerAccessory && (
-        <div className="topbar-accessory">{headerAccessory}</div>
+      {!phone && (speaking || headerAccessory) && (
+        <div className="topbar-accessory">
+          {speaking}
+          {headerAccessory}
+        </div>
       )}
       <div className="topbar-actions">
+        {phone && speaking}
         {phone && (waiting > 0 || otherHubsWaiting > 0) && openNeedsYou && (
           <button
             type="button"

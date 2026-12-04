@@ -3980,20 +3980,16 @@ export default function App({
           openWorkspace={(id) => openIn(id)}
           manageWorkspaces={() => setWorkspaceModal(true)}
           connected={connected}
-          headerAccessory={
+          headerAccessory={headerAccessory}
+          speaking={
             section !== "chat" && speakerPlaying(localSpeaker.info) ? (
-              <>
-                <SpeakingIndicator
-                  host={hostApi}
-                  rpc={rpc}
-                  speaker={localSpeaker}
-                  onError={fail}
-                />
-                {headerAccessory}
-              </>
-            ) : (
-              headerAccessory
-            )
+              <SpeakingIndicator
+                host={hostApi}
+                rpc={rpc}
+                speaker={localSpeaker}
+                onError={fail}
+              />
+            ) : undefined
           }
           hostApi={hostApi}
           rpc={rpc}
