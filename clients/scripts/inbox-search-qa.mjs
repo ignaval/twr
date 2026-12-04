@@ -284,7 +284,7 @@ archive.commit()
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor({ timeout: 30000 });
+    .waitFor({ state: "attached", timeout: 30000 });
   await app.evaluate(() => {
     const childProcess = process.getBuiltinModule("node:child_process");
     globalThis.__qaOriginalSpawn = childProcess.spawn;
@@ -352,6 +352,8 @@ archive.commit()
       "OTHER_WORKSPACE_QUESTION",
     ),
   );
+  // The thread list is in the sidebar drawer, closed until the header's ≡ opens it.
+  await page.getByRole("button", { name: "Show sidebar", exact: true }).click();
   await page
     .locator(".thread-list .thread-card")
     .filter({ hasText: "history" })
@@ -359,8 +361,11 @@ archive.commit()
   const composer = page.locator(".composer textarea");
   await composer.fill("KEEP_MY_DESTINATION_AND_DRAFT");
   const destination = await page.locator(".destination-chip").innerText();
+  // Search conversations is in the header's ⋯ menu.
+  await page.locator(".topbar .conversation-menu summary").first().click();
   await page
-    .getByRole("button", { name: "Search conversations", exact: true })
+    .locator(".topbar .conversation-menu .actions-menu-items button")
+    .filter({ hasText: "Search conversations" })
     .click();
   const search = page.getByRole("dialog", {
     name: "Search conversations",
@@ -430,9 +435,9 @@ archive.commit()
   await page.evaluate((platform) => {
     document.documentElement.dataset.platform = platform;
   }, platform);
+  // Needs you: the attention dock, expanded.
   await page
-    .locator(".primary-nav")
-    .getByRole("button", { name: /Needs you/ })
+    .getByRole("button", { name: "Show all requests", exact: true })
     .click();
   const inbox = page.locator(".needs-inbox");
   const stopped = inbox.locator(".inbox-group").filter({ hasText: "sleeping" });

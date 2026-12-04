@@ -30,9 +30,6 @@ select {
   height: 100%;
   padding-bottom: env(safe-area-inset-bottom);
 }
-[data-mobile="true"] .mobile-back-button {
-  display: inline-flex;
-}
 [data-mobile="true"] .drag-region {
   -webkit-app-region: no-drag;
 }
@@ -366,9 +363,6 @@ select {
   z-index: 1;
 }
 
-[data-mobile="true"] .compact-nav {
-  display: none;
-}
 [data-mobile="true"] .scrim {
   position: absolute;
   padding: 16px;
@@ -547,18 +541,17 @@ select {
     gap: 4px;
     padding-inline: 8px;
   }
-  [data-mobile="true"] .conversation-heading,
-  [data-mobile="true"] .workspace-breadcrumb,
-  [data-mobile="true"] .topbar-left > .workspace-breadcrumb + svg,
+  /* The tab bar's More opens the sidebar, and its Needs you is the dock's expanded view: the
+   * header keeps the workspace, who you talk to and the ⋯ menu. */
   [data-mobile="true"] .live-indicator,
-  [data-mobile="true"] .topbar-actions > [aria-label="Open shell"],
-  [data-mobile="true"] .topbar-new-thread {
+  [data-mobile="true"] .topbar-drawer,
+  [data-mobile="true"] .topbar-model,
+  [data-mobile="true"] .topbar-palette,
+  [data-mobile="true"] .orchestrator-mark {
     display: none;
   }
-  [data-mobile="true"]
-    .topbar-left:has(.mobile-back-button)
-    > [aria-label="Show sidebar"] {
-    display: none;
+  [data-mobile="true"] .workspace-menu-name {
+    max-width: 88px;
   }
   [data-mobile="true"] .topbar-accessory {
     max-width: min(30%, 120px);
@@ -566,15 +559,15 @@ select {
   [data-mobile="true"] .topbar-actions {
     gap: 0;
   }
-  [data-mobile="true"] .conversation-menu {
-    display: block;
-  }
   [data-mobile="true"] .conversation-menu > summary {
     min-width: 44px;
     min-height: 44px;
   }
-  [data-mobile="true"] .conversation-actions {
-    display: none;
+  [data-mobile="true"] .attention-dock {
+    width: calc(100% - 24px);
+  }
+  [data-mobile="true"] .attention-dock.expanded {
+    max-height: 85%;
   }
   [data-mobile="true"] .conversation-scroll {
     padding: 8px 12px 12px;
@@ -599,12 +592,8 @@ select {
 
 /* A flat foldable retains the sidebar but still needs a compact main header. */
 @media (min-width: 800px) and (max-width: 1099px) {
-  [data-mobile="true"] .conversation-heading,
-  [data-mobile="true"] .workspace-breadcrumb,
-  [data-mobile="true"] .topbar-left > .workspace-breadcrumb + svg,
   [data-mobile="true"] .live-indicator,
-  [data-mobile="true"] .topbar-actions > [aria-label="Open shell"],
-  [data-mobile="true"] .topbar-new-thread {
+  [data-mobile="true"] .topbar-palette {
     display: none;
   }
   [data-mobile="true"] .topbar-accessory {
@@ -613,41 +602,11 @@ select {
   [data-mobile="true"] .topbar-actions {
     gap: 0;
   }
-  [data-mobile="true"] .conversation-menu {
-    display: block;
-  }
   [data-mobile="true"] .conversation-menu > summary {
     min-width: 44px;
     min-height: 44px;
   }
 }
-@media (max-width: 1099px) {
-  [data-mobile="true"] .mobile-runtime {
-    display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--muted);
-    font-family: var(--font-mono);
-    font-size: 0.846154rem;
-    font-weight: 400;
-    line-height: 1.5;
-  }
-}
-[data-fold="vertical"] .mobile-runtime,
-[data-fold="horizontal"] .mobile-runtime,
-:root[data-mobile="true"].short-content .mobile-runtime {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 0.846154rem;
-  font-weight: 400;
-  line-height: 1.5;
-}
-
 /* A separating hinge owns the gap: each pane retains independent controls. */
 [data-fold="vertical"] .app {
   padding-bottom: 0;
@@ -685,17 +644,12 @@ select {
 [data-fold="vertical"] .topbar-accessory {
   max-width: min(28%, 100px);
 }
-[data-fold="vertical"] .conversation-heading,
-[data-fold="vertical"] .workspace-breadcrumb,
-[data-fold="vertical"] .topbar-left > .workspace-breadcrumb + svg,
+/* The left pane is the sidebar: the header needs no button for it. */
 [data-fold="vertical"] .topbar-left > .live-indicator,
-[data-fold="vertical"] .topbar-left > [aria-label="Show sidebar"],
-[data-fold="vertical"] .topbar-actions > [aria-label="Open shell"],
-[data-fold="vertical"] .topbar-new-thread {
+[data-fold="vertical"] .topbar-drawer,
+[data-fold="vertical"] .topbar-model,
+[data-fold="vertical"] .topbar-palette {
   display: none;
-}
-[data-fold="vertical"] .conversation-menu {
-  display: block;
 }
 [data-fold="vertical"] .conversation-menu > summary {
   min-width: 44px;
@@ -716,9 +670,6 @@ select {
   );
 }
 /* Read above a horizontal hinge; compose and use the terminal below it. */
-[data-fold="horizontal"] .conversation-heading {
-  display: none;
-}
 [data-fold="horizontal"] .content-column:has(.composer) {
   display: flex;
   flex-direction: column;
@@ -770,7 +721,7 @@ select {
 :root[data-mobile="true"][data-keyboard="true"] .toast {
   bottom: auto;
 }
-:root[data-mobile="true"].short-content .conversation-heading,
+:root[data-mobile="true"].short-content .crew,
 :root[data-mobile="true"].short-content .utility-nav {
   display: none;
 }
@@ -779,7 +730,6 @@ select {
 }
 :root[data-mobile="true"].short-content .queue,
 :root[data-mobile="true"].short-content .shell-runs,
-:root[data-mobile="true"].short-content .reports,
 :root[data-mobile="true"].short-content .status-strip,
 :root[data-mobile="true"].short-content .suggested-message {
   min-height: 0;
@@ -964,7 +914,7 @@ select {
   max-height: min(calc(var(--viewport-height, 100dvh) * 0.4), calc(3lh + 20px));
 }
 
-/* Disclosure rows (a loop round's findings, the loop folder, Latest thread reports, Full
+/* Disclosure rows (a loop round's findings, the loop folder, Full
  * thread state) are tap targets too: 44 points tall at any text size. */
 [data-mobile="true"] details > summary {
   min-height: 44px;

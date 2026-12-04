@@ -32,7 +32,7 @@ import {
   withoutDroppedText,
 } from "./modelPick";
 import { ConversationSearch } from "./InboxSearch";
-import { stepTextSize } from "./layoutPreferences";
+import { stepTextSize, useLayoutPreferences } from "./layoutPreferences";
 import {
   WORKSPACE_REFRESH_MS,
   labelOf,
@@ -56,7 +56,6 @@ import {
 } from "react";
 import {
   Wrench,
-  ArrowUpRight,
   X,
   Trash2,
   Download,
@@ -69,6 +68,10 @@ import {
   Scissors,
   Shrink,
   WifiOff,
+  Plus,
+  Search,
+  LayoutGrid,
+  TerminalSquare,
 } from "lucide-react";
 import {
   commands as applicationCommands,
@@ -106,8 +109,6 @@ import { localWorkingDirectory } from "./paths";
 import {
   LoopContext,
   LoopEditorDialog,
-  LoopEndedLine,
-  ReviewLoopOffer,
   isPhone,
   type LoopActions,
 } from "./LoopViews";
@@ -141,7 +142,7 @@ import {
   lastTurnEnd,
   stillAwaited,
 } from "./working";
-import { omarchyInkVar, parseHex, threadInk, threadStyle } from "./threadColor";
+import { omarchyInkVar, parseHex, threadInk } from "./threadColor";
 import {
   applyOmarchyTheme,
   initial,
@@ -151,12 +152,14 @@ import {
   type Confirmation,
 } from "./appHelpers";
 import { Sidebar } from "./Sidebar";
-import { ConversationHeading, TopBar } from "./AppHeader";
-import { ConversationAttention, NeedsYouView } from "./AttentionViews";
+import { AppHeader } from "./AppHeader";
+import { NeedsYouView } from "./AttentionViews";
+import { AttentionDock } from "./AttentionDock";
+import { CrewStrip } from "./CrewStrip";
 import { Conversation, QueuedMessages, ShellRuns } from "./Conversation";
 import { ThreadGrid } from "./ThreadGrid";
 import { Inspector } from "./Inspector";
-import { CompactNav, MobileTabs } from "./MobileTabs";
+import { MobileTabs } from "./MobileTabs";
 import { TerminalDock } from "./TerminalDock";
 import {
   CommandPalette,
@@ -226,6 +229,19 @@ export default function App({
   const [section, setSection] = useState<Section>("chat");
   const { sidebar, setSidebar, narrow, sidebarRef, sidebarModal } =
     useSidebar();
+  /** The attention dock expanded: Needs you, every workspace's requests as cards (the
+   * dock's own control, a phone's Needs you tab, the tray and notifications). */
+  const [needsYou, setNeedsYou] = useState(false);
+  const openNeedsYou = () => {
+    setSection("chat");
+    setNeedsYou(true);
+  };
+  // Needs you is no page of its own any more: what still asks for it (a form's result, a
+  // link in Needs you itself) opens the dock's expanded view.
+  useLayoutEffect(() => {
+    if (section === "attention") openNeedsYou();
+  }, [section]);
+  const layout = useLayoutPreferences();
   const [hovering, setHovering] = useState(false);
   const [focus, setFocus] = useState(false);
   const [parked, setParked] = useState(false);
@@ -245,6 +261,11 @@ export default function App({
   const [pins, setPins] = useState<string[]>(() => storedList("twr.pins"));
   const [selected, setSelected] = useState<string>();
   const [opened, setDestination] = useState<string>();
+  // Opening a worker's conversation folds Needs you back into the dock: that conversation is
+  // what was asked for.
+  useEffect(() => {
+    if (opened) setNeedsYou(false);
+  }, [opened]);
   const detailsToggle = useRef<HTMLButtonElement>(null);
   const observedDestination = useRef<string | undefined>(undefined);
   // The message drafts, by destination: outside React state, so that typing re-renders
@@ -854,8 +875,8 @@ export default function App({
     [hostApi, fail, hostId],
   );
   useEffect(() => {
-    if (section === "attention" && connected) void refreshInboxSources();
-  }, [section, connected, workspace, refreshInboxSources]);
+    if (needsYou && connected) void refreshInboxSources();
+  }, [needsYou, connected, workspace, refreshInboxSources]);
   // The sidebar lists every workspace's threads, as the TUI's does: while it shows, the other
   // workspaces are re-read now and then, all of them from one `twr ws list --json --detail`.
   const sidebarReads = sidebar && connected && workspaces.length > 1;
@@ -978,7 +999,7 @@ export default function App({
       const next = (event as CustomEvent<{ workspace?: string }>).detail
         ?.workspace;
       const show = () => {
-        setSection("attention");
+        openNeedsYou();
         setSidebar(false);
       };
       if (next && next !== workspace)
@@ -1448,7 +1469,10 @@ export default function App({
     setQuery,
     setPalette,
     setSidebar,
+    section,
     setSection,
+    needsYou,
+    setNeedsYou,
     setFocus,
     permitted,
     usagePanel,
@@ -1559,7 +1583,7 @@ export default function App({
               });
           } else if (operation.id === "delete") {
             setOperation(undefined);
-            setSection("attention");
+            openNeedsYou();
           }
         }
       } catch (e) {
@@ -1770,7 +1794,7 @@ export default function App({
           : 1;
         if (back && taken) restoreDraft(key, kept);
         else if (back) drafts.set(key, (old) => appendDraft(old, draft));
-        setSection("attention");
+        openNeedsYou();
         throw new Error(
           "Message not sent. Review the waiting requests and answer the exact item shown.",
         );
@@ -1886,7 +1910,7 @@ export default function App({
         voice: true,
       });
       if (response.action === "pending") {
-        setSection("attention");
+        openNeedsYou();
         throw new Error(
           "Not sent: review the waiting requests and answer the exact item shown.",
         );
@@ -2393,7 +2417,10 @@ export default function App({
       } catch {}
       return next;
     });
-  const workers = view.threads.filter((t) => !t.is_orchestrator);
+  const workers = useMemo(
+    () => view.threads.filter((t) => !t.is_orchestrator),
+    [view.threads],
+  );
   const visible = workers.filter(
     (t) =>
       (parked || t.status !== "parked") &&
@@ -2407,7 +2434,16 @@ export default function App({
       byThread.set(item.thread, [...(byThread.get(item.thread) || []), item]);
     return byThread;
   }, [view.attention]);
-  const attentionFor = (id: string) => attentionByThread.get(id) || noAttention;
+  const attentionFor = useCallback(
+    (id: string) => attentionByThread.get(id) || noAttention,
+    [attentionByThread],
+  );
+  /** A crew chip's click: the thread's details, beside the conversation (one place, for the
+   * worker drawer to take over). Again: they close. */
+  const showWorker = useCallback((id: string) => {
+    setSelected((old) => (old === id ? undefined : id));
+  }, []);
+  const showThreadList = useCallback(() => setSidebar(true), []);
   const openThread = useCallback((id: string) => {
     setDestination(id);
     setSection("chat");
@@ -2498,7 +2534,7 @@ export default function App({
   // Another workspace's request switches to it first, as the sidebar does.
   openAttention.current = (name, thread) => {
     const show = () => {
-      setSection("attention");
+      openNeedsYou();
       setSidebar(false);
       if (thread) setSelected(thread);
     };
@@ -2561,8 +2597,8 @@ export default function App({
   useEffect(() => {
     if (noticePlace.current !== place) setNotice("");
   }, [place]);
-  // Where a toast goes: under the header, the status strip and the conversation's heading,
-  // so that it never covers their controls (`--toast-top`).
+  // Where a toast goes: under the header, the crew and the status strip, so that it never
+  // covers their controls (`--toast-top`).
   useLayoutEffect(() => {
     if (!error && !notice) return;
     const main = document.getElementById("twr-main");
@@ -2570,7 +2606,7 @@ export default function App({
     const parts = () =>
       [
         ...main.querySelectorAll<HTMLElement>(
-          ":scope > .topbar, :scope > .status-strip, .conversation-heading",
+          ":scope > .topbar, :scope > .crew, :scope > .status-strip",
         ),
       ].filter((part) => part.getBoundingClientRect);
     const placeToast = () => {
@@ -2688,10 +2724,10 @@ export default function App({
           );
         } else if (result?.status === "needs_setup") {
           // The card is the user's to answer: bring it into view, never answer it here.
-          if (!found) setSection("attention");
+          if (!found) openNeedsYou();
           else if (nav.section === "chat" && nav.destination === found.id) {
             // The conversation shows its thread's requests above the transcript.
-          } else if (nav.narrow) setSection("attention");
+          } else if (nav.narrow) openNeedsYou();
           else {
             setSelected(found.id);
             setRevealSetup(found.id);
@@ -2882,7 +2918,44 @@ export default function App({
     (c.title + " " + c.group + " " + c.id + " " + (c.cli?.join(" ") || ""))
       .toLowerCase()
       .includes(searching);
+  // The app's own places, which no hub method opens: the thread grid (⌘G), Needs you and the
+  // sidebar (⌘B). They lead the list.
+  const viewCommands: Command[] = useMemo(() => {
+    const mod =
+      document.documentElement.dataset.platform === "darwin" ? "⌘" : "Ctrl ";
+    return [
+      {
+        id: "view:grid",
+        title: "Thread grid",
+        description: `Every thread in this workspace as a card (${mod}G).`,
+        group: "View",
+        fields: [],
+      },
+      {
+        id: "view:needs-you",
+        title: "Needs you",
+        description:
+          "Every request waiting on you, in every workspace, as cards.",
+        group: "View",
+        fields: [],
+      },
+      {
+        id: "view:sidebar",
+        title: "Workspaces and threads",
+        description: `The sidebar: every workspace and its threads, Manage and Settings (${mod}B).`,
+        group: "View",
+        fields: [],
+      },
+    ];
+  }, []);
+  const runView = (id: string) => {
+    setPalette(false);
+    if (id === "view:grid") setSection("grid");
+    else if (id === "view:needs-you") openNeedsYou();
+    else if (id === "view:sidebar") setSidebar(true);
+  };
   const matching = [
+    ...viewCommands.filter(paletteMatches),
     ...appCommands.filter(
       (c) => paletteMatches(c) && (searching || !asksForId(c)),
     ),
@@ -3087,7 +3160,7 @@ export default function App({
         ]
       : []),
   ];
-  /** The conversation's less common actions: its "⋯" menu (in the topbar on a phone). */
+  /** The conversation's less common actions, in the header's "⋯" menu. */
   const conversationMenu: MenuItem[] =
     section !== "chat"
       ? []
@@ -3152,6 +3225,56 @@ export default function App({
               }))
             : []),
         ];
+  /** The header's "⋯" menu: a worker's details (beside its conversation), the
+   * conversation's actions, then New thread, search, the thread grid and the shell. */
+  const headerMenu: MenuItem[] = [
+    ...(section === "chat" &&
+    destination &&
+    target &&
+    document.documentElement.dataset.mobile !== "true"
+      ? [
+          {
+            key: "details",
+            label: "Thread details",
+            pressed: selected === target.id,
+            onSelect: () =>
+              setSelected((id) => (id === target.id ? undefined : target.id)),
+          },
+        ]
+      : []),
+    ...conversationMenu,
+    {
+      key: "new",
+      label: "New thread",
+      icon: <Plus size={16} aria-hidden="true" />,
+      dialog: true,
+      disabled: !permitted("operate"),
+      group: section === "chat",
+      onSelect: () => action("new"),
+    },
+    {
+      key: "search",
+      label: "Search conversations",
+      icon: <Search size={16} aria-hidden="true" />,
+      dialog: true,
+      disabled: !connected,
+      onSelect: () => setSearchOpen(true),
+    },
+    {
+      key: "grid",
+      label: "Thread grid",
+      icon: <LayoutGrid size={16} aria-hidden="true" />,
+      pressed: section === "grid",
+      onSelect: () => setSection((old) => (old === "grid" ? "chat" : "grid")),
+    },
+    {
+      key: "shell",
+      label: "Open shell",
+      icon: <TerminalSquare size={16} aria-hidden="true" />,
+      disabled: !permitted("terminal"),
+      onSelect: openShell,
+    },
+  ];
   /** A thread's less common actions, each opening its form (the hub confirms). */
   function threadMenu(thread: string, hints = false): MenuItem[] {
     const entries: [string, string, string, ReactNode][] = [
@@ -3198,8 +3321,38 @@ export default function App({
         onSelect: () => action(id, { thread }, { fixed: true }),
       }));
   }
+  // The crew pinned as a rail (Settings › Layout & text) in a wide window; a strip otherwise.
+  const crewRail =
+    layout.crew === "rail" &&
+    !narrow &&
+    document.documentElement.dataset.mobile !== "true";
+  /** Needs you, every workspace's requests: the attention dock's expanded view. */
+  const needsYouView = () => (
+    <NeedsYouView
+      hostId={hostId}
+      connected={connected}
+      hasLiveSnapshot={hasLiveSnapshot}
+      journal={journal}
+      workspace={workspace}
+      inboxSources={inboxSources}
+      info={info}
+      view={view}
+      inboxRefreshing={inboxRefreshing}
+      refreshInboxSources={refreshInboxSources}
+      connect={connect}
+      setSection={setSection}
+      permitted={permitted}
+      respond={respond}
+      dismissAttention={dismissAttention}
+      rpc={rpc}
+      fail={fail}
+    />
+  );
   const shell = (
-    <div className={`app ${sidebar ? "" : "sidebar-hidden"}`} style={rootStyle}>
+    <div
+      className={`app ${sidebar ? "" : "sidebar-hidden"} ${crewRail ? "crew-pinned" : ""}`}
+      style={rootStyle}
+    >
       <button
         type="button"
         className="skip-link"
@@ -3230,9 +3383,7 @@ export default function App({
         collapsed={collapsed}
         toggleCollapsed={toggleCollapsed}
         destination={destination}
-        permitted={permitted}
         openIn={openIn}
-        actionRef={actionRef}
         connecting={connecting}
         connected={connected}
         attentionFor={attentionFor}
@@ -3250,53 +3401,58 @@ export default function App({
         setHovering={setHovering}
       />
       <main className="main-shell" id="twr-main" tabIndex={-1}>
-        <TopBar
+        <AppHeader
           sidebar={sidebar}
           setSidebar={setSidebar}
-          destination={destination}
           section={section}
+          setSection={setSection}
+          destination={destination}
           setDestination={setDestination}
-          workspaces={workspaces}
-          workspace={workspace}
           target={target}
+          workspace={workspace}
+          entries={entries}
+          openWorkspace={(id) => openIn(id)}
+          manageWorkspaces={() => setWorkspaceModal(true)}
           connected={connected}
           headerAccessory={headerAccessory}
-          setSearchOpen={setSearchOpen}
-          permitted={permitted}
-          openShell={openShell}
-          conversationMenu={conversationMenu}
-          action={action}
+          hostApi={hostApi}
+          rpc={rpc}
+          usageRevision={usageRevision}
+          detailsToggle={detailsToggle}
+          selected={selected}
+          setSelected={setSelected}
+          menu={headerMenu}
+          openPalette={() => {
+            setQuery("");
+            setPalette(true);
+          }}
         />
+        {section === "chat" && !crewRail && (
+          <CrewStrip
+            workers={workers}
+            attentionFor={attentionFor}
+            selected={selected}
+            destination={destination}
+            onOpen={showWorker}
+            onMore={showThreadList}
+          />
+        )}
         <StatusStrip items={notices} />
         <div className="work-area">
+          {section === "chat" && crewRail && (
+            <CrewStrip
+              rail
+              workers={workers}
+              attentionFor={attentionFor}
+              selected={selected}
+              destination={destination}
+              onOpen={showWorker}
+              onMore={showThreadList}
+            />
+          )}
           <div className="content-column">
             {section === "chat" && (
               <>
-                <ConversationHeading
-                  destination={destination}
-                  setDestination={setDestination}
-                  target={target}
-                  workspace={workspace}
-                  hostApi={hostApi}
-                  rpc={rpc}
-                  connected={connected}
-                  usageRevision={usageRevision}
-                  setSection={setSection}
-                  detailsToggle={detailsToggle}
-                  selected={selected}
-                  setSelected={setSelected}
-                  conversationMenu={conversationMenu}
-                />
-                <ConversationAttention
-                  view={view}
-                  target={target}
-                  connected={connected}
-                  permitted={permitted}
-                  respond={respond}
-                  dismissAttention={dismissAttention}
-                  rpc={rpc}
-                  fail={fail}
-                />
                 <Conversation
                   key={target?.id || "orchestrator"}
                   events={presentedEvents}
@@ -3326,38 +3482,6 @@ export default function App({
                       : undefined
                   }
                 />
-                {!destination && workers.some((t) => t.last_report) && (
-                  <details className="reports">
-                    <summary>
-                      Latest thread reports{" "}
-                      <span>{workers.filter((t) => t.last_report).length}</span>
-                    </summary>
-                    {workers
-                      .filter((t) => t.last_report)
-                      .map((t) => (
-                        <div className="report-row" key={t.id}>
-                          <button
-                            aria-controls="twr-inspector"
-                            onClick={() => setSelected(t.id)}
-                          >
-                            <span
-                              className="thread-ink"
-                              style={threadStyle(t.accent)}
-                            >
-                              {t.name}
-                            </span>
-                            <span className="visually-hidden">: </span>
-                            <span>{t.last_report.summary}</span>
-                            <ArrowUpRight size={14} />
-                          </button>
-                          <LoopEndedLine thread={t} />
-                          {offersReview(t, offerReview, view.attention) && (
-                            <ReviewLoopOffer thread={t} />
-                          )}
-                        </div>
-                      ))}
-                  </details>
-                )}
                 <Outbox
                   journal={journal}
                   workspace={workspace}
@@ -3396,6 +3520,18 @@ export default function App({
                   shellJobs={shellJobs}
                   action={action}
                   setShellJobs={setShellJobs}
+                />
+                <AttentionDock
+                  items={view.attention}
+                  threads={view.threads}
+                  readOnly={!connected || !permitted("operate")}
+                  onRespond={respond}
+                  onDismiss={dismissAttention}
+                  rpc={rpc}
+                  fail={fail}
+                  expanded={needsYou}
+                  setExpanded={setNeedsYou}
+                  expandedView={needsYou ? needsYouView : undefined}
                 />
                 {usagePanel && (
                   <UsagePanel
@@ -3497,27 +3633,6 @@ export default function App({
                 view={view}
               />
             )}
-            {section === "attention" && (
-              <NeedsYouView
-                hostId={hostId}
-                connected={connected}
-                hasLiveSnapshot={hasLiveSnapshot}
-                journal={journal}
-                workspace={workspace}
-                inboxSources={inboxSources}
-                info={info}
-                view={view}
-                inboxRefreshing={inboxRefreshing}
-                refreshInboxSources={refreshInboxSources}
-                connect={connect}
-                setSection={setSection}
-                permitted={permitted}
-                respond={respond}
-                dismissAttention={dismissAttention}
-                rpc={rpc}
-                fail={fail}
-              />
-            )}
             {section === "decisions" && (
               <div className="manager">
                 <header className="section-heading">
@@ -3588,14 +3703,6 @@ export default function App({
             />
           )}
         </div>
-        <CompactNav
-          section={section}
-          setSection={setSection}
-          view={view}
-          sidebar={sidebar}
-          setSidebar={setSidebar}
-        />
-
         {terminals.length > 0 && (
           <TerminalDock
             terminals={terminals}
@@ -3637,7 +3744,11 @@ export default function App({
           setPaletteIndex={setPaletteIndex}
           query={query}
           setQuery={setQuery}
-          openOperation={openOperation}
+          openOperation={(command, values) =>
+            command.id.startsWith("view:")
+              ? runView(command.id)
+              : openOperation(command, values)
+          }
           selected={selected}
           destination={destination}
           permitted={permitted}
@@ -3719,6 +3830,8 @@ export default function App({
         <MobileTabs
           section={section}
           setSection={setSection}
+          needsYou={needsYou}
+          setNeedsYou={setNeedsYou}
           view={view}
           sidebar={sidebar}
           setSidebar={setSidebar}

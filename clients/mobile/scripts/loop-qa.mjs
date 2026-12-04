@@ -939,21 +939,12 @@ export async function loopQA(driver, fixture, options) {
   assert.equal(after.chip, false, "The chip goes away");
   assert.equal(after.offer, false, "The reviewed turn offers no second review");
   await run.shots("ended-card", { root: ".thread-grid" });
-  // How it ended, in the conversation's Latest thread reports (the phone gets no system
-  // notification for it: mobile push covers requests only, without content).
-  await run.tab("More");
-  await run.tap("button.workspace-orchestrator", { re: "Orchestrator" });
-  await run.tap("details.reports > summary", { re: "^Latest thread reports" });
-  const notice = await run.until(
-    "async (a, lq) => { const row = lq.all('details.reports .report-row').find((r) => lq.text(r).includes(a.thread)); if (!row || !/review loop \\w+ after/.test(lq.text(row))) return false; row.scrollIntoView({ block: 'center' }); await lq.settle(); return lq.text(row); }",
-    { thread: THREAD },
-    { what: "Latest thread reports say how the loop ended", timeout: 30000 },
-  );
-  await run.shots("ended-notice", { root: "details.reports" });
-  run.pass("the loop ends: the report, no chip, how it ended in the reports", {
+  // How it ended is the thread's report, in its inspector (above): the orchestrator's
+  // conversation lists no reports of its own (the phone gets no system notification for it
+  // either: mobile push covers requests only, without content).
+  run.pass("the loop ends: the report, no chip", {
     ...ended,
     after,
-    notice,
   });
 
   // 6. A second run starts on the saved settings, with no card.
@@ -1573,8 +1564,8 @@ async function implementQA(run, d, f) {
 
   // 7. The New thread form's switch, on the saved settings.
   await run.tab("Chat");
-  await run.tap(".conversation-menu > summary");
-  await run.tap(".conversation-menu button", "New thread");
+  await run.tap(".topbar .conversation-menu > summary");
+  await run.tap(".topbar .conversation-menu button", "New thread");
   await run.until(
     "async (a, lq) => !!lq.find('[role=dialog] [role=switch]', 'Run as an implementation loop')",
     {},
@@ -1767,7 +1758,7 @@ export async function surfacesQA(driver, fixture, options) {
   );
   await delay(500);
   await run.shots("conversation", {
-    root: ".conversation-heading, .composer",
+    root: ".topbar, .composer",
   });
 
   /** The composer with a draft and the keyboard open: its screens and its controls' boxes. */

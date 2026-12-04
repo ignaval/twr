@@ -498,16 +498,23 @@ kbd {
   width: 100%;
   overflow: hidden;
   background: var(--bg);
+  position: relative;
 }
+/* The sidebar is a drawer over the conversation at every width (shared/useSidebar.ts),
+ * closed until it is opened, over a scrim that closes it. */
 .sidebar {
   background: var(--panel);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  position: relative;
-  width: min(var(--sidebar-width, 260px), 38vw);
-  min-width: min(var(--sidebar-width, 260px), 38vw);
+  position: absolute;
+  z-index: 30;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: min(var(--sidebar-width, 260px), calc(100% - 48px));
+  box-shadow: var(--shadow-pop);
 }
 .brand {
   display: flex;
@@ -538,14 +545,6 @@ kbd {
   margin-left: auto;
   margin-right: 0;
 }
-.primary-nav {
-  display: flex;
-  flex-direction: column;
-  border-bottom: 1px solid var(--border);
-  padding: 12px 8px;
-  gap: 2px;
-}
-.primary-nav > button,
 .sidebar-footer > button {
   border: 0;
   background: none;
@@ -556,16 +555,9 @@ kbd {
   min-height: 32px;
   gap: 8px;
 }
-.primary-nav > button:hover,
 .sidebar-footer > button:hover {
   background: var(--hover);
   color: var(--text);
-}
-.primary-nav > button.active,
-.primary-nav > button.active:hover {
-  background: var(--accent-soft);
-  color: var(--accent);
-  box-shadow: inset 2px 0 0 var(--accent);
 }
 .key-hint {
   margin-left: auto;
@@ -1016,8 +1008,8 @@ kbd {
   justify-content: space-between;
   align-items: center;
   height: var(--header-height);
-  padding: 0 20px;
-  gap: 12px;
+  padding: 0 14px;
+  gap: 10px;
 }
 .topbar-left {
   display: flex;
@@ -1026,11 +1018,6 @@ kbd {
   font-size: 1rem;
   gap: 8px;
   flex: 1;
-  overflow: hidden;
-}
-.topbar-left > svg,
-.workspace-breadcrumb {
-  color: var(--faint);
 }
 .live-indicator {
   color: var(--muted);
@@ -1053,10 +1040,366 @@ kbd {
   gap: 6px;
   flex-shrink: 0;
 }
-.topbar-actions > button:last-child {
+/* The header (shared/AppHeader.tsx): the drawer's button, the workspace menu, who the
+ * conversation is with, then read aloud, usage, the palette and the ⋯ menu. Its parts keep
+ * their size and the names give way; nothing in it clips the workspace menu's list. */
+.topbar-left > * {
+  flex-shrink: 0;
+}
+.topbar-left > .topbar-title,
+.topbar-left > .topbar-model {
+  flex-shrink: 1;
+  min-width: 0;
+}
+.topbar-title {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0;
+}
+.topbar-model {
+  color: var(--muted);
   font-size: 0.923077rem;
-  padding: 4px 8px;
+}
+.topbar-drawer {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+/* The orchestrator's mark: the accent, ringed. */
+.orchestrator-mark {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.workspace-menu > summary.actions-menu-labelled {
+  gap: 6px;
+  padding: 3px 8px 3px 10px;
+  min-height: 30px;
+  font-weight: 600;
+}
+.workspace-menu-name {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-menu-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--warning);
+  font-size: 0.884615rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.workspace-menu > div {
+  left: 0;
+  right: auto;
+  max-height: min(60vh, 480px);
+  overflow-y: auto;
+  min-width: 240px;
+}
+/* The current workspace: a check at the row's end, as an on toggle has. */
+.actions-menu > div > button[aria-current="true"]::after {
+  content: "";
+  width: 8px;
+  height: 4px;
+  margin-inline-start: auto;
+  border: solid var(--accent);
+  border-width: 0 0 2px 2px;
+  transform: translateY(-2px) rotate(-45deg);
+}
+/* Back to the orchestrator: from a worker's conversation or any other page (Esc). */
+.topbar-back {
+  gap: 6px;
+  padding: 2px 8px;
   min-height: 28px;
+  font-size: 0.923077rem;
+  border-color: var(--field-border);
+}
+.topbar kbd,
+.attention-dock kbd {
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--panel);
+}
+.topbar-palette {
+  background: transparent;
+  border: 0;
+  padding: 4px;
+  min-height: 28px;
+}
+.topbar-palette:hover > kbd {
+  color: var(--text);
+}
+/* A worker's conversation, opened in full: the header in its colour, so it reads as a
+ * detour from the orchestrator's. */
+.topbar.diving {
+  background: color-mix(in srgb, var(--thread-color) 8%, var(--panel));
+  box-shadow: inset 0 -3px 0 var(--thread-color);
+}
+.topbar.diving .topbar-back {
+  background: var(--raised);
+}
+.inspector-git {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+/* The crew (shared/CrewStrip.tsx): a chip per worker under the header, scrolling sideways
+ * on its own (never the page); or pinned as a rail at the conversation's left. A chip's
+ * state is its icon and words, never its colour alone. */
+.crew {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  min-width: 0;
+  padding: 5px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+.crew-label {
+  flex-shrink: 0;
+  color: var(--faint);
+  font-size: 0.807692rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.crew-chips {
+  display: flex;
+  flex: 1;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 2px;
+  list-style: none;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+.crew-chips > li {
+  display: flex;
+  flex-shrink: 0;
+}
+.crew-chip {
+  gap: 6px;
+  min-height: 28px;
+  padding: 2px 10px 2px 8px;
+  border-radius: 999px;
+  background: var(--raised);
+  white-space: nowrap;
+  font-size: 0.961538rem;
+}
+.crew-chip:hover {
+  background: color-mix(in srgb, var(--thread-color) 8%, var(--panel));
+}
+.crew-name {
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+.crew-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 26ch;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.884615rem;
+}
+.crew-words {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.crew-icon {
+  display: inline-flex;
+  align-items: center;
+}
+.crew-chip .working-dot {
+  background: var(--thread-color);
+}
+.crew-waiting {
+  border-color: color-mix(in srgb, var(--warning) 55%, var(--border));
+  background: var(--warning-soft);
+}
+.crew-waiting .crew-state {
+  color: var(--warning);
+}
+.crew-failed .crew-state {
+  color: var(--danger);
+}
+.crew-more {
+  color: var(--muted);
+  background: transparent;
+  font-variant-numeric: tabular-nums;
+}
+/* The thread whose conversation is open, and the one whose details are open. */
+.crew-chip.current {
+  border-color: var(--muted);
+  background: color-mix(in srgb, var(--thread-color) 8%, var(--panel));
+}
+.crew-chip.selected {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.crew-rail {
+  flex-direction: column;
+  align-items: stretch;
+  width: 176px;
+  padding: 12px 8px;
+  border-bottom: 0;
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.crew-rail .crew-label {
+  padding-inline: 6px;
+}
+.crew-rail .crew-chips {
+  flex: none;
+  flex-direction: column;
+  overflow: visible;
+}
+.crew-rail .crew-chip {
+  width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  row-gap: 0;
+  border-radius: 8px;
+  padding-block: 4px;
+  text-align: start;
+}
+.crew-rail .crew-name {
+  flex: 1;
+  max-width: none;
+}
+.crew-rail .crew-state {
+  flex-basis: 100%;
+  max-width: 100%;
+  padding-inline-start: 14px;
+}
+
+/* The attention dock (shared/AttentionDock.tsx), above the message box: one request at a
+ * time with its stepper, or expanded, Needs you's cards. It holds at most part of the column
+ * and scrolls; a request that goes on below its fold fades out there (`data-more`,
+ * shared/scrollCue.ts): in a short window its answers are further down. */
+.attention-dock {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 45%;
+  width: calc(100% - 48px);
+  max-width: var(--content-width);
+  margin: 0 auto 10px;
+}
+.attention-dock-item {
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  border-radius: 8px;
+}
+.attention-dock-item[data-more="below"]::after {
+  content: "";
+  display: block;
+  position: sticky;
+  bottom: 0;
+  height: 40px;
+  margin-top: -40px;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    color-mix(in srgb, var(--panel) 92%, transparent)
+  );
+}
+.attention-dock .attention-card {
+  margin: 0;
+}
+.attention-dock .attention-card > header {
+  justify-content: flex-start;
+  padding: 4px 6px 4px 14px;
+  min-height: 36px;
+}
+.attention-dock .attention-body {
+  max-height: none;
+  overflow: visible;
+  padding: 10px 14px 4px;
+}
+.attention-dock .attention-response {
+  padding-top: 4px;
+}
+.attention-dock-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-inline-start: auto;
+}
+.attention-dock-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--muted);
+  font-size: 0.923077rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.attention-dock-position > b {
+  color: var(--text);
+  font-weight: 600;
+}
+.attention-dock-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 14px;
+  border-bottom: 1px solid var(--border);
+}
+/* Expanded, over Needs you's heading, at its top right. */
+.attention-dock-bar.floating {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 1;
+  padding: 0;
+  border-bottom: 0;
+}
+.attention-dock.expanded {
+  position: relative;
+  flex: 1 1 auto;
+  max-height: 72%;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.attention-dock-all {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.attention-dock-all > .manager {
+  overflow: visible;
+  padding: 16px;
+}
+.needs-inbox.embedded .section-heading {
+  margin-bottom: 16px;
+  padding-right: 36px;
+}
+.needs-inbox.embedded .section-heading h2 {
+  margin: 0;
+  font-size: 1.153846rem;
 }
 /* `clip`, not `hidden`: a box that clips can't be scrolled. A visually hidden label in a
    scrolling pane is placed by the pane's positioned ancestor and overflows it, and a
@@ -1076,60 +1419,6 @@ kbd {
   flex-direction: column;
   position: relative;
   overflow: clip;
-}
-.conversation-heading {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-shrink: 0;
-  padding: 16px 24px;
-  min-height: 72px;
-  gap: 12px;
-}
-.conversation-heading > div:first-child {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  flex: 1;
-  gap: 12px;
-}
-.conversation-heading h1 {
-  font-size: 1.153846rem;
-  line-height: 1.5;
-  letter-spacing: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.conversation-heading p {
-  color: var(--muted);
-  font-size: 0.923077rem;
-  line-height: 1.5;
-  font-family: var(--font-mono);
-  margin-top: 2px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.destination-symbol {
-  background: var(--accent-soft);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 1.769231rem;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  color: var(--destination-ink);
-  flex-shrink: 0;
-}
-.destination-symbol.worker {
-  background: color-mix(in srgb, var(--destination) 12%, transparent);
-}
-.conversation-actions {
-  display: flex;
-  gap: 4px;
-  flex-shrink: 0;
 }
 /* The shortcut to your preceding message: a row of its own above the history (never over
    it), as wide as the conversation's text column and starting at its left edge (the
@@ -1194,16 +1483,15 @@ kbd {
   white-space: nowrap;
 }
 /* In a short window the column has no room for both: header, bar, the history's minimum and
-   the composer leave a waiting request no height at all, its answers unreachable. A request
-   for this conversation takes the bar's place until it is answered, and the notices above
+   the composer leave a waiting request no height at all, its answers unreachable. The
+   attention dock takes the bar's place until it is answered, and the notices above
    (shared/StatusStrip.tsx), which never shrink, keep to two lines meanwhile: a notice that
    wraps in a narrow window took the rest, leaving the request 3 px. They scroll. */
 @media (max-height: 660px) {
-  .content-column:has(.conversation-attention:not(:empty))
-    .latest-user-message {
+  .content-column:has(.attention-dock) .latest-user-message {
     display: none;
   }
-  .main-shell:has(.conversation-attention:not(:empty)) > .status-strip {
+  .main-shell:has(.attention-dock) > .status-strip {
     max-height: 56px;
   }
 }
@@ -1643,58 +1931,7 @@ kbd {
   justify-content: flex-start;
   background: none;
 }
-.reports {
-  margin: 0 32px 12px;
-  max-height: 170px;
-  overflow: auto;
-  border-top: 1px solid var(--border);
-  width: calc(100% - 48px);
-  max-width: var(--content-width);
-  margin-left: auto;
-  margin-right: auto;
-}
-.reports > summary {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  font-size: 0.923077rem;
-  min-height: 28px;
-}
-.reports > summary > span {
-  color: var(--faint);
-}
-.report-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.report-row > button:first-child {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  background: none;
-  border: 0;
-  justify-content: flex-start;
-  padding: 6px 0;
-  font-size: 0.923077rem;
-}
-.report-row > button:first-child > span:first-child {
-  min-width: 70px;
-  max-width: 110px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 /* The summary (after the name and its visually hidden separator) ends in an ellipsis. */
-.report-row
-  > button:first-child
-  > span:not(:first-child):not(.visually-hidden) {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  flex: 1;
-  color: var(--muted);
-  text-align: left;
-}
 .queue {
   margin: 0 24px 12px;
   max-height: 180px;
@@ -2176,35 +2413,8 @@ kbd {
 .editor-form > button {
   align-self: flex-start;
 }
-.conversation-attention {
-  flex: 0 1 auto;
-  min-height: 0;
-  max-height: 35%;
-  overflow: auto;
-  scrollbar-width: thin;
-  width: 100%;
-  max-width: 808px;
-  margin-inline: auto;
-}
-.conversation-attention:empty {
-  display: none;
-}
 /* A request that goes on below the area's fold fades out at its bottom edge
    (`data-more`, shared/scrollCue.ts): in a short window its answers are further down. */
-.conversation-attention[data-more="below"]::after {
-  content: "";
-  display: block;
-  position: sticky;
-  bottom: 0;
-  height: 40px;
-  margin-top: -40px;
-  pointer-events: none;
-  background: linear-gradient(
-    to bottom,
-    transparent,
-    color-mix(in srgb, var(--bg) 92%, transparent)
-  );
-}
 .attention-card {
   border: 1px solid color-mix(in srgb, var(--warning) 28%, var(--border));
   background: var(--panel);
@@ -2238,10 +2448,6 @@ kbd {
   max-height: 40vh;
   overflow: auto;
   padding: 16px 14px 12px;
-}
-.conversation-attention .attention-body {
-  max-height: none;
-  overflow: visible;
 }
 .attention-body .markdown {
   font-size: 1.076923rem;
@@ -2800,9 +3006,6 @@ kbd {
 .loop-ended.not-committed > svg {
   color: var(--warning);
 }
-.report-row > .loop-ended {
-  padding: 0 8px 6px;
-}
 .loop-controls > small {
   flex-basis: 100%;
   font-size: 0.846154rem;
@@ -3140,8 +3343,8 @@ kbd {
 }
 :root[data-platform="darwin"] .topbar {
   height: var(--header-height);
-}
-:root[data-platform="darwin"] .sidebar-hidden .topbar {
+  /* The window's own buttons sit at the header's left: the drawer, which goes over them,
+   * leaves them room in its brand row the same way. */
   padding-left: 84px;
 }
 :root[data-theme="light"] {
@@ -3269,10 +3472,6 @@ kbd {
     transition: none !important;
     scroll-behavior: auto !important;
   }
-}
-
-.compact-nav {
-  display: none;
 }
 
 /* Literal requests, responsive navigation, and compact workflow tables. */
@@ -3537,10 +3736,6 @@ kbd {
   flex-shrink: 0;
 }
 
-.conversation-heading > div:first-child > div {
-  min-width: 0;
-}
-
 .transcript-virtual {
   max-width: var(--content-width);
   margin-inline: auto;
@@ -3603,7 +3798,13 @@ kbd {
 }
 
 .sidebar-backdrop {
-  display: none;
+  display: block;
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+  z-index: 29;
+  border: 0;
+  border-radius: 0;
 }
 
 .sidebar-secondary {
@@ -3649,12 +3850,6 @@ kbd {
 }
 .manage-nav button.active {
   box-shadow: inset 2px 0 0 var(--accent);
-}
-
-/* The topbar's copy of the conversation's actions menu: only on a phone, where the
- * conversation's header is hidden (mobile.css). */
-.conversation-menu {
-  display: none;
 }
 
 .actions-menu {
@@ -3717,13 +3912,6 @@ kbd {
 
 /* Responsive layout keeps the same type scale; only the arrangement changes. */
 @media (max-width: 1100px) {
-  .sidebar {
-    width: min(var(--sidebar-width, 260px), 34vw);
-    min-width: min(var(--sidebar-width, 260px), 34vw);
-  }
-  .conversation-heading {
-    padding-inline: 20px;
-  }
   .conversation-scroll {
     padding-inline: 20px;
   }
@@ -3746,22 +3934,31 @@ kbd {
 }
 @media (max-width: 800px) {
   .topbar {
-    padding-inline: 16px;
+    padding-inline: 10px;
   }
   .topbar-left {
-    gap: 8px;
+    gap: 6px;
   }
-  .live-indicator {
+  .live-indicator,
+  .topbar-palette,
+  .topbar-back-text,
+  .topbar-back > kbd {
     display: none;
   }
   .topbar-actions {
     gap: 4px;
   }
-  .conversation-heading {
-    padding: 12px 16px;
+  .crew {
+    padding-inline: 10px;
+  }
+  .crew-label {
+    display: none;
   }
   .conversation-scroll {
     padding: 0 16px 16px;
+  }
+  .attention-dock {
+    width: calc(100% - 32px);
   }
   .composer {
     width: calc(100% - 32px);
@@ -3793,69 +3990,23 @@ kbd {
   .terminal-tab > button > span {
     max-width: 120px;
   }
-  .sidebar-backdrop {
-    display: block;
-    position: absolute;
-    inset: 0;
-    background: var(--scrim);
-    z-index: 29;
-    border: 0;
-    border-radius: 0;
-  }
-  .app:not(.sidebar-hidden) > .sidebar {
-    display: flex;
-    position: absolute;
-    z-index: 30;
-    top: 0;
-    bottom: 0;
-    width: min(300px, calc(100% - 48px));
-    box-shadow: var(--shadow-pop);
-  }
-  .sidebar {
-    display: none;
-  }
   .sidebar-secondary {
     max-height: 38%;
   }
-  .compact-nav {
-    display: flex;
-    border-top: 1px solid var(--border);
-    height: 48px;
-    flex-shrink: 0;
-    align-items: center;
-    justify-content: space-around;
-  }
-  .compact-nav > button {
-    font-size: 0.923077rem;
-    background: none;
-    border: 0;
-    color: var(--muted);
-    gap: 6px;
-  }
-  .compact-nav .count {
-    margin-left: 4px;
-  }
-  .reports,
   .queue,
   .shell-runs,
   .assistance-notice,
   .suggested-message {
     width: calc(100% - 32px);
   }
-  :root[data-platform="darwin"] .topbar {
-    padding-left: 84px;
-  }
 }
 @media (max-width: 600px) {
-  .topbar-left > .workspace-breadcrumb,
-  .topbar-left > .workspace-breadcrumb + svg {
-    display: none;
-  }
-  .topbar-actions > button:last-child {
-    padding-inline: 8px;
-  }
   .topbar {
-    gap: 8px;
+    gap: 6px;
+  }
+  .topbar-model,
+  .crew-name + .crew-state .crew-words {
+    display: none;
   }
   .composer-bottom > span {
     display: none;
@@ -3902,9 +4053,6 @@ kbd {
   }
 }
 
-.mobile-back-button {
-  display: none;
-}
 .dive-marker {
   flex-shrink: 0;
 }
@@ -3934,10 +4082,6 @@ kbd {
     max-height: none;
     overflow: visible;
   }
-}
-
-.mobile-runtime {
-  display: none;
 }
 
 /* A collapsed tool stays one row even when its first input line is very long. */
@@ -4008,9 +4152,6 @@ kbd {
 .layout-options > button {
   align-self: flex-start;
 }
-[data-density="compact"] .primary-nav button {
-  padding-block: 4px;
-}
 [data-density="compact"] .attention-body {
   padding-block: 10px;
 }
@@ -4066,21 +4207,6 @@ kbd {
 .outbox-error {
   color: var(--warning);
   font-size: 0.923077rem;
-}
-
-/* A narrow window: New thread is its icon alone (named by its aria-label), so the topbar
- * fits without a horizontal scroll down to 360 px. (The label is hidden, not shrunk:
- * `.topbar-actions > button:last-child` sets the button's font size.) */
-@media (max-width: 800px) {
-  .topbar-actions > .topbar-new-thread {
-    padding: 6px;
-    gap: 0;
-    min-width: 32px;
-    justify-content: center;
-  }
-  .topbar-new-thread-label {
-    display: none;
-  }
 }
 
 .markdown {

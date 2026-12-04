@@ -1,0 +1,42 @@
+import { AlertCircle, CheckCircle2, Circle, XCircle } from "lucide-react";
+
+/** A thread status's shape, so that it never rests on colour alone: a breathing dot while it
+ * works, a warning while it waits on you, a check when done, a cross when it failed and a
+ * ring otherwise. The thread cards, the inspector and the crew strip draw it. */
+export const statusIcon = (status: string) =>
+  status === "running" || status === "background" ? (
+    <span className="working-dot" />
+  ) : status === "waiting" ? (
+    <AlertCircle size={12} />
+  ) : status === "done" ? (
+    <CheckCircle2 size={12} />
+  ) : status === "error" || status === "failed" ? (
+    <XCircle size={12} />
+  ) : (
+    <Circle size={10} />
+  );
+
+/** A thread's git state in a line: its branch, `*` with uncommitted changes, and how far it
+ * is ahead of and behind its upstream. Undefined without a git snapshot. The inspector
+ * shows it (the thread cards leave it out). */
+export function gitWords(thread: {
+  git?: unknown;
+  git_snapshot?: unknown;
+}): string | undefined {
+  const git = (thread.git || thread.git_snapshot) as
+    | {
+        branch?: string;
+        dirty_files?: number;
+        ahead?: number;
+        behind?: number;
+      }
+    | null
+    | undefined;
+  if (!git || typeof git !== "object") return undefined;
+  return [
+    git.branch || "detached",
+    git.dirty_files ? " *" : "",
+    git.ahead ? ` +${git.ahead}` : "",
+    git.behind ? ` −${git.behind}` : "",
+  ].join("");
+}

@@ -1,4 +1,11 @@
-import { useId, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { AlertCircle, Check } from "lucide-react";
 import { DeleteBriefView } from "./DeleteBrief";
 import { NeedsYouInbox } from "./InboxSearch";
@@ -9,7 +16,6 @@ import { mayAnswer } from "./arming";
 import { approvalShortcut, canRespond } from "./attention";
 import { attentionKindLabel } from "./connectivity";
 import { errorMessage } from "./errors";
-import { scrollCue } from "./scrollCue";
 import { Markdown, Spinner } from "./ui";
 import { useArming } from "./useArming";
 import type { Permitted, Rpc, Setter } from "./appHelpers";
@@ -22,58 +28,8 @@ type Respond = (
 ) => Promise<void>;
 type Dismiss = (item: Attention) => Promise<void>;
 
-/** The requests for the conversation shown: the hub's own and its thread's, above it. */
-export function ConversationAttention({
-  view,
-  target,
-  connected,
-  permitted,
-  respond,
-  dismissAttention,
-  rpc,
-  fail,
-}: {
-  view: ViewState;
-  target?: Thread;
-  connected: boolean;
-  permitted: Permitted;
-  respond: Respond;
-  dismissAttention: Dismiss;
-  rpc: Rpc;
-  fail: (e: unknown) => void;
-}) {
-  return (
-    <div
-      className="conversation-attention"
-      ref={scrollCue}
-      role={
-        view.attention.some(
-          (a) => a.thread === "hub" || a.thread === target?.id,
-        )
-          ? "region"
-          : undefined
-      }
-      aria-label="Requests for this conversation"
-    >
-      {view.attention
-        .filter((a) => a.thread === "hub" || a.thread === target?.id)
-        .map((item) => (
-          <AttentionCard
-            key={item.attn_id + ":" + item.revision}
-            item={item}
-            thread={view.threads.find((t) => t.id === item.thread)}
-            readOnly={!connected || !permitted("operate")}
-            onRespond={respond}
-            onDismiss={dismissAttention}
-            rpc={rpc}
-            fail={fail}
-          />
-        ))}
-    </div>
-  );
-}
-
-/** Needs you: every workspace's requests, this one's live (or as last saved, offline). */
+/** Needs you: every workspace's requests, this one's live (or as last saved, offline). The
+ * attention dock's expanded view (AttentionDock.tsx), and a phone's Needs you tab. */
 export function NeedsYouView({
   hostId,
   connected,
@@ -145,6 +101,7 @@ export function NeedsYouView({
             : view.threads,
       }}
       sources={inboxSources}
+      embedded
       refreshing={inboxRefreshing}
       onRefresh={() => void refreshInboxSources()}
       onOpenSource={(source) => {
@@ -179,6 +136,16 @@ export function NeedsYouView({
   );
 }
 
+/** Whether a key press lands where it types: a field, an editable area or the terminal. */
+export function typingTarget(target: EventTarget | null) {
+  return (
+    target instanceof Element &&
+    !!target.closest(
+      'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="textbox"], .terminal-surface',
+    )
+  );
+}
+
 export function AttentionCard({
   item,
   readOnly = false,
@@ -187,10 +154,18 @@ export function AttentionCard({
   onDismiss,
   rpc,
   fail,
+  globalKeys = false,
+  accessory,
 }: {
   item: Attention;
   readOnly?: boolean;
   thread?: Thread;
+  /** The attention dock's one card: 1 answers its first option and 2 its second wherever
+   * focus is, except in a field (or anything that types), another request or over a dialog
+   * or an open menu. The same 600 ms guard applies as to a click. */
+  globalKeys?: boolean;
+  /** Drawn at the end of the card's header (the dock's stepper and expand control). */
+  accessory?: ReactNode;
   /** Answers through App's live-view guard; rejects when it can't be answered now. */
   onRespond: (
     item: Attention,
@@ -249,6 +224,39 @@ export function AttentionCard({
     settle(() => onRespond(item, value, message || undefined));
   const locked = readOnly || busy || sent || !item.revision || item.incomplete;
   const waiting = !locked && !arming.armed;
+  const card = useRef<HTMLElement>(null);
+  // The latest render's answer for a number key anywhere (`globalKeys`), read by one window
+  // listener: what the card shows now, never a request it showed before.
+  const globalShortcut = useRef<(event: KeyboardEvent) => void>(() => {});
+  globalShortcut.current = (event) => {
+    if (
+      event.defaultPrevented ||
+      locked ||
+      item.loop_setup ||
+      event.repeat ||
+      (event.key !== "1" && event.key !== "2") ||
+      typingTarget(event.target) ||
+      document.querySelector(
+        '[role="dialog"], [aria-modal="true"], .actions-menu[open]',
+      )
+    )
+      return;
+    // A key in another request's card is that card's (the inspector's, Needs you's).
+    const other =
+      event.target instanceof Element &&
+      event.target.closest(".attention-card");
+    if (other && other !== card.current) return;
+    const answer = approvalShortcut(item, busy, event);
+    if (answer === undefined) return;
+    event.preventDefault();
+    void respond(answer);
+  };
+  useEffect(() => {
+    if (!globalKeys) return;
+    const listener = (event: KeyboardEvent) => globalShortcut.current(event);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, [globalKeys]);
   if (item.loop_setup)
     return (
       <LoopSetupCard
@@ -260,6 +268,7 @@ export function AttentionCard({
     );
   return (
     <article
+      ref={card}
       className={`attention-card attention-${item.reason}`}
       tabIndex={0}
       aria-labelledby={`${ids}-kind ${ids}-thread`}
@@ -291,6 +300,7 @@ export function AttentionCard({
           {attentionKindLabel(item)}
         </span>
         <span id={`${ids}-thread`}>{thread?.name || "twr"}</span>
+        {accessory}
       </header>
       <div className="attention-body">
         {item.incomplete && (

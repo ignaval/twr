@@ -331,9 +331,17 @@ const screenshot = async (name) => {
   await page.screenshot({ path });
   captures.push(path);
 };
+// New thread, from the header's ⋯ menu.
+const newThread = async () => {
+  await page.locator(".topbar .conversation-menu summary").first().click();
+  await page
+    .locator(".topbar .conversation-menu .actions-menu-items button")
+    .filter({ hasText: "New thread" })
+    .click();
+};
 const captureSurfaces = async (mode) => {
   await screenshot(`system-${mode}-settings`);
-  await page.locator(".topbar-new-thread").click();
+  await newThread();
   const dialog = page.getByRole("dialog", { name: "New thread", exact: true });
   await dialog.waitFor();
   await screenshot(`system-${mode}-dialog`);
@@ -341,7 +349,7 @@ const captureSurfaces = async (mode) => {
     .getByRole("button", { name: "Close dialog", exact: true })
     .click();
   await page
-    .locator(".sidebar-footer")
+    .locator(".topbar")
     .getByRole("button", { name: "Commands", exact: true })
     .click();
   const palette = page.getByRole("dialog", { name: "Commands", exact: true });
@@ -523,9 +531,11 @@ const menuBarColor = async (grab) => {
     ),
   };
 };
+// The sidebar is a drawer, closed until the header's ≡ opens it; going somewhere from it
+// closes it.
 const sidebarShown = async () => {
-  const show = page.getByRole("button", { name: "Show sidebar", exact: true });
-  if (await show.isVisible()) await show.click();
+  if (await page.locator("#twr-sidebar").isVisible()) return;
+  await page.getByRole("button", { name: "Show sidebar", exact: true }).click();
 };
 const toOrchestrator = async () => {
   await sidebarShown();
@@ -552,18 +562,12 @@ const closeInspector = async () => {
   });
   if (await close.isVisible()) await close.click();
 };
+/** A page in the drawer's footer (Settings). */
 const navTo = async (name) => {
   await sidebarShown();
-  if (name === "Settings")
-    return page
-      .locator(".sidebar-footer")
-      .getByRole("button", { name, exact: true })
-      .click();
   await page
-    .locator(".sidebar nav")
-    .first()
-    .getByRole("button", { name })
-    .first()
+    .locator(".sidebar-footer")
+    .getByRole("button", { name, exact: true })
     .click();
 };
 /** Keyboard focus on `locator`: focus the element before it, then Tab. */
@@ -663,7 +667,7 @@ const auditTheme = async (unit) => {
   // A disabled control: Send with nothing written (measured, not held to 4.5:1).
   await add("disabled-send");
   await keyboardFocus(
-    page.getByRole("button", { name: "New thread", exact: true }).first(),
+    page.locator(".topbar .conversation-menu summary").first(),
   );
   focus.push(await focusRing(page, "button-focus"));
   // A thread's inspector with its Loops section, then its conversation with its
@@ -675,10 +679,7 @@ const auditTheme = async (unit) => {
     .scrollIntoViewIfNeeded();
   await add("inspector-loops");
   await page.getByRole("button", { name: "Talk to this thread" }).click();
-  await page
-    .locator(".conversation-attention .attention-card")
-    .first()
-    .waitFor();
+  await page.locator(".attention-dock .attention-card").first().waitFor();
   await add("request-card");
   // The composer's edge is its focus ring: for a thread, towards the thread's ink.
   await keyboardFocus(
@@ -710,10 +711,18 @@ const auditTheme = async (unit) => {
   await page.keyboard.press("Escape");
   await editor.waitFor({ state: "hidden" });
   await closeInspector();
-  // Needs you, Settings, and the New thread dialog.
-  await navTo(/^Needs you/);
-  await page.locator(".manager .attention-card").first().waitFor();
+  // Needs you (the attention dock, expanded), Settings, and the New thread dialog.
+  await page
+    .getByRole("button", { name: "Show all requests", exact: true })
+    .click();
+  await page
+    .locator(".attention-dock.expanded .attention-card")
+    .first()
+    .waitFor();
   await add("needs-you");
+  await page
+    .getByRole("button", { name: "Collapse Needs you", exact: true })
+    .click();
   await navTo("Settings");
   await page.getByRole("tab", { name: "General", exact: true }).click();
   await page
@@ -728,7 +737,7 @@ const auditTheme = async (unit) => {
     await loopSettings.first().scrollIntoViewIfNeeded();
     await add("settings-loops");
   }
-  await page.locator(".topbar-new-thread").click();
+  await newThread();
   const dialog = page.getByRole("dialog", { name: "New thread", exact: true });
   await dialog.waitFor();
   await dialog.locator("#field-name").fill("result-filters");
@@ -1123,7 +1132,7 @@ try {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor({ timeout: 60000 });
+    .waitFor({ state: "attached", timeout: 60000 });
   assert.equal(
     (await page.evaluate(() => window.twr.rpc("hub.info"))).pid,
     hub.pid,
@@ -1161,6 +1170,7 @@ try {
   assert.equal(stillDark.preference, "dark");
   assert.equal(stillDark.background, initial.background);
   assert.equal(stillDark.scheme, "dark");
+  await sidebarShown();
   await page
     .locator(".sidebar-footer")
     .getByRole("button", { name: "Settings", exact: true })

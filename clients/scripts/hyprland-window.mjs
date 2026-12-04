@@ -1,7 +1,7 @@
 // The desktop QA scripts drive the app's wide layout. In a real Hyprland session (Omarchy)
 // the compositor tiles a new window beside the windows already on the workspace, so on a
-// laptop screen the app can get half of it (about 700 px) and show its phone layout, where
-// the connection status the scripts wait for is hidden and the sidebar is a tab bar.
+// laptop screen the app can get half of it (about 700 px) and show its narrow layout, where
+// the header folds its labels away (the scripts find its controls by name).
 // floatTestWindow makes the app's window float at a fixed size in the middle of its monitor,
 // as it would be alone on a workspace. Outside Hyprland it does nothing. A window hidden and
 // shown again is a new one to Hyprland, tiled again: float it again after showing it.

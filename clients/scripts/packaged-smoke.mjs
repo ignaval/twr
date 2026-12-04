@@ -368,7 +368,7 @@ try {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor({ timeout: 60000 });
+    .waitFor({ state: "attached", timeout: 60000 });
   mkdirSync("test-results", { recursive: true });
   writeFileSync(
     "test-results/packaged-startup.json",
@@ -600,7 +600,7 @@ try {
     await page
       .locator(".connection-status")
       .filter({ hasText: "Hub connected" })
-      .waitFor({ timeout: 10000 });
+      .waitFor({ state: "attached", timeout: 10000 });
     await page.evaluate(() => window.twrApp.setBackground(false));
     await page.evaluate(() =>
       window.twrApp.reportError({

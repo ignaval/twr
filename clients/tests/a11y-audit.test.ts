@@ -309,8 +309,8 @@ describe("theme contrast", () => {
       expect(failures).toEqual([]);
     });
 
-  // Warning text on the tints it sits on: Needs you's count (warning-soft) on the selected
-  // sidebar row (accent-soft over the panel), and the composer's "To:" chip in shell mode
+  // Warning text on the tints it sits on: a waiting count (warning-soft) on a selected row
+  // (accent-soft over the panel), and the composer's "To:" chip in shell mode
   // (warning at 12% over the panel). The app's own palettes are what an unusable Omarchy
   // theme falls back to; both pairs were under 4.5:1 in the light one (4.01:1, 4.48:1).
   const tints = (start: number) => {
@@ -347,7 +347,7 @@ describe("theme contrast", () => {
       const chip = over(hex(theme.warning), 0.12, panel);
       expect(
         contrast(theme.warning, toHex(count)),
-        "the Needs you count on the selected row",
+        "a waiting count on a selected row",
       ).toBeGreaterThanOrEqual(4.5);
       expect(
         contrast(theme.warning, toHex(chip)),
@@ -397,17 +397,19 @@ describe("styles that keep controls usable", () => {
     }
     expect(rule(css, ".inspector-body")).toContain("position: relative");
   });
-  it("cues a request that goes on below the conversation's requests area", () => {
-    const area = rule(css, ".conversation-attention");
-    expect(area).toContain("max-height: 35%");
+  it("cues a request that goes on below the attention dock's fold", () => {
+    // The dock holds part of the column at most and scrolls its one request; the answers
+    // below the fold are cued.
+    const dock = rule(css, ".attention-dock");
+    expect(dock).toContain("max-height: 45%");
+    expect(dock).toContain("min-height: 0");
+    const area = rule(css, ".attention-dock-item");
     expect(area).toContain("overflow: auto");
-    const cue = rule(css, '.conversation-attention[data-more="below"]::after');
+    const cue = rule(css, '.attention-dock-item[data-more="below"]::after');
     expect(cue).toContain("position: sticky");
     expect(cue).toContain("pointer-events: none");
-    const app = readFileSync(join(root, "shared/AttentionViews.tsx"), "utf8");
-    expect(app).toMatch(
-      /className="conversation-attention"\s+ref=\{scrollCue\}/,
-    );
+    const app = readFileSync(join(root, "shared/AttentionDock.tsx"), "utf8");
+    expect(app).toMatch(/className="attention-dock-item"\s+ref=\{scrollCue\}/);
   });
   it("mounts the loop dialogs opened in the inspector in the work area", () => {
     const views = readFileSync(join(root, "shared/LoopViews.tsx"), "utf8");

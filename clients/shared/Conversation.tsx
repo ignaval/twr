@@ -90,6 +90,8 @@ export const Conversation = memo(function Conversation({
   const [steppedFrom, setSteppedFrom] = useState<string>();
   const [, readScrollPosition] = useState(0);
   const hasScrolled = useRef(false);
+  /** The history's height at its last scroll event (see onScroll). */
+  const seenHeight = useRef(0);
   const follow = useRef(true);
   const [following, setFollowing] = useState(true);
   // Expanded messages and open tool details, by block: rows scrolled out of the virtual
@@ -333,6 +335,16 @@ export const Conversation = memo(function Conversation({
       onScroll={() => {
         const p = parent.current!;
         hasScrolled.current = true;
+        // The history got shorter or taller (the attention dock under it, a notice above it
+        // came, went or grew): no scroll of yours. A conversation that followed its end
+        // goes on following it, rather than stopping where the resize left it.
+        const resized =
+          seenHeight.current !== 0 && p.clientHeight !== seenHeight.current;
+        seenHeight.current = p.clientHeight;
+        if (resized && follow.current && !jumpTarget && !steppedFrom) {
+          p.scrollTop = p.scrollHeight;
+          return;
+        }
         // A clamped jump near the bottom is still a deliberate history jump.
         // Resume follow only when navigation leaves that jump position.
         follow.current =

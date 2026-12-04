@@ -1,27 +1,10 @@
 import { memo } from "react";
-import {
-  AlertCircle,
-  ArrowUpRight,
-  CheckCircle2,
-  Circle,
-  GitBranch,
-  Pin,
-} from "lucide-react";
+import { AlertCircle, ArrowUpRight, Pin } from "lucide-react";
 import { LoopChip, LoopEndedLine, ReviewLoopOffer } from "./LoopViews";
 import { auditingWords, endedLately, requestLine } from "./loops";
 import { threadStyle } from "./threadColor";
+import { statusIcon } from "./threadStatus";
 import type { Attention, Thread } from "./types";
-
-export const statusIcon = (status: string) =>
-  status === "running" || status === "background" ? (
-    <span className="working-dot" />
-  ) : status === "waiting" ? (
-    <AlertCircle size={12} />
-  ) : status === "done" ? (
-    <CheckCircle2 size={12} />
-  ) : (
-    <Circle size={10} />
-  );
 
 /** Memoized, with stable `onSelect`/`onOpen` taking the thread's id and `items` shared
  * per thread: typing and streaming don't redraw every card. */
@@ -103,7 +86,6 @@ function ThreadCardButton({
   onLoop?: () => void;
   large: boolean;
 }) {
-  const git = thread.git || thread.git_snapshot;
   const report = thread.last_report;
   const mobile = document.documentElement.dataset.mobile === "true";
   return (
@@ -185,20 +167,11 @@ function ThreadCardButton({
         </span>
       )}
       <span className="visually-hidden">. </span>
+      {/* Its git state is the inspector's (Inspector.tsx): the card says what it runs. */}
       <span className="thread-card-runtime">
         {thread.runtime}
         {thread.box_name !== "local" ? " @" + thread.box_name : ""} ·{" "}
         {thread.model_actual || thread.model || "default model"}
-        {git && (
-          <>
-            {" "}
-            · <GitBranch size={11} />
-            {git.branch || "detached"}
-            {git.dirty_files ? " *" : ""}
-            {git.ahead ? ` +${git.ahead}` : ""}
-            {git.behind ? ` −${git.behind}` : ""}
-          </>
-        )}
       </span>
     </button>
   );

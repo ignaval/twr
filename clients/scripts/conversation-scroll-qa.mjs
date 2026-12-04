@@ -35,6 +35,14 @@ const server = await createServer({
     },
   ],
 });
+// The sidebar is a drawer: the header's ≡ opens it, a phone's More tab (its header has no ≡).
+const showSidebar = async (page) => {
+  const more = page
+    .locator(".mobile-tabs")
+    .getByRole("button", { name: "More", exact: true });
+  if (await more.isVisible()) return more.click();
+  await page.getByRole("button", { name: "Show sidebar", exact: true }).click();
+};
 let browser;
 try {
   await server.listen();
@@ -382,8 +390,10 @@ try {
     const long = await shortcutSize(page);
     expect(long.width).toBeLessThanOrEqual(long.rowWidth);
     expect(long.previewScrollWidth).toBeGreaterThan(long.previewWidth);
+    // Narrower than the text column's cap and its margins (760 + 48 px): with the sidebar a
+    // drawer, the conversation has the window's whole width. Still a wide window (over 800).
     await page.setViewportSize({
-      width: mobile ? 320 : 900,
+      width: mobile ? 320 : 801,
       height: mobile ? 844 : 800,
     });
     const narrow = await shortcutSize(page);
@@ -495,10 +505,8 @@ try {
 
     // A deep dive has its own cursor; a delayed lookup cannot
     // replace its preview or move focus/scroll in the new conversation.
-    if (mobile)
-      await page
-        .getByRole("button", { name: "Show sidebar", exact: true })
-        .click();
+    // The thread list is in the sidebar drawer, at every width.
+    await showSidebar(page);
     await page
       .locator(".sidebar .thread-card")
       .filter({ hasText: "builder" })
@@ -533,11 +541,8 @@ try {
       .poll(() => page.evaluate(() => window.conversationScrollQA.pending()))
       .toContain("builder:2");
     await page
-      .locator(mobile ? ".topbar" : ".conversation-heading")
-      .getByRole("button", {
-        name: mobile ? "Return to orchestrator" : "Back to orchestrator",
-        exact: true,
-      })
+      .locator(".topbar")
+      .getByRole("button", { name: "Back to orchestrator", exact: true })
       .click();
     await expect(page.locator(".latest-user-preview")).toHaveText(
       "Task orch:4",
@@ -712,6 +717,7 @@ try {
     await page
       .getByRole("textbox", { name: "Message orchestrator", exact: true })
       .fill("Orchestrator draft");
+    await showSidebar(page);
     await page
       .locator(".sidebar .thread-card")
       .filter({ hasText: "builder" })
@@ -832,6 +838,7 @@ try {
     ]);
     await neutral();
     // Force a history remount by leaving the conversation and coming back.
+    await showSidebar(page);
     await page
       .locator(".sidebar .thread-card-title b")
       .getByText("replacement", { exact: true })
@@ -955,6 +962,7 @@ try {
     const readsBefore = await page.evaluate(
       () => window.conversationScrollQA.historyReads().length,
     );
+    await showSidebar(page);
     await page
       .locator(".sidebar .thread-card-title b")
       .getByText("reviewer", { exact: true })
@@ -1188,24 +1196,27 @@ try {
     const cursor = await box(".working-line .working-cursor");
     const bar = await box(".latest-user-message");
     const shortcut = await box(".latest-user-message svg");
-    const requests = await box(".conversation-attention");
+    const requests = await box(".attention-dock");
     const history = await box(".conversation-scroll");
+    const composer = await box(".composer");
     expect(Math.abs(cursor.left - column.left)).toBeLessThanOrEqual(1);
     expect(Math.abs(bar.left - column.left)).toBeLessThanOrEqual(1);
     expect(Math.abs(bar.right - column.right)).toBeLessThanOrEqual(1);
     // Its icon in line with the messages' avatars (the button's 8px padding).
     expect(Math.abs(shortcut.left - column.left - 8)).toBeLessThanOrEqual(1);
-    // Requests, the shortcut row and the history are stacked, never over one another.
-    expect(requests.bottom).toBeLessThanOrEqual(bar.top + 1);
+    // The shortcut row, the history, the attention dock and the message box are stacked,
+    // never over one another.
     expect(bar.bottom).toBeLessThanOrEqual(history.top + 1);
-    const card = await box(".conversation-attention .attention-card");
+    expect(history.bottom).toBeLessThanOrEqual(requests.top + 1);
+    expect(requests.bottom).toBeLessThanOrEqual(composer.top + 1);
+    const card = await box(".attention-dock .attention-card");
     expect(card.bottom - card.top).toBeLessThan(360);
     await expect(page.locator(".delete-details")).not.toHaveAttribute("open");
     await expect(page.locator(".attention-kind")).toHaveText(
       "Confirm deletion",
     );
     console.log(
-      "PASS conversation layout: cursor and shortcut in the text column, a short delete card above them",
+      "PASS conversation layout: cursor and shortcut in the text column, a short delete card in the dock between the history and the message box",
     );
     await page.close();
   }
@@ -1234,7 +1245,7 @@ try {
       ]);
     });
     const request = page
-      .locator(".conversation-attention .attention-card")
+      .locator(".attention-dock .attention-card")
       .filter({ hasText: "LAYOUT_BOUNDARY" });
     await request.waitFor();
     const deny = request
@@ -1251,7 +1262,7 @@ try {
       return {
         hit: !!hit && (hit === button || button.contains(hit)),
         requests: document
-          .querySelector(".conversation-attention")
+          .querySelector(".attention-dock")
           .getBoundingClientRect().height,
         strip: document.querySelector(".status-strip").getBoundingClientRect()
           .height,

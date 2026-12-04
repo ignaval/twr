@@ -565,11 +565,8 @@ try {
     .locator(".mobile-tabs")
     .getByRole("button", { name: "Threads", exact: true });
   if (await threadsTab.isVisible()) await threadsTab.click();
-  else
-    await page
-      .locator(".primary-nav")
-      .getByRole("button", { name: /^Thread grid/ })
-      .click();
+  // A tablet: Ctrl G (the thread grid's own toggle).
+  else await page.keyboard.press("Control+g");
   await page
     .locator(".thread-grid .thread-card")
     .filter({ hasText: "android-worker" })
@@ -944,15 +941,12 @@ try {
     assert.equal(await input.inputValue(), "FOLD_TRANSITION_DRAFT");
     await assertFoldComposer("book");
     const foldDialog = async (orientation) => {
-      const newThread = page.locator(".topbar-new-thread");
-      if (await newThread.isVisible()) await newThread.click();
-      else {
-        await page.locator(".conversation-menu > summary").click();
-        await page
-          .locator(".conversation-menu")
-          .getByRole("button", { name: "New thread", exact: true })
-          .click();
-      }
+      // New thread is in the header's ⋯ menu.
+      await page.locator(".topbar .conversation-menu > summary").click();
+      await page
+        .locator(".topbar .conversation-menu")
+        .getByRole("button", { name: "New thread", exact: true })
+        .click();
       const dialog = page.getByRole("dialog", {
         name: "New thread",
         exact: true,
@@ -1209,17 +1203,11 @@ try {
     .locator(".mobile-tabs")
     .getByRole("button", { name: /Needs you/ });
   if (await needsTab.isVisible()) await needsTab.click();
-  else {
-    const show = page.getByRole("button", {
-      name: "Show sidebar",
-      exact: true,
-    });
-    if (await show.isVisible()) await show.click();
+  // A tablet: the attention dock, expanded.
+  else
     await page
-      .locator(".primary-nav")
-      .getByRole("button", { name: /Needs you/ })
+      .getByRole("button", { name: "Show all requests", exact: true })
       .click();
-  }
   const question = page
     .locator(".attention-card")
     .filter({ hasText: "Continue Android QA?" });

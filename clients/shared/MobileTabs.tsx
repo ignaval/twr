@@ -3,84 +3,33 @@ import type { Setter } from "./appHelpers";
 import type { Section } from "./Managers";
 import type { ViewState } from "./types";
 
-/** A narrow window's sections (Chat, Needs you, Threads, More: the sidebar's sheet), under
- * the work area. */
-export function CompactNav({
-  section,
-  setSection,
-  view,
-  sidebar,
-  setSidebar,
-}: {
-  section: Section;
-  setSection: Setter<Section>;
-  view: ViewState;
-  sidebar: boolean;
-  setSidebar: Setter<boolean>;
-}) {
-  return (
-    <nav className="compact-nav" aria-label="Sections">
-      <button
-        aria-current={section === "chat" ? "page" : undefined}
-        onClick={() => {
-          setSection("chat");
-        }}
-      >
-        <MessageSquare size={15} />
-        Chat
-      </button>
-      <button
-        aria-current={section === "attention" ? "page" : undefined}
-        onClick={() => setSection("attention")}
-      >
-        <Bell size={15} />
-        Needs you
-        {view.attention.length > 0 && (
-          <>
-            {" "}
-            <span className="count">{view.attention.length}</span>
-          </>
-        )}
-      </button>
-      <button
-        aria-current={section === "grid" ? "page" : undefined}
-        onClick={() => setSection("grid")}
-      >
-        <LayoutGrid size={15} />
-        Threads
-      </button>
-      <button
-        aria-expanded={sidebar}
-        aria-controls="twr-sidebar"
-        onClick={() => setSidebar((v) => !v)}
-      >
-        <MoreHorizontal size={16} />
-        More
-      </button>
-    </nav>
-  );
-}
-
-/** The phone app's tab bar (`data-mobile`): Chat, Needs you, Threads and More. */
+/** The phone app's tab bar (`data-mobile`): Chat, Needs you (the conversation with its
+ * attention dock expanded: every request as cards), Threads and More (the sidebar). */
 export function MobileTabs({
   section,
   setSection,
+  needsYou,
+  setNeedsYou,
   view,
   sidebar,
   setSidebar,
 }: {
   section: Section;
   setSection: Setter<Section>;
+  needsYou: boolean;
+  setNeedsYou: Setter<boolean>;
   view: ViewState;
   sidebar: boolean;
   setSidebar: Setter<boolean>;
 }) {
+  const chat = section === "chat";
   return (
     <nav className="mobile-tabs" aria-label="Main navigation">
       <button
-        aria-current={section === "chat" ? "page" : undefined}
+        aria-current={chat && !needsYou ? "page" : undefined}
         onClick={() => {
           setSection("chat");
+          setNeedsYou(false);
           setSidebar(false);
         }}
       >
@@ -88,9 +37,10 @@ export function MobileTabs({
         <span>Chat</span>
       </button>
       <button
-        aria-current={section === "attention" ? "page" : undefined}
+        aria-current={chat && needsYou ? "page" : undefined}
         onClick={() => {
-          setSection("attention");
+          setSection("chat");
+          setNeedsYou(true);
           setSidebar(false);
         }}
       >

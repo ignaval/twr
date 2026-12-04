@@ -4,7 +4,12 @@ import { stepTextSize, textSizeShortcut } from "./layoutPreferences";
 import type { Section } from "./Managers";
 
 /** The app's keyboard shortcuts (Esc, ⌘/Ctrl F, N, K, B, G, ⇧F, comma, text size), and an
- * open actions menu closing on Esc or a click outside it. */
+ * open actions menu closing on Esc or a click outside it.
+ *
+ * Esc steps back toward the orchestrator's conversation: it closes the `/usage` panel, then
+ * Needs you (the attention dock's expanded view), a thread's details, a worker's
+ * conversation, and leaves any other page. ⌘/Ctrl B opens and closes the sidebar drawer,
+ * the one shortcut that works while it is open (its own Esc closes it too). */
 export function useAppShortcuts({
   connectionRef,
   liveView,
@@ -13,7 +18,10 @@ export function useAppShortcuts({
   setQuery,
   setPalette,
   setSidebar,
+  section,
   setSection,
+  needsYou,
+  setNeedsYou,
   setFocus,
   permitted,
   usagePanel,
@@ -31,7 +39,10 @@ export function useAppShortcuts({
   setQuery: Setter<string>;
   setPalette: Setter<boolean>;
   setSidebar: Setter<boolean>;
+  section: Section;
   setSection: Setter<Section>;
+  needsYou: boolean;
+  setNeedsYou: Setter<boolean>;
   setFocus: Setter<boolean>;
   permitted: Permitted;
   usagePanel: boolean;
@@ -44,11 +55,22 @@ export function useAppShortcuts({
 }) {
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || document.querySelector("[role=dialog]"))
-        return;
+      if (event.defaultPrevented) return;
       const mac = ["darwin", "ios"].includes(
         document.documentElement.dataset.platform || "",
       );
+      const mod = mac ? event.metaKey : event.ctrlKey;
+      const toggleSidebar =
+        mod && !event.shiftKey && event.key.toLowerCase() === "b";
+      // The sidebar drawer is a dialog of the app's own: ⌘/Ctrl B closes it as it opened it.
+      // Any other dialog takes every key.
+      if (
+        document.querySelector("[role=dialog]:not(#twr-sidebar)") ||
+        (document.getElementById("twr-sidebar")?.getAttribute("role") ===
+          "dialog" &&
+          !toggleSidebar)
+      )
+        return;
       const menu = document.querySelector<HTMLDetailsElement>(
         ".actions-menu[open]",
       );
@@ -58,7 +80,6 @@ export function useAppShortcuts({
         menu.querySelector<HTMLElement>("summary")?.focus();
         return;
       }
-      const mod = mac ? event.metaKey : event.ctrlKey;
       if (
         mod &&
         event.key.toLowerCase() === "f" &&
@@ -90,9 +111,10 @@ export function useAppShortcuts({
         setPalette(true);
         return;
       }
-      if (mod && event.key.toLowerCase() === "b") {
+      if (toggleSidebar) {
         event.preventDefault();
         setSidebar((v) => !v);
+        return;
       }
       if (mod && event.key.toLowerCase() === "g") {
         event.preventDefault();
@@ -124,7 +146,12 @@ export function useAppShortcuts({
         if (event.target instanceof HTMLTextAreaElement && event.target.value)
           return;
         if (event.target instanceof HTMLInputElement) return;
-        if (selected) setSelected(undefined);
+        if (section !== "chat") {
+          setSection("chat");
+          return;
+        }
+        if (needsYou) setNeedsYou(false);
+        else if (selected) setSelected(undefined);
         else if (destination) setDestination(undefined);
         input.current?.focus();
       }
@@ -143,5 +170,5 @@ export function useAppShortcuts({
       window.removeEventListener("keydown", keyboard);
       window.removeEventListener("pointerdown", closeMenu);
     };
-  }, [selected, destination, usagePanel]);
+  }, [selected, destination, usagePanel, section, needsYou]);
 }

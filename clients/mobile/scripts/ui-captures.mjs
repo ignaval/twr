@@ -68,13 +68,9 @@ export async function captureMobileUI(page, { label, thread }) {
       name: "Show sidebar",
       exact: true,
     });
+    // A phone's More tab; a tablet's header ≡.
     if (await more.isVisible()) await more.click();
-    else if (await show.isVisible()) await show.click();
-    else
-      await page
-        .locator(".compact-nav")
-        .getByRole("button", { name: "More", exact: true })
-        .click();
+    else await show.click();
     await expect(page.locator(".sidebar")).toBeVisible();
   };
   const returnThread = async () => {
@@ -83,13 +79,9 @@ export async function captureMobileUI(page, { label, thread }) {
       .locator(".mobile-tabs")
       .getByRole("button", { name: "Threads", exact: true });
     if (await tab.isVisible()) await tab.click();
-    else {
-      await openDrawer();
-      await page
-        .locator(".primary-nav")
-        .getByRole("button", { name: /^Thread grid/ })
-        .click();
-    }
+    // A tablet: ⌘/Ctrl G (the thread grid's own toggle).
+    else if (!(await page.locator(".thread-grid").isVisible()))
+      await page.keyboard.press("ControlOrMeta+g");
     await page
       .locator(".thread-grid .thread-card")
       .filter({ hasText: thread })
@@ -151,8 +143,9 @@ export async function captureMobileUI(page, { label, thread }) {
   };
 
   await theme("Dark");
+  // A phone's tabs, or a tablet's header controls.
   const mainNavigation = page.locator(
-    ".mobile-tabs:visible button, .sidebar:visible .primary-nav > button",
+    ".mobile-tabs:visible button, .topbar-left > button:visible, .topbar-actions > button:visible",
   );
   await targets(mainNavigation, "main-navigation");
   const hub = page.getByRole("button", { name: /^Remote hub settings:/ });

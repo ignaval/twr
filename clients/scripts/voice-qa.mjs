@@ -201,7 +201,7 @@ async function launch(wav) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor({ timeout: 30000 });
+    .waitFor({ state: "attached", timeout: 30000 });
   // The app opens the microphone only when voice is turned on, after this.
   await page.evaluate(microphone, readFileSync(wav).toString("base64"));
   return { app, page };

@@ -283,14 +283,18 @@ async function mount(
     await settle();
   };
   /** Delivers a workspace's live view, as the hub does once it is connected. */
-  const live = async (workspace: string, threads = views[workspace]) => {
+  const live = async (
+    workspace: string,
+    threads = views[workspace],
+    attention: Json[] = [],
+  ) => {
     await act(async () => {
       host.emit({ type: "connection", connected: true } as DesktopEvent);
       host.emit({
         type: "state",
         state: {
           threads,
-          attention: [],
+          attention,
           decisions: [],
           decisions_seen: 0,
           head: 1,
@@ -351,12 +355,18 @@ async function mount(
       await settle();
     },
     unmount: () => act(async () => root.unmount()),
-    /** Opens a worker's conversation with one click on its sidebar card. */
+    /** Opens the sidebar drawer from the header (it starts closed). */
+    drawer: async () => {
+      await click(find('.topbar [aria-label="Show sidebar"]'));
+    },
+    /** Opens a worker's conversation with one click on its card in the sidebar drawer. */
     talkTo: async (name: string) => {
+      await click(find('.topbar [aria-label="Show sidebar"]'));
       await click(find(".sidebar .thread-card", name));
     },
-    /** Switches to another workspace's orchestrator from the sidebar. */
+    /** Switches to another workspace's orchestrator from the sidebar drawer. */
     switchTo: async (workspace: string) => {
+      await click(find('.topbar [aria-label="Show sidebar"]'));
       await click(
         find(`[data-workspace=${workspace}] .workspace-orchestrator`),
       );
@@ -379,6 +389,10 @@ describe("a workspace that cannot be opened at start", () => {
       listing: [{ id: "a", name: "acme", default: false, hub: "stopped" }],
     });
     expect(app.host.cliCalls).toContain("ws list --json");
+    // In the header's workspace menu, and in the sidebar drawer.
+    expect(
+      app.find(".workspace-menu .actions-menu-items button", "acme"),
+    ).toBeTruthy();
     expect(app.find("[data-workspace=a]").textContent).toContain("acme");
     await app.unmount();
     // (The file's first mount loads the whole app: more than the default 5 s under load.)
@@ -398,7 +412,10 @@ describe("a workspace the app holds the id of", () => {
         { id: "b", name: "acme", default: false, hub: "stopped" },
       ],
     });
-    await app.click(app.find("[data-workspace=b] .workspace-orchestrator"));
+    // Picked in the header's workspace menu.
+    await app.click(
+      app.find(".workspace-menu .actions-menu-items button", "acme"),
+    );
     expect(calls).toEqual([
       ["default", { byId: true }],
       ["b", { byId: true }],
@@ -1129,6 +1146,224 @@ describe("dictation in the shared desktop and mobile composer", () => {
   });
 });
 
+describe("the orchestrator-first shell", () => {
+  beforeEach(async () => {
+    vi.resetModules();
+    mounted = await mount();
+  });
+  afterEach(async () => {
+    await mounted.unmount();
+  });
+  const request = (fields: Partial<Json>): Json => ({
+    revision: 1,
+    reason: "permission",
+    summary: "Run npm test",
+    options: ["allow", "deny"],
+    ...fields,
+  });
+  const keydown = (key: string, init: Record<string, unknown> = {}) =>
+    app().act(async () => {
+      press(app().document.body as unknown as FakeElement, key, init);
+    });
+
+  it("starts with the sidebar closed and opens it as a drawer: ≡, Ctrl B and Esc", async () => {
+    const shell = app().find(".app");
+    const toggle = app().find('.topbar [aria-label="Show sidebar"]');
+    expect(shell.className).toContain("sidebar-hidden");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.getAttribute("aria-controls")).toBe("twr-sidebar");
+    // (A click focuses the button in a browser; the stand-in DOM is told to.)
+    await app().act(async () => toggle.focus());
+    await app().click(toggle);
+    expect(app().find(".app").className).not.toContain("sidebar-hidden");
+    const drawer = app().find("#twr-sidebar");
+    expect(drawer.getAttribute("role")).toBe("dialog");
+    expect(drawer.getAttribute("aria-modal")).toBe("true");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    // Focus goes into it (the orchestrator it shows), and back to ≡ as Esc closes it.
+    expect(
+      drawer.contains(app().document.activeElement as any),
+      "focus in the drawer",
+    ).toBe(true);
+    await keydown("Escape");
+    await app().settle();
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+    expect(app().document.activeElement === toggle, "focus back on ≡").toBe(
+      true,
+    );
+    // Ctrl B opens it, and closes it again from inside it.
+    await keydown("b", { ctrlKey: true });
+    await app().settle();
+    expect(app().find("#twr-sidebar").getAttribute("role")).toBe("dialog");
+    await keydown("b", { ctrlKey: true });
+    await app().settle();
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+    // Neither Needs you nor the grid nor a per-workspace New thread is in it any more.
+    const sidebar = app().find("#twr-sidebar").textContent;
+    expect(sidebar).not.toContain("Needs you");
+    expect(sidebar).not.toContain("Thread grid");
+    expect(app().all('.sidebar [aria-label="New thread"]')).toHaveLength(0);
+  });
+
+  it("has one header: workspace, orchestrator, ⌘K and ⋯ with New thread", async () => {
+    expect(app().all(".topbar")).toHaveLength(1);
+    expect(app().all(".conversation-heading")).toHaveLength(0);
+    expect(app().find(".topbar h1").textContent).toBe("Orchestrator");
+    expect(
+      app().find(".workspace-menu summary").getAttribute("aria-label"),
+    ).toBe("Workspace default: switch workspace");
+    // New thread is no button of the bar's: the ⋯ menu (and ⌘K) has it.
+    expect(
+      app()
+        .all(".topbar button")
+        .filter((b) => b.textContent.includes("New thread"))
+        .every((b) => b.closest(".actions-menu-items")),
+    ).toBe(true);
+    const menu = app().find(
+      ".conversation-menu .actions-menu-items",
+    ).textContent;
+    for (const item of [
+      "New thread",
+      "Search conversations",
+      "Thread grid",
+      "Open shell",
+      "Show tool calls",
+    ])
+      expect(menu).toContain(item);
+    await app().click(app().find('.topbar [aria-label="Commands"]'));
+    expect(app().find("[role=dialog]").textContent).toContain("Thread grid");
+  });
+
+  it("counts every workspace's requests on the workspace menu", async () => {
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+      request({ attn_id: "a2", thread: "hub", reason: "question" }),
+    ]);
+    const summary = app().find(".workspace-menu summary");
+    expect(summary.getAttribute("aria-label")).toBe(
+      "Workspace default, 2 waiting on you: switch workspace",
+    );
+    expect(summary.textContent).toContain("2");
+    expect(
+      app().find(".workspace-menu .actions-menu-items button", "default")
+        .textContent,
+    ).toContain("2 waiting on you");
+  });
+
+  it("shows the crew: a chip per worker, waiting first, that opens its details", async () => {
+    await app().live(
+      "default",
+      [
+        ...views.default,
+        thread({ id: "w3", name: "runner", status: "running" }),
+      ],
+      [request({ attn_id: "a1", thread: "w2" })],
+    );
+    const chips = app()
+      .all(".crew .crew-chip")
+      .filter((chip) => !chip.className.includes("crew-more"));
+    expect(chips.map((chip) => chip.getAttribute("aria-label"))).toEqual([
+      "tester, needs you: permission",
+      "runner, working",
+      "builder, idle",
+    ]);
+    expect(app().find(".crew").textContent).not.toContain("orchestrator");
+    await app().click(chips[0]);
+    expect(app().find("#twr-inspector").getAttribute("aria-label")).toBe(
+      "Thread details: tester",
+    );
+    expect(
+      app().find(".crew .crew-chip", "tester").getAttribute("aria-expanded"),
+    ).toBe("true");
+    // The conversation stays the orchestrator's.
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+    await app().click(app().find(".crew .crew-chip", "tester"));
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+  });
+
+  it("docks every request in the workspace, not only the open conversation's", async () => {
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1", summary: "Run npm test" }),
+      request({
+        attn_id: "a2",
+        thread: "hub",
+        reason: "question",
+        summary: "Which branch?",
+        options: [],
+      }),
+    ]);
+    await app().talkTo("tester");
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message tester directly",
+    );
+    const dock = () => app().find(".attention-dock");
+    expect(dock().textContent).toContain("1 of 2");
+    expect(dock().textContent).toContain("builder");
+    expect(dock().textContent).toContain("Run npm test");
+    await app().click(
+      app().find('.attention-dock [aria-label="Next request"]'),
+    );
+    expect(dock().textContent).toContain("2 of 2");
+    expect(dock().textContent).toContain("Which branch?");
+    // Expanded, it is Needs you: every request as a card; Esc folds it back.
+    await app().click(app().find(".attention-dock-expand"));
+    expect(app().all(".attention-dock.expanded .needs-inbox")).toHaveLength(1);
+    expect(app().all(".attention-dock.expanded .attention-card")).toHaveLength(
+      2,
+    );
+    await keydown("Escape");
+    await app().settle();
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    // Nothing waiting: no dock.
+    await app().live("default", views.default, []);
+    expect(app().all(".attention-dock")).toHaveLength(0);
+  });
+
+  it("tints a worker's header with the way back, and drops the reports list", async () => {
+    await app().live(
+      "default",
+      views.default.map((t) =>
+        t.id === "w1"
+          ? { ...t, status: "done", last_report: { summary: "Built it" } }
+          : t,
+      ),
+    );
+    expect(app().all(".reports")).toHaveLength(0);
+    expect(app().document.body.textContent).not.toContain(
+      "Latest thread reports",
+    );
+    await app().talkTo("builder");
+    const header = app().find(".topbar");
+    expect(header.className).toContain("diving");
+    expect(app().find(".topbar h1").textContent).toBe("builder");
+    expect(
+      app()
+        .find('.topbar [aria-label="Back to orchestrator"]')
+        .getAttribute("aria-keyshortcuts"),
+    ).toBe("Escape");
+    await keydown("Escape");
+    await app().settle();
+    expect(app().find(".topbar").className).not.toContain("diving");
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+  });
+
+  it("keeps the phone's Needs you tab, as the dock's expanded view", async () => {
+    await mounted.unmount();
+    mounted = await mount({ mobile: true });
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    const tab = () => app().find(".mobile-tabs button", "Needs you");
+    expect(tab().textContent).toContain("1");
+    await app().click(tab());
+    expect(tab().getAttribute("aria-current")).toBe("page");
+    expect(app().all(".attention-dock.expanded .needs-inbox")).toHaveLength(1);
+    await app().click(app().find(".mobile-tabs button", "Chat"));
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    expect(app().all(".attention-dock")).toHaveLength(1);
+  });
+});
+
 describe("thread navigation", () => {
   beforeEach(async () => {
     vi.resetModules();
@@ -1179,7 +1414,13 @@ describe("thread navigation", () => {
   });
 
   it("opens a conversation from the Threads grid on one click", async () => {
-    await app().click(app().find(".primary-nav button", "Thread grid"));
+    // The grid is the ⋯ menu's (and ⌘G's and the palette's), not the sidebar's any more.
+    await app().click(
+      app().find(
+        ".conversation-menu .actions-menu-items button",
+        "Thread grid",
+      ),
+    );
     await app().click(app().find(".thread-grid .thread-card", "builder"));
     expect(app().box().getAttribute("aria-label")).toBe(
       "Message builder directly",
@@ -1195,12 +1436,14 @@ describe("thread navigation", () => {
         t.id === "w1" ? { ...t, loop_line: "Round 1" } : t,
       ),
     );
+    await app().drawer();
     await app().click(app().find(".sidebar .loop-chip"));
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
     expect(app().find("#twr-inspector").getAttribute("aria-label")).toBe(
       "Thread details: builder",
     );
     await app().talkTo("tester");
+    await app().drawer();
     await app().click(app().find(".sidebar .loop-chip"));
     expect(app().box().getAttribute("aria-label")).toBe(
       "Message tester directly",
@@ -1225,6 +1468,8 @@ describe("thread navigation", () => {
         },
       ],
     });
+    // The drawer reads the other workspaces as it opens.
+    await app().drawer();
     await app().click(
       app().find("[data-workspace=other] .workspace-thread", "remote-builder"),
     );
@@ -1238,6 +1483,7 @@ describe("thread navigation", () => {
   it("preserves mobile's details-first navigation and Enter to talk", async () => {
     await mounted.unmount();
     mounted = await mount({ mobile: true });
+    await app().click(app().find(".mobile-tabs button", "More"));
     await app().click(app().find(".sidebar .thread-card", "builder"));
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
     expect(app().find("#twr-inspector").getAttribute("aria-label")).toBe(
@@ -1300,7 +1546,7 @@ describe("the message box", () => {
     await app().type("for the builder");
     await app().talkTo("tester");
     expect(app().box().value).toBe("");
-    await app().click(app().find('[aria-label="Return to orchestrator"]'));
+    await app().click(app().find('[aria-label="Back to orchestrator"]'));
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
     expect(app().box().value).toBe("for the orchestrator");
     await app().talkTo("builder");
@@ -1322,7 +1568,7 @@ describe("the message box", () => {
     await mounted.unmount();
     mounted = await mount({ speaker: true });
     const count = (label: string) =>
-      app().all(`.conversation-actions [aria-label="${label}"]`).length;
+      app().all(`.topbar-actions [aria-label="${label}"]`).length;
     const readAloud =
       "Automatically read orchestrator replies aloud on this computer";
     const before = [count(readAloud), count("Usage limits")];
@@ -1344,7 +1590,7 @@ describe("the message box", () => {
   it("clears only the sent destination's draft", async () => {
     await app().talkTo("builder");
     await app().type("kept for the builder");
-    await app().click(app().find('[aria-label="Return to orchestrator"]'));
+    await app().click(app().find('[aria-label="Back to orchestrator"]'));
     await app().type("Build the login page");
     await app().press("Enter");
     expect(app().host.sent).toEqual([
@@ -1510,7 +1756,12 @@ describe("the message box, at its edges", () => {
     expect(app().all("#twr-slash-suggestions")).toHaveLength(1);
     await app().press("Escape");
     expect(app().all("#twr-slash-suggestions")).toHaveLength(0);
-    await app().click(app().find(".primary-nav button", "Thread grid"));
+    await app().click(
+      app().find(
+        ".conversation-menu .actions-menu-items button",
+        "Thread grid",
+      ),
+    );
     expect(app().all(".composer textarea")).toHaveLength(0);
     await app().switchTo("default");
     expect(app().box().value).toBe("/");
@@ -1591,11 +1842,13 @@ describe("the message box, at its edges", () => {
     });
     await app().type("held words");
     await app().press("Enter");
+    // Needs you opens: the attention dock's expanded view, above the message box, which
+    // keeps the words.
+    expect(app().all(".attention-dock.expanded")).toHaveLength(1);
     expect(
-      app()
-        .find(".primary-nav button", "Needs you")
-        .getAttribute("aria-current"),
-    ).toBe("page");
+      app().find(".attention-dock-expand").getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(app().box().value).toBe("held words");
     await app().switchTo("default");
     expect(app().box().value).toBe("held words");
   });
@@ -2428,7 +2681,7 @@ describe("usage limits", () => {
 
   it("opens from the header's gauge as a popover, with the way to the Activity page's usage", async () => {
     const gauge = app().find(
-      '.conversation-actions button[aria-label="Usage limits"]',
+      '.topbar-actions button[aria-label="Usage limits"]',
     );
     expect(gauge.getAttribute("aria-expanded")).toBe("false");
     await app().click(gauge);
@@ -2444,7 +2697,7 @@ describe("usage limits", () => {
 
   it("closes the popover with Esc from the gauge too", async () => {
     const gauge = app().find(
-      '.conversation-actions button[aria-label="Usage limits"]',
+      '.topbar-actions button[aria-label="Usage limits"]',
     );
     await app().click(gauge);
     expect(app().all(".usage-popover")).toHaveLength(1);
@@ -2456,7 +2709,7 @@ describe("usage limits", () => {
 
   it("closes the popover when the focus moves outside it", async () => {
     const gauge = app().find(
-      '.conversation-actions button[aria-label="Usage limits"]',
+      '.topbar-actions button[aria-label="Usage limits"]',
     );
     await app().click(gauge);
     expect(app().all(".usage-popover")).toHaveLength(1);
@@ -2905,7 +3158,7 @@ describe("a thread action's form", () => {
     (select.querySelectorAll("option").find((o) => (o as any).selected) as any)
       ?.value;
   const fromPalette = async (title: string) => {
-    await app().click(app().find(".sidebar-footer button", "Commands"));
+    await app().click(app().find('.topbar [aria-label="Commands"]'));
     await app().click(app().find(".palette-options [role=option]", title));
   };
 
@@ -3042,7 +3295,8 @@ describe("messages put back in the box stay messages", () => {
     await app().type("/open orchestrator");
     await app().press("Enter");
     // Its main conversation, not a thread's: no way back to it, sent with `say`.
-    expect(app().all(".destination-symbol.worker").length).toBe(0);
+    expect(app().all(".topbar.diving").length).toBe(0);
+    expect(app().all('[aria-label="Back to orchestrator"]').length).toBe(0);
     await app().type("hello");
     await app().press("Enter");
     expect(app().host.sent.map((s) => s.method)).toEqual(["say"]);
@@ -3076,7 +3330,7 @@ describe("messages put back in the box stay messages", () => {
       },
     });
     const menuItem = (label: string) =>
-      app().find(".conversation-actions .actions-menu-items button", label);
+      app().find(".conversation-menu .actions-menu-items button", label);
     // The one place for a model: the message box's picker, not a form.
     await app().click(menuItem("Model & runtime…"));
     expect(app().all(".model-picker-popup").length).toBe(1);

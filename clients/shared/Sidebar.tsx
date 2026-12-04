@@ -1,18 +1,17 @@
 import type { RefObject } from "react";
 import {
-  Bell,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Filter,
-  LayoutGrid,
   MessageSquare,
   PanelLeftClose,
   Plus,
   Search,
   Settings2,
 } from "lucide-react";
-import type { Act, Permitted, Setter, nav } from "./appHelpers";
+import { workspaceStatus } from "./AppHeader";
+import type { Setter, nav } from "./appHelpers";
 import { PaneResize } from "./LayoutOptions";
 import { offersReview } from "./loops";
 import { navSection, type Section } from "./Managers";
@@ -21,9 +20,11 @@ import { threadStyle } from "./threadColor";
 import type { Attention, Thread, ViewState } from "./types";
 import type { WorkspaceEntry } from "./workspaceTree";
 
-/** The sidebar: Needs you and the grid, every workspace's threads, Manage, Commands and
- * Settings. On a narrow window it is the More sheet, over the app (`sidebarModal`), with
- * its backdrop. */
+/** The sidebar: every workspace's threads, Manage, Commands and Settings. A drawer over the
+ * app, closed until you open it (the header's ≡, Ctrl/⌘ B, a phone's More), modal while it
+ * is open (`sidebarModal`), with its backdrop; it closes as you pick somewhere to go.
+ * (Requests are the attention dock's, the grid is ⌘G's and the palette's, and a new thread
+ * is the header's ⋯ and the palette's.) */
 export function Sidebar({
   sidebar,
   setSidebar,
@@ -42,9 +43,7 @@ export function Sidebar({
   collapsed,
   toggleCollapsed,
   destination,
-  permitted,
   openIn,
-  actionRef,
   connecting,
   connected,
   attentionFor,
@@ -78,14 +77,12 @@ export function Sidebar({
   collapsed: string[];
   toggleCollapsed: (name: string) => void;
   destination?: string;
-  permitted: Permitted;
   openIn: (
     name: string,
     thread?: string,
     talk?: boolean,
     then?: () => void,
   ) => void;
-  actionRef: RefObject<Act>;
   connecting: boolean;
   connected: boolean;
   attentionFor: (id: string) => Attention[];
@@ -115,14 +112,14 @@ export function Sidebar({
         className="sidebar"
         id="twr-sidebar"
         ref={sidebarRef}
-        aria-label={sidebarModal ? "Navigation" : "Sidebar"}
+        aria-label="Navigation"
         role={sidebarModal ? "dialog" : undefined}
         aria-modal={sidebarModal ? true : undefined}
         onClick={(event) => {
+          // A drawer: going somewhere closes it.
           if (
-            window.innerWidth <= 800 &&
             (event.target as HTMLElement).closest(
-              ".primary-nav button,.thread-card,.workspace-orchestrator,.workspace-thread,.sidebar-secondary button,.sidebar-footer button",
+              ".thread-card,.workspace-orchestrator,.workspace-thread,.sidebar-secondary button,.sidebar-footer button",
             )
           )
             setSidebar(false);
@@ -144,32 +141,6 @@ export function Sidebar({
             <PanelLeftClose size={16} />
           </button>
         </div>
-        <nav className="primary-nav" aria-label="Primary">
-          <button
-            className={section === "attention" ? "active" : ""}
-            aria-current={section === "attention" ? "page" : undefined}
-            onClick={() => setSection("attention")}
-          >
-            <Bell size={17} />
-            Needs you
-            {view.attention.length > 0 && (
-              <>
-                {" "}
-                <span className="count attention-count">
-                  {view.attention.length}
-                </span>
-              </>
-            )}
-          </button>
-          <button
-            className={section === "grid" ? "active" : ""}
-            aria-current={section === "grid" ? "page" : undefined}
-            onClick={() => setSection("grid")}
-          >
-            <LayoutGrid size={17} />
-            Thread grid <span className="count">{workers.length}</span>
-          </button>
-        </nav>
         <div className="threads-heading">
           <span role="heading" aria-level={2} id="twr-workspaces-heading">
             Workspaces
@@ -194,15 +165,7 @@ export function Sidebar({
           {entries.map((entry) => {
             const shut = collapsed.includes(entry.id);
             const headingId = `twr-ws-${entry.id}`;
-            const status =
-              entry.running === false
-                ? "hub not running"
-                : [
-                    entry.waiting ? `${entry.waiting} waiting on you` : "",
-                    entry.working ? `${entry.working} working` : "",
-                  ]
-                    .filter(Boolean)
-                    .join(", ") || (entry.stale ? "not refreshed" : "idle");
+            const status = workspaceStatus(entry);
             const talkingToOrchestrator =
               entry.current && section === "chat" && !destination;
             return (
@@ -246,23 +209,6 @@ export function Sidebar({
                         </>
                       )}
                     </span>
-                  </button>
-                  <button
-                    className="icon-button"
-                    aria-label={
-                      entry.current
-                        ? "New thread"
-                        : `New thread in ${entry.name}`
-                    }
-                    title={`New thread in ${entry.name}`}
-                    disabled={!permitted("operate")}
-                    onClick={() =>
-                      openIn(entry.id, undefined, false, () =>
-                        actionRef.current("new"),
-                      )
-                    }
-                  >
-                    <Plus size={15} />
                   </button>
                 </div>
                 {!shut && (

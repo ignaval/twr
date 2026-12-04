@@ -1,39 +1,34 @@
 import { useEffect, useRef, useState } from "react";
 import { focusableWithin, useModal } from "./a11y";
 
-/** Whether the sidebar shows, and whether the window is narrow (800 px or less), where the
- * sidebar is an overlay sheet ("More") and modal (`sidebarModal`), and starts closed. */
+/** Whether the sidebar drawer is open, and whether the window is narrow (800 px or less).
+ *
+ * The sidebar is a drawer over the conversation at every width (the header's ≡, Ctrl/⌘ B, a
+ * phone's More): it starts closed on every start and is never saved open, so the
+ * conversation, its crew and its requests are what a window opens on. While open it is
+ * modal (`sidebarModal`): focus stays in it, Esc closes it and focus goes back to what
+ * opened it. A foldable's left pane, where the phone's stylesheet keeps it in place, is the
+ * exception: there it is a pane, not a dialog. */
 export function useSidebar() {
-  const [sidebar, setSidebar] = useState(() => window.innerWidth > 800);
+  const [sidebar, setSidebar] = useState(false);
   const [narrow, setNarrow] = useState(
     () => window.matchMedia("(max-width:800px)").matches,
   );
   const sidebarRef = useRef<HTMLElement>(null);
-  // On narrow layouts the sidebar is an overlay sheet ("More"): treat it as modal.
-  const sidebarModal = narrow && sidebar;
+  const sidebarModal =
+    sidebar && document.documentElement.dataset.fold !== "vertical";
   useModal(sidebarRef, {
     active: sidebarModal,
     onClose: () => setSidebar(false),
     inertBackground: false,
     initialFocus: (root) =>
       focusableWithin(root).find((node) =>
-        node.matches('[aria-current="page"]'),
+        node.matches('[aria-current="page"], [aria-current="location"]'),
       ),
   });
-  // Whether the sidebar shows in the wide layout, kept while the window is narrow (where the
-  // sidebar is the More sheet and starts closed) so that widening the window brings back what
-  // the wide layout had. A tiling window manager (Hyprland on Omarchy) narrows and widens the
-  // window each time another one opens or closes beside it.
-  const wideSidebar = useRef(true);
-  useEffect(() => {
-    if (!narrow) wideSidebar.current = sidebar;
-  }, [narrow, sidebar]);
   useEffect(() => {
     const media = window.matchMedia("(max-width:800px)");
-    const change = () => {
-      setNarrow(media.matches);
-      setSidebar(media.matches ? false : wideSidebar.current);
-    };
+    const change = () => setNarrow(media.matches);
     media.addEventListener("change", change);
     return () => media.removeEventListener("change", change);
   }, []);

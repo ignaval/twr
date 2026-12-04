@@ -111,13 +111,20 @@ const stopMeasuring = window.twr.onEvent((message) => {
 });
 const readiness = { workerId: worker.id, frameFlushes: 2 };
 const visible = (e) => e.getClientRects().length > 0;
-[...document.querySelectorAll(".mobile-tabs button,.primary-nav button")]
-  .find(
-    (e) =>
-      visible(e) &&
-      (e.textContent === "Threads" || e.textContent.includes("Thread grid")),
-  )
-  .click();
+// The thread grid: a phone's Threads tab, else (an iPad) ⌘G, the grid's own toggle.
+const threadsTab = [...document.querySelectorAll(".mobile-tabs button")].find(
+  (e) => visible(e) && e.textContent === "Threads",
+);
+if (threadsTab) threadsTab.click();
+else
+  document.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "g",
+      metaKey: true,
+      ctrlKey: true,
+      bubbles: true,
+    }),
+  );
 await wait(() =>
   [...document.querySelectorAll(".thread-grid .thread-card")].some((e) =>
     e.textContent.includes("performance-audit"),

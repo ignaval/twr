@@ -136,7 +136,7 @@ Live mode belongs to each speaker and each workspace. It is kept on the speaker'
 a laptop can read aloud while a phone doesn't, and it stays on across restarts. When several
 workspaces read aloud on one speaker, each message starts with its workspace's name.
 
-In the **local desktop app**, the speaker button in the conversation's top bar toggles
+In the **local desktop app**, the speaker button in the header toggles
 automatic reading for this computer and workspace. Its highlighted speaker means on; the
 crossed-out speaker means off. The tooltip names the state and scope. It follows the saved
 live setting and changes made through `/read` or voice mode, including when the local TUI's

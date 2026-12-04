@@ -419,14 +419,9 @@ export function controlPairs(
     );
   });
   part("selected list item", () => {
-    // The selected item of a list or a navigation (the primary navigation, a workspace's
-    // Orchestrator, Manage, the palette's and the mention list's current option): a bar on
-    // its fill.
+    // The selected item of a list or a navigation (a workspace's Orchestrator, Manage, the
+    // palette's and the mention list's current option): a bar on its fill.
     for (const [selector, where] of [
-      [
-        ".primary-nav > button.active,\n.primary-nav > button.active:hover",
-        "panel",
-      ],
       [
         ".workspace-orchestrator.active,\n.workspace-orchestrator.active:hover",
         "panel",
@@ -462,6 +457,42 @@ export function controlPairs(
       );
     }
   });
+  part("crew chips", () => {
+    // The crew strip (shared/CrewStrip.tsx), on its panel: the chip whose details are open
+    // has an accent edge, the one whose conversation is open an edge on its thread's tint
+    // (the accent's here), each on the strip and on the chip's own fill. A waiting chip's
+    // words are the warning colour on its warning tint.
+    const panel = on("panel");
+    const threadScope = new Map([
+      ...scope,
+      ["--thread-color", "var(--accent)"],
+    ]);
+    const selected = paint(style(".crew-chip.selected", "border-color"), panel);
+    check("selected crew chip's edge on the strip", selected, panel);
+    check(
+      "selected crew chip's edge on the chip",
+      selected,
+      paint(style(".crew-chip", "background"), panel),
+    );
+    const currentFill = paint(
+      style(".crew-chip.current", "background"),
+      panel,
+      threadScope,
+    );
+    const current = paint(
+      style(".crew-chip.current", "border-color"),
+      currentFill,
+    );
+    check("current crew chip's edge on its tint", current, currentFill);
+    check("current crew chip's edge on the strip", current, panel);
+    const waitingFill = paint(style(".crew-waiting", "background"), panel);
+    check(
+      "waiting crew chip's words on its tint",
+      paint(style(".crew-waiting .crew-state", "color"), waitingFill),
+      waitingFill,
+      TEXT,
+    );
+  });
   part("pressed icon toggle", () => {
     // A pressed icon toggle (Focus, the thread details): its edge on its
     // fill, where it sits on the page or the panel.
@@ -478,7 +509,21 @@ export function controlPairs(
     }
   });
   part("menu toggle", () => {
-    // An actions menu (the conversation's ⋯): an on toggle's check, on the menu.
+    // An actions menu (the conversation's ⋯): an on toggle's check, on the menu; the
+    // workspace menu's current workspace has the same check.
+    check(
+      "workspace menu's current check on the menu",
+      paint(
+        colorOf(
+          style(
+            '.actions-menu > div > button[aria-current="true"]::after',
+            "border",
+          ),
+        ),
+        on("overlay"),
+      ),
+      on("overlay"),
+    );
     check(
       "actions menu's check on the menu",
       paint(

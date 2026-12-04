@@ -171,12 +171,12 @@ export async function multiHubQA({
     });
     for (let i = 0; i < 100 && !existsSync(join(home, "ws", "work.sock")); i++)
       await new Promise((r) => setTimeout(r, 100));
-    // The sidebar lists every workspace, re-read every 15 s while it shows.
-    const showSidebar = page.getByRole("button", {
-      name: "Show sidebar",
-      exact: true,
-    });
-    if (await showSidebar.isVisible()) await showSidebar.click();
+    // The sidebar lists every workspace, re-read every 15 s while it shows: the More tab
+    // opens it.
+    await page
+      .locator(".mobile-tabs")
+      .getByRole("button", { name: "More", exact: true })
+      .click();
     const work = page.locator('.workspace-entry[data-workspace="work"]');
     await expect(work).toHaveCount(1, { timeout: 40000 });
     await work.locator(".workspace-orchestrator").click();
@@ -229,7 +229,7 @@ export async function multiHubQA({
     await expect(
       page.getByRole("button", { name: /^Remote hub settings:/ }),
     ).toHaveText("Second hub QA", { timeout: 30000 });
-    await expect(page.locator(".workspace-breadcrumb")).toHaveText("work", {
+    await expect(page.locator(".workspace-menu-name")).toHaveText("work", {
       timeout: 30000,
     });
     await expect

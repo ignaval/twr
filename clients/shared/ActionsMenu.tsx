@@ -18,6 +18,8 @@ export interface MenuItem {
   dialog?: boolean;
   /** Starts a group: a rule above it. */
   group?: boolean;
+  /** The current one of a list of places (a workspace): a check shows, as for `pressed`. */
+  current?: boolean;
   className?: string;
 }
 
@@ -36,6 +38,7 @@ export function ActionsMenu({
   className = "",
   text,
   icon,
+  summary,
   inline = false,
 }: {
   label: string;
@@ -44,6 +47,8 @@ export function ActionsMenu({
   /** Visible words beside the icon (otherwise the button shows the icon alone). */
   text?: string;
   icon?: ReactNode;
+  /** The button's whole content, in place of `icon` and `text`; `label` still names it. */
+  summary?: ReactNode;
   inline?: boolean;
 }) {
   if (!items.length) return null;
@@ -63,7 +68,7 @@ export function ActionsMenu({
       }}
     >
       <summary
-        className={`no-drag ${text ? "actions-menu-labelled" : ""}`}
+        className={`no-drag ${text || summary ? "actions-menu-labelled" : ""}`}
         aria-label={text ? undefined : label}
         title={label}
         onKeyDown={(event) => {
@@ -83,8 +88,12 @@ export function ActionsMenu({
           }
         }}
       >
-        {icon ?? <MoreHorizontal size={18} aria-hidden="true" />}
-        {text}
+        {summary ?? (
+          <>
+            {icon ?? <MoreHorizontal size={18} aria-hidden="true" />}
+            {text}
+          </>
+        )}
       </summary>
       <div
         className="actions-menu-items no-drag"
@@ -104,6 +113,7 @@ export function ActionsMenu({
               .filter(Boolean)
               .join(" ")}
             aria-pressed={item.pressed}
+            aria-current={item.current ? "true" : undefined}
             aria-haspopup={item.dialog ? "dialog" : undefined}
             disabled={item.disabled}
             onClick={(event) => {

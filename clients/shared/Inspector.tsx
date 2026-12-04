@@ -1,5 +1,11 @@
 import type { RefObject } from "react";
-import { Check, MessageSquare, TerminalSquare, X } from "lucide-react";
+import {
+  Check,
+  GitBranch,
+  MessageSquare,
+  TerminalSquare,
+  X,
+} from "lucide-react";
 import type { MenuItem } from "./ActionsMenu";
 import type { Act, HostApi, Permitted, Rpc, Setter } from "./appHelpers";
 import { AttentionCard } from "./AttentionViews";
@@ -7,7 +13,7 @@ import { PaneResize } from "./LayoutOptions";
 import { LoopsSection } from "./LoopViews";
 import type { Section } from "./Managers";
 import { openModelPicker } from "./ModelPicker";
-import { statusIcon } from "./ThreadCard";
+import { gitWords, statusIcon } from "./threadStatus";
 import { PermissionModePicker, ThreadActions } from "./ThreadActions";
 import { threadStyle } from "./threadColor";
 import type { Attention, DesktopAPI, Thread } from "./types";
@@ -210,6 +216,15 @@ export function Inspector({
           >
             {selectedThread.worktree || selectedThread.repo || "—"}
           </button>
+          {gitWords(selectedThread) && (
+            <>
+              <span>Branch</span>
+              <b className="inspector-git">
+                <GitBranch size={12} aria-hidden="true" />
+                {gitWords(selectedThread)}
+              </b>
+            </>
+          )}
         </div>
         {attentionFor(selectedThread.id).map((item) => (
           <AttentionCard

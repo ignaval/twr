@@ -42,6 +42,12 @@ export function LayoutOptions() {
           updateLayout({ density: on ? "compact" : "comfortable" })
         }
       />
+      <Toggle
+        label="Pin crew as a rail"
+        detail="Show your threads as a narrow column at the left of the conversation instead of a row under the header. Wide windows only."
+        checked={prefs.crew === "rail"}
+        onChange={(on) => updateLayout({ crew: on ? "rail" : "strip" })}
+      />
       {size("textSize", "Interface text")}
       {size("codeSize", "Code & terminal text")}
       <button onClick={() => updateLayout(defaultLayout)}>

@@ -1,109 +1,227 @@
 import type { ReactNode, RefObject } from "react";
 import {
+  AlertCircle,
   ArrowLeft,
-  ArrowUpRight,
-  Asterisk,
-  ChevronRight,
-  PanelLeftOpen,
+  ChevronDown,
+  Menu,
   PanelRightClose,
   PanelRightOpen,
-  Plus,
-  Search,
-  TerminalSquare,
+  Settings2,
 } from "lucide-react";
 import { ActionsMenu, type MenuItem } from "./ActionsMenu";
 import {
   sectionTitle,
-  type Act,
   type HostApi,
-  type Permitted,
   type Rpc,
   type Setter,
 } from "./appHelpers";
 import type { Section } from "./Managers";
 import { ReadAloudControl } from "./ReadAloudControl";
-import type { Json, Thread } from "./types";
+import { threadStyle } from "./threadColor";
+import type { Thread } from "./types";
 import { UsageButton } from "./UsageLimits";
-import { labelOf } from "./workspaceTree";
+import type { WorkspaceEntry } from "./workspaceTree";
 
-/** The top bar: the sidebar's toggle, where you are (workspace › conversation or page), the
- * live dot, and search, shell, the actions menu (a phone's) and New thread. */
-export function TopBar({
+const mac = () =>
+  ["darwin", "ios"].includes(document.documentElement.dataset.platform || "");
+
+/** A workspace's state in words, as its sidebar entry says it. */
+export function workspaceStatus(entry: WorkspaceEntry) {
+  if (entry.running === false) return "hub not running";
+  return (
+    [
+      entry.waiting ? `${entry.waiting} waiting on you` : "",
+      entry.working ? `${entry.working} working` : "",
+    ]
+      .filter(Boolean)
+      .join(", ") || (entry.stale ? "not refreshed" : "idle")
+  );
+}
+
+/**
+ * The app's one header: the sidebar drawer's button, the workspace (a menu that switches
+ * it, with what waits on you in every workspace), who the conversation is with, read aloud
+ * and usage, the command palette and the actions menu (`menu`: the conversation's actions,
+ * New thread, search, the thread grid and the shell). A worker's conversation, opened in
+ * full, tints the header in the thread's colour and offers the way back (Esc); so does any
+ * other page.
+ */
+export function AppHeader({
   sidebar,
   setSidebar,
-  destination,
   section,
+  setSection,
+  destination,
   setDestination,
-  workspaces,
-  workspace,
   target,
+  workspace,
+  entries,
+  openWorkspace,
+  manageWorkspaces,
   connected,
   headerAccessory,
-  setSearchOpen,
-  permitted,
-  openShell,
-  conversationMenu,
-  action,
+  hostApi,
+  rpc,
+  usageRevision,
+  detailsToggle,
+  selected,
+  setSelected,
+  menu,
+  openPalette,
 }: {
   sidebar: boolean;
   setSidebar: Setter<boolean>;
-  destination?: string;
   section: Section;
+  setSection: Setter<Section>;
+  destination?: string;
   setDestination: Setter<string | undefined>;
-  workspaces: Json[];
-  workspace: string;
+  /** The conversation's thread: the orchestrator, or the worker opened in full. */
   target?: Thread;
+  workspace: string;
+  entries: WorkspaceEntry[];
+  openWorkspace: (id: string) => void;
+  manageWorkspaces: () => void;
   connected: boolean;
   headerAccessory?: ReactNode;
-  setSearchOpen: Setter<boolean>;
-  permitted: Permitted;
-  openShell: () => void;
-  conversationMenu: MenuItem[];
-  action: Act;
+  hostApi: HostApi;
+  rpc: Rpc;
+  usageRevision: string;
+  detailsToggle: RefObject<HTMLButtonElement | null>;
+  selected?: string;
+  setSelected: Setter<string | undefined>;
+  menu: MenuItem[];
+  openPalette: () => void;
 }) {
+  const current = entries.find((entry) => entry.current);
+  const name = current?.name || workspace;
+  const here = current?.waiting || 0;
+  const elsewhere = entries
+    .filter((entry) => !entry.current && entry.running !== false)
+    .reduce((sum, entry) => sum + entry.waiting, 0);
+  const waiting = here + elsewhere;
+  const diving = section === "chat" && !!destination && !!target;
+  const shown = diving && selected === target?.id;
+  const back = () => {
+    if (section !== "chat") setSection("chat");
+    else setDestination(undefined);
+  };
+  const model = target
+    ? target.model_actual || target.model || "default model"
+    : undefined;
   return (
-    <header className="topbar drag-region">
+    <header
+      className={`topbar drag-region ${diving ? "diving" : ""}`}
+      style={diving ? threadStyle(target?.accent) : undefined}
+    >
       <div className="topbar-left">
-        {!sidebar && (
+        <button
+          className="icon-button topbar-drawer"
+          aria-label="Show sidebar"
+          aria-controls="twr-sidebar"
+          aria-expanded={sidebar}
+          aria-haspopup="dialog"
+          aria-keyshortcuts={mac() ? "Meta+B" : "Control+B"}
+          title={`Workspaces and threads (${mac() ? "⌘B" : "Ctrl B"})`}
+          onClick={() => setSidebar(true)}
+        >
+          <Menu size={18} aria-hidden="true" />
+        </button>
+        <ActionsMenu
+          className="workspace-menu"
+          label={`Workspace ${name}${here ? `, ${here} waiting on you` : ""}${elsewhere ? `, ${elsewhere} waiting in other workspaces` : ""}: switch workspace`}
+          summary={
+            <>
+              <span className="workspace-menu-name">{name}</span>
+              {waiting > 0 && (
+                <span
+                  className="workspace-menu-count"
+                  title={`${waiting} waiting on you`}
+                >
+                  <AlertCircle size={12} aria-hidden="true" />
+                  {waiting}
+                </span>
+              )}
+              <ChevronDown size={13} aria-hidden="true" />
+            </>
+          }
+          items={[
+            ...entries.map((entry) => ({
+              key: "workspace:" + entry.id,
+              label: entry.name,
+              hint: workspaceStatus(entry),
+              current: entry.current,
+              onSelect: () => openWorkspace(entry.id),
+            })),
+            {
+              key: "manage-workspaces",
+              label: "Workspaces…",
+              icon: <Settings2 size={16} aria-hidden="true" />,
+              dialog: true,
+              group: true,
+              onSelect: manageWorkspaces,
+            },
+          ]}
+        />
+        {section !== "chat" || diving ? (
           <button
-            className="icon-button"
-            aria-label="Show sidebar"
-            aria-controls="twr-sidebar"
-            aria-expanded={false}
-            title="Show sidebar"
-            onClick={() => setSidebar(true)}
+            className="topbar-back"
+            aria-label="Back to orchestrator"
+            aria-keyshortcuts="Escape"
+            title="Back to orchestrator (Esc)"
+            onClick={back}
           >
-            <PanelLeftOpen size={18} />
+            <ArrowLeft size={15} aria-hidden="true" />
+            <span className="topbar-back-text" aria-hidden="true">
+              Orchestrator
+            </span>
+            <kbd aria-hidden="true">Esc</kbd>
           </button>
+        ) : null}
+        {section !== "chat" ? (
+          <span className="topbar-title">{sectionTitle(section)}</span>
+        ) : diving ? (
+          <>
+            <span className="thread-color-dot" aria-hidden="true" />
+            <h1 className="topbar-title thread-ink">{target?.name}</h1>
+            <span className="topbar-model">
+              <span className="visually-hidden">, </span>
+              {target?.runtime} · {model}
+            </span>
+            {document.documentElement.dataset.mobile !== "true" && (
+              <button
+                ref={detailsToggle}
+                className={`icon-button ${shown ? "on" : ""}`}
+                aria-label={
+                  shown ? "Hide thread details" : "Show thread details"
+                }
+                title={shown ? "Hide thread details" : "Show thread details"}
+                aria-expanded={shown}
+                aria-controls="twr-inspector"
+                onClick={() =>
+                  setSelected((id) =>
+                    id === target?.id ? undefined : target?.id,
+                  )
+                }
+              >
+                {shown ? (
+                  <PanelRightClose size={16} />
+                ) : (
+                  <PanelRightOpen size={16} />
+                )}
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <span className="orchestrator-mark" aria-hidden="true" />
+            <h1 className="topbar-title">Orchestrator</h1>
+            {model && (
+              <span className="topbar-model">
+                <span className="visually-hidden">, </span>· {model}
+              </span>
+            )}
+          </>
         )}
-        {destination && section === "chat" && (
-          <button
-            className="icon-button mobile-back-button"
-            aria-label="Return to orchestrator"
-            title="Return to orchestrator"
-            onClick={() => setDestination(undefined)}
-          >
-            <ArrowLeft size={18} />
-          </button>
-        )}
-        <span className="workspace-breadcrumb">
-          {labelOf(workspaces, workspace)}
-        </span>
-        <ChevronRight size={13} />
-        <span className="visually-hidden">,</span>
-        <span className="topbar-title">
-          {destination
-            ? target?.name
-            : section === "chat"
-              ? "Orchestrator"
-              : sectionTitle(section)}
-          {section === "chat" && target && (
-            <small className="mobile-runtime">
-              {target.runtime} ·{" "}
-              {target.model_actual || target.model || "default model"}
-            </small>
-          )}
-        </span>
         {connected && (
           <span
             className="live-indicator"
@@ -119,129 +237,6 @@ export function TopBar({
         <div className="topbar-accessory">{headerAccessory}</div>
       )}
       <div className="topbar-actions">
-        <button
-          className="icon-button"
-          aria-label="Search conversations"
-          title="Search conversations (⌘/Ctrl F)"
-          disabled={!connected}
-          onClick={() => setSearchOpen(true)}
-        >
-          <Search size={17} />
-        </button>
-        <button
-          className="icon-button"
-          aria-label="Open shell"
-          disabled={!permitted("terminal")}
-          title={
-            !permitted("terminal")
-              ? "This device has no terminal access"
-              : "Open shell"
-          }
-          onClick={openShell}
-        >
-          <TerminalSquare size={17} />
-        </button>
-        <ActionsMenu
-          // A phone hides the conversation's header: its actions menu shows here,
-          // with New thread and Open shell, whose own buttons a phone hides.
-          className="conversation-menu"
-          label="More actions"
-          items={[
-            ...conversationMenu,
-            {
-              key: "new",
-              label: "New thread",
-              icon: <Plus size={16} aria-hidden="true" />,
-              dialog: true,
-              disabled: !permitted("operate"),
-              group: conversationMenu.length > 0,
-              onSelect: () => action("new"),
-            },
-            {
-              key: "shell",
-              label: "Open shell",
-              icon: <TerminalSquare size={16} aria-hidden="true" />,
-              disabled: !permitted("terminal"),
-              onSelect: openShell,
-            },
-          ]}
-        />
-        <button
-          className="topbar-new-thread"
-          aria-label="New thread"
-          title="New thread"
-          disabled={!permitted("operate")}
-          onClick={() => action("new")}
-        >
-          <Plus size={14} aria-hidden="true" />
-          {/* Icon alone in a narrow window (style.css); the button keeps its name. */}
-          <span className="topbar-new-thread-label">New thread</span>
-        </button>
-      </div>
-    </header>
-  );
-}
-
-/** The conversation's own heading: who it is with, read aloud, usage, the thread's details
- * toggle and the conversation's actions. */
-export function ConversationHeading({
-  destination,
-  setDestination,
-  target,
-  workspace,
-  hostApi,
-  rpc,
-  connected,
-  usageRevision,
-  setSection,
-  detailsToggle,
-  selected,
-  setSelected,
-  conversationMenu,
-}: {
-  destination?: string;
-  setDestination: Setter<string | undefined>;
-  target?: Thread;
-  workspace: string;
-  hostApi: HostApi;
-  rpc: Rpc;
-  connected: boolean;
-  usageRevision: string;
-  setSection: Setter<Section>;
-  detailsToggle: RefObject<HTMLButtonElement | null>;
-  selected?: string;
-  setSelected: Setter<string | undefined>;
-  conversationMenu: MenuItem[];
-}) {
-  return (
-    <header className="conversation-heading">
-      <div>
-        {destination && (
-          <button
-            className="icon-button"
-            aria-label="Back to orchestrator"
-            title="Back to orchestrator"
-            onClick={() => setDestination(undefined)}
-          >
-            <ArrowLeft size={17} />
-          </button>
-        )}
-        <span
-          className={`destination-symbol ${destination ? "worker" : ""}`}
-          aria-hidden="true"
-        >
-          {destination ? <ArrowUpRight size={18} /> : <Asterisk size={20} />}
-        </span>
-        <div>
-          <h1>{destination ? target?.name : "Orchestrator"}</h1>
-          <p>
-            {target
-              ? `${target.runtime}${target.account ? " · " + target.account : ""} · ${target.model_actual || target.model || "default model"}${target.effort ? " · " + target.effort : ""}`
-              : "One conversation for all your coding agents."}
-          </p>
-        </div>
-      </div>
-      <div className="conversation-actions">
         <ReadAloudControl
           key={workspace}
           host={hostApi}
@@ -258,36 +253,21 @@ export function ConversationHeading({
           connected={connected}
           onOpenPage={() => setSection("usage")}
         />
-        {destination &&
-          target &&
-          document.documentElement.dataset.mobile !== "true" && (
-            <button
-              ref={detailsToggle}
-              className={`icon-button ${selected === target.id ? "on" : ""}`}
-              aria-label={
-                selected === target.id
-                  ? "Hide thread details"
-                  : "Show thread details"
-              }
-              title={
-                selected === target.id
-                  ? "Hide thread details"
-                  : "Show thread details"
-              }
-              aria-expanded={selected === target.id}
-              aria-controls="twr-inspector"
-              onClick={() =>
-                setSelected((id) => (id === target.id ? undefined : target.id))
-              }
-            >
-              {selected === target.id ? (
-                <PanelRightClose size={16} />
-              ) : (
-                <PanelRightOpen size={16} />
-              )}
-            </button>
-          )}
-        <ActionsMenu label="Conversation actions" items={conversationMenu} />
+        <button
+          className="topbar-palette"
+          aria-label="Commands"
+          aria-haspopup="dialog"
+          aria-keyshortcuts={mac() ? "Meta+K" : "Control+K"}
+          title="Commands"
+          onClick={openPalette}
+        >
+          <kbd aria-hidden="true">{mac() ? "⌘K" : "Ctrl K"}</kbd>
+        </button>
+        <ActionsMenu
+          className="conversation-menu"
+          label="More actions"
+          items={menu}
+        />
       </div>
     </header>
   );
