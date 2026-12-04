@@ -572,6 +572,65 @@ export function controlPairs(
       on("raised"),
     );
   });
+  part("spoken approvals and briefings", () => {
+    // A spoken approval waiting (shared/VoiceConfirmCard.tsx): the card's amber edge on the
+    // dock's page and on its own fill, Confirm's edge and words, the time left, its tag; the
+    // 🔒 Screen only badge's edge; the briefing line being read (shared/BriefingBlock.tsx).
+    const card = paint(style(".voice-confirm-card", "background"), on("bg"));
+    const edge = paint(colorOf(style(".voice-confirm-card", "border")), card);
+    for (const name of ["bg", "panel"] as const)
+      check(`confirming card's edge on ${name}`, edge, on(name));
+    check("confirming card's edge on its fill", edge, card);
+    const yes = paint(style(".voice-confirm-yes", "background"), card);
+    check(
+      "Confirm button's edge on the card",
+      paint(style(".voice-confirm-yes", "border-color"), card),
+      card,
+    );
+    check(
+      "Confirm button's words on it",
+      paint(style(".voice-confirm-yes", "color"), yes),
+      yes,
+      TEXT,
+    );
+    check(
+      "time left to confirm on the card",
+      paint(style(".voice-confirm-bar > i", "background"), card),
+      card,
+    );
+    check(
+      "confirming card's tag on it",
+      paint(style(".voice-confirm-tag", "color"), card),
+      card,
+      TEXT,
+    );
+    for (const name of ["raised", "panel", "bg"] as const)
+      check(
+        `screen-only badge's edge on ${name}`,
+        paint(colorOf(style(".screen-only-badge", "border")), on(name)),
+        on(name),
+      );
+    const reading = paint(
+      style(".briefing-row.reading", "background"),
+      on("panel"),
+    );
+    check(
+      "briefing line being read: its mark",
+      paint(colorOf(style(".briefing-row.reading", "box-shadow")), reading),
+      reading,
+    );
+    check(
+      "briefing tag on its block",
+      paint(style(".briefing-tag", "color"), on("panel")),
+      on("panel"),
+      TEXT,
+    );
+    const mini = paint(
+      decl(sheets.mobile, ".phone-mini-voice .voice-orb", "background"),
+      on("raised"),
+    );
+    check("phone's mini voice bar orb on it", mini, on("raised"));
+  });
   part("phone's thumb zone and sheets", () => {
     // A phone (mobile.css): the Talk button on the thumb zone's panel, its icon on its
     // fill, red while dictating; the Catch me up and ⌨ Type pills' edges; the needs-you

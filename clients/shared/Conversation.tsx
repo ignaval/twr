@@ -31,13 +31,51 @@ import { ReviewLoopOffer } from "./LoopViews";
 import { MessageBody } from "./MessageBody";
 import { ThreadBox, aboutThread, sectionThreadIds } from "./ThreadMessage";
 import { LatestBoxes } from "./WorkerBox";
-import { blocksOf, foldRoutineBlocks, messageTime } from "./transcript";
+import {
+  blocksOf,
+  foldRoutineBlocks,
+  messageTime,
+  type Block,
+} from "./transcript";
+import type { LocalBriefing } from "./briefing";
+import { LiveBriefing } from "./BriefingBlock";
 import type { HubEvent, Json, Thread } from "./types";
 import { CopyButton, Empty, Markdown, Spinner } from "./ui";
 import { cursorPlace } from "./working";
 
 /** No worker's latest box is in this reply. */
 const noLatest: readonly string[] = [];
+
+/** A row of the conversation: a message of the transcript, or a briefing of this session
+ * (never the hub's: it sits at the time it was asked). */
+type Row = Omit<Block, "kind"> & {
+  kind: Block["kind"] | "briefing";
+  briefing?: LocalBriefing;
+};
+
+/** The transcript's blocks with this session's briefings placed by time, newest last. */
+export function withBriefings(
+  blocks: readonly Block[],
+  briefings: readonly LocalBriefing[] | undefined,
+): Row[] {
+  if (!briefings?.length) return blocks as Row[];
+  const rows: Row[] = [...blocks];
+  for (const briefing of briefings) {
+    const row: Row = {
+      id: briefing.id,
+      kind: "briefing",
+      text: "",
+      seq: 0,
+      ts: briefing.at,
+      briefing,
+    };
+    // After every message at or before it: what came while it was asked stays above.
+    let at = rows.length;
+    while (at > 0 && rows[at - 1].ts > briefing.at) at--;
+    rows.splice(at, 0, row);
+  }
+  return rows;
+}
 
 /** Memoized: typing in the composer doesn't redraw the transcript. */
 export const Conversation = memo(function Conversation({
@@ -59,7 +97,10 @@ export const Conversation = memo(function Conversation({
   sentImage,
   working = false,
   animate = true,
+  briefings,
 }: {
+  /** This session's briefings (Catch me up, What needs me), placed by time. */
+  briefings?: readonly LocalBriefing[];
   /** The thread shown runs a turn ([`conversationWorks`]): the working cursor waits where
    * its next text will appear. */
   working?: boolean;
@@ -114,12 +155,15 @@ export const Conversation = memo(function Conversation({
   }, []);
   const blocks = useMemo(
     () =>
-      foldRoutineBlocks(blocksOf(events), events, summaries).filter(
-        (b) =>
-          (showTools || b.kind !== "tool") &&
-          (showThinking || b.kind !== "thinking"),
+      withBriefings(
+        foldRoutineBlocks(blocksOf(events), events, summaries).filter(
+          (b) =>
+            (showTools || b.kind !== "tool") &&
+            (showThinking || b.kind !== "thinking"),
+        ),
+        briefings,
       ),
-    [events, showTools, showThinking, summaries],
+    [events, showTools, showThinking, summaries, briefings],
   );
   // Each worker's latest box in the conversation: its status line shows there only. A box
   // is a hub update about it, or an orchestrator reply's `<thread>` section naming it.
@@ -451,6 +495,24 @@ export const Conversation = memo(function Conversation({
       >
         {virtual.getVirtualItems().map((row) => {
           const block = blocks[row.index];
+          if (block.kind === "briefing" && block.briefing)
+            return (
+              <div
+                key={block.id}
+                data-index={row.index}
+                ref={virtual.measureElement}
+                className="transcript-block block-briefing"
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  transform: `translateY(${row.start - scrollMargin}px)`,
+                }}
+              >
+                <LiveBriefing item={block.briefing} />
+              </div>
+            );
           return (
             <article
               key={block.id}

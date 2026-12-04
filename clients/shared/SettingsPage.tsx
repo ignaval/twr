@@ -1,3 +1,9 @@
+import {
+  SPOKEN_APPROVALS_DETAIL,
+  onSpokenApprovals,
+  readSpokenApprovals,
+  saveSpokenApprovals,
+} from "./spokenApprovals";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { FolderOpen, Save } from "lucide-react";
 import {
@@ -192,6 +198,9 @@ export function Settings({
           <ReadAloudVoiceOptions voices={hostApi.readAloudVoices} />
         )}
         {hostApi.voiceStatus && <HandsFreeOptions fail={fail} />}
+        {(hostApi.voiceStatus || hostApi.nativeVoice) && (
+          <SpokenApprovalsOptions />
+        )}
         {canAdmin && (
           <SpeakersPanel
             rpc={rpc}
@@ -349,6 +358,29 @@ function HandsFreeOptions({ fail }: { fail: (error: unknown) => void }) {
               setOn(!value);
               fail(error);
             });
+        }}
+      />
+    </section>
+  );
+}
+
+/** Settings › Voice › Spoken approvals: this device's choice (off unless turned on here) to
+ * answer a request by voice, with the hub's read-back and a two-word confirmation
+ * (docs/voice.md, "Confirming a spoken answer"). The dock's Voice settings has it too. */
+function SpokenApprovalsOptions() {
+  const [on, setOn] = useState(readSpokenApprovals);
+  useEffect(() => onSpokenApprovals(setOn), []);
+  return (
+    <section className="settings-section">
+      <h2>Spoken approvals</h2>
+      <Toggle
+        label="Spoken approvals"
+        detail={SPOKEN_APPROVALS_DETAIL}
+        title="On this device only"
+        checked={on}
+        onChange={(value) => {
+          setOn(value);
+          saveSpokenApprovals(value);
         }}
       />
     </section>

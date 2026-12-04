@@ -8,6 +8,8 @@ export interface TrayActions {
   open(): void;
   /** Focuses the app and starts hands-free conversation in the workspace it shows. */
   startHandsFree(): void;
+  /** Focuses the app and reads a Catch me up briefing of the workspace it shows. */
+  catchUp(): void;
   /** Opens Needs you, at a thread's item when given, in its workspace when given. */
   openAttention(thread?: string, workspace?: string): void;
   checkUpdates(): void;

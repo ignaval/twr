@@ -48,6 +48,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
   useSyncExternalStore,
@@ -86,6 +87,8 @@ import { accessLevel } from "./orchestrator-access";
 import { engineNotice } from "./engineHubs";
 import type {
   Attention,
+  Briefing,
+  BriefingKind,
   InboxSource,
   EngineHub,
   HubEvent,
@@ -168,6 +171,22 @@ import { SheetAttention } from "./HandsFreeSheet";
 import { readPhoneInput, savePhoneInput, type PhoneInput } from "./PhoneVoice";
 import { TerminalDock } from "./TerminalDock";
 import { VoiceDock, voiceAvailable } from "./VoiceDock";
+import { BriefingContext, type BriefingEnv } from "./BriefingBlock";
+import {
+  askBriefing,
+  briefingSpeech,
+  withBriefing,
+  type LocalBriefing,
+} from "./briefing";
+import { localSpeech } from "./localSpeech";
+import { OwnVoice } from "./ownVoice";
+import {
+  SpokenApprovals,
+  onSpokenApprovals,
+  readSpokenApprovals,
+  saveSpokenApprovals,
+} from "./spokenApprovals";
+import { VoiceConfirmCard } from "./VoiceConfirmCard";
 import { SpeakingIndicator } from "./SpeakingIndicator";
 import { speakerPlaying, useLocalSpeaker } from "./useLocalSpeaker";
 import {
@@ -273,12 +292,10 @@ export default function App({
     setSection("chat");
     setNeedsYou(true);
   };
-  /** Catch me up: a spoken briefing of the workspace, the voice dock's button and a phone
-   * notification's Brief me. Briefings come later (the voice-first plan's step 4): until
-   * one is given the dock shows no button, and Brief me only opens the conversation. */
-  const catchUp = undefined as (() => void) | undefined;
-  const catchUpRef = useRef(catchUp);
-  catchUpRef.current = catchUp;
+  /** Catch me up: a briefing of the workspace read aloud (the voice dock's button, the
+   * tray's Catch Me Up, a phone notification's Brief me, the palette). Set once the
+   * briefings below are. */
+  const catchUpRef = useRef<() => void>(undefined);
   // Needs you is no page of its own any more: what still asks for it (a form's result, a
   // link in Needs you itself) opens the dock's expanded view.
   useLayoutEffect(() => {
@@ -1227,6 +1244,10 @@ export default function App({
         setTerminals((old) => old.filter((t) => t.id !== event.id));
       }
       if (event.type === "menu-new") actionRef.current("new");
+      if (event.type === "menu-catch-up") {
+        setSection("chat");
+        catchUpRef.current?.();
+      }
       if (event.type === "menu-hands-free") {
         if (!voiceAvailable(hostApi))
           fail(
@@ -2055,6 +2076,9 @@ export default function App({
   const submitVoice = async (text: string): Promise<Json> => {
     if (!orchestrator)
       throw new Error("Choose an orchestrator before talking to it.");
+    // Spoken approvals (shared/spokenApprovals.ts): only with this device's setting on and
+    // a session the hub gave it; never otherwise.
+    const voiceConfirm = approvals.on ? await approvals.param() : undefined;
     // Reserved at once, as a typed message does: a file goes with one message only.
     const files = uploads.ready("orchestrator", workspace);
     const fileIds = files.map((item) => item.id);
@@ -2069,6 +2093,7 @@ export default function App({
         seen_gseq: view.head,
         to: "orchestrator",
         voice: true,
+        ...(voiceConfirm ? { voice_confirm: voiceConfirm } : {}),
       });
       if (response.action === "pending") {
         openNeedsYou();
@@ -2845,6 +2870,168 @@ export default function App({
   /** The thread whose inspector should bring its Loops section into view. */
   const [loopFocus, setLoopFocus] = useState<string>();
   const [notice, setNotice] = useState("");
+  // Spoken approvals and briefings (docs/voice.md): this device's own words, said through
+  // its host (shared/localSpeech.ts), and the confirmation exchange the voice dock (which
+  // hears) and the attention dock (whose card has Confirm) share.
+  const [spokenApprovalsOn, setSpokenApprovalsOn] =
+    useState(readSpokenApprovals);
+  useEffect(() => onSpokenApprovals(setSpokenApprovalsOn), []);
+  const ownVoice = useMemo(() => new OwnVoice(localSpeech(hostApi)), [hostApi]);
+  useEffect(() => () => ownVoice.stop(), [ownVoice]);
+  const ownState = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) => ownVoice.subscribe(listener),
+      [ownVoice],
+    ),
+    () => ownVoice.state,
+  );
+  const [approvalsVersion, approvalsChanged] = useReducer(
+    (n: number) => n + 1,
+    0,
+  );
+  const approvals = useMemo(
+    () =>
+      new SpokenApprovals({
+        rpc: (method, params) => rpc(method, params),
+        say: (text, kind) => ownVoice.say(text, kind),
+        notice: (text) => setNotice(text),
+        onChange: approvalsChanged,
+      }),
+    [ownVoice, rpc],
+  );
+  useEffect(
+    () => approvals.setEnabled(spokenApprovalsOn),
+    [approvals, spokenApprovalsOn],
+  );
+  // Another hub, workspace or connection: the session was the old connection's, and what
+  // waited for a confirmation ends with it.
+  useEffect(
+    () => () => {
+      void approvals.cancel("left");
+      approvals.forget();
+    },
+    [approvals, hostId, workspace, connected],
+  );
+  // The request answered, withdrawn or raised again elsewhere: its proposal ends.
+  useEffect(
+    () => approvals.itemsChanged(view.attention),
+    [approvals, view.attention],
+  );
+  const approval = approvals.state;
+  // Requests as the docks show them: with the hub's word that one is answered on screen
+  // only, from a spoken message's hand-back, when the request itself doesn't say.
+  const dockAttention = useMemo(
+    () =>
+      approvals.screenOnly.size
+        ? view.attention.map((item) =>
+            !item.screen_only && approvals.screenOnly.has(item.attn_id)
+              ? { ...item, screen_only: approvals.screenOnly.get(item.attn_id) }
+              : item,
+          )
+        : view.attention,
+    // The map changes with the approvals' version.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [view.attention, approvals, approvalsVersion],
+  );
+  /** The Confirm button: the request's own answer, at the revision read back. */
+  const confirmApproval = useCallback(
+    (item: Attention) => {
+      const option = approvals.state?.proposal.option;
+      if (!option) return Promise.resolve();
+      return approvals.confirmByButton(
+        (pinned) => respond(pinned, option),
+        item,
+      );
+    },
+    [approvals, respond],
+  );
+  const cancelApproval = useCallback(
+    () => void approvals.cancel("never mind"),
+    [approvals],
+  );
+  const approvalCard = (variant: "dock" | "sheet") =>
+    approval && (
+      <VoiceConfirmCard
+        approval={approval}
+        item={view.attention.find(
+          (item) => item.attn_id === approval.proposal.attn_id,
+        )}
+        threadName={
+          approval.proposal.thread_name ||
+          view.threads.find((t) => t.id === approval.proposal.thread)?.name ||
+          "a worker"
+        }
+        readOnly={!connected || !permitted("operate")}
+        variant={variant}
+        onConfirm={confirmApproval}
+        onCancel={cancelApproval}
+      />
+    );
+  // Briefings: kept for this session, each workspace's own, newest last; never sent to the
+  // hub's conversation. Read aloud on this device even with live reading off.
+  const [briefings, setBriefings] = useState<LocalBriefing[]>([]);
+  const [briefingSaid, setBriefingSaid] = useState("");
+  /** When each workspace's last Catch me up was made: the next one says what finished since. */
+  const caughtUp = useRef<Record<string, string>>({});
+  const readBriefing = useCallback(
+    (item: LocalBriefing) => {
+      if (item.briefing)
+        void ownVoice.read(briefingSpeech(item.briefing), {
+          kind: "briefing",
+          id: item.id,
+        });
+    },
+    [ownVoice],
+  );
+  const brief = useCallback(
+    async (kind: BriefingKind) => {
+      if (!connected) {
+        fail("A briefing needs the hub: connect to the workspace first.");
+        return;
+      }
+      // It shows in the orchestrator's conversation.
+      setSection("chat");
+      setNeedsYou(false);
+      setDestination(undefined);
+      const asked = askBriefing(kind, workspace);
+      setBriefings((old) => withBriefing(old, asked));
+      const since =
+        kind === "catch_up" ? caughtUp.current[workspace] : undefined;
+      try {
+        const result = (await rpc("briefing", {
+          kind,
+          ...(since ? { since } : {}),
+        })) as unknown as Briefing;
+        if (kind === "catch_up" && typeof result.generated_at === "string")
+          caughtUp.current[workspace] = result.generated_at;
+        const done = { ...asked, briefing: result };
+        setBriefings((old) => withBriefing(old, done));
+        setBriefingSaid(`Briefing: ${result.summary}`);
+        readBriefing(done);
+      } catch (e) {
+        setBriefings((old) =>
+          withBriefing(old, { ...asked, error: errorMessage(e) }),
+        );
+      }
+    },
+    [connected, fail, workspace, rpc, readBriefing],
+  );
+  catchUpRef.current = () => void brief("catch_up");
+  const shownBriefings = useMemo(
+    () => briefings.filter((b) => b.workspace === workspace),
+    [briefings, workspace],
+  );
+  const briefingEnv = useMemo<BriefingEnv>(
+    () => ({
+      threads: view.threads,
+      own: ownState,
+      canRead: ownVoice.available,
+      onOpenThread: (id) => openWorker(id),
+      onRead: readBriefing,
+      onControl: (control) => void ownVoice.control(control),
+    }),
+    [ownState, view.threads, ownVoice, openWorker, readBriefing],
+  );
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => setNotice(""), 6000);
@@ -3213,11 +3400,29 @@ export default function App({
         group: "View",
         fields: [],
       },
+      {
+        id: "voice:catch-up",
+        title: "Catch me up",
+        description:
+          "A briefing: a line per worker, in the conversation and read aloud.",
+        group: "Voice",
+        fields: [],
+      },
+      {
+        id: "voice:needs-me",
+        title: "What needs me",
+        description:
+          "A briefing of what waits for you, in the conversation and read aloud.",
+        group: "Voice",
+        fields: [],
+      },
     ];
   }, []);
   const runView = (id: string) => {
     setPalette(false);
-    if (id === "view:grid") setSection("grid");
+    if (id === "voice:catch-up") void brief("catch_up");
+    else if (id === "voice:needs-me") void brief("needs_me");
+    else if (id === "view:grid") setSection("grid");
     else if (id === "view:needs-you") openNeedsYou();
     else if (id === "view:sidebar") setSidebar(true);
   };
@@ -3808,35 +4013,38 @@ export default function App({
             {section === "chat" && (
               <>
                 <WorkerBoxContext.Provider value={workerBoxes}>
-                  <Conversation
-                    key={target?.id || "orchestrator"}
-                    events={presentedEvents}
-                    showTools={showTools}
-                    showThinking={showThinking}
-                    loading={transcriptLoading && !presentedEvents.length}
-                    error={transcriptError || earlierError}
-                    earlier={
-                      earliestTurn && earliestTurn > 1 ? earlier : undefined
-                    }
-                    earlierBusy={earlierBusy}
-                    target={conversationTarget}
-                    working={working}
-                    animate={animate}
-                    threads={conversationThreads}
-                    onSetup={setupOrchestrator}
-                    connected={connected}
-                    summaries={assistance.summaries}
-                    onError={fail}
-                    sentImage={uploads.sentImage}
-                    onVisibleRoutines={setVisibleRoutines}
-                    offer={
-                      destination &&
-                      target &&
-                      offersReview(target, offerReview, view.attention)
-                        ? target
-                        : undefined
-                    }
-                  />
+                  <BriefingContext.Provider value={briefingEnv}>
+                    <Conversation
+                      key={target?.id || "orchestrator"}
+                      events={presentedEvents}
+                      showTools={showTools}
+                      showThinking={showThinking}
+                      loading={transcriptLoading && !presentedEvents.length}
+                      error={transcriptError || earlierError}
+                      earlier={
+                        earliestTurn && earliestTurn > 1 ? earlier : undefined
+                      }
+                      earlierBusy={earlierBusy}
+                      target={conversationTarget}
+                      working={working}
+                      animate={animate}
+                      threads={conversationThreads}
+                      onSetup={setupOrchestrator}
+                      connected={connected}
+                      summaries={assistance.summaries}
+                      onError={fail}
+                      sentImage={uploads.sentImage}
+                      onVisibleRoutines={setVisibleRoutines}
+                      briefings={destination ? undefined : shownBriefings}
+                      offer={
+                        destination &&
+                        target &&
+                        offersReview(target, offerReview, view.attention)
+                          ? target
+                          : undefined
+                      }
+                    />
+                  </BriefingContext.Provider>
                 </WorkerBoxContext.Provider>
                 <Outbox
                   journal={journal}
@@ -3878,7 +4086,7 @@ export default function App({
                   setShellJobs={setShellJobs}
                 />
                 <AttentionDock
-                  items={view.attention}
+                  items={dockAttention}
                   threads={view.threads}
                   readOnly={!connected || !permitted("operate")}
                   onRespond={respond}
@@ -3889,6 +4097,13 @@ export default function App({
                   setExpanded={setNeedsYou}
                   expandedView={needsYou ? needsYouView : undefined}
                   obscured={obscured}
+                  approval={
+                    approval && {
+                      state: approval,
+                      onConfirm: confirmApproval,
+                      onCancel: cancelApproval,
+                    }
+                  }
                 />
                 {usagePanel && (
                   <UsagePanel
@@ -3930,7 +4145,14 @@ export default function App({
                     openSettings={() => setSection("speech")}
                     handsFreeRequest={handsFreeRequest}
                     onHandsFreeRequest={() => setHandsFreeRequest(0)}
-                    catchUp={catchUp}
+                    approvals={approvals}
+                    approval={approval}
+                    ownVoice={ownVoice}
+                    briefing={(kind) => void brief(kind)}
+                    spokenApprovals={{
+                      on: spokenApprovalsOn,
+                      set: saveSpokenApprovals,
+                    }}
                     phone={
                       phoneTalk
                         ? {
@@ -3941,9 +4163,10 @@ export default function App({
                             place:
                               entries.find((entry) => entry.current)?.name ||
                               workspace,
+                            confirm: approvalCard("sheet"),
                             attention: (
                               <SheetAttention
-                                items={view.attention}
+                                items={dockAttention}
                                 threads={view.threads}
                                 readOnly={!connected || !permitted("operate")}
                                 onRespond={respond}
@@ -4157,6 +4380,9 @@ export default function App({
           />
         )}
       </main>
+      <span className="sr-only" role="status" aria-live="polite">
+        {briefingSaid}
+      </span>
       <Toasts
         error={error}
         setError={setError}
@@ -4184,7 +4410,7 @@ export default function App({
           query={query}
           setQuery={setQuery}
           openOperation={(command, values) =>
-            command.id.startsWith("view:")
+            command.id.startsWith("view:") || command.id.startsWith("voice:")
               ? runView(command.id)
               : openOperation(command, values)
           }

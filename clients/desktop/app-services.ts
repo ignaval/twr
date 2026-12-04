@@ -102,6 +102,13 @@ export class AppServices {
             (held) => held.type === "menu-hands-free",
           );
         },
+        catchUp: () => {
+          host.showWindow();
+          this.pageEvents.post(
+            { type: "menu-catch-up" },
+            (held) => held.type === "menu-catch-up",
+          );
+        },
         openAttention: (thread, workspace) => {
           host.showWindow();
           host.emit({ type: "menu-attention", thread, workspace });

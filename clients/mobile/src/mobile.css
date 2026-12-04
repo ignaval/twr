@@ -1227,6 +1227,67 @@ select {
 .phone-voice-confirm .voice-dock-confirm {
   flex-wrap: wrap;
 }
+/* A briefing being read: the Talk row is a mini voice bar (the orb speaking, the line said,
+ * Quiet and Skip), the words a briefing takes under it. */
+.phone-mini-voice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--raised);
+}
+.phone-mini-voice .voice-orb {
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+.phone-mini-words {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.phone-mini-state {
+  color: var(--accent);
+  font-size: 0.807692rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.phone-mini-line {
+  overflow: hidden;
+  font-size: 0.923077rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.phone-mini-voice .phone-voice-side {
+  min-width: 0;
+  padding: 0 12px;
+}
+.phone-mini-voice .phone-voice-side.ghost {
+  border-color: transparent;
+  background: transparent;
+}
+/* The hands-free sheet's spoken approval: large buttons, no hint (the sheet says it). */
+/* The sheet's card frames it (.hands-free-confirm): no second edge inside. */
+.hands-free-confirm .voice-confirm-card {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.hands-free-confirm .voice-confirm-buttons > button {
+  flex: 1 1 0;
+  justify-content: center;
+  min-height: 52px;
+  font-size: 1.076923rem;
+}
 /* ⌨ Type: the dock's ⌨̸ goes back to the Talk row. While the keyboard is up the Talk row
  * steps aside for the message box. */
 :root[data-keyboard="true"] .app.phone .phone-voice {

@@ -8,22 +8,20 @@ export type DockState =
   "idle" | "listening" | "thinking" | "speaking" | "confirming";
 
 /**
- * A spoken confirmation the dock waits for (Confirming). Nothing raises one yet: spoken
- * approvals (step 4 of the voice-first plan) will. The words are the hub's own read-back,
- * never text an agent wrote, and the answer is bound to the request's revision by whoever
- * raises it. Every voice answer has these buttons too.
+ * A spoken approval the dock waits for (Confirming; shared/spokenApprovals.ts). The words are
+ * the hub's own read-back, never text an agent wrote, and the answer is bound to the
+ * request's revision. Its Confirm button is the request card's (VoiceConfirmCard.tsx), under
+ * the card's arming; the dock has Never mind.
  */
 export interface DockConfirm {
-  /** What is being confirmed, in the hub's words: "Allow web to run git push". */
+  /** The dock's second line: what it listens for ("Listening for “confirm allow” or
+   * “never mind”"), or on a phone's sheet the read-back itself. */
   what: string;
-  /** What was heard that raised it, when it was said. */
+  /** What was heard that raised it. */
   heard?: string;
-  /** When the window closes (ms since the epoch), and how long it was. */
-  closesAt: number;
+  /** When the window closes (ms since the epoch); none while the read-back is said. */
+  closesAt?: number;
   windowMs: number;
-  /** The confirming button's words ("Confirm allow"). */
-  confirmLabel: string;
-  onConfirm(): void;
   onCancel(): void;
 }
 
@@ -40,7 +38,9 @@ export interface DockInput {
   reading?: string;
   /** A spoken message that was sent, whose reply has not started yet. */
   awaiting?: string;
-  confirming?: Pick<DockConfirm, "what">;
+  /** A spoken approval waits; `seconds`: what is left of its window, said in the title
+   * (the phone's sheet), once it opened. */
+  confirming?: Pick<DockConfirm, "what"> & { seconds?: number };
   /** Idle's second line: how to start hands-free ("⌘⇧L hands-free"). */
   hint: string;
 }
@@ -66,6 +66,8 @@ function heardWords(heard: NonNullable<VoiceSessionState["heard"]>) {
       return `Not sent yet: “${heard.text}”`;
     case "sent":
       return `Sent “${heard.text}”`;
+    case "answer":
+      return `Heard “${heard.text}”`;
     default:
       return "";
   }
@@ -81,7 +83,10 @@ export function dockModel(input: DockInput): DockModel {
   if (input.confirming)
     return {
       state: "confirming",
-      title: "Waiting for confirmation",
+      title:
+        input.confirming.seconds === undefined
+          ? "Waiting for confirmation"
+          : `Waiting for confirmation · ${input.confirming.seconds}s`,
       detail: input.confirming.what,
     };
   if (mode === "push" && phase === "hearing")

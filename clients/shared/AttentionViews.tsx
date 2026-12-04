@@ -17,6 +17,7 @@ import { attentionKindLabel } from "./connectivity";
 import { errorMessage } from "./errors";
 import { Markdown, Spinner } from "./ui";
 import { uncovered, useArming } from "./useArming";
+import { ScreenOnlyBadge } from "./VoiceConfirmCard";
 import type { Permitted, Rpc } from "./appHelpers";
 import type { Attention, InboxSource, Json, Thread, ViewState } from "./types";
 
@@ -359,6 +360,7 @@ export function AttentionCard({
           {attentionKindLabel(item)}
         </span>
         <span id={`${ids}-thread`}>{thread?.name || "twr"}</span>
+        {item.screen_only && <ScreenOnlyBadge reason={item.screen_only} />}
       </header>
       <div className="attention-body">
         {item.incomplete && (

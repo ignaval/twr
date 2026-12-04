@@ -207,7 +207,24 @@ export function createMobileVoice(
   const emit = (event: NativeVoiceEvent) =>
     listeners.forEach((listener) => listener(event));
   let running = false;
+  // twr's own words said by the phone (a spoken approval's read-back, a briefing): negative
+  // ids like a preview's, never acked to the gateway; each resolves once said or stopped.
+  const saying = new Map<number, { resolve(): void; reject(e: Error): void }>();
+  const said = (id: number, error?: string) => {
+    const waiting = saying.get(id);
+    if (!waiting) return false;
+    saying.delete(id);
+    if (error) waiting.reject(new Error(error));
+    else waiting.resolve();
+    return true;
+  };
+  const stopSaying = () => {
+    const waiting = [...saying.values()];
+    saying.clear();
+    for (const w of waiting) w.resolve();
+  };
   const ack = (id: number, error?: string) => {
+    if (said(id, error)) return Promise.resolve();
     endPreview(id);
     // A preview the phone says by itself is no utterance of the gateway's.
     if (id < 0) return Promise.resolve();
@@ -321,6 +338,31 @@ export function createMobileVoice(
     },
     stop: () => plugin.stop(),
     cancel: () => plugin.cancel(),
+    async say(text) {
+      const id = --localPreview;
+      // One voice at a time: what the phone says of the gateway's waits (VoiceDock pauses
+      // it), and a word of its own replaces the last one.
+      for (const old of saying.keys())
+        void plugin.stopSpeaking({ id: old }).catch(() => {});
+      stopSaying();
+      const done = new Promise<void>((resolve, reject) =>
+        saying.set(id, { resolve, reject }),
+      );
+      try {
+        await plugin.speak({ id, text, voice: null, lang: "en" });
+      } catch (error) {
+        said(id);
+        throw error;
+      }
+      return done;
+    },
+    async stopSaying() {
+      const ids = [...saying.keys()];
+      stopSaying();
+      await Promise.all(
+        ids.map((id) => plugin.stopSpeaking({ id }).catch(() => {})),
+      );
+    },
     onEvent(callback) {
       listeners.add(callback);
       return () => {

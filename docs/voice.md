@@ -17,12 +17,13 @@ so it reads without colour (and without motion, under reduced motion):
 | Listening | a ring that follows your voice, and what it hears so far; a tap stops it |
 | Thinking | "Transcribing", "Sending to orchestrator", then "Thinking · Sent “…”" until a reply starts |
 | Speaking | the sentence being read; the whole dock is one **Quiet** button, and Space quiets too |
-| Confirming | an amber ring, the request in words and a countdown, with Confirm and Never mind |
+| Confirming | an amber ring, "Waiting for confirmation", "Listening for “confirm allow” or “never mind”", a countdown and **Never mind** |
 
 Confirming is the one way a spoken answer can answer a request: the hub reads the request
 back and waits for a two-word confirmation ([below](#confirming-a-spoken-answer)). It only
-happens on a device where spoken approvals are turned on, which they are not by default; the
-hub's side is built, and the apps' setting that turns it on comes with a later change. Beside the words are hands-free, on the local desktop app the
+happens on a device where **Spoken approvals** is turned on (Settings › Voice, or the dock's
+Voice settings), which it is not by default. Beside the words are **Catch me up** and **What
+needs me** ([briefings](#briefings)), hands-free, on the local desktop app the
 [read-aloud](read-aloud.md) control (moved from the header), and **Voice settings** (Voice and
 speed…, and on a computer Listen while speaking). Every one is a button and has a key path.
 
@@ -93,6 +94,8 @@ reading turns on with hands-free as before, and `/read off` turns it off. In han
   | "repeat", "say that again" | read the last message again |
   | "never mind", "cancel" | drop what is waiting for confirmation |
   | "stop listening", "voice off" | end the hands-free session |
+  | "catch me up", "brief me" | a [briefing](#briefings): a line per worker |
+  | "what needs me" | a briefing of only what waits for you |
 
   "Stop the api worker" is a message: only the word alone is a control. They work whenever
   hands-free conversation is listening; while hands-free waits for a reply to end, use the **Quiet** button.
@@ -205,6 +208,43 @@ so nothing was answered; look at the screen.", "That request changed; look at th
 The protocol is in [SKILL.md](../SKILL.md) (`say`, `voice.session`, `voice.confirm`,
 `voice.cancel`).
 
+#### In the apps
+
+**Spoken approvals** is a setting of each device, in Settings › Voice and in the dock's Voice
+settings, off until you turn it on. With it on, hands-free asks the hub for a session as it
+starts, again after a reconnect, on another hub or workspace and when the hub says it lost
+it, and drops it when hands-free stops; with it off, no session is asked for and no message
+asks for a read-back.
+
+- **The read-back is said on this device,** with its voice (the read-aloud voice chosen for
+  the language on a computer, the platform's on a phone), whether live reading is on or off;
+  a reply being read pauses for it and goes on after. Hands-free doesn't listen while it is
+  said, nor for 0.8 s after, even with Listen while speaking on (the read-back says the
+  confirmation phrase itself), and what began during it is dropped; a transcript that reads
+  as the read-back heard back is dropped too. The 10 s start only then.
+- **While it waits, only four things are heard:** the confirmation, "never mind" (or
+  "cancel"), "stop" (Quiet) and "stop listening". Anything else goes to the hub as heard, and
+  the hub answers only the exact phrase; nothing goes to the orchestrator.
+- **The dock says Waiting for confirmation,** with "Listening for “confirm allow” or “never
+  mind”", the seconds left as a bar and in words, and **Never mind**. The attention dock shows
+  the request as **Confirm by voice**: what was heard, the read-back, the countdown, **Confirm
+  allow** and **Never mind**, and "Answers request web·a7 @ rev 3 only"; the next request is
+  one line under it ("Next · 2 of 3"). On a phone the hands-free sheet shows the same card,
+  with large buttons.
+- **Confirm is a tap, not a spoken answer.** It answers the request as its own button would,
+  under every request card's rules: once on screen for 600 ms, from a press begun then, with
+  nothing over it, and only at the revision read back (once the request changed it answers
+  nothing). The waiting confirmation is cancelled at the hub first, so no transcript can
+  answer it too, and the log records a tap, not a spoken answer.
+- **Never mind** (said or tapped), the window running out, leaving hands-free, another page,
+  workspace or hub, losing the connection, and the request answered or changed elsewhere all
+  cancel it at the hub (`voice.cancel`), with a sentence on screen ("Nothing was answered.")
+  and, where you are still listening, said. What the hub says back, an answer or a refusal,
+  is said as it is, once; nothing is tried again.
+- **Screen only.** A request the hub keeps to the screen shows a 🔒 **Screen only** badge
+  (the hub's reason as its tooltip) on its card, in the attention dock, the hands-free sheet
+  and the dock's "Next" line; saying an answer to it says "That one needs the screen: …".
+
 Without spoken approvals, answer a request by voice by asking the orchestrator in your own
 words ("let the api worker run the migration"): the orchestrator relays it under the usual
 rules ([orchestrator.md](orchestrator.md)), or use the request's buttons.
@@ -223,6 +263,22 @@ api, auth and web." The read-back rules apply: a waiting worker's line names its
 as a read-back would ("web needs your permission." otherwise), and a worker's name only when
 it is plain ("a worker" otherwise); a finished worker's line adds the first sentence of its
 report of that turn, unless it mentions a confirmation.
+
+Ask for one with the voice dock's **Catch me up** and **What needs me**, the phone's **Catch me
+up**, **Catch Me Up** in the menu bar or tray menu (which brings the window forward), the
+notification's **Brief me**, the command palette (Voice › Catch me up, What needs me), or by
+saying "catch me up", "brief me" or "what needs me" alone in hands-free. The words are never
+sent to the orchestrator. A Catch me up says what finished since the last one in that
+workspace.
+
+The briefing shows in the orchestrator's conversation as a block of its own, kept for this
+session only (never written to the hub), newest at the bottom: the summary, then a row per
+worker with its state as an icon and a word (Needs you, Working, Failed, Finished, Idle).
+A row opens that worker's drawer. It is read aloud on this device even with live reading off:
+the summary, then each line, the row being read marked (and announced as current); **Skip**,
+**Repeat** and **Quiet**, as buttons on the block or said ("skip", "repeat", "stop"), act on
+it. A device that can't speak only shows it. On a phone, the Talk row becomes a small voice
+bar while it reads: the line said, **Quiet** and **Skip ›**.
 
 ## Setting up recognition
 
@@ -562,9 +618,10 @@ its word under it. **Hold** it (350 ms) to dictate and let go to transcribe into
 box; **tap** it for hands-free. While the phone reads aloud a tap is **Quiet**. Hands-free
 opens a full-screen sheet: a large orb with the state in words, one sentence in large type
 (what you say, or what is read), the request that waits as one large card with its buttons,
-or the confirming card with its countdown, and ✕ (or Esc, or Android's back) to leave
-hands-free; while it speaks a tap anywhere but a button is Quiet. **Catch me up** shows once
-the hub offers briefings. **⌨ Type** shows the message box and this dock above it, whose ⌨̸
+or the confirming card with its countdown, **Confirm allow** and **Never mind**, and ✕ (or
+Esc, or Android's back) to leave hands-free; while it speaks a tap anywhere but a button is
+Quiet. **Catch me up** asks for a [briefing](#briefings); **Dictate** keeps its place for a
+keyboard or a screen reader. **⌨ Type** shows the message box and this dock above it, whose ⌨̸
 goes back to the Talk row; the phone remembers which.
 
 A tablet has the desktop's voice dock, as a phone has after ⌨ Type, its controls at least 44 points. Recognition is the platform's own (iOS's

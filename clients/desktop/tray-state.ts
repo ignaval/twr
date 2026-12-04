@@ -53,9 +53,13 @@ export function attentionKey(summary: AttentionSummary) {
 }
 
 /** The tray's voice items, after Open twr: one entry per voice action of the app, each
- * focusing the app as it starts. */
+ * focusing the app as it starts (and waiting for its page, desktop/ready-gate.ts). */
 export function trayVoiceItems(actions: {
   startHandsFree(): void;
+  catchUp(): void;
 }): { label: string; click: () => void }[] {
-  return [{ label: "Start Hands-Free", click: () => actions.startHandsFree() }];
+  return [
+    { label: "Start Hands-Free", click: () => actions.startHandsFree() },
+    { label: "Catch Me Up", click: () => actions.catchUp() },
+  ];
 }

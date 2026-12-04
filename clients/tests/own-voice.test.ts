@@ -1,0 +1,309 @@
+import { describe, expect, it, vi } from "vitest";
+vi.mock("@capacitor/core", () => ({
+  Capacitor: {
+    isNativePlatform: () => false,
+    isPluginAvailable: () => false,
+  },
+  registerPlugin: () => ({}),
+}));
+import { OwnVoice, type OwnVoiceState } from "../shared/ownVoice";
+import type { LocalSpeech } from "../shared/localSpeech";
+import {
+  BRIEFINGS_KEPT,
+  askBriefing,
+  briefingSpeech,
+  lineWords,
+  readingLine,
+  withBriefing,
+  type LocalBriefing,
+} from "../shared/briefing";
+import { withBriefings } from "../shared/Conversation";
+import { chooseSayVoice } from "../desktop/voices";
+import { createMobileVoice, type VoicePlugin } from "../mobile/src/voice";
+import type { Block } from "../shared/transcript";
+import type { Briefing } from "../shared/types";
+import type { VoiceListing } from "../shared/readAloudVoices";
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/* twr's own words on this device (shared/ownVoice.ts): briefings read line by line with
+ * Skip, Repeat and Quiet, a read-back marked strict, the hub's speaker paused meanwhile; the
+ * briefing helpers; the desktop's and the phone's ways of saying a text. */
+
+/** A speech engine that says each text until the test ends it (or stop cuts it short). */
+function fakeSpeech() {
+  const said: string[] = [];
+  let end: (() => void) | undefined;
+  const speech: LocalSpeech = {
+    say(text) {
+      said.push(text);
+      return new Promise<void>((resolve) => (end = resolve));
+    },
+    stop() {
+      const done = end;
+      end = undefined;
+      done?.();
+    },
+  };
+  return {
+    speech,
+    said,
+    /** The text being said ends by itself. */
+    finish: async () => {
+      const done = end;
+      end = undefined;
+      done?.();
+      await flush();
+    },
+  };
+}
+
+const briefing: Briefing = {
+  workspace: "default",
+  kind: "catch_up",
+  generated_at: "2026-12-04T10:00:00Z",
+  lines: [
+    {
+      thread: "a",
+      thread_name: "auth",
+      state: "waiting",
+      text: "auth needs you: allow npm test?",
+    },
+    {
+      thread: "w",
+      thread_name: "web",
+      state: "finished",
+      text: "web finished the docs build.",
+    },
+    {
+      thread: null,
+      thread_name: null,
+      state: "idle",
+      text: "+4 idle",
+      count: 4,
+    },
+  ],
+  summary: "Only auth needs you right now.",
+  counts: { waiting: 1, working: 0, failed: 0, finished: 1, idle: 4 },
+};
+
+describe("this device's own voice", () => {
+  it("reads a briefing's summary first, then its lines, even with live reading off", async () => {
+    const f = fakeSpeech();
+    const own = new OwnVoice(f.speech);
+    const states: OwnVoiceState[] = [];
+    own.subscribe((s) => states.push(s));
+    const done = own.read(briefingSpeech(briefing), {
+      kind: "briefing",
+      id: "b1",
+    });
+    // Playing from the start: hands-free goes deaf before the first word.
+    expect(states[0]).toMatchObject({
+      playing: true,
+      kind: "briefing",
+      index: 0,
+    });
+    await flush();
+    for (let i = 0; i < 4; i++) await f.finish();
+    await done;
+    expect(f.said).toEqual([
+      "Only auth needs you right now.",
+      "auth needs you: allow npm test?",
+      "web finished the docs build.",
+      "4 more are idle.",
+    ]);
+    expect(own.state.playing).toBe(false);
+  });
+  it("skips, repeats and quiets a briefing", async () => {
+    const f = fakeSpeech();
+    const own = new OwnVoice(f.speech);
+    const done = own.read(["summary", "one", "two", "three"], {
+      kind: "briefing",
+    });
+    await flush();
+    expect(own.control("skip")).toBe(true);
+    await flush();
+    expect(own.state.index).toBe(1);
+    expect(own.control("repeat")).toBe(true);
+    await flush();
+    expect(f.said).toEqual(["summary", "one", "one"]);
+    expect(own.control("quiet")).toBe(true);
+    await done;
+    expect(own.state.playing).toBe(false);
+    expect(own.control("skip")).toBe(false);
+    expect(f.said).toEqual(["summary", "one", "one"]);
+  });
+  it("marks a read-back strict, and a new one cuts a briefing short", async () => {
+    const f = fakeSpeech();
+    const own = new OwnVoice(f.speech);
+    const reading = own.read(["summary", "one"], { kind: "briefing" });
+    await flush();
+    const back = own.say("To allow it, say confirm allow.", "readback");
+    await reading;
+    expect(own.state).toMatchObject({ playing: true, strict: true });
+    await flush();
+    await f.finish();
+    await back;
+    expect(own.state).toMatchObject({ playing: false, strict: false });
+  });
+  it("pauses the hub's speaker while it speaks, and lets it go on after (not after Quiet)", async () => {
+    const f = fakeSpeech();
+    const own = new OwnVoice(f.speech);
+    const log: string[] = [];
+    own.duck = async (kind) => {
+      log.push("duck:" + kind);
+      return () => log.push("resume");
+    };
+    const first = own.say("Nothing needs you.", "notice");
+    await flush();
+    await f.finish();
+    await first;
+    expect(log).toEqual(["duck:notice", "resume"]);
+    const second = own.read(["a", "b"], { kind: "briefing" });
+    await flush();
+    own.control("quiet");
+    await second;
+    await flush();
+    expect(log).toEqual(["duck:notice", "resume", "duck:briefing"]);
+  });
+  it("without a voice, says nothing and resolves at once", async () => {
+    const own = new OwnVoice(undefined);
+    expect(own.available).toBe(false);
+    await own.read(["summary"], { kind: "briefing" });
+    expect(own.state.playing).toBe(false);
+  });
+});
+
+describe("briefing helpers", () => {
+  it("counts the lines being read past the summary", () => {
+    expect(readingLine(0)).toBeUndefined();
+    expect(readingLine(1)).toBe(0);
+    expect(readingLine(undefined)).toBeUndefined();
+  });
+  it("leaves a worker's name to its row's tag", () => {
+    expect(
+      lineWords({
+        thread: "w",
+        thread_name: "web",
+        state: "finished",
+        text: "web finished the docs build.",
+      }),
+    ).toBe("Finished the docs build.");
+  });
+  it("keeps the session's briefings in time order, the newest last, at most 20", () => {
+    let list: LocalBriefing[] = [];
+    const start = Date.parse("2026-12-04T10:00:00Z");
+    for (let i = 0; i < BRIEFINGS_KEPT + 3; i++)
+      list = withBriefing(
+        list,
+        askBriefing("catch_up", "default", new Date(start + i * 1000)),
+      );
+    expect(list).toHaveLength(BRIEFINGS_KEPT);
+    expect(list.at(-1)!.at).toBe(new Date(start + 22_000).toISOString());
+    // Its answer replaces the one asked, in place.
+    const answered = withBriefing(list, { ...list[0], briefing });
+    expect(answered).toHaveLength(BRIEFINGS_KEPT);
+    expect(answered[0].briefing).toBe(briefing);
+  });
+  it("places a briefing in the conversation after what came before it", () => {
+    const block = (id: string, ts: string) =>
+      ({ id, kind: "assistant", text: id, seq: 1, ts }) as unknown as Block;
+    const rows = withBriefings(
+      [
+        block("m1", "2026-12-04T09:59:00Z"),
+        block("m2", "2026-12-04T10:01:00Z"),
+      ],
+      [askBriefing("needs_me", "default", new Date("2026-12-04T10:00:00Z"))],
+    );
+    expect(rows.map((r) => r.kind)).toEqual([
+      "assistant",
+      "briefing",
+      "assistant",
+    ]);
+  });
+});
+
+describe("saying a text on this device", () => {
+  const voice = (
+    id: string,
+    languages: string[],
+    quality: "premium" | "enhanced" | "default" | "neural",
+    engine: "system" | "twr" = "system",
+  ) => ({
+    id,
+    name: id,
+    engine,
+    languages,
+    locale: languages[0],
+    quality,
+    ready: true,
+  });
+  it("the desktop says it with the chosen voice, else the best ready one", () => {
+    const listing = {
+      voices: [
+        voice("Samantha", ["en"], "default"),
+        voice("Ava (Premium)", ["en"], "premium"),
+        voice("kokoro/af_heart", ["en"], "neural", "twr"),
+      ],
+      models: [],
+      byLanguage: {},
+      platform: "macos",
+      naturalWhere: "here",
+      canInstall: true,
+    } as unknown as VoiceListing;
+    expect(chooseSayVoice(listing, "Nothing needs you.")).toBe("Ava (Premium)");
+    expect(
+      chooseSayVoice(
+        { ...listing, byLanguage: { en: "kokoro/af_heart" } },
+        "Nothing needs you.",
+      ),
+    ).toBe("kokoro/af_heart");
+    expect(() =>
+      chooseSayVoice({ ...listing, voices: [] }, "Nothing needs you."),
+    ).toThrow(/No voice/);
+  });
+  it("the phone says it itself, never acked to the gateway, and stops when told", async () => {
+    let native: ((event: any) => void) | undefined;
+    const plugin = {
+      status: vi.fn(async () => ({ available: true, local: true })),
+      start: vi.fn(async () => {}),
+      stop: vi.fn(async () => {}),
+      cancel: vi.fn(async () => {}),
+      speak: vi.fn(async () => {}),
+      stopSpeaking: vi.fn(async () => {}),
+      playAudio: vi.fn(async () => {}),
+      voices: vi.fn(async () => ({ voices: [] })),
+      addListener: vi.fn(async (_name: "voice", callback) => {
+        native = callback;
+        return { remove: async () => {} };
+      }),
+    } satisfies VoicePlugin;
+    const request = vi.fn(async () => ({}));
+    const phone = createMobileVoice(plugin, {
+      request,
+      onEvent: () => () => {},
+    });
+    await flush();
+    let said = false;
+    const saying = phone.say!("Nothing needs you.").then(() => (said = true));
+    await flush();
+    const [{ id, text }] = plugin.speak.mock.calls[0] as unknown as [
+      { id: number; text: string },
+    ];
+    expect(id).toBeLessThan(0);
+    expect(text).toBe("Nothing needs you.");
+    expect(said).toBe(false);
+    native!({ type: "spoken", id });
+    await saying;
+    expect(
+      request.mock.calls.some((c: any[]) => c[0] === "voice-speaker"),
+    ).toBe(false);
+    // Stopped: it resolves, and the phone stops saying it.
+    const second = phone.say!("Two lines.");
+    await flush();
+    await phone.stopSaying!();
+    await second;
+    expect(plugin.stopSpeaking).toHaveBeenCalled();
+    phone.dispose();
+  });
+});

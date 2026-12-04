@@ -109,15 +109,57 @@ describe("tray entries", () => {
 });
 
 describe("the tray's voice items", () => {
-  it("starts hands-free where New thread was", () => {
+  it("starts hands-free where New thread was, and catches up", () => {
     const started: string[] = [];
     const items = trayVoiceItems({
       startHandsFree: () => started.push("hands-free"),
+      catchUp: () => started.push("catch-up"),
     });
-    expect(items.map((item) => item.label)).toEqual(["Start Hands-Free"]);
+    expect(items.map((item) => item.label)).toEqual([
+      "Start Hands-Free",
+      "Catch Me Up",
+    ]);
     items[0].click();
-    expect(started).toEqual(["hands-free"]);
+    items[1].click();
+    expect(started).toEqual(["hands-free", "catch-up"]);
     expect(items.some((item) => /new thread/i.test(item.label))).toBe(false);
+  });
+
+  it("routes Catch Me Up through the page gate like Start Hands-Free", async () => {
+    const { ReadyGate } = await import("../desktop/ready-gate");
+    const sent: string[] = [];
+    const gate = new ReadyGate<{ type: string }>((event) =>
+      sent.push(event.type),
+    );
+    // As desktop/app-services.ts posts them: each held once until the page is ready.
+    const post = (type: string) =>
+      gate.post({ type }, (held) => held.type === type);
+    const items = trayVoiceItems({
+      startHandsFree: () => post("menu-hands-free"),
+      catchUp: () => post("menu-catch-up"),
+    });
+    items[1].click();
+    items[1].click();
+    items[0].click();
+    expect(sent).toEqual([]);
+    gate.open();
+    expect(sent).toEqual(["menu-catch-up", "menu-hands-free"]);
+    // The app's own handler: shared/App.tsx opens the conversation and reads a briefing.
+    const { readFileSync } = await import("node:fs");
+    const services = readFileSync(
+      new URL("../desktop/app-services.ts", import.meta.url),
+      "utf8",
+    );
+    expect(services).toMatch(
+      /catchUp: \(\) => \{[\s\S]*?showWindow\(\)[\s\S]*?pageEvents\.post\(\s*\{ type: "menu-catch-up" \}/,
+    );
+    const app = readFileSync(
+      new URL("../shared/App.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(app).toMatch(
+      /event\.type === "menu-catch-up"[\s\S]*?catchUpRef\.current\?\.\(\)/,
+    );
   });
 });
 

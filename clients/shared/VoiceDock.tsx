@@ -16,12 +16,14 @@ import {
 } from "react";
 import {
   AudioLines,
+  BellRing,
   Download,
   Headphones,
   KeyboardOff,
   Loader,
   Mic,
   MicOff,
+  Newspaper,
   ShieldQuestion,
   SlidersHorizontal,
   Square,
@@ -33,7 +35,14 @@ import { ActionsMenu, type MenuItem } from "./ActionsMenu";
 import { HandsFreeSheet } from "./HandsFreeSheet";
 import { PhoneTalk, type PhoneVoiceProps } from "./PhoneVoice";
 import { ReadAloudControl } from "./ReadAloudControl";
-import type { DesktopAPI, Json } from "./types";
+import type { BriefingKind, DesktopAPI, Json } from "./types";
+import type { OwnVoice, OwnVoiceState } from "./ownVoice";
+import {
+  SPOKEN_APPROVALS_DETAIL,
+  type ApprovalState,
+  type SpokenApprovals,
+} from "./spokenApprovals";
+import { confirmTimeLeft, useTicking } from "./VoiceConfirmCard";
 import {
   VoiceSession,
   createNativeCapture,
@@ -170,10 +179,17 @@ export interface VoiceDockProps {
   /** A request to start hands-free (the tray's Start hands-free), handled once. */
   handsFreeRequest?: number;
   onHandsFreeRequest?(): void;
-  /** A spoken confirmation waiting (Confirming). Nothing raises one yet. */
-  confirming?: DockConfirm;
-  /** Catch me up: a spoken briefing. Shown only once something provides one. */
-  catchUp?: () => void;
+  /** Spoken approvals (shared/spokenApprovals.ts): App's, shared with the attention dock. */
+  approvals?: SpokenApprovals;
+  /** What waits for its confirmation now (Confirming), as App last rendered it. */
+  approval?: ApprovalState;
+  /** This device's own words (read-backs, briefings): App's, kept across pages. */
+  ownVoice?: OwnVoice;
+  /** Catch me up / What needs me: a briefing in the conversation, read aloud. By button,
+   * and by voice (the words said alone, in hands-free). */
+  briefing?: (kind: BriefingKind) => void;
+  /** This device's Spoken approvals setting, offered in the dock's Voice settings. */
+  spokenApprovals?: { on: boolean; set(on: boolean): void };
   /** A phone (PhoneVoice.tsx): the Talk row in place of the dock unless ⌨ Type was chosen,
    * and hands-free as a full-screen sheet. */
   phone?: PhoneVoiceProps;
@@ -206,6 +222,10 @@ export function VoiceDock(props: VoiceDockProps) {
   const sessionRef = useRef<VoiceSession>(undefined);
   const latest = useRef(props);
   latest.current = props;
+  /** This device's own words said lately (read-backs, briefings): echoes to drop. */
+  const ownSaid = useRef<string[]>([]);
+  /** Resumes for the hub's speaker paused while a spoken approval is under way. */
+  const afterApproval = useRef<(() => void)[]>([]);
   const pressedAt = useRef(0);
   const readyRef = useRef<() => Promise<boolean>>(async () => false);
   const wasRecording = useRef(false);
@@ -320,14 +340,82 @@ export function VoiceDock(props: VoiceDockProps) {
               });
             },
             hint: () => latest.current.hint,
-            spoken: () => latest.current.spoken(),
+            // What may come back as an echo: the replies, and this device's own words.
+            spoken: () => [...latest.current.spoken(), ...ownSaid.current],
             prepare: () => readyRef.current(),
             onChange: setState,
+            handBack: (result, text) =>
+              latest.current.approvals?.handBack(result as Json, text) ===
+              "confirming",
+            confirming: () => !!latest.current.approvals?.state,
+            confirmHeard: (text, utterance) =>
+              latest.current.approvals?.heard(text, utterance) ??
+              Promise.resolve(false),
+            briefing: (kind) =>
+              latest.current.briefing?.(
+                kind === "catchUp" ? "catch_up" : "needs_me",
+              ),
+            own: {
+              control: (control) => {
+                const own = latest.current.ownVoice;
+                if (!own || (control !== "quiet" && !own.reading)) return false;
+                return own.control(control);
+              },
+            },
           })
         : undefined,
     [capture, speaker, rpc],
   );
   sessionRef.current = session;
+
+  // This device's own words (OwnVoice): hands-free doesn't hear them (a read-back: not even
+  // with Listen while speaking); they are kept as echoes to drop; the hub's speaker on this
+  // device waits while they are said (until a spoken approval is over, for a read-back).
+  const ownVoice = props.ownVoice;
+  const [own, setOwn] = useState<OwnVoiceState | undefined>(ownVoice?.state);
+  useLayoutEffect(() => {
+    if (!ownVoice) return;
+    const changed = (next: OwnVoiceState) => {
+      setOwn(next);
+      session?.ownVoice({ playing: next.playing, strict: next.strict });
+      if (next.playing && next.text && !ownSaid.current.includes(next.text))
+        ownSaid.current = [...ownSaid.current, next.text].slice(-8);
+    };
+    changed(ownVoice.state);
+    return ownVoice.subscribe(changed);
+  }, [ownVoice, session]);
+  useEffect(() => {
+    if (!ownVoice) return;
+    ownVoice.duck = async (kind) => {
+      const info = speakerRef.current;
+      if (!speaker || !info?.playing || info.paused) return undefined;
+      await speaker.control("pause").catch(() => {});
+      const resume = () => void speaker.control("resume").catch(() => {});
+      if (kind === "readback") {
+        afterApproval.current.push(resume);
+        return undefined;
+      }
+      return resume;
+    };
+    return () => {
+      ownVoice.duck = undefined;
+    };
+  }, [ownVoice, speaker]);
+  // A spoken approval over: what it kept paused goes on, and hands-free hears again.
+  const approvals = props.approvals;
+  useEffect(() => {
+    if (!approvals) return;
+    approvals.onEnd = () => {
+      session?.releaseKept();
+      const resumes = afterApproval.current;
+      afterApproval.current = [];
+      for (const resume of resumes) resume();
+      session?.recheck();
+    };
+    return () => {
+      approvals.onEnd = undefined;
+    };
+  }, [approvals, session]);
 
   // The session hears of the speaker as it reports, at once (it gates the microphone), and
   // starts from what it did before the dock was on screen: a reply read while another page
@@ -359,6 +447,10 @@ export function VoiceDock(props: VoiceDockProps) {
       mounted.current = false;
       quietly(session?.end());
       quietly(host.voiceArm?.(false));
+      // Another conversation, page or workspace: a spoken approval under way ends with it.
+      const approvals = latest.current.approvals;
+      quietly(approvals?.cancel("left"));
+      approvals?.forget();
     };
   }, [props.context, session, host]);
 
@@ -513,6 +605,17 @@ export function VoiceDock(props: VoiceDockProps) {
   const disabled = !props.allowed || !props.connected;
   // Busy: a recording is being opened, recognized or sent; a new one waits for it.
   const busy = !!session && !session.idle && !recording;
+  // Hands-free ended (its button, "stop listening", a lost connection): a spoken approval
+  // under way is cancelled, said on screen, and the session is let go.
+  const wasHandsFree = useRef(false);
+  useEffect(() => {
+    if (wasHandsFree.current && !handsFree) {
+      const approvals = latest.current.approvals;
+      quietly(approvals?.cancel("left"));
+      approvals?.forget();
+    }
+    wasHandsFree.current = handsFree;
+  }, [handsFree]);
 
   const toggleHandsFree = useCallback(async () => {
     if (!session) return;
@@ -525,6 +628,9 @@ export function VoiceDock(props: VoiceDockProps) {
         await host.voiceArm?.(false);
         return;
       }
+      // Spoken approvals: the session is asked for as hands-free starts, so the first
+      // message has it.
+      latest.current.approvals?.prepare();
       await session.begin();
     } catch (error) {
       latest.current.onError(error);
@@ -561,6 +667,7 @@ export function VoiceDock(props: VoiceDockProps) {
   }, [sheetOpen, onSheet]);
 
   const quiet = useCallback(() => {
+    latest.current.ownVoice?.stop();
     void speaker?.control("stop").catch(latest.current.onError);
   }, [speaker]);
 
@@ -574,16 +681,39 @@ export function VoiceDock(props: VoiceDockProps) {
       reading?.thread ? readingText?.(reading.thread, reading.seq) : undefined,
     [reading?.thread, reading?.seq, readingText],
   );
+  // Confirming: a spoken approval waits. The dock says what it listens for (a phone's sheet
+  // says the read-back in large words), and its countdown once the window opened.
+  const approval = props.approval;
+  const tick = useTicking(approval?.phase === "open");
+  const left = approval ? confirmTimeLeft(approval, tick) : undefined;
+  const confirming: DockConfirm | undefined = approval && {
+    what:
+      props.phone && handsFree
+        ? `“${approval.proposal.readback}”`
+        : approval.phase === "reading"
+          ? "Reading the request back…"
+          : approval.phase === "answering"
+            ? "Answering…"
+            : `Listening for “${approval.proposal.confirm_phrase}” or “never mind”`,
+    heard: approval.heard,
+    closesAt: approval.closesAt,
+    windowMs: approval.windowMs,
+    onCancel: () => quietly(latest.current.approvals?.cancel("never mind")),
+  };
+  const ownPlaying = !!own?.playing;
   const modelled: DockModel = dockModel({
     phase: state.phase,
     mode: state.mode,
     partial: state.partial,
     deaf: state.deaf,
     heard: state.heard,
-    speaking: playing,
-    reading: readingWords,
+    speaking: playing || ownPlaying,
+    reading: ownPlaying && own?.text ? `“${own.text}”` : readingWords,
     awaiting: awaiting?.text,
-    confirming: props.confirming,
+    confirming: confirming && {
+      what: confirming.what,
+      seconds: props.phone && handsFree ? left?.seconds : undefined,
+    },
     hint: handsFreeHint(
       document.documentElement.dataset.platform || "",
       document.documentElement.dataset.mobile === "true",
@@ -798,6 +928,18 @@ export function VoiceDock(props: VoiceDockProps) {
           },
         ]
       : []),
+    ...(props.spokenApprovals && capture
+      ? [
+          {
+            key: "spoken-approvals",
+            label: "Spoken approvals",
+            hint: SPOKEN_APPROVALS_DETAIL,
+            pressed: props.spokenApprovals.on,
+            onSelect: () =>
+              props.spokenApprovals!.set(!props.spokenApprovals!.on),
+          },
+        ]
+      : []),
     ...(screenReader
       ? [
           {
@@ -888,8 +1030,15 @@ export function VoiceDock(props: VoiceDockProps) {
       </span>
     );
 
-  const confirming = props.confirming;
   const phone = props.phone;
+  // A briefing being read: its line, Quiet and Skip (the phone's mini voice bar).
+  const briefingRead =
+    own?.playing || own?.paused
+      ? own.kind === "briefing"
+        ? own
+        : undefined
+      : undefined;
+  const brief = props.briefing;
   const sheet =
     phone && handsFree ? (
       <HandsFreeSheet
@@ -905,7 +1054,10 @@ export function VoiceDock(props: VoiceDockProps) {
           ) : undefined
         }
         attention={phone.attention}
-        confirm={confirming && <ConfirmCountdown confirm={confirming} />}
+        confirm={
+          confirming &&
+          (phone.confirm || <ConfirmCountdown confirm={confirming} />)
+        }
         headset={
           badge && listenWhileSpeaking
             ? "Headphones · talk any time to interrupt"
@@ -930,7 +1082,15 @@ export function VoiceDock(props: VoiceDockProps) {
           cancel={() => quietly(session?.end())}
           handsFree={() => void toggleHandsFree()}
           quiet={quiet}
-          catchUp={props.catchUp}
+          catchUp={brief && (() => brief("catch_up"))}
+          briefing={
+            briefingRead && {
+              text: briefingRead.text || "",
+              at: (briefingRead.index ?? 0) + 1,
+              of: briefingRead.count ?? 1,
+              skip: () => void ownVoice?.control("skip"),
+            }
+          }
           confirm={
             confirming && (
               <div className="phone-voice-confirm">
@@ -998,13 +1158,41 @@ export function VoiceDock(props: VoiceDockProps) {
             </button>
           )}
           {badge}
-          {props.catchUp && (
+          {brief && model.state !== "confirming" && (
+            <>
+              <button
+                type="button"
+                className="voice-dock-button"
+                aria-label="Catch me up"
+                title="A line per worker, read aloud: what they did and what waits"
+                onClick={() => brief("catch_up")}
+                data-voice-catch-up
+              >
+                <Newspaper size={14} aria-hidden="true" />
+                <span className="voice-dock-button-words">Catch me up</span>
+              </button>
+              <button
+                type="button"
+                className="voice-dock-button"
+                aria-label="What needs me"
+                title="Only what waits for you, read aloud"
+                onClick={() => brief("needs_me")}
+                data-voice-needs-me
+              >
+                <BellRing size={14} aria-hidden="true" />
+                <span className="voice-dock-button-words">What needs me</span>
+              </button>
+            </>
+          )}
+          {briefingRead && (
             <button
               type="button"
               className="voice-dock-button"
-              onClick={props.catchUp}
+              aria-label="Skip to the next line of the briefing"
+              title="Skip: the next line of the briefing"
+              onClick={() => void ownVoice?.control("skip")}
             >
-              Catch me up
+              Skip ›
             </button>
           )}
           {state.mode === "push" &&
@@ -1076,41 +1264,46 @@ export function VoiceDock(props: VoiceDockProps) {
   );
 }
 
-/** Confirming's countdown: the time left to say the confirmation, and its buttons. */
+/** Confirming's countdown: the time left to say the confirmation (none until the read-back
+ * was said), and Never mind. Its Confirm is the request card's (VoiceConfirmCard.tsx). */
 export function ConfirmCountdown({ confirm }: { confirm: DockConfirm }) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 250);
-    return () => clearInterval(timer);
-  }, []);
-  const left = Math.max(0, confirm.closesAt - now);
-  const share = confirm.windowMs > 0 ? left / confirm.windowMs : 0;
+  const now = useTicking(confirm.closesAt !== undefined);
+  const left =
+    confirm.closesAt === undefined
+      ? undefined
+      : Math.max(0, confirm.closesAt - now);
+  const share =
+    left === undefined ? 1 : confirm.windowMs > 0 ? left / confirm.windowMs : 0;
   return (
     <div className="voice-dock-confirm">
       <span className="voice-dock-countdown">
-        closes in <b>{Math.ceil(left / 1000)}s</b>
+        {left === undefined ? (
+          "opens once read back"
+        ) : (
+          <span>
+            closes in <b>{Math.ceil(left / 1000)}s</b>
+          </span>
+        )}
         <span
           className="voice-dock-countdown-bar"
           role="progressbar"
           aria-label="Time left to confirm"
           aria-valuemin={0}
           aria-valuemax={Math.round(confirm.windowMs / 1000)}
-          aria-valuenow={Math.ceil(left / 1000)}
+          aria-valuenow={
+            left === undefined
+              ? Math.round(confirm.windowMs / 1000)
+              : Math.ceil(left / 1000)
+          }
         >
           <i style={{ width: `${Math.round(share * 100)}%` }} />
         </span>
       </span>
       <button
         type="button"
-        className="voice-dock-button confirm"
-        onClick={confirm.onConfirm}
-      >
-        {confirm.confirmLabel}
-      </button>
-      <button
-        type="button"
         className="voice-dock-button"
         onClick={confirm.onCancel}
+        data-voice-never-mind
       >
         Never mind
       </button>

@@ -149,6 +149,42 @@ describe("the dock's state and words", () => {
   });
 });
 
+/** A spoken approval as App hands it to the dock: its state, and the controller's cancel. */
+function approvalProps(confirm: DockConfirm) {
+  const approval = {
+    proposal: {
+      token: "t".repeat(32),
+      attn_id: "perm-3",
+      revision: 42,
+      thread: "web",
+      thread_name: "web",
+      reason: "permission",
+      option: "allow",
+      verb: "allow",
+      readback:
+        "web wants to run git push origin twr/web. Say confirm allow, or never mind.",
+      confirm_phrase: "confirm allow",
+      expires_at: new Date(Date.now() + 20_000).toISOString(),
+      window_ms: 20_000,
+    },
+    heard: confirm.heard || "allow web to push",
+    phase: confirm.closesAt === undefined ? "reading" : "open",
+    closesAt: confirm.closesAt,
+    windowMs: confirm.windowMs,
+  };
+  return {
+    approval,
+    approvals: {
+      state: approval,
+      cancel: async () => confirm.onCancel(),
+      forget: () => {},
+      prepare: () => {},
+      handBack: () => undefined,
+      heard: async () => false,
+    },
+  };
+}
+
 describe("the dock on screen", () => {
   let unmount: (() => Promise<void>) | undefined;
   afterEach(async () => {
@@ -239,7 +275,7 @@ describe("the dock on screen", () => {
             onError: (error: unknown) => {
               errors.push(error);
             },
-            confirming: confirm,
+            ...(confirm ? approvalProps(confirm) : {}),
             ...props,
           } as any),
         ),
@@ -367,20 +403,17 @@ describe("the dock on screen", () => {
     expect(dock.speakerOps).toEqual(["silence", "silence"]);
   });
 
-  it("waits for a confirmation with its countdown and buttons (Confirming)", async () => {
-    const onConfirm = vi.fn();
+  it("waits for a confirmation with its countdown and Never mind (Confirming)", async () => {
     const onCancel = vi.fn();
     const dock = await mount({
-      what: "Allow web to run git push",
+      what: "Listening for “confirm allow” or “never mind”",
       closesAt: Date.now() + 7_000,
       windowMs: 10_000,
-      confirmLabel: "Confirm allow",
-      onConfirm,
       onCancel,
     });
     expect(dock.state()).toBe("confirming");
     expect(dock.words()).toContain("Waiting for confirmation");
-    expect(dock.words()).toContain("Allow web to run git push");
+    expect(dock.words()).toContain("confirm allow");
     expect(dock.find(".voice-dock-countdown")!.textContent).toContain("7s");
     expect(
       dock.find('[role="progressbar"]')!.getAttribute("aria-valuenow"),
@@ -388,13 +421,9 @@ describe("the dock on screen", () => {
     const buttons = dock
       .find(".voice-dock-confirm")!
       .querySelectorAll("button");
-    expect(buttons.map((b) => b.textContent)).toEqual([
-      "Confirm allow",
-      "Never mind",
-    ]);
+    // Confirm is the request card's, under its arming: the dock has Never mind.
+    expect(buttons.map((b) => b.textContent)).toEqual(["Never mind"]);
     await dock.click(buttons[0] as FakeElement);
-    expect(onConfirm).toHaveBeenCalledTimes(1);
-    await dock.click(buttons[1] as FakeElement);
     expect(onCancel).toHaveBeenCalledTimes(1);
     // Without one, the dock is idle again.
     await dock.render(undefined);

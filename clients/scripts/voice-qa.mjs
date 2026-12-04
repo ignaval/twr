@@ -7,7 +7,9 @@
 //
 // Checks: push to talk fills an editable draft; explicit Send marks it spoken; the reply is
 // read aloud by the app's own speaker (a command engine that logs what it is given); a
-// transcript that reads as a mode change is held for confirmation, nothing sent.
+// transcript that reads as a mode change is held for confirmation, nothing sent; "Catch me
+// up" said alone in hands-free, and the dock's What needs me, show a briefing in the
+// conversation and send nothing to the orchestrator.
 import { floatTestWindow } from "./hyprland-window.mjs";
 import { _electron as electron } from "@playwright/test";
 import { stopFixture } from "./fixture-cleanup.mjs";
@@ -401,6 +403,45 @@ try {
   );
   await app.close();
   app = undefined;
+
+  // 4. Briefings: "Catch me up" said alone in hands-free is a briefing, never a message;
+  // the dock's What needs me is one too. Each shows as a block in the conversation.
+  const quietBefore = twr("events", orchestrator.id).split("\n").length;
+  ({ app } = await launch(recording("catch-up", "Catch me up.")));
+  page = await app.firstWindow();
+  await page.getByRole("button", { name: "Hands-free voice" }).click();
+  await page
+    .locator(".briefing-block")
+    .filter({ hasText: "Catch me up" })
+    .waitFor({ timeout: 60000 });
+  await page
+    .locator(".briefing-block .briefing-summary")
+    .filter({ hasNotText: "Asking the hub" })
+    .first()
+    .waitFor({ timeout: 20000 });
+  await page
+    .getByRole("button", { name: "Stop hands-free voice" })
+    .first()
+    .click();
+  await page.locator('.voice-dock[data-state="idle"]').waitFor();
+  await page.getByRole("button", { name: "What needs me" }).click();
+  await page
+    .locator(".briefing-block")
+    .filter({ hasText: "What needs me?" })
+    .waitFor({ timeout: 20000 });
+  const briefingRows = await page.locator(".briefing-block").count();
+  assert.equal(briefingRows, 2, "two briefings in the conversation");
+  await wait(1000);
+  assert.equal(
+    twr("events", orchestrator.id).split("\n").length,
+    quietBefore,
+    "a briefing sends nothing to the orchestrator",
+  );
+  console.log(
+    "PASS: spoken and tapped briefings showed in the conversation; nothing was sent",
+  );
+  await app.close();
+  app = undefined;
   console.log("Voice QA passed");
 } catch (error) {
   if (current) {
@@ -410,6 +451,7 @@ try {
           ".voice-dock",
           ".voice-bar",
           ".voice-confirm",
+          ".briefing-block",
           ".error-banner",
           "[role=alert]",
         ]

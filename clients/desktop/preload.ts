@@ -22,6 +22,8 @@ const api: DesktopAPI = {
   voiceTranscribe: (recording, hint, options) =>
     ipcRenderer.invoke("twr:voice-transcribe", recording, hint, options),
   voiceSpeaker: (op) => ipcRenderer.invoke("twr:voice-speaker", op),
+  voiceSay: (text) => ipcRenderer.invoke("twr:voice-say", text),
+  voiceSayStop: () => ipcRenderer.invoke("twr:voice-say-stop"),
   screenReader: () => ipcRenderer.invoke("twr:screen-reader"),
   readAloudVoices: {
     list: () => ipcRenderer.invoke("twr:voices-list"),

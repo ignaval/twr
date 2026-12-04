@@ -149,8 +149,15 @@ nothing waiting the dock isn't there. On a phone, the **Needs you** tab is the s
 view.
 
 **The voice dock**, under it and right above the message box, is always there: it says what
-voice is doing (Hold to talk, Listening, Thinking, Speaking) and holds the microphone,
-hands-free, read aloud and the voice settings. See [voice.md](voice.md).
+voice is doing (Hold to talk, Listening, Thinking, Speaking, Waiting for confirmation) and
+holds **Catch me up** and **What needs me**, the microphone, hands-free, read aloud and the
+voice settings (with **Spoken approvals**). See [voice.md](voice.md). A briefing shows in the
+conversation as a block of its own, a row per worker that opens its drawer
+([briefings](voice.md#briefings)). While a spoken approval waits, the attention dock shows its
+request as **Confirm by voice**, with the read-back, the countdown, **Confirm allow** and
+**Never mind**, and the next request as one line; a request the hub answers on screen only
+carries a 🔒 **Screen only** badge ([confirming a spoken
+answer](voice.md#confirming-a-spoken-answer)).
 
 **A worker in the conversation.** A hub update about a worker (a report, a request, a run of
 routine updates) and an orchestrator reply's section about one are drawn in the worker's
@@ -731,8 +738,9 @@ The app adds a menu bar item on macOS and a tray icon on Linux. It shows how man
 items need you in every workspace of the connected hub, lists up to five of them (the
 shown workspace's first, under their workspace's name when there are several) and has
 quick actions for **Start Hands-Free** (it brings the window forward, opens the
-conversation and starts a [hands-free conversation](voice.md) with the orchestrator), Launch
-at Login, background mode, updates and Quit.
+conversation and starts a [hands-free conversation](voice.md) with the orchestrator), **Catch
+Me Up** (it brings the window forward and shows a [briefing](voice.md#briefings) in the
+orchestrator's conversation, read aloud), Launch at Login, background mode, updates and Quit.
 Choosing an item shows the window, switches to its workspace and opens it in Needs you.
 The Dock icon (macOS) and Unity-style launchers (Linux) show the same count as a badge.
 The shown workspace's items are live; the others' are read every 15 seconds, as the

@@ -158,6 +158,12 @@ export interface NativeVoice {
   speaker?(
     op: "start" | "stop" | "pause" | "resume" | "skip" | "silence",
   ): Promise<SpeakerState & { running: boolean }>;
+  /**
+   * Says `text` once with the platform's voice, from the phone's own words (a spoken
+   * approval's read-back, a briefing): resolves once said or stopped (`stopSaying`).
+   */
+  say?(text: string): Promise<void>;
+  stopSaying?(): Promise<void>;
 }
 
 /** A `VoiceCapture` over the platform's own recognizer. */
@@ -202,7 +208,15 @@ const words = (text: string) =>
     .filter(Boolean);
 
 export type LocalCommand =
-  "quiet" | "pause" | "resume" | "skip" | "repeat" | "end" | "cancel";
+  | "quiet"
+  | "pause"
+  | "resume"
+  | "skip"
+  | "repeat"
+  | "end"
+  | "cancel"
+  | "catchUp"
+  | "needsMe";
 
 const LOCAL: Record<string, LocalCommand> = {
   stop: "quiet",
@@ -230,6 +244,10 @@ const LOCAL: Record<string, LocalCommand> = {
   "never mind": "cancel",
   nevermind: "cancel",
   cancel: "cancel",
+  // Briefings (docs/voice.md#briefings): answered by the hub, never sent as a message.
+  "catch me up": "catchUp",
+  "brief me": "catchUp",
+  "what needs me": "needsMe",
 };
 
 /**
@@ -847,6 +865,17 @@ export interface VoiceSubmitResult {
   action?: string;
   heard?: string;
   reason?: string;
+  [key: string]: unknown;
+}
+
+/** What a transcript heard while a spoken approval waits became (SpokenApprovals.heard):
+ * false, no approval waits after all. */
+export type ConfirmHeard = "dropped" | "cancelled" | "sent" | false;
+
+/** This device saying twr's own words (OwnVoice): a read-back, a briefing. */
+export interface OwnVoiceLike {
+  /** A control said while it reads; false: nothing of its own was being said. */
+  control(control: "quiet" | "pause" | "resume" | "skip" | "repeat"): boolean;
 }
 
 export interface VoiceSessionDeps {
@@ -864,6 +893,24 @@ export interface VoiceSessionDeps {
   /** What was read aloud lately (the orchestrator's last messages), for echo checks. */
   spoken(): string[];
   onChange(state: VoiceSessionState): void;
+  /**
+   * A hand-back of a spoken message (`say`'s `{action: "confirm"}`): true when it became a
+   * spoken approval waiting for its confirmation (SpokenApprovals.handBack), so it is not
+   * offered for review and what this session paused stays paused until it is over.
+   */
+  handBack?(result: VoiceSubmitResult, text: string): boolean;
+  /** Whether a spoken approval waits for its confirmation now. */
+  confirming?(): boolean;
+  /** A transcript while one waits: only the confirmation, "never mind", Quiet and "stop
+   * listening" mean anything then (SpokenApprovals.heard). */
+  confirmHeard?(
+    text: string,
+    utterance: { startedAt?: number; whilePlaying: boolean },
+  ): Promise<ConfirmHeard>;
+  /** "Catch me up", "what needs me" said alone: a briefing, never a message. */
+  briefing?(kind: "catchUp" | "needsMe"): void;
+  /** This device's own words being said (a briefing): Skip, Repeat and Quiet are theirs. */
+  own?: OwnVoiceLike;
 }
 
 export interface VoiceSessionState {
@@ -874,7 +921,15 @@ export interface VoiceSessionState {
   /** The last thing heard, and what became of it. */
   heard?: {
     text: string;
-    outcome: "draft" | "sent" | "confirm" | "control" | "echo" | "empty";
+    outcome:
+      | "draft"
+      | "sent"
+      | "confirm"
+      | "control"
+      | "echo"
+      | "empty"
+      /** Sent to the hub as a spoken approval's confirmation. */
+      | "answer";
   };
   /** A transcript the hub handed back to confirm (it reads as an answer or a mode change). */
   confirm?: { text: string; reason: string };
@@ -928,6 +983,15 @@ export class VoiceSession {
   };
   /** Utterances begun (speech started) and not yet handled: the hold lasts until none is. */
   private pending = 0;
+  /** When each utterance begun and not yet recognized started (ms, `Date.now()`). */
+  private starts: number[] = [];
+  /** This device says twr's own words (OwnVoice); `ownStrict`: a read-back, which keeps
+   * hands-free deaf whatever its options, and for the echo tail after (`strictTail`). */
+  private ownPlaying = false;
+  private ownStrict = false;
+  private strictTail = false;
+  /** A spoken approval keeps the speaker this session paused paused until it is over. */
+  private kept = false;
   /** A message was sent while the speaker was held: it goes past what it was reading. */
   private sentWhileHeld = false;
   /** Whether the speaker played (or may have) while these utterances were spoken. */
@@ -973,13 +1037,30 @@ export class VoiceSession {
     this.options = { ...this.options, ...patch };
     this.updateDeaf();
   }
-  /** Whether hands-free stops listening while the device's own voice plays. */
+  /** Whether hands-free stops listening while the device's own voice plays: unless it
+   * listens while speaking, and always for a read-back (its echo tail too) and while a
+   * spoken approval waits for its confirmation. */
   private get gated() {
     return (
       this.s.mode === "hands-free" &&
       this.s.phase !== "off" &&
-      !this.options.listenWhileSpeaking
+      (!this.options.listenWhileSpeaking || this.strict)
     );
+  }
+  private get strict() {
+    return this.ownStrict || this.strictTail || !!this.deps.confirming?.();
+  }
+  /**
+   * This device says twr's own words (OwnVoice): hands-free doesn't hear them, and for the
+   * echo tail after. `strict` (a spoken approval's read-back, which says the confirmation
+   * phrase itself): not even with `listenWhileSpeaking`.
+   */
+  ownVoice(state: { playing: boolean; strict: boolean }) {
+    const wasStrict = this.ownStrict;
+    this.ownPlaying = state.playing;
+    this.ownStrict = state.playing && state.strict;
+    if (wasStrict && !this.ownStrict) this.strictTail = true;
+    this.updateDeaf();
   }
   /**
    * Hands-free goes deaf while this device's voice plays (one it can see: a speaker of this
@@ -988,14 +1069,16 @@ export class VoiceSession {
    */
   private updateDeaf() {
     const sp = this.s.speaker;
-    const playing = Boolean(sp && !sp.unknown && sp.playing && !sp.paused);
+    const playing =
+      Boolean(sp && !sp.unknown && sp.playing && !sp.paused) || this.ownPlaying;
     if (!this.gated) {
       this.listenAgain();
       return;
     }
     if (playing) {
       if (this.deafUntil === Infinity) return;
-      if (this.pending > 0) {
+      // Its own words can't wait for the user (nor be paused): deaf at once.
+      if (this.pending > 0 && !this.ownPlaying) {
         // The user spoke first: the reply waits until what they said is handled. (Deafening
         // the microphone now would drop their utterance half heard.)
         if (!this.held && this.deps.speaker) {
@@ -1008,8 +1091,23 @@ export class VoiceSession {
       clearTimeout(this.deafTimer);
       this.deafTimer = undefined;
       this.deafUntil = Infinity;
+      if (this.ownPlaying && this.starts.length) {
+        // Utterances under way as its own words start are cut: a capture that goes deaf
+        // drops them (no transcript follows); one that can't has theirs dropped as they come.
+        const cut = this.starts.length;
+        this.starts = [];
+        this.pending = Math.max(0, this.pending - cut);
+        if (!this.deps.capture.setDeaf) this.dropping += cut;
+      }
       this.deps.capture.setDeaf?.(true);
-      if (!this.s.deaf) this.set({ deaf: true, partial: "" });
+      if (!this.s.deaf)
+        this.set({
+          deaf: true,
+          partial: "",
+          ...(this.s.phase === "hearing" && this.pending === 0
+            ? { phase: this.after() }
+            : {}),
+        });
       return;
     }
     if (this.deafUntil !== Infinity) return;
@@ -1021,6 +1119,7 @@ export class VoiceSession {
   }
   /** Hands-free hears again. */
   private listenAgain() {
+    this.strictTail = false;
     clearTimeout(this.deafTimer);
     this.deafTimer = undefined;
     this.deafUntil = 0;
@@ -1051,13 +1150,15 @@ export class VoiceSession {
           this.dropping--;
           return;
         }
+        const startedAt = this.starts.shift();
         this.busy = this.busy.then(() => {
-          if (current()) return this.heard(text, generation);
+          if (current()) return this.heard(text, generation, startedAt);
         });
       },
       error: (message) => {
         if (!current()) return;
         if (this.dropping > 0) this.dropping--;
+        else this.starts.shift();
         this.busy = this.busy.then(() => {
           if (current()) return this.failed(message);
         });
@@ -1070,11 +1171,12 @@ export class VoiceSession {
       return;
     }
     this.pending++;
+    this.starts.push(Date.now());
     const sp = this.s.speaker;
     // A speaker this device can't see (another one of this computer speaks for it) may be
     // playing: it is paused all the same, and what is heard is checked for its echo.
     const playing = Boolean(sp?.unknown) || Boolean(sp?.playing && !sp.paused);
-    if (playing) this.heardWhilePlaying = true;
+    if (playing || this.ownPlaying) this.heardWhilePlaying = true;
     if (playing && !this.held && this.deps.speaker) {
       this.held = true;
       this.barged = true;
@@ -1108,7 +1210,7 @@ export class VoiceSession {
     }
     await this.done({ phase: "error", error: message });
   }
-  private async heard(raw: string, generation: number) {
+  private async heard(raw: string, generation: number, startedAt?: number) {
     const text = raw.trim();
     if (!text) {
       await this.done({ heard: undefined });
@@ -1125,6 +1227,35 @@ export class VoiceSession {
       return;
     }
     const control = localCommand(text);
+    // A spoken approval waits: only its confirmation, "never mind", Quiet and "stop
+    // listening" mean anything now. Anything else goes to the hub as heard, which answers
+    // only the exact phrase.
+    if (
+      this.deps.confirming?.() &&
+      this.deps.confirmHeard &&
+      control !== "quiet" &&
+      control !== "end"
+    ) {
+      const outcome = await this.deps.confirmHeard(text, {
+        startedAt,
+        whilePlaying: this.heardWhilePlaying,
+      });
+      if (generation !== this.generation) return;
+      if (outcome !== false) {
+        await this.done({
+          heard: {
+            text,
+            outcome:
+              outcome === "dropped"
+                ? "echo"
+                : outcome === "cancelled"
+                  ? "control"
+                  : "answer",
+          },
+        });
+        return;
+      }
+    }
     if (control) {
       await this.applyControl(control);
       if (generation !== this.generation) return;
@@ -1138,6 +1269,16 @@ export class VoiceSession {
     try {
       const result = await this.deps.submit(text);
       if (generation !== this.generation) return;
+      if (result.action === "confirm" && this.deps.handBack?.(result, text)) {
+        // A spoken approval: its read-back is said now, and what this session paused for
+        // the user waits until it is over.
+        this.keepHold();
+        await this.done({
+          heard: { text, outcome: "confirm" },
+          confirm: undefined,
+        });
+        return;
+      }
       if (result.action === "confirm") {
         // Nothing was sent: what was being read goes on.
         await this.done({
@@ -1166,29 +1307,40 @@ export class VoiceSession {
       this.barged = false;
       this.sentWhileHeld = false;
     };
+    // A briefing being said takes Skip, Repeat, Pause and Go on; Quiet stops it too.
+    const mine = this.deps.own;
     switch (control) {
       case "quiet":
         own();
+        mine?.control("quiet");
         await speaker?.control("stop");
         await speaker?.control("resume");
         break;
       case "pause":
         own();
+        if (mine?.control("pause")) break;
         await speaker?.control("pause");
         break;
       case "resume":
         own();
+        if (mine?.control("resume")) break;
         await speaker?.control("resume");
         break;
       case "skip":
         own();
+        if (mine?.control("skip")) break;
         await speaker?.control("skip");
         await speaker?.control("resume");
         break;
       case "repeat":
         own();
+        if (mine?.control("repeat")) break;
         await this.deps.repeat?.();
         await speaker?.control("resume");
+        break;
+      case "catchUp":
+      case "needsMe":
+        this.deps.briefing?.(control);
         break;
       case "cancel":
         this.set({ confirm: undefined });
@@ -1197,6 +1349,25 @@ export class VoiceSession {
         await this.deps.capture.cancel();
         break;
     }
+  }
+  /** A spoken approval began: the speaker this session paused for the user stays paused
+   * until `releaseKept` (it would talk over the read-back and the confirmation). */
+  private keepHold() {
+    if (!this.held) return;
+    this.held = false;
+    this.barged = false;
+    this.kept = true;
+  }
+  /** The spoken approval is over: the speaker it kept paused goes on. */
+  releaseKept() {
+    if (!this.kept) return;
+    this.kept = false;
+    void this.deps.speaker?.control("resume").catch(() => {});
+  }
+  /** Something it has to say is over: hands-free listens again after the echo tail (a
+   * spoken approval that ended may have kept it deaf). */
+  recheck() {
+    this.updateDeaf();
   }
   /** Resumes the speaker this session paused; `skip`: past the message it was reading. */
   private async letGo(skip: boolean) {
@@ -1300,6 +1471,7 @@ export class VoiceSession {
       partial: "",
     });
     this.dropping = 0;
+    this.starts = [];
     this.listenAgain();
     try {
       if (this.deps.prepare && !(await this.deps.prepare())) {
@@ -1350,6 +1522,8 @@ export class VoiceSession {
     } finally {
       this.pending = 0;
       this.dropping = 0;
+      this.starts = [];
+      this.releaseKept();
       this.sentWhileHeld = false;
       await this.letGo(false);
       this.ending--;

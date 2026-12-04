@@ -117,14 +117,19 @@ box), for a keyboard, a switch or a screen reader that can't hold. Hands-free op
 **hands-free sheet**,
 full screen, for walking: a large orb and the state in words (Listening, Thinking,
 Speaking), what you say or what is read aloud in large type, the request that waits as one
-large card with its buttons (a spoken answer is never an answer; a voice approval asks in
-the same card with its countdown), and ✕ to leave hands-free (as Esc and Android's back
+large card with its buttons (a spoken answer is never an answer; with **Spoken approvals**
+on, a [voice approval](voice.md#confirming-a-spoken-answer) asks in the same card: the
+read-back in large type, its countdown, and large **Confirm allow** and **Never mind**
+buttons), and ✕ to leave hands-free (as Esc and Android's back
 do). While the phone reads aloud the Talk button is **Quiet**, and on the sheet a tap
 anywhere but a button is Quiet. The sheet asks the screen to stay awake where the web view
 offers it (the Screen Wake Lock API; Android's web view may not, and the screen then sleeps
 as usual); the phone can't tell headphones, so the sheet says nothing about them. **Catch me
-up** beside Talk asks for a spoken briefing of the workspace; it shows only once the hub
-offers briefings. **⌨ Type** shows the message box and the voice dock below.
+up** beside Talk asks for a [briefing](voice.md#briefings) of the workspace: it shows in the
+conversation, a row per worker that opens its peek, and is read aloud while the Talk row is a
+small voice bar (the line said, **Quiet** and **Skip ›**). **Dictate** keeps its place in the
+row for a keyboard or a screen reader. **⌨ Type** shows the message box and the voice dock
+below.
 
 Voice is in the **voice dock**, the row right above the message box, as on the desktop
 ([voice.md](voice.md)): it says what voice is doing (Hold to talk, Listening, Thinking,
@@ -211,7 +216,7 @@ The gateway accepts `--push-config /absolute/push.json`. That file and any priva
 }
 ```
 
-Omit either provider if unused. Enable remote push in the app after configuring it. Registration is scoped to a device and workspace. After opt-in, the active hub refreshes its registration, without prompting again, each time a workspace connects (the first connection, switching workspace in the app, and every reconnect) and on foreground resume, so every workspace you open on the phone can notify it. Token-change events also update the active opted-in hub; a closed hub client cannot submit late requests through another hub’s connection. Device grants hide admin sections and disable terminals when those capabilities were not granted. Notifications use the shared attention policy, hold delays and rate gap; resolved requests are suppressed and active foreground viewers are excluded. Payloads contain routing metadata, not prompts, tool commands or request summaries. Tapping opens Needs you; notification buttons never approve a request. A notification's **Brief me** button opens the conversation instead and asks for a spoken catch-up there (once the hub offers briefings; until then it only opens the conversation). It is on the app's local notifications, on iOS remote pushes (their APNs payload names the app's category, `aps.category` `twr-attention`) and on Android's relay of a push that arrives while the app is open. A push that arrives while the Android app is in the background or not running is shown by the system from its FCM `notification` block, without Brief me: a data-only message, which the app would post with the button, would not be shown at all once the app is not running. Opening the app or tapping a notification removes twr's delivered notifications, and a new push for a hub's workspace replaces the one still shown: APNs `apns-collapse-id` and `thread-id` and the FCM `tag` are a hash of the gateway id and workspace, which carries no content.
+Omit either provider if unused. Enable remote push in the app after configuring it. Registration is scoped to a device and workspace. After opt-in, the active hub refreshes its registration, without prompting again, each time a workspace connects (the first connection, switching workspace in the app, and every reconnect) and on foreground resume, so every workspace you open on the phone can notify it. Token-change events also update the active opted-in hub; a closed hub client cannot submit late requests through another hub’s connection. Device grants hide admin sections and disable terminals when those capabilities were not granted. Notifications use the shared attention policy, hold delays and rate gap; resolved requests are suppressed and active foreground viewers are excluded. Payloads contain routing metadata, not prompts, tool commands or request summaries. Tapping opens Needs you; notification buttons never approve a request. A notification's **Brief me** button opens the conversation instead and asks for a briefing there, read aloud ([briefings](voice.md#briefings)). It is on the app's local notifications, on iOS remote pushes (their APNs payload names the app's category, `aps.category` `twr-attention`) and on Android's relay of a push that arrives while the app is open. A push that arrives while the Android app is in the background or not running is shown by the system from its FCM `notification` block, without Brief me: a data-only message, which the app would post with the button, would not be shown at all once the app is not running. Opening the app or tapping a notification removes twr's delivered notifications, and a new push for a hub's workspace replaces the one still shown: APNs `apns-collapse-id` and `thread-id` and the FCM `tag` are a hash of the gateway id and workspace, which carries no content.
 
 Dark is the first-launch default. Appearance controls in the hub sheet and pairing screen are local preferences available to every device scope; they do not require hub admin access. Native system bars and backgrounds follow Dark, Light and System. The phone app shares the desktop app's stylesheet, and its [contrast](desktop.md#workflows-and-cli-coverage): in Dark and Light every control's edge and state reads at 3:1 against what is beside it (fields, the message field, checkboxes and switches, the Talk button and the ⌨ Type pill, the Needs you badge, the selected segment, the pressed Ctrl key above the terminal, the focus ring). Keyboard-visible layouts hide the Talk row and retain a reachable dismiss-keyboard control.
 

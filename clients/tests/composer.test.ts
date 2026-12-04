@@ -4514,13 +4514,16 @@ describe("the phone's single screen", () => {
     expect(app().find(".phone-voice-hint").textContent).toBe(
       "Hold to talk · tap for hands-free",
     );
-    // Catch me up waits for a briefing to give (step 4): until then its place is Dictate's,
-    // dictation by a plain tap for whoever can't hold Talk.
+    // Catch me up takes the row's left place; Dictate, dictation by a plain tap for whoever
+    // can't hold Talk, stays for a keyboard or a screen reader (shown once focused).
     expect(
       app()
         .all(".phone-voice button")
         .map((button) => button.textContent),
-    ).toEqual(["Dictate", "", "Type"]);
+    ).toEqual(["Catch me up", "", "Type", "Dictate"]);
+    expect(app().find(".phone-voice-dictate").className).toContain(
+      "sr-only-focusable",
+    );
     expect(app().find(".phone-voice-dictate").getAttribute("aria-label")).toBe(
       "Dictate a draft",
     );

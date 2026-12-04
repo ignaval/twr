@@ -357,6 +357,13 @@ export interface DesktopAPI {
    * Hands-free then leaves live reading as it was instead of turning it on (VoiceDock.tsx).
    */
   screenReader?(): Promise<boolean>;
+  /**
+   * Says `text` once on this computer (`twr voices try` with the read-aloud voice): a
+   * spoken approval's read-back, a briefing's lines. Resolves once it was said or stopped
+   * (`voiceSayStop`); rejects when it can't be said (shared/localSpeech.ts).
+   */
+  voiceSay?(text: string): Promise<void>;
+  voiceSayStop?(): Promise<void>;
   /** Voice mode with the platform's own recognizer and voice (mobile). */
   nativeVoice?: import("./voice").NativeVoice;
   /** Settings › Read-aloud voice: this device's voices and twr's natural ones. */

@@ -6,8 +6,6 @@
 // it and the app behind is inert. It asks the screen to stay awake while it shows, where
 // the web view can (the Screen Wake Lock API).
 import {
-  createContext,
-  useContext,
   useEffect,
   useId,
   useMemo,
@@ -19,6 +17,7 @@ import { createPortal } from "react-dom";
 import { AudioLines, Loader, Mic, ShieldQuestion, X } from "lucide-react";
 import { useCoveredModal, useModal } from "./a11y";
 import { AttentionCard } from "./AttentionViews";
+import { SheetCovered, useSheetCovered } from "./sheetCovered";
 import { dockIndex, dockOrder } from "./crew";
 import type { DockModel } from "./voiceDockState";
 import type { Attention, Json, Thread } from "./types";
@@ -97,10 +96,6 @@ function useWakeLock(on: boolean) {
     return keepScreenOn(wakeLock);
   }, [on]);
 }
-
-/** Something (a dialog the card opened, a link's confirmation) lies over the hands-free
- * sheet: its request card answers nothing meanwhile, and arms afresh once it is gone. */
-const SheetCovered = createContext(false);
 
 const orbIcons: Record<DockModel["state"], ReactNode> = {
   idle: <Mic size={44} aria-hidden="true" />,
@@ -200,7 +195,11 @@ export function HandsFreeSheet({
         </div>
         {problem}
         {confirm ? (
-          <div className="hands-free-card hands-free-confirm">{confirm}</div>
+          <div className="hands-free-card hands-free-confirm">
+            <SheetCovered.Provider value={covered}>
+              {confirm}
+            </SheetCovered.Provider>
+          </div>
         ) : (
           attention && (
             <div className="hands-free-card">
@@ -258,7 +257,7 @@ export function SheetAttention({
   rpc: (method: string, params?: Json) => Promise<Json>;
   fail: (e: unknown) => void;
 }) {
-  const covered = useContext(SheetCovered);
+  const covered = useSheetCovered();
   const ordered = useMemo(() => dockOrder(items), [items]);
   const [shownId, setShownId] = useState<string>();
   const lastIndex = useRef(0);

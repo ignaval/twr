@@ -62,6 +62,9 @@ export interface PhoneVoiceProps {
   onSheet?(open: boolean): void;
   /** The request the hands-free sheet shows, as one large card. */
   attention?: ReactNode;
+  /** A spoken approval's card (VoiceConfirmCard), shown in the sheet in place of the
+   * request while it waits. */
+  confirm?: ReactNode;
   /** The workspace, named in the hands-free sheet's title. */
   place?: string;
 }
@@ -96,6 +99,7 @@ export function PhoneTalk({
   handsFree,
   quiet,
   catchUp,
+  briefing,
   confirm,
   onType,
   problem,
@@ -117,6 +121,9 @@ export function PhoneTalk({
   handsFree(): void;
   quiet(): void;
   catchUp?: () => void;
+  /** A briefing being read aloud: the line said, where it is, and Skip. The row is then a
+   * mini voice bar (Quiet, Skip). */
+  briefing?: { text: string; at: number; of: number; skip(): void };
   /** Confirming: what is confirmed, its countdown and its buttons (VoiceDock's). */
   confirm?: ReactNode;
   onType(): void;
@@ -255,101 +262,152 @@ export function PhoneTalk({
       {problem}
       {review}
       {confirm}
-      <div className="phone-voice-row">
-        {catchUp ? (
-          <button type="button" className="phone-voice-side" onClick={catchUp}>
-            Catch me up
-          </button>
-        ) : (
-          dictate || (
-            <span className="phone-voice-side spacer" aria-hidden="true" />
-          )
-        )}
-        <button
-          type="button"
-          className={`phone-talk ${recording ? "recording" : ""}`}
-          style={{ "--voice-level": String(level) } as React.CSSProperties}
-          aria-label={label}
-          aria-describedby="twr-phone-voice-hint"
-          aria-pressed={recording || undefined}
-          // Not `disabled`: a button disabled mid-press (busy as dictation opens) would lose
-          // the press. What it can do now is the gesture's to tell (talkGesture.ts).
-          aria-disabled={
-            (!speaking && !recording && (thinking || busy || !canTalk)) ||
-            undefined
-          }
-          onPointerDown={down}
-          onPointerMove={(event) =>
-            apply(
-              talkMove(
-                gesture.current,
-                {
-                  pointerId: event.pointerId,
-                  x: event.clientX,
-                  y: event.clientY,
-                  inside: inside(event),
-                },
-                performance.now(),
-              ),
-            )
-          }
-          onPointerUp={(event) =>
-            apply(
-              talkUp(
-                gesture.current,
-                { pointerId: event.pointerId, inside: inside(event) },
-                ctx,
-                performance.now(),
-              ),
-            )
-          }
-          onPointerCancel={(event) =>
-            apply(
-              talkCancel(gesture.current, performance.now(), event.pointerId),
-            )
-          }
-          onLostPointerCapture={(event) =>
-            apply(
-              talkCancel(gesture.current, performance.now(), event.pointerId),
-            )
-          }
-          onContextMenu={(event) => event.preventDefault()}
-          onClick={() =>
-            apply(talkClick(gesture.current, ctx, performance.now()))
-          }
-          data-voice-talk
-        >
-          {speaking ? (
-            <VolumeX size={28} aria-hidden="true" />
-          ) : (
-            icons[model.state]
-          )}
-        </button>
-        <button
-          type="button"
-          className="phone-voice-side"
-          aria-label="Type a message"
-          title="Type: show the message box and the keyboard"
-          onClick={onType}
-        >
-          <Keyboard size={16} aria-hidden="true" />
-          Type
-        </button>
-      </div>
-      <p
-        className="phone-voice-hint"
-        id="twr-phone-voice-hint"
-        role="status"
-        aria-live="polite"
-      >
-        {model.state !== "idle" && (
-          <span className="phone-voice-state">
-            {speaking ? "Speaking · tap to quiet" : model.title}
-          </span>
-        )}
-        <span className="phone-voice-detail">{hint}</span>
-      </p>
-      {catchUp && dictate}
+      {briefing ? (
+        <>
+          <div className="phone-mini-voice" data-state="speaking">
+            <span className="voice-orb" aria-hidden="true">
+              <AudioLines size={18} aria-hidden="true" />
+            </span>
+            <span className="phone-mini-words">
+              <span className="phone-mini-state">
+                Speaking · {briefing.at}/{briefing.of}
+              </span>
+              <span className="phone-mini-line">“{briefing.text}”</span>
+            </span>
+            <button
+              type="button"
+              className="phone-voice-side"
+              aria-label="Quiet: stop reading the briefing"
+              onClick={quiet}
+            >
+              <VolumeX size={15} aria-hidden="true" /> Quiet
+            </button>
+            <button
+              type="button"
+              className="phone-voice-side ghost"
+              aria-label="Skip to the next line"
+              onClick={briefing.skip}
+            >
+              Skip ›
+            </button>
+          </div>
+          <p className="phone-voice-hint" role="status" aria-live="polite">
+            <span className="phone-voice-detail">
+              Say “skip”, “repeat” or “stop”
+            </span>
+          </p>
+        </>
+      ) : (
+        <>
+          <div className="phone-voice-row">
+            {catchUp ? (
+              <button
+                type="button"
+                className="phone-voice-side"
+                onClick={catchUp}
+              >
+                Catch me up
+              </button>
+            ) : (
+              dictate || (
+                <span className="phone-voice-side spacer" aria-hidden="true" />
+              )
+            )}
+            <button
+              type="button"
+              className={`phone-talk ${recording ? "recording" : ""}`}
+              style={{ "--voice-level": String(level) } as React.CSSProperties}
+              aria-label={label}
+              aria-describedby="twr-phone-voice-hint"
+              aria-pressed={recording || undefined}
+              // Not `disabled`: a button disabled mid-press (busy as dictation opens) would lose
+              // the press. What it can do now is the gesture's to tell (talkGesture.ts).
+              aria-disabled={
+                (!speaking && !recording && (thinking || busy || !canTalk)) ||
+                undefined
+              }
+              onPointerDown={down}
+              onPointerMove={(event) =>
+                apply(
+                  talkMove(
+                    gesture.current,
+                    {
+                      pointerId: event.pointerId,
+                      x: event.clientX,
+                      y: event.clientY,
+                      inside: inside(event),
+                    },
+                    performance.now(),
+                  ),
+                )
+              }
+              onPointerUp={(event) =>
+                apply(
+                  talkUp(
+                    gesture.current,
+                    { pointerId: event.pointerId, inside: inside(event) },
+                    ctx,
+                    performance.now(),
+                  ),
+                )
+              }
+              onPointerCancel={(event) =>
+                apply(
+                  talkCancel(
+                    gesture.current,
+                    performance.now(),
+                    event.pointerId,
+                  ),
+                )
+              }
+              onLostPointerCapture={(event) =>
+                apply(
+                  talkCancel(
+                    gesture.current,
+                    performance.now(),
+                    event.pointerId,
+                  ),
+                )
+              }
+              onContextMenu={(event) => event.preventDefault()}
+              onClick={() =>
+                apply(talkClick(gesture.current, ctx, performance.now()))
+              }
+              data-voice-talk
+            >
+              {speaking ? (
+                <VolumeX size={28} aria-hidden="true" />
+              ) : (
+                icons[model.state]
+              )}
+            </button>
+            <button
+              type="button"
+              className="phone-voice-side"
+              aria-label="Type a message"
+              title="Type: show the message box and the keyboard"
+              onClick={onType}
+            >
+              <Keyboard size={16} aria-hidden="true" />
+              Type
+            </button>
+          </div>
+          <p
+            className="phone-voice-hint"
+            id="twr-phone-voice-hint"
+            role="status"
+            aria-live="polite"
+          >
+            {model.state !== "idle" && (
+              <span className="phone-voice-state">
+                {speaking ? "Speaking · tap to quiet" : model.title}
+              </span>
+            )}
+            <span className="phone-voice-detail">{hint}</span>
+          </p>
+          {catchUp && dictate}
+        </>
+      )}
     </section>
   );
 }

@@ -15,6 +15,8 @@ import { attentionKindLabel } from "./connectivity";
 import { dockIndex, dockOrder } from "./crew";
 import { scrollCue } from "./scrollCue";
 import type { Attention, Json, Thread } from "./types";
+import type { ApprovalState } from "./spokenApprovals";
+import { ScreenOnlyBadge, VoiceConfirmCard } from "./VoiceConfirmCard";
 
 const cardKey = (item: Attention) => item.attn_id + ":" + item.revision;
 
@@ -56,6 +58,9 @@ export function stepWords(
  * (focus went into the dock or you stepped to it): one that slid into the place of a request
  * answered elsewhere takes no number key until then. The stepper and the expand control sit
  * in a bar of their own, outside the card, so stepping keeps focus where it was.
+ *
+ * While a spoken approval waits (`approval`), the dock stays on its request, shown as
+ * Confirm by voice (VoiceConfirmCard), with the next request as a one-line peek under it.
  */
 export const AttentionDock = memo(function AttentionDock({
   items,
@@ -69,6 +74,7 @@ export const AttentionDock = memo(function AttentionDock({
   setExpanded,
   expandedView,
   obscured = false,
+  approval,
 }: {
   items: Attention[];
   threads: Thread[];
@@ -88,11 +94,26 @@ export const AttentionDock = memo(function AttentionDock({
   /** Something covers the dock (a dialog, the sidebar drawer, the palette, an inspector
    * over the conversation): its cards answer nothing until it is uncovered. */
   obscured?: boolean;
+  /** A spoken approval waiting for its confirmation: the dock pins its request. */
+  approval?: {
+    state: ApprovalState;
+    onConfirm(item: Attention): Promise<void>;
+    onCancel(): void;
+  };
 }) {
   const ordered = useMemo(() => dockOrder(items), [items]);
   const [shownId, setShownId] = useState<string>();
   const lastIndex = useRef(0);
-  const index = dockIndex(ordered, shownId, lastIndex.current);
+  const pinned = approval?.state.proposal.attn_id;
+  const pinnedItem = pinned
+    ? ordered.find((item) => item.attn_id === pinned)
+    : undefined;
+  if (pinnedItem && shownId !== pinned) setShownId(pinned);
+  const index = dockIndex(
+    ordered,
+    pinnedItem ? pinned : shownId,
+    lastIndex.current,
+  );
   lastIndex.current = index;
   const shown = ordered[index];
   // Pinned to the request on screen, whichever way it got there (the first shown, the one
@@ -174,6 +195,50 @@ export const AttentionDock = memo(function AttentionDock({
       {said}
     </span>
   );
+  if (approval) {
+    const next =
+      ordered.find((item, i) => i > index && item.attn_id !== pinned) ||
+      ordered.find((item) => item.attn_id !== pinned);
+    const nextAt = next ? ordered.indexOf(next) + 1 : 0;
+    const name = (id: string) => threads.find((t) => t.id === id)?.name;
+    return (
+      <section
+        className="attention-dock confirming"
+        aria-label="Needs you"
+        data-bar="none"
+      >
+        {live}
+        <div className="attention-dock-item">
+          <VoiceConfirmCard
+            approval={approval.state}
+            item={pinnedItem}
+            threadName={
+              approval.state.proposal.thread_name ||
+              name(approval.state.proposal.thread) ||
+              "a worker"
+            }
+            readOnly={readOnly}
+            obscured={obscured}
+            variant="dock"
+            onConfirm={approval.onConfirm}
+            onCancel={approval.onCancel}
+          />
+        </div>
+        {next && (
+          <p className="attention-dock-next">
+            <span className="attention-dock-next-at">
+              Next · {nextAt} of {count}
+            </span>
+            <span className="attention-dock-next-what">
+              <b>{name(next.thread) || "twr"}</b>{" "}
+              {(next.summary || "").trim().split("\n")[0]}
+            </span>
+            {next.screen_only && <ScreenOnlyBadge reason={next.screen_only} />}
+          </p>
+        )}
+      </section>
+    );
+  }
   if (!expanded && !shown) return live;
   const loopSetup = !expanded && !!shown.loop_setup;
   return (

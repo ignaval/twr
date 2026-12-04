@@ -801,6 +801,10 @@ function register() {
     voices!.preview(voice, lang),
   );
   handle("voices-preview-stop", () => voices?.stopPreview());
+  // twr's own words on this computer (a spoken approval's read-back, a briefing), with the
+  // read-aloud voice (shared/localSpeech.ts).
+  handleWithEnvironment("voice-say", (text) => voices!.say(text));
+  handle("voice-say-stop", () => voices?.stopSaying());
   handle("voices-system", () => {
     // macOS's Spoken Content settings, where its Premium and Enhanced voices download.
     if (process.platform !== "darwin") throw new Error("Only on macOS");
