@@ -470,19 +470,26 @@ describe("styles that keep controls usable", () => {
       ),
     ).toContain("min-height: 44px");
   });
-  it("lays the open drawer's scrim over the phone's tab bar", () => {
-    const tabs = Number(
-      /z-index: (\d+)/.exec(rule(mobile, ".mobile-tabs"))![1],
-    );
+  it("stacks a phone's sheets: the ⋯ sheet, the worker peek, hands-free, then dialogs", () => {
+    const z = (source: string, selector: string) =>
+      Number(/z-index: (\d+)/.exec(rule(source, selector))![1]);
+    // The ⋯ sheet (the sidebar) over its scrim, which covers the header and thumb zone.
     const scrim = rule(
       mobile,
       '  [data-mobile="true"] .app:not(.sidebar-hidden) > .sidebar-backdrop',
     );
     const drawer = mobile.slice(mobile.indexOf(scrim) + scrim.length);
-    expect(Number(/z-index: (\d+)/.exec(scrim)![1])).toBeGreaterThan(tabs);
-    expect(
-      Number(/\.sidebar \{\s*z-index: (\d+)/.exec(drawer)![1]),
-    ).toBeGreaterThan(Number(/z-index: (\d+)/.exec(scrim)![1]));
+    const sidebar = Number(/\.sidebar \{\s*z-index: (\d+)/.exec(drawer)![1]);
+    expect(sidebar).toBeGreaterThan(Number(/z-index: (\d+)/.exec(scrim)![1]));
+    // The worker peek over its own scrim, and over the ⋯ sheet.
+    const peek = z(mobile, '  [data-mobile="true"] .inspector.worker-drawer');
+    const peekScrim = z(mobile, '  [data-mobile="true"] .worker-drawer-scrim');
+    expect(peek).toBeGreaterThan(peekScrim);
+    expect(peekScrim).toBeGreaterThan(sidebar);
+    // Hands-free over everything but a dialog.
+    const handsFree = z(mobile, ".hands-free-sheet");
+    expect(handsFree).toBeGreaterThan(peek);
+    expect(handsFree).toBeLessThan(z(css, ".scrim"));
   });
   it("hides the conversation's jump to latest under Needs you expanded", () => {
     expect(

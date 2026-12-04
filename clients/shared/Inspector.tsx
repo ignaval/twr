@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
+  type PointerEvent,
   type RefObject,
 } from "react";
 import {
@@ -276,7 +277,8 @@ function DirectReply({
  * on screen: its colour, name, state and branch; ⤢ opens its whole conversation and ✕ (or
  * Esc) closes it, giving focus back to what opened it. Transcript shows what it says now and
  * takes a direct message; Details & loops holds its details, actions, requests and loops. On
- * a phone it is a sheet from the bottom.
+ * a phone it is a sheet from the bottom, over a scrim (App's, which a tap closes it on): its
+ * grab handle or header pulled down closes it as ✕ does.
  */
 export function Inspector({
   selectedThread,
@@ -403,6 +405,40 @@ export function Inspector({
     event.stopPropagation();
     close();
   };
+  // A sheet (a phone, a narrow window): pulled down by its handle or header, it follows the
+  // finger, and past 80 points it closes. Its buttons keep their own presses.
+  const pull = useRef<{ y: number; id: number }>(undefined);
+  const sheetGesture = {
+    onPointerDown(event: PointerEvent<HTMLElement>) {
+      if (
+        event.button !== 0 ||
+        (event.target as Element).closest?.("button, a, input, textarea") ||
+        !window.matchMedia?.("(max-width: 640px)").matches
+      )
+        return;
+      pull.current = { y: event.clientY, id: event.pointerId };
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    },
+    onPointerMove(event: PointerEvent<HTMLElement>) {
+      const start = pull.current;
+      if (!start || start.id !== event.pointerId) return;
+      // Only while pulled: a transform at rest would hold its fixed children.
+      drawer.current?.style.setProperty(
+        "translate",
+        `0 ${Math.max(0, event.clientY - start.y)}px`,
+      );
+    },
+    onPointerUp(event: PointerEvent<HTMLElement>) {
+      const start = pull.current;
+      pull.current = undefined;
+      drawer.current?.style.removeProperty("translate");
+      if (start && event.clientY - start.y > 80) close();
+    },
+    onPointerCancel() {
+      pull.current = undefined;
+      drawer.current?.style.removeProperty("translate");
+    },
+  };
   const git = gitWords(thread);
   const tabs: { id: DrawerTab; label: string }[] = [
     { id: "transcript", label: "Transcript" },
@@ -419,7 +455,12 @@ export function Inspector({
       onKeyDown={onKeyDown}
     >
       <PaneResize pane="inspector" />
-      <header className="worker-drawer-head">
+      <div
+        className="worker-drawer-grab"
+        aria-hidden="true"
+        {...sheetGesture}
+      />
+      <header className="worker-drawer-head" {...sheetGesture}>
         <span className="thread-color-dot" aria-hidden="true" />
         <div className="worker-drawer-title">
           <h2 className="thread-ink">{thread.name}</h2>

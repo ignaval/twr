@@ -28,7 +28,7 @@ type Respond = (
 type Dismiss = (item: Attention) => Promise<void>;
 
 /** Needs you: every workspace's requests, this one's live (or as last saved, offline). The
- * attention dock's expanded view (AttentionDock.tsx), and a phone's Needs you tab. */
+ * attention dock's expanded view (AttentionDock.tsx), and a phone's Needs you badge. */
 export function NeedsYouView({
   hostId,
   connected,

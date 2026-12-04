@@ -19,6 +19,18 @@ export function useMediaQuery(query: string) {
   return matches;
 }
 
+/** Whether the app is laid out for a phone: the mobile app (`data-mobile`) in a window
+ * narrower than 800 points, followed as it turns or folds (LoopViews' `isPhone`, live). A
+ * tablet, a phone sideways or an unfolded foldable is laid out as on the desktop. */
+export function usePhone() {
+  const narrow = useMediaQuery("(max-width: 799px)");
+  return (
+    narrow &&
+    typeof document !== "undefined" &&
+    document.documentElement.dataset.mobile === "true"
+  );
+}
+
 /** Whether a foldable's left pane holds the sidebar (`data-fold="vertical"`, set by the
  * phone's layout as the posture changes). */
 function useFoldPane() {
@@ -39,9 +51,10 @@ function useFoldPane() {
 
 /** Whether the sidebar drawer is open, and whether the window is narrow (800 px or less).
  *
- * The sidebar is a drawer over the conversation at every width (the header's ≡, Ctrl/⌘ B, a
- * phone's More): it starts closed on every start and is never saved open, so the
- * conversation, its crew and its requests are what a window opens on. While open it is
+ * The sidebar is a drawer over the conversation at every width (the header's ≡, Ctrl/⌘ B; a
+ * phone's ⋯ and crew `+N`, where it is a sheet from the bottom): it starts closed on every
+ * start and is never saved open, so the conversation, its crew and its requests are what a
+ * window opens on. While open it is
  * modal (`sidebarModal`): the page behind it is inert (but for its scrim, which closes it),
  * focus stays in it, Esc closes it and focus goes back to what opened it. A foldable's left
  * pane, where the phone's stylesheet keeps it in place, is the exception: there it is a pane,

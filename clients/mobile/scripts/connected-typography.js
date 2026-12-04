@@ -131,20 +131,30 @@ try {
       checkTabs();
       await settle();
     }
-    const nav = document.querySelector(".mobile-tabs");
-    if (nav?.getBoundingClientRect().height) {
-      const bar = nav.getBoundingClientRect();
-      for (const label of nav.querySelectorAll("button > span")) {
-        const box = label.getBoundingClientRect();
+    // A phone's thumb zone (its Talk row, docs/mobile.md): at the largest text its
+    // buttons and words stay inside it and on screen.
+    const thumb = document.querySelector(".phone-voice");
+    if (thumb?.getBoundingClientRect().height) {
+      const row = thumb.getBoundingClientRect();
+      for (const control of thumb.querySelectorAll(
+        ".phone-voice-row > *, .phone-voice-hint",
+      )) {
+        const box = control.getBoundingClientRect();
         if (
-          box.top < bar.top - 1 ||
-          box.bottom > bar.bottom + 1 ||
-          box.width > label.parentElement.clientWidth + 1
+          box.top < row.top - 1 ||
+          box.bottom > row.bottom + 1 ||
+          box.left < -1 ||
+          box.right > innerWidth + 1 ||
+          control.scrollWidth > control.clientWidth + 1
         )
           throw new Error(
-            "Large navigation label overflows: " + label.textContent,
+            "Large Talk row control overflows: " +
+              (control.getAttribute("aria-label") || control.textContent),
           );
       }
+      // The message box from here: ⌨ Type, this device's choice from then on.
+      thumb.querySelector('[aria-label="Type a message"]')?.click();
+      await settle();
     }
     document.querySelector('[aria-label="Collapse terminals"]')?.click();
     restoreExpanded = true;

@@ -110,11 +110,11 @@ const stopMeasuring = window.twr.onEvent((message) => {
   });
 });
 const readiness = { workerId: worker.id, frameFlushes: 2 };
-const visible = (e) => e.getClientRects().length > 0;
-// The thread grid: a phone's Threads tab, else (an iPad) ⌘G, the grid's own toggle.
-const threadsTab = [...document.querySelectorAll(".mobile-tabs button")].find(
-  (e) => visible(e) && e.textContent === "Threads",
-);
+// The thread grid: a phone's ⋯ sheet's Thread grid (its actions are there while the sheet is
+// closed too), else (an iPad) ⌘G, the grid's own toggle.
+const threadsTab = [
+  ...document.querySelectorAll("#twr-sidebar .sidebar-action"),
+].find((e) => e.textContent === "Thread grid");
 if (threadsTab) threadsTab.click();
 else
   document.dispatchEvent(

@@ -5,6 +5,7 @@ import {
   Bell,
   ChevronDown,
   Menu,
+  MoreHorizontal,
   PanelRightClose,
   PanelRightOpen,
   Settings2,
@@ -46,6 +47,11 @@ export function workspaceStatus(entry: WorkspaceEntry) {
  * New thread, Needs you, search, the thread grid and the shell). A worker's conversation,
  * opened in full, tints the header in the thread's colour and offers the way back (Esc); so
  * does any other page, named by where it goes back to.
+ *
+ * On a phone (`phone`) it is one row: the place, "<hub> · <workspace> ▾" (the hub's button,
+ * then the workspace menu), what waits on you as a badge that opens Needs you, and ⋯, which
+ * opens the sidebar as a sheet with the menu's actions at its top. The title is for screen
+ * readers there, the usage gauge is the sheet's Usage limits, and the drawer has no ≡.
  */
 export function AppHeader({
   sidebar,
@@ -72,6 +78,8 @@ export function AppHeader({
   otherHubsWaiting = 0,
   needsYou = false,
   openNeedsYou,
+  closeNeedsYou,
+  phone = false,
 }: {
   sidebar: boolean;
   setSidebar: Setter<boolean>;
@@ -100,6 +108,9 @@ export function AppHeader({
   /** Needs you is open. */
   needsYou?: boolean;
   openNeedsYou?: () => void;
+  closeNeedsYou?: () => void;
+  /** Laid out for a phone (App's `usePhone`). */
+  phone?: boolean;
 }) {
   const current = entries.find((entry) => entry.current);
   const name = current?.name || workspace;
@@ -149,6 +160,9 @@ export function AppHeader({
         >
           <Menu size={18} aria-hidden="true" />
         </button>
+        {phone && headerAccessory && (
+          <div className="topbar-accessory topbar-hub">{headerAccessory}</div>
+        )}
         <ActionsMenu
           className="workspace-menu"
           label={`Workspace ${name}${here ? `, ${here} waiting on you` : ""}${elsewhere ? `, ${elsewhere} waiting in other workspaces` : ""}: switch workspace`}
@@ -185,7 +199,7 @@ export function AppHeader({
             },
           ]}
         />
-        {away > 0 && !needsYou && openNeedsYou && (
+        {!phone && away > 0 && !needsYou && openNeedsYou && (
           <button
             type="button"
             className="topbar-needs-you"
@@ -249,7 +263,7 @@ export function AppHeader({
         ) : (
           <>
             <span className="orchestrator-mark" aria-hidden="true" />
-            <h1 className="topbar-title">Orchestrator</h1>
+            <h1 className="topbar-title topbar-orchestrator">Orchestrator</h1>
             {model && (
               <span className="topbar-model">
                 <span className="visually-hidden">, </span>· {model}
@@ -268,19 +282,36 @@ export function AppHeader({
           </span>
         )}
       </div>
-      {headerAccessory && (
+      {!phone && headerAccessory && (
         <div className="topbar-accessory">{headerAccessory}</div>
       )}
       <div className="topbar-actions">
-        <UsageButton
-          // Each workspace's limits from its own hub: a switch starts afresh.
-          // (Its own key: the read-aloud control beside it is keyed by workspace.)
-          key={`usage:${workspace}`}
-          rpc={rpc}
-          revision={usageRevision}
-          connected={connected}
-          onOpenPage={() => setSection("usage")}
-        />
+        {phone && (waiting > 0 || otherHubsWaiting > 0) && openNeedsYou && (
+          <button
+            type="button"
+            className="topbar-needs-you topbar-badge"
+            aria-label={`Needs you: ${waiting + otherHubsWaiting} waiting`}
+            aria-pressed={needsYou}
+            title={needsYou ? "Close Needs you" : "Open Needs you"}
+            onClick={needsYou ? closeNeedsYou : openNeedsYou}
+          >
+            <span className="topbar-badge-pill">
+              <AlertCircle size={13} aria-hidden="true" />
+              {waiting + otherHubsWaiting}
+            </span>
+          </button>
+        )}
+        {!phone && (
+          <UsageButton
+            // Each workspace's limits from its own hub: a switch starts afresh.
+            // (Its own key: the read-aloud control beside it is keyed by workspace.)
+            key={`usage:${workspace}`}
+            rpc={rpc}
+            revision={usageRevision}
+            connected={connected}
+            onOpenPage={() => setSection("usage")}
+          />
+        )}
         <button
           className="topbar-palette"
           aria-label="Commands"
@@ -291,11 +322,26 @@ export function AppHeader({
         >
           <kbd aria-hidden="true">{mac() ? "⌘K" : "Ctrl K"}</kbd>
         </button>
-        <ActionsMenu
-          className="conversation-menu"
-          label="More actions"
-          items={menu}
-        />
+        {phone ? (
+          <button
+            type="button"
+            className="icon-button topbar-more"
+            aria-label="More actions"
+            aria-haspopup="dialog"
+            aria-controls="twr-sidebar"
+            aria-expanded={sidebar}
+            title="Actions, workspaces, Manage and Settings"
+            onClick={() => setSidebar(true)}
+          >
+            <MoreHorizontal size={20} aria-hidden="true" />
+          </button>
+        ) : (
+          <ActionsMenu
+            className="conversation-menu"
+            label="More actions"
+            items={menu}
+          />
+        )}
       </div>
     </header>
   );

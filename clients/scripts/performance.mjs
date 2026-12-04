@@ -35,12 +35,15 @@ export async function performanceAudit(page, label, application) {
     name: "performance-audit",
     runtime: "fake",
   });
-  // The thread grid: a phone's Threads tab, else ⌘/Ctrl G.
-  const tabs = page
-    .locator(".mobile-tabs")
-    .getByRole("button", { name: "Threads", exact: true });
-  if (await tabs.isVisible()) await tabs.click();
-  else await page.keyboard.press("ControlOrMeta+g");
+  // The thread grid: a phone's ⋯ sheet's Thread grid, else ⌘/Ctrl G.
+  const more = page.locator(".topbar-more");
+  if (await more.isVisible()) {
+    await more.click();
+    await page
+      .locator("#twr-sidebar .sidebar-action")
+      .filter({ hasText: "Thread grid" })
+      .click();
+  } else await page.keyboard.press("ControlOrMeta+g");
   await page
     .locator(".thread-grid .thread-card")
     .filter({ hasText: "performance-audit" })

@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import type {
   DesktopEvent,
   EngineHub,
@@ -101,6 +109,8 @@ type HostOptions = {
   engineHubs?: EngineHub[];
   /** The CLI's commands (`catalog`). */
   catalog?: Json[];
+  /** A phone: the mobile app at 390 points (its speaker, too, says what it reads). */
+  phone?: boolean;
 };
 
 function fakeHost(options: HostOptions = {}) {
@@ -129,6 +139,15 @@ function fakeHost(options: HostOptions = {}) {
         voiceListeners.delete(callback);
       };
     },
+    // The phone's speaker (the gateway's, said on the phone): its controls are recorded.
+    ...(options.phone
+      ? {
+          speaker: async (op: string) => {
+            voiceOps.push("speaker:" + op);
+            return { running: true, playing: false, paused: false, queued: 0 };
+          },
+        }
+      : {}),
   };
   const host = {
     sent,
@@ -270,7 +289,18 @@ async function mount(
   for (const [key, value] of Object.entries(options.local || {}))
     localStorage.setItem(key, value);
   if (options.hub) document.documentElement.dataset.hub = options.hub;
-  if (options.mobile) document.documentElement.dataset.mobile = "true";
+  if (options.mobile || options.phone)
+    document.documentElement.dataset.mobile = "true";
+  // A phone's width: every `max-width` of 390 points or more matches.
+  if (options.phone)
+    (globalThis as any).window.matchMedia = (query: string) => ({
+      matches: Number(/max-width:\s*(\d+)px/.exec(query)?.[1] || 0) >= 390,
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+      addListener() {},
+      removeListener() {},
+    });
   if (options.fold) document.documentElement.dataset.fold = options.fold;
   const host = fakeHost(options);
   (window as any).twr = host;
@@ -1528,18 +1558,19 @@ describe("the orchestrator-first shell", () => {
     expect(app().find("#twr-sidebar").getAttribute("role")).toBeNull();
   });
 
-  it("keeps the phone's Needs you tab, as the dock's expanded view", async () => {
+  it("opens a phone's Needs you from the header's badge, as the dock's expanded view", async () => {
     await mounted.unmount();
-    mounted = await mount({ mobile: true });
+    mounted = await mount({ phone: true });
     await app().live("default", views.default, [
       request({ attn_id: "a1", thread: "w1" }),
     ]);
-    const tab = () => app().find(".mobile-tabs button", "Needs you");
-    expect(tab().textContent).toContain("1");
-    await app().click(tab());
-    expect(tab().getAttribute("aria-current")).toBe("page");
+    const badge = () => app().find(".topbar-badge");
+    expect(badge().getAttribute("aria-label")).toBe("Needs you: 1 waiting");
+    expect(badge().getAttribute("aria-pressed")).toBe("false");
+    await app().click(badge());
+    expect(badge().getAttribute("aria-pressed")).toBe("true");
     expect(app().all(".attention-dock.expanded .needs-inbox")).toHaveLength(1);
-    await app().click(app().find(".mobile-tabs button", "Chat"));
+    await app().click(badge());
     expect(app().all(".attention-dock.expanded")).toHaveLength(0);
     expect(app().all(".attention-dock")).toHaveLength(1);
   });
@@ -1795,7 +1826,7 @@ describe("thread navigation", () => {
   it("preserves mobile's details-first navigation and Enter to talk", async () => {
     await mounted.unmount();
     mounted = await mount({ mobile: true });
-    await app().click(app().find(".mobile-tabs button", "More"));
+    await app().drawer();
     await app().click(app().find(".sidebar .thread-card", "builder"));
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
     expect(app().find("#twr-inspector").getAttribute("aria-label")).toBe(
@@ -3991,5 +4022,327 @@ describe("the notice for a hub on another engine", () => {
       engineHubs: [],
     });
     expect(notice()).toHaveLength(0);
+  });
+});
+
+/* A phone (docs/mobile.md): one screen with no tab bar. The Talk button in the thumb zone
+ * (tap: hands-free and its sheet; hold: dictation into the message box), ⌨ Type for the
+ * box (kept per device), the header's badge and ⋯ for what the tabs held. */
+describe("the phone's single screen", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+  afterEach(async () => {
+    await mounted.unmount();
+  });
+  const request = (fields: Partial<Json>): Json => ({
+    revision: 1,
+    reason: "permission",
+    summary: "Run npm test",
+    options: ["allow", "deny"],
+    ...fields,
+  });
+  const voiceEvent = async (event: NativeVoiceEvent) => {
+    await app().act(async () => app().host.voiceEvent(event));
+    await app().settle();
+  };
+  const talk = () => app().find("[data-voice-talk]");
+  const sheet = () => app().all(".hands-free-sheet");
+  const pointer = async (node: FakeElement, type: string) => {
+    await app().act(async () => {
+      node.dispatchEvent(
+        new FakeEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          button: 0,
+        }),
+      );
+    });
+    await app().settle();
+  };
+  const speaking = (playing: boolean) =>
+    voiceEvent({
+      type: "speaker",
+      speaker: {
+        running: true,
+        playing,
+        paused: false,
+        queued: playing ? 1 : 0,
+      },
+    } as NativeVoiceEvent);
+
+  it("has no tab bar: the Talk row takes the message box's place", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    expect(app().all(".mobile-tabs")).toHaveLength(0);
+    expect(
+      app()
+        .all("nav")
+        .map((nav) => nav.getAttribute("aria-label")),
+    ).not.toContain("Main navigation");
+    const shell = app().find(".app");
+    expect(shell.className).toContain("phone");
+    expect(shell.getAttribute("data-input")).toBe("voice");
+    // The box stays in the page (its draft, its focus) but hidden until ⌨ Type.
+    expect(shell.getAttribute("data-composer")).toBe("hidden");
+    expect(app().all("form.composer")).toHaveLength(1);
+    expect(talk().getAttribute("aria-label")).toBe(
+      "Talk: tap for hands-free, hold to dictate",
+    );
+    expect(app().find(".phone-voice-hint").textContent).toBe(
+      "Hold to talk · tap for hands-free",
+    );
+    // Catch me up waits for a briefing to give (step 4): no button until then.
+    expect(
+      app()
+        .all(".phone-voice button")
+        .map((button) => button.textContent),
+    ).toEqual(["", "Type"]);
+    expect(app().find(".phone-voice", "Type")).toBeTruthy();
+    // The header: ⋯ opens the sheet (the phone's stylesheet hides the ≡).
+    expect(app().all(".topbar .conversation-menu")).toHaveLength(0);
+    expect(app().find(".topbar-more").getAttribute("aria-controls")).toBe(
+      "twr-sidebar",
+    );
+  });
+
+  it("starts hands-free at a tap of Talk, in a full-screen sheet that ✕ leaves", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().click(talk());
+    expect(app().host.voiceOps).toContain("start:hands-free");
+    const [dialog] = sheet();
+    expect(dialog.getAttribute("role")).toBe("dialog");
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    const title = app().document.getElementById(
+      dialog.getAttribute("aria-labelledby")!,
+    );
+    expect(title?.textContent).toBe("Hands-free · default");
+    // The app behind is inert; focus is in the sheet, on ✕.
+    expect((app().find(".app").parentElement as any)?.inert).toBe(true);
+    expect(app().document.activeElement?.getAttribute("aria-label")).toBe(
+      "Stop hands-free voice",
+    );
+    // Listening: what you say so far, in large type.
+    await voiceEvent({ type: "speechStart" });
+    await voiceEvent({ type: "partial", text: "how is the build" });
+    expect(dialog.getAttribute("data-state")).toBe("listening");
+    expect(app().find(".hands-free-say").textContent).toBe("how is the build");
+    await app().click(app().find(".hands-free-close"));
+    expect(sheet()).toHaveLength(0);
+    expect(app().find(".phone-voice").getAttribute("data-state")).toBe("idle");
+  });
+
+  it("makes the whole sheet Quiet while it speaks, but not its buttons", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    await app().click(talk());
+    await speaking(true);
+    expect(sheet()[0].getAttribute("data-state")).toBe("speaking");
+    expect(app().find(".hands-free-quiet").textContent).toBe(
+      "Tap anywhere: Quiet",
+    );
+    const quiets = () =>
+      app().host.voiceOps.filter((op) => op === "speaker:silence").length;
+    // The request, one large card with its buttons (no note: it walks).
+    const card = app().find(".hands-free-card .attention-card");
+    expect(card.textContent).toContain("Run npm test");
+    // A tap on its Allow is the card's (its 600 ms guard holds it), never Quiet.
+    await app().click(
+      app().find(".hands-free-card .attention-options button", "Allow"),
+    );
+    expect(quiets()).toBe(0);
+    expect(app().host.sent).toEqual([]);
+    // A tap anywhere else is.
+    await app().click(app().find(".hands-free-orb"));
+    expect(quiets()).toBe(1);
+    await app().click(app().find(".hands-free-quiet"));
+    expect(quiets()).toBe(2);
+    // Not while it listens: a stray tap does nothing.
+    await speaking(false);
+    await app().click(app().find(".hands-free-orb"));
+    expect(quiets()).toBe(2);
+  });
+
+  it("keeps the dock's card from answering while the sheet covers it", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    // The decision buttons are on screen as soon as they are drawn (the fake DOM has no
+    // layout to observe): the guard counts from there.
+    class Visible {
+      constructor(
+        private callback: (
+          entries: { isIntersecting: boolean; target: unknown }[],
+        ) => void,
+      ) {}
+      observe(target: unknown) {
+        this.callback([{ isIntersecting: true, target }]);
+      }
+      disconnect() {}
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+    }
+    const before = (window as any).IntersectionObserver;
+    (window as any).IntersectionObserver = Visible;
+    (globalThis as any).IntersectionObserver = Visible;
+    onTestFinished(() => {
+      (window as any).IntersectionObserver = before;
+      (globalThis as any).IntersectionObserver = before;
+    });
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    const armed = () =>
+      app()
+        .find(".attention-dock .attention-options")
+        .getAttribute("data-armed");
+    await app().wait(700);
+    expect(armed()).toBe("true");
+    // Behind the sheet it answers nothing, and its 600 ms start again once it goes.
+    await app().click(talk());
+    expect(armed()).toBe("false");
+    await app().click(app().find(".hands-free-close"));
+    expect(armed()).toBe("false");
+    await app().wait(700);
+    expect(armed()).toBe("true");
+  });
+
+  it("dictates at a hold of Talk: what was heard waits in the message box", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await pointer(talk(), "pointerdown");
+    await app().wait(380);
+    expect(app().host.voiceOps).toContain("start:push");
+    expect(app().find(".phone-voice").getAttribute("data-state")).toBe(
+      "listening",
+    );
+    await pointer(talk(), "pointerup");
+    expect(app().host.voiceOps).toContain("stop");
+    await voiceEvent({ type: "final", text: "Run the tests" });
+    expect(sheet()).toHaveLength(0);
+    // The box shows with the draft to edit and Send; the Talk row stays under it.
+    expect(app().find(".app").getAttribute("data-composer")).toBeNull();
+    expect(app().box().value).toBe("Run the tests");
+    expect(app().host.sent).toEqual([]);
+  });
+
+  it("shows the message box at ⌨ Type, and keeps that choice on this device", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().click(app().find(".phone-voice button", "Type"));
+    const shell = app().find(".app");
+    expect(shell.getAttribute("data-input")).toBe("type");
+    expect(shell.getAttribute("data-composer")).toBeNull();
+    expect(app().document.activeElement).toBe(app().box());
+    expect(localStorage.getItem("twr.phone.input")).toBe("type");
+    // The full dock is back above the box, with the way back to Talk.
+    expect(app().all("[data-voice-talk]")).toHaveLength(0);
+    expect(app().all("[data-voice-push]")).toHaveLength(1);
+    await mounted.unmount();
+    vi.resetModules();
+    mounted = await mount({
+      phone: true,
+      voice: true,
+      local: { "twr.phone.input": "type" },
+    });
+    expect(app().find(".app").getAttribute("data-input")).toBe("type");
+    await app().click(app().find('[aria-label="Back to the Talk button"]'));
+    expect(app().find(".app").getAttribute("data-input")).toBe("voice");
+    expect(app().find(".app").getAttribute("data-composer")).toBe("hidden");
+    expect(localStorage.getItem("twr.phone.input")).toBe("voice");
+    expect(app().all("[data-voice-talk]")).toHaveLength(1);
+  });
+
+  it("reaches every place the tab bar did", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    // Chat: the conversation is the one screen.
+    expect(app().all(".conversation-scroll")).toHaveLength(1);
+    // Needs you: the attention dock's card, its expanded view and the header's badge.
+    expect(app().all(".attention-dock .attention-card")).toHaveLength(1);
+    await app().click(app().find(".topbar-badge"));
+    expect(app().all(".attention-dock.expanded")).toHaveLength(1);
+    await app().click(app().find(".topbar-badge"));
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    // Threads: the crew strip opens a worker's peek…
+    await app().click(app().find(".crew .crew-chip", "builder"));
+    expect(app().find("#twr-inspector").getAttribute("aria-label")).toBe(
+      "Thread details: builder",
+    );
+    // …and its scrim closes it.
+    await app().click(app().find(".worker-drawer-scrim"));
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    // More: ⋯ opens the sidebar as a sheet, the header menu's actions first, then the
+    // threads, Manage and Settings.
+    const more = app().find(".topbar-more");
+    await app().click(more);
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+    const drawer = app().find("#twr-sidebar");
+    expect(drawer.getAttribute("role")).toBe("dialog");
+    const actions = app()
+      .all("#twr-sidebar .sidebar-action")
+      .map((node) => node.textContent);
+    expect(actions).toEqual(
+      expect.arrayContaining([
+        "Show tool calls",
+        "Usage limits",
+        "New thread",
+        "Needs you",
+        "Search conversations",
+        "Thread grid",
+      ]),
+    );
+    expect(app().all("#twr-sidebar .thread-card")).toHaveLength(2);
+    // Its Thread grid (the old Threads tab) closes the sheet and opens the grid.
+    await app().click(
+      app().find("#twr-sidebar .sidebar-action", "Thread grid"),
+    );
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+    expect(app().all(".thread-grid, .grid")).not.toHaveLength(0);
+    await app().click(app().find(".topbar-more"));
+    await app().click(app().find("#twr-sidebar .sidebar-action", "Needs you"));
+    expect(app().all(".attention-dock.expanded")).toHaveLength(1);
+    // Settings and Manage are the sheet's, as they were More's.
+    await app().click(app().find(".topbar-more"));
+    expect(
+      app().find("#twr-sidebar .sidebar-footer button", "Settings"),
+    ).toBeTruthy();
+    expect(app().find("#twr-sidebar .manage-nav summary").textContent).toBe(
+      "Manage",
+    );
+  });
+
+  it("opens the conversation for a notification's Brief me, Needs you for a tap", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    const open = (detail: Json) =>
+      app().act(async () => {
+        window.dispatchEvent(
+          new FakeEvent("twr:open-attention", { detail }) as unknown as Event,
+        );
+      });
+    await open({ workspace: "default" });
+    await app().settle();
+    expect(app().all(".attention-dock.expanded")).toHaveLength(1);
+    // Brief me: the orchestrator's conversation (its briefing comes with step 4).
+    await open({ workspace: "default", action: "brief" });
+    await app().settle();
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+  });
+
+  it("keeps the desktop's layout on a tablet", async () => {
+    mounted = await mount({ mobile: true, voice: true });
+    const shell = app().find(".app");
+    expect(shell.className).not.toContain("phone");
+    expect(shell.getAttribute("data-composer")).toBeNull();
+    expect(app().all("[data-voice-talk]")).toHaveLength(0);
+    expect(app().all("[data-voice-push]")).toHaveLength(1);
+    expect(app().all(".topbar-drawer")).toHaveLength(1);
+    expect(app().all(".topbar .conversation-menu")).toHaveLength(1);
   });
 });

@@ -147,9 +147,11 @@ export async function multiHubQA({
       }
     });
     assert.match(late, /closed/);
+    // The phone's ⋯ sheet, its Thread grid (docs/mobile.md: no tab bar).
+    await page.locator(".topbar-more").click();
     await page
-      .locator(".mobile-tabs")
-      .getByRole("button", { name: "Threads", exact: true })
+      .locator("#twr-sidebar .sidebar-action")
+      .filter({ hasText: "Thread grid" })
       .click();
     await expect(
       page
@@ -171,12 +173,8 @@ export async function multiHubQA({
     });
     for (let i = 0; i < 100 && !existsSync(join(home, "ws", "work.sock")); i++)
       await new Promise((r) => setTimeout(r, 100));
-    // The sidebar lists every workspace, re-read every 15 s while it shows: the More tab
-    // opens it.
-    await page
-      .locator(".mobile-tabs")
-      .getByRole("button", { name: "More", exact: true })
-      .click();
+    // The sidebar lists every workspace, re-read every 15 s while it shows: ⋯ opens it.
+    await page.locator(".topbar-more").click();
     const work = page.locator('.workspace-entry[data-workspace="work"]');
     await expect(work).toHaveCount(1, { timeout: 40000 });
     await work.locator(".workspace-orchestrator").click();
@@ -208,12 +206,18 @@ export async function multiHubQA({
     await expect(
       page.getByRole("button", { name: /^Remote hub settings:/ }),
     ).toHaveText("QA workstation", { timeout: 30000 });
+    // Needs you open: the ⋯ sheet's Needs you shows pressed (the header's badge only
+    // while something waits).
     await expect(
-      page.locator(".mobile-tabs").getByRole("button", { name: /Needs you/ }),
-    ).toHaveAttribute("aria-current", "page", { timeout: 30000 });
+      page
+        .locator("#twr-sidebar .sidebar-action")
+        .filter({ hasText: "Needs you" }),
+    ).toHaveAttribute("aria-pressed", "true", { timeout: 30000 });
+    // The phone's ⋯ sheet, its Thread grid (docs/mobile.md: no tab bar).
+    await page.locator(".topbar-more").click();
     await page
-      .locator(".mobile-tabs")
-      .getByRole("button", { name: "Threads", exact: true })
+      .locator("#twr-sidebar .sidebar-action")
+      .filter({ hasText: "Thread grid" })
       .click();
     await expect(
       page

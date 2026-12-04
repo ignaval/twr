@@ -11,6 +11,7 @@ import {
   Settings2,
 } from "lucide-react";
 import { MODAL_KEEP } from "./a11y";
+import type { MenuItem } from "./ActionsMenu";
 import { workspaceStatus } from "./AppHeader";
 import type { Setter, nav } from "./appHelpers";
 import { PaneResize } from "./LayoutOptions";
@@ -22,10 +23,11 @@ import type { Attention, Thread, ViewState } from "./types";
 import type { WorkspaceEntry } from "./workspaceTree";
 
 /** The sidebar: every workspace's threads, Manage, Commands and Settings. A drawer over the
- * app, closed until you open it (the header's ≡, Ctrl/⌘ B, a phone's More), modal while it
- * is open (`sidebarModal`), with its backdrop; it closes as you pick somewhere to go.
- * (Requests are the attention dock's, the grid is ⌘G's and the palette's, and a new thread
- * is the header's ⋯ and the palette's.) */
+ * app, closed until you open it (the header's ≡, Ctrl/⌘ B), modal while it is open
+ * (`sidebarModal`), with its backdrop; it closes as you pick somewhere to go. (Requests are
+ * the attention dock's, the grid is ⌘G's and the palette's, and a new thread is the
+ * header's ⋯ and the palette's.) On a phone it is the ⋯'s sheet, from the bottom: the
+ * header menu's actions (`actions`) come first, as buttons. */
 export function Sidebar({
   sidebar,
   setSidebar,
@@ -60,6 +62,7 @@ export function Sidebar({
   setPalette,
   version,
   setHovering,
+  actions,
 }: {
   sidebar: boolean;
   setSidebar: Setter<boolean>;
@@ -99,6 +102,8 @@ export function Sidebar({
   setPalette: Setter<boolean>;
   version?: string;
   setHovering: Setter<boolean>;
+  /** A phone's ⋯: the header menu's actions, at the top of the sheet. */
+  actions?: MenuItem[];
 }) {
   return (
     <>
@@ -144,6 +149,41 @@ export function Sidebar({
             <PanelLeftClose size={16} />
           </button>
         </div>
+        {actions && actions.length > 0 && (
+          <section
+            className="sidebar-actions"
+            aria-labelledby="twr-actions-heading"
+          >
+            <span
+              role="heading"
+              aria-level={2}
+              id="twr-actions-heading"
+              className="sidebar-actions-heading"
+            >
+              Actions
+            </span>
+            <div className="sidebar-actions-grid">
+              {actions.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  className={`sidebar-action ${item.danger ? "danger" : ""}`}
+                  aria-pressed={item.pressed}
+                  aria-haspopup={item.dialog ? "dialog" : undefined}
+                  disabled={item.disabled}
+                  onClick={() => {
+                    // Closed first: a dialog it opens gives focus back to the ⋯.
+                    setSidebar(false);
+                    item.onSelect();
+                  }}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
         <div className="threads-heading">
           <span role="heading" aria-level={2} id="twr-workspaces-heading">
             Workspaces

@@ -45,6 +45,7 @@ import {
   looksLikeInvitation,
 } from "../../shared/phone-pairing";
 import { HubKeyDetails } from "../../shared/HubKey";
+import { modalOpen } from "../../shared/a11y";
 import {
   notificationListeners,
   clearDeliveredNotifications,
@@ -263,6 +264,27 @@ function Mobile() {
             })
             .catch(() => {});
       }
+    });
+    return () => {
+      void listener.then((handle) => handle.remove());
+    };
+  }, []);
+  useEffect(() => {
+    // Android's back closes the top dialog or sheet (hands-free's, the ⋯ sheet, a form, the
+    // drawer) as Esc does; with none open it leaves the app, as back does by default.
+    const listener = NativeApp.addListener("backButton", ({ canGoBack }) => {
+      if (modalOpen()) {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        return;
+      }
+      if (canGoBack) window.history.back();
+      else void NativeApp.minimizeApp().catch(() => {});
     });
     return () => {
       void listener.then((handle) => handle.remove());

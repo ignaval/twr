@@ -572,19 +572,65 @@ export function controlPairs(
       on("raised"),
     );
   });
-  part("phone's tab bar", () => {
-    // The phone's tab bar: the current tab's pill, its edge on its fill and on the bar.
-    const pillRule = '.mobile-tabs button[aria-current="page"]::before';
-    const pill = paint(
-      decl(sheets.mobile, pillRule, "background"),
-      on("panel"),
+  part("phone's thumb zone and sheets", () => {
+    // A phone (mobile.css): the Talk button on the thumb zone's panel, its icon on its
+    // fill, red while dictating; the Catch me up and ⌨ Type pills' edges; the needs-you
+    // badge and its count; the ⋯ sheet's pressed action; hands-free's orb on its page.
+    const m = (selector: string, property: string) =>
+      decl(sheets.mobile, selector, property);
+    const panel = on("panel");
+    const talk = paint(m(".phone-talk", "background"), panel);
+    check("Talk button on the thumb zone", talk, panel);
+    check(
+      "Talk button's icon on it",
+      paint(m(".phone-talk", "color"), talk),
+      talk,
     );
-    const pillEdge = paint(
-      colorOf(decl(sheets.mobile, pillRule, "box-shadow")),
-      pill,
+    const dictating = '.phone-voice[data-state="listening"] .phone-talk';
+    const recording = paint(m(dictating, "background"), panel);
+    check("dictating Talk button on the thumb zone", recording, panel);
+    check(
+      "dictating Talk button's icon on it",
+      paint(m(dictating, "color"), recording),
+      recording,
     );
-    check("phone's current tab edge on its pill", pillEdge, pill);
-    check("phone's current tab edge on the bar", pillEdge, on("panel"));
+    const side = paint(colorOf(m(".phone-voice-side", "border")), panel);
+    check("Type button's edge on the thumb zone", side, panel);
+    check("Type button's edge on its fill", side, on("raised"));
+    const badge = paint(m(".topbar-badge-pill", "background"), on("bg"));
+    check("needs-you badge on the header", badge, on("bg"));
+    check(
+      "needs-you badge's count on it",
+      paint(m(".topbar-badge-pill", "color"), badge),
+      badge,
+      TEXT,
+    );
+    check(
+      "pressed ⋯ sheet action's edge on its fill",
+      paint(
+        m('.sidebar-action[aria-pressed="true"]', "border-color"),
+        on("raised"),
+      ),
+      on("raised"),
+    );
+    check(
+      "hands-free orb's ring on its page",
+      paint(colorOf(m(".hands-free-orb", "border")), on("bg")),
+      on("bg"),
+    );
+    check(
+      "hands-free confirming orb's ring on its page",
+      paint(
+        colorOf(
+          m(
+            '.hands-free-sheet[data-state="confirming"] .hands-free-orb',
+            "border",
+          ),
+        ),
+        on("bg"),
+      ),
+      on("bg"),
+    );
   });
   part("terminal", () => {
     // The terminal keeps its dark palette in every theme: its search field's edge, the

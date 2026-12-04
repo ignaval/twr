@@ -18,6 +18,7 @@ import {
   AudioLines,
   Download,
   Headphones,
+  KeyboardOff,
   Loader,
   Mic,
   MicOff,
@@ -28,6 +29,8 @@ import {
   X,
 } from "lucide-react";
 import { ActionsMenu, type MenuItem } from "./ActionsMenu";
+import { HandsFreeSheet } from "./HandsFreeSheet";
+import { PhoneTalk, type PhoneVoiceProps } from "./PhoneVoice";
 import { ReadAloudControl } from "./ReadAloudControl";
 import type { DesktopAPI, Json } from "./types";
 import {
@@ -153,6 +156,9 @@ export interface VoiceDockProps {
   confirming?: DockConfirm;
   /** Catch me up: a spoken briefing. Shown only once something provides one. */
   catchUp?: () => void;
+  /** A phone (PhoneVoice.tsx): the Talk row in place of the dock unless ⌨ Type was chosen,
+   * and hands-free as a full-screen sheet. */
+  phone?: PhoneVoiceProps;
 }
 
 export function VoiceDock(props: VoiceDockProps) {
@@ -482,6 +488,15 @@ export function VoiceDock(props: VoiceDockProps) {
       void toggleHandsFree();
   }, [request, session, toggleHandsFree]);
 
+  // A phone's hands-free is a sheet over the app: App keeps what it covers from answering.
+  const sheetOpen = !!props.phone && handsFree;
+  const onSheet = props.phone?.onSheet;
+  useEffect(() => {
+    if (!onSheet) return;
+    onSheet(sheetOpen);
+    return () => onSheet(false);
+  }, [sheetOpen, onSheet]);
+
   const quiet = useCallback(() => {
     void speaker?.control("stop").catch(latest.current.onError);
   }, [speaker]);
@@ -784,6 +799,63 @@ export function VoiceDock(props: VoiceDockProps) {
     );
 
   const confirming = props.confirming;
+  const phone = props.phone;
+  const sheet =
+    phone && handsFree ? (
+      <HandsFreeSheet
+        model={model}
+        level={level}
+        place={phone.place}
+        problem={
+          problem || review ? (
+            <>
+              {problem}
+              {review}
+            </>
+          ) : undefined
+        }
+        attention={phone.attention}
+        confirm={confirming && <ConfirmCountdown confirm={confirming} />}
+        headset={
+          badge && listenWhileSpeaking
+            ? "Headphones · talk any time to interrupt"
+            : undefined
+        }
+        onQuiet={quiet}
+        onLeave={() => void toggleHandsFree()}
+      />
+    ) : null;
+  if (phone && !phone.typing)
+    return (
+      <>
+        <PhoneTalk
+          model={model}
+          level={level}
+          recording={recording}
+          canTalk={!!session && !disabled && !handsFree}
+          canHandsFree={!!session && !disabled && props.conversationAllowed}
+          busy={busy}
+          press={() => void start()}
+          release={() => void session?.release().catch(props.onError)}
+          cancel={() => quietly(session?.end())}
+          handsFree={() => void toggleHandsFree()}
+          quiet={quiet}
+          catchUp={props.catchUp}
+          confirm={
+            confirming && (
+              <div className="phone-voice-confirm">
+                <span>{confirming.what}</span>
+                <ConfirmCountdown confirm={confirming} />
+              </div>
+            )
+          }
+          onType={() => phone.setTyping(true)}
+          problem={sheet ? null : problem}
+          review={sheet ? null : review}
+        />
+        {sheet}
+      </>
+    );
   return (
     <section
       className="voice-dock"
@@ -791,8 +863,8 @@ export function VoiceDock(props: VoiceDockProps) {
       aria-label="Voice"
       data-hands-free={handsFree || undefined}
     >
-      {problem}
-      {review}
+      {!sheet && problem}
+      {!sheet && review}
       <div className="voice-dock-row">
         {model.state === "speaking" ? (
           <button
@@ -816,6 +888,17 @@ export function VoiceDock(props: VoiceDockProps) {
         )}
         {confirming && <ConfirmCountdown confirm={confirming} />}
         <div className="voice-dock-actions">
+          {phone && (
+            <button
+              type="button"
+              className="voice-dock-button phone-voice-back"
+              aria-label="Back to the Talk button"
+              title="Hide the keyboard: talk instead"
+              onClick={() => phone.setTyping(false)}
+            >
+              <KeyboardOff size={15} aria-hidden="true" />
+            </button>
+          )}
           {badge}
           {props.catchUp && (
             <button
@@ -889,6 +972,7 @@ export function VoiceDock(props: VoiceDockProps) {
           )}
         </div>
       </div>
+      {sheet}
     </section>
   );
 }

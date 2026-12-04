@@ -163,7 +163,8 @@ import { Conversation, QueuedMessages, ShellRuns } from "./Conversation";
 import { ThreadGrid } from "./ThreadGrid";
 import { Inspector, type DrawerTab } from "./Inspector";
 import { WorkerBoxContext, type WorkerBoxes } from "./WorkerBox";
-import { MobileTabs } from "./MobileTabs";
+import { SheetAttention } from "./HandsFreeSheet";
+import { readPhoneInput, savePhoneInput, type PhoneInput } from "./PhoneVoice";
 import { TerminalDock } from "./TerminalDock";
 import { VoiceDock, voiceAvailable } from "./VoiceDock";
 import {
@@ -175,7 +176,8 @@ import {
 import { OperationDialog, operationAction } from "./OperationDialog";
 import { useAppShortcuts } from "./useAppShortcuts";
 import { useAnnouncements } from "./useAnnouncements";
-import { useMediaQuery, useSidebar } from "./useSidebar";
+import { useMediaQuery, usePhone, useSidebar } from "./useSidebar";
+import { flushSync } from "react-dom";
 
 export default function App({
   deviceScopes,
@@ -242,13 +244,26 @@ export default function App({
   } = useSidebar();
   // At 1100 px and less the inspector lies over the conversation, not beside it.
   const inspectorOverlays = useMediaQuery("(max-width:1100px)");
+  /** A phone (the mobile app under 800 points): one screen, the conversation, with the
+   * Talk button in the thumb zone (docs/mobile.md). Wider it is laid out as on the desktop. */
+  const phone = usePhone();
+  /** The phone's input: the Talk button, or (⌨ Type) the message box; this device's choice. */
+  const [phoneInput, setPhoneInputState] = useState<PhoneInput>(readPhoneInput);
+  /** Hands-free's sheet covers a phone's screen. */
+  const [handsFreeSheet, setHandsFreeSheet] = useState(false);
   /** The attention dock expanded: Needs you, every workspace's requests as cards (the
-   * dock's own control, a phone's Needs you tab, the tray and notifications). */
+   * dock's own control, a phone's Needs you badge, the tray and notifications). */
   const [needsYou, setNeedsYou] = useState(false);
   const openNeedsYou = () => {
     setSection("chat");
     setNeedsYou(true);
   };
+  /** Catch me up: a spoken briefing of the workspace, the voice dock's button and a phone
+   * notification's Brief me. Briefings come later (the voice-first plan's step 4): until
+   * one is given the dock shows no button, and Brief me only opens the conversation. */
+  const catchUp = undefined as (() => void) | undefined;
+  const catchUpRef = useRef(catchUp);
+  catchUpRef.current = catchUp;
   // Needs you is no page of its own any more: what still asks for it (a form's result, a
   // link in Needs you itself) opens the dock's expanded view.
   useLayoutEffect(() => {
@@ -1014,11 +1029,22 @@ export default function App({
   );
   useEffect(() => {
     const open = (event: Event) => {
-      const next = (event as CustomEvent<{ workspace?: string }>).detail
-        ?.workspace;
+      const detail = (
+        event as CustomEvent<{ workspace?: string; action?: string }>
+      ).detail;
+      const next = detail?.workspace;
+      // A notification's Brief me: the orchestrator's conversation, and its briefing.
+      const brief = detail?.action === "brief";
       const show = () => {
-        openNeedsYou();
         setSidebar(false);
+        if (!brief) {
+          openNeedsYou();
+          return;
+        }
+        setSection("chat");
+        setNeedsYou(false);
+        setDestination(undefined);
+        catchUpRef.current?.();
       };
       if (next && next !== workspace)
         void connect(next, { byId: true }).then(show);
@@ -3474,7 +3500,8 @@ export default function App({
     workspaceModal ||
     !!loopEditor ||
     searchOpen ||
-    (inspectorOverlays && !!selectedThread);
+    (inspectorOverlays && !!selectedThread) ||
+    (phone && handsFreeSheet);
   /** What waits on you on other hubs (a phone's or a remote window's other connections). */
   const otherHubsWaiting = inboxSources
     .filter((source) => source.hubId !== hostId)
@@ -3502,10 +3529,32 @@ export default function App({
       fail={fail}
     />
   );
+  /** A phone talks by default: the Talk button in place of the message box, which shows
+   * once ⌨ Type is chosen or it holds a draft (dictated, or typed before). Without a
+   * microphone here the box is the input, as on the desktop. */
+  const phoneTalk = phone && voiceAvailable(hostApi);
+  const composerHidden = phoneTalk && phoneInput === "voice" && !hasDraft;
+  /** ⌨ Type, or back to the Talk button: the message box, focused within the tap so the
+   * keyboard opens; or the Talk button, the keyboard closed. */
+  const choosePhoneInput = (next: PhoneInput) => {
+    savePhoneInput(next);
+    if (next === "type") {
+      flushSync(() => setPhoneInputState(next));
+      input.current?.focus();
+      return;
+    }
+    setPhoneInputState(next);
+    if (onDismissKeyboard) onDismissKeyboard();
+    else (document.activeElement as HTMLElement | null)?.blur?.();
+  };
   const shell = (
     <div
-      className={`app ${sidebar ? "" : "sidebar-hidden"} ${crewRail ? "crew-pinned" : ""}`}
+      className={`app ${sidebar ? "" : "sidebar-hidden"} ${crewRail ? "crew-pinned" : ""} ${phone ? "phone" : ""}`}
       style={rootStyle}
+      data-input={
+        phoneTalk ? (phoneInput === "type" ? "type" : "voice") : undefined
+      }
+      data-composer={composerHidden ? "hidden" : undefined}
     >
       <button
         type="button"
@@ -3553,6 +3602,7 @@ export default function App({
         setPalette={setPalette}
         version={paths?.version}
         setHovering={setHovering}
+        actions={phone ? headerMenu : undefined}
       />
       <main className="main-shell" id="twr-main" tabIndex={-1}>
         <AppHeader
@@ -3583,6 +3633,8 @@ export default function App({
           otherHubsWaiting={otherHubsWaiting}
           needsYou={section === "chat" && needsYou}
           openNeedsYou={openNeedsYou}
+          closeNeedsYou={() => setNeedsYou(false)}
+          phone={phone}
         />
         {section === "chat" && !crewRail && (
           <CrewStrip
@@ -3731,6 +3783,31 @@ export default function App({
                   openSettings={() => setSection("speech")}
                   handsFreeRequest={handsFreeRequest}
                   onHandsFreeRequest={() => setHandsFreeRequest(0)}
+                  catchUp={catchUp}
+                  phone={
+                    phoneTalk
+                      ? {
+                          typing: phoneInput === "type",
+                          setTyping: (typing) =>
+                            choosePhoneInput(typing ? "type" : "voice"),
+                          onSheet: setHandsFreeSheet,
+                          place:
+                            entries.find((entry) => entry.current)?.name ||
+                            workspace,
+                          attention: (
+                            <SheetAttention
+                              items={view.attention}
+                              threads={view.threads}
+                              readOnly={!connected || !permitted("operate")}
+                              onRespond={respond}
+                              onDismiss={dismissAttention}
+                              rpc={rpc}
+                              fail={fail}
+                            />
+                          ),
+                        }
+                      : undefined
+                  }
                 />
                 <Composer
                   drafts={drafts}
@@ -3848,6 +3925,21 @@ export default function App({
               />
             )}
           </div>
+          {selectedThread && (
+            // Where the drawer is a sheet from the bottom (a phone, a narrow window), it
+            // lies over a scrim: a tap there closes it, focus back to what opened it.
+            <button
+              type="button"
+              className="worker-drawer-scrim"
+              aria-label="Dismiss thread details"
+              tabIndex={-1}
+              onClick={() => {
+                const back = drawerReturn(selectedThread.id);
+                setSelected(undefined);
+                if (back?.isConnected) back.focus();
+              }}
+            />
+          )}
           {selectedThread && (
             <Inspector
               selectedThread={selectedThread}
@@ -4016,17 +4108,6 @@ export default function App({
           newWorkspace={newWorkspace}
           setNewWorkspace={setNewWorkspace}
           fail={fail}
-        />
-      )}
-      {document.documentElement.dataset.mobile === "true" && (
-        <MobileTabs
-          section={section}
-          setSection={setSection}
-          needsYou={needsYou}
-          setNeedsYou={setNeedsYou}
-          view={view}
-          sidebar={sidebar}
-          setSidebar={setSidebar}
         />
       )}
       <LinkConfirm onError={fail} />

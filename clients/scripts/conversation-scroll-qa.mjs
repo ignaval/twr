@@ -35,11 +35,9 @@ const server = await createServer({
     },
   ],
 });
-// The sidebar is a drawer: the header's ≡ opens it, a phone's More tab (its header has no ≡).
+// The sidebar is a drawer: the header's ≡ opens it, a phone's ⋯ (the sidebar as a sheet).
 const showSidebar = async (page) => {
-  const more = page
-    .locator(".mobile-tabs")
-    .getByRole("button", { name: "More", exact: true });
+  const more = page.locator(".topbar-more");
   if (await more.isVisible()) return more.click();
   await page.getByRole("button", { name: "Show sidebar", exact: true }).click();
 };

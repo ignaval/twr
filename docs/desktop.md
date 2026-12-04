@@ -114,8 +114,10 @@ talk to, then the [usage gauge](#usage-limits), **Commands** (Cmd/Ctrl-K) and
   under View.
 
 In a narrow window the header keeps its controls and drops their words (the live dot, the
-model, the back button's word and the shortcut hints); on a phone, where the tab bar is the
-navigation, it also drops the **≡** and **Commands**, which are in **More**.
+model, the back button's word and the shortcut hints); on a phone, which has
+[one screen](mobile.md#one-screen), it also drops the **≡**, **Commands** and the usage gauge
+(the **⋯** opens the sidebar as a sheet, with this menu's actions at its top) and shows what
+needs you as a badge.
 
 ## Crew and attention dock
 
@@ -422,8 +424,9 @@ including Ctrl-K/Ctrl-W. Outside terminals:
 | Cmd-Shift-L (macOS), Ctrl-Shift-L (Linux) | start or stop hands-free conversation |
 | Space | while a reply is read aloud, Quiet (outside fields and controls) |
 
-A phone has a tab bar: Chat, Needs you, Threads and More (the sidebar, with every manager
-page). In short windows, expanding a terminal
+A phone has [one screen](mobile.md#one-screen), the conversation: Needs you is the header's
+badge and the attention dock, threads are the crew strip, and the **⋯** opens the sidebar
+(with every manager page) as a sheet. In short windows, expanding a terminal
 temporarily gives it the main area. Dark is the default. Light and System are available in Appearance; System follows
 the selected Omarchy theme on Linux. In every theme, every control's edge and state reads
 at 3:1 against what is beside it: the edges of fields, search boxes, the message field,
@@ -1084,7 +1087,7 @@ by `codesign`, `spctl` and `stapler` in `desktop.yml`.
 ### Needs you across workspaces
 
 Needs you is the [attention dock](#crew-and-attention-dock) expanded (its expand button, the
-palette's **Needs you**, a phone's Needs you tab, the tray and notifications). It groups
+palette's **Needs you**, a phone's Needs you badge, the tray and notifications). It groups
 requests by hub and workspace. Filter it to permissions,
 questions, completed work that needs review, or other issues. J/K and the up/down arrow
 keys move between current requests outside text fields and dialogs; Previous and Next provide

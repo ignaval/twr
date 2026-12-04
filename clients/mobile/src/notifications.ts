@@ -47,10 +47,42 @@ export async function clearDeliveredNotifications() {
     LocalNotifications.removeAllDeliveredNotifications().catch(() => {}),
   ]);
 }
+/**
+ * twr's one notification action, **Brief me**: it opens the app into the workspace's
+ * conversation and asks for a spoken briefing (App's catch-up). Like a tap, it answers
+ * nothing and the notification still says nothing of what waits. Registered with the local
+ * notifications plugin, so it shows on the notifications the app posts itself (Android's
+ * relay of a push, the test notification); an iOS remote push would show it only if the
+ * gateway's APNs payload named this category (`aps.category`), which it does not yet.
+ */
+export const ATTENTION_ACTIONS = "twr-attention";
+export const BRIEF_ACTION = "brief";
+/** A notification's routing data, with `action: "brief"` when Brief me was its button. */
+export function withAction(
+  data: Record<string, string>,
+  actionId: string | undefined,
+): Record<string, string> {
+  return actionId === BRIEF_ACTION ? { ...data, action: "brief" } : data;
+}
+async function registerActions() {
+  try {
+    await LocalNotifications.registerActionTypes({
+      types: [
+        {
+          id: ATTENTION_ACTIONS,
+          actions: [{ id: BRIEF_ACTION, title: "Brief me", foreground: true }],
+        },
+      ],
+    });
+  } catch {
+    // Without it the notifications still open the app on a tap, as before.
+  }
+}
 export async function notificationListeners(
   open: (data: Record<string, string>) => void,
   currentPushHost: () => RemoteHost | undefined = () => undefined,
 ) {
+  void registerActions();
   const handles = await Promise.all([
     PushNotifications.addListener("registration", ({ value }) => {
       const host = currentPushHost();
@@ -73,6 +105,7 @@ export async function notificationListeners(
                 title: "twr",
                 body: "Your agents have an update",
                 channelId: "twr-attention",
+                actionTypeId: ATTENTION_ACTIONS,
                 isExactNotification: false,
                 extra: notification.data?.twr || notification.data || {},
               },
@@ -84,14 +117,19 @@ export async function notificationListeners(
       "pushNotificationActionPerformed",
       (event) => {
         void clearDeliveredNotifications();
-        open(event.notification.data?.twr || event.notification.data || {});
+        open(
+          withAction(
+            event.notification.data?.twr || event.notification.data || {},
+            event.actionId,
+          ),
+        );
       },
     ),
     LocalNotifications.addListener(
       "localNotificationActionPerformed",
       (event) => {
         void clearDeliveredNotifications();
-        open(event.notification.extra || {});
+        open(withAction(event.notification.extra || {}, event.actionId));
       },
     ),
   ]);
@@ -118,9 +156,10 @@ export async function testNotification() {
         id: Math.floor(Date.now() % 2147483647),
         title: "twr · local test",
         body: remotePushBuilt()
-          ? "Tap to open Needs you. Remote push delivery needs your Apple or Firebase configuration."
-          : "Tap to open Needs you.",
+          ? "Tap to open Needs you, or Brief me. Remote push delivery needs your Apple or Firebase configuration."
+          : "Tap to open Needs you, or Brief me.",
         channelId: "twr-attention",
+        actionTypeId: ATTENTION_ACTIONS,
         isExactNotification: false,
         extra: { event: "test" },
       },

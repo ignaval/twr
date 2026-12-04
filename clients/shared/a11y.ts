@@ -219,6 +219,11 @@ export function inertOutside(node: HTMLElement) {
 }
 
 const modals: HTMLElement[] = [];
+/** Whether a modal (a dialog, a sheet, the drawer) is open: Escape closes the top one. The
+ * phone's back button does the same (mobile/src/main.tsx). */
+export function modalOpen() {
+  return modals.length > 0;
+}
 // Recent focus targets, so a modal whose field autofocuses during render can
 // still return focus to the control that opened it.
 const focusHistory: HTMLElement[] = [];
