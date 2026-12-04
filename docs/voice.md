@@ -55,7 +55,8 @@ what the microphone hears then is twr's own voice, and it would come back as a m
 dock shows Speaking, then "Listening again in a moment". To cut a reply short, click the dock
 (the whole of it is **Quiet** while it speaks) or press Space with the focus outside a field
 or a control (it stops reading, and listening starts again a moment later), or **Stop
-hands-free voice**.
+hands-free voice**. Away from the conversation (the grid, Settings), where there is no dock,
+the header shows a **Quiet** button while this computer reads.
 If you are already talking when a reply starts, the reply waits until what you said is sent,
 then is read in full.
 
@@ -72,7 +73,9 @@ either way. On a phone, hands-free always stops listening while it speaks.
 
 **With a screen reader,** hands-free doesn't turn live reading on, so twr's voice doesn't
 talk over the screen reader's; replies still show, and the read-aloud control turns reading on
-if you want both. The desktop app knows a screen reader is running from Electron
+if you want both. If an earlier hands-free session turned live reading on and a screen reader
+runs now, hands-free turns it off again (only what hands-free turned on: a choice made with
+the read-aloud control stays). The desktop app knows a screen reader is running from Electron
 (`app.isAccessibilitySupportEnabled()`, which VoiceOver, NVDA, JAWS and Orca turn on, and some
 other assistive tools too, such as a few window managers and automation tools). The phone
 apps can't tell: their web view exposes no such signal to the page, so on a phone live

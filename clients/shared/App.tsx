@@ -167,6 +167,13 @@ import { SheetAttention } from "./HandsFreeSheet";
 import { readPhoneInput, savePhoneInput, type PhoneInput } from "./PhoneVoice";
 import { TerminalDock } from "./TerminalDock";
 import { VoiceDock, voiceAvailable } from "./VoiceDock";
+import { SpeakingIndicator } from "./SpeakingIndicator";
+import { speakerPlaying, useLocalSpeaker } from "./useLocalSpeaker";
+import {
+  useStableList,
+  useStableThread,
+  useStableThreads,
+} from "./stableThreads";
 import {
   CommandPalette,
   ConfirmationDialog,
@@ -195,6 +202,9 @@ export default function App({
   notices?: StripItem[];
 } = {}) {
   const hostApi = useHostAPI();
+  // This device's speaker, followed on every page: the voice dock starts from it, and the
+  // header offers Quiet while it reads on a page without the dock.
+  const localSpeaker = useLocalSpeaker(hostApi);
   const [allowedMethods, setAllowedMethods] = useState<string[]>();
   const permitted = (scope: string) =>
     !deviceScopes || deviceScopes.includes(scope);
@@ -649,14 +659,20 @@ export default function App({
     );
     return () => clearTimeout(timer);
   }, [awaited, waitingForTurn, target?.id]);
+  // The live view comes whole with each change: what the conversation draws with keeps its
+  // identity while it says the same (stableThreads.ts), so a worker's status tick redraws
+  // its box, not the conversation.
+  const wentOn = useStableList(view.went_on);
+  const conversationThreads = useStableThreads(view.threads);
+  const conversationTarget = useStableThread(target);
   const presentedEvents = useMemo(() => {
-    const resolved = new Set(view.went_on || []);
+    const resolved = new Set(wentOn || []);
     return events.map((event) =>
       event.stall && resolved.has(event.stall)
         ? { ...event, routine: true }
         : event,
     );
-  }, [events, view.went_on]);
+  }, [events, wentOn]);
   const assistance = useAssistance({
     workspace,
     connected: connected && permitted("operate"),
@@ -1515,6 +1531,9 @@ export default function App({
     )
       setOpened(undefined);
   }, [destination, view.threads, connected, connecting]);
+  // The drawer's one way to close (✕, its Esc, Esc from anywhere): `closeDrawer` below.
+  const closeDrawerRef = useRef<() => void>(() => {});
+  const closeSelected = useCallback(() => closeDrawerRef.current(), []);
   useAppShortcuts({
     connectionRef,
     liveView,
@@ -1533,7 +1552,7 @@ export default function App({
     setUsagePanel,
     input,
     selected,
-    setSelected,
+    closeSelected,
     destination,
     setDestination,
   });
@@ -1684,12 +1703,18 @@ export default function App({
   const shownDraftKey = draftKey;
   /**
    * Sends the message box's draft to the conversation on screen, or (`to`, the worker
-   * drawer's direct reply) a worker's own draft to that worker, the same way: its files, the
-   * outbox, a spoken draft's review. Focus goes back to the field it was sent from.
+   * drawer's direct reply) a worker's own draft to that worker, the same way: the outbox, a
+   * spoken draft's review. A drawer reply is its text alone: files and `/` or `!` lines stay
+   * for the worker's whole conversation, whose message box shows them. Focus goes back to the
+   * field it was sent from; `to.outcome` hears what became of it.
    */
   const send = async (
     event?: FormEvent,
-    to?: { thread: Thread; field: HTMLTextAreaElement | null },
+    to?: {
+      thread: Thread;
+      field: HTMLTextAreaElement | null;
+      outcome?: (words: string) => void;
+    },
   ) => {
     event?.preventDefault();
     const target = to ? to.thread : shownTarget;
@@ -1697,12 +1722,23 @@ export default function App({
     const draftKey = to ? workspace + ":" + to.thread.id : shownDraftKey;
     const field = to ? to.field : input.current;
     const draft = drafts.get(draftKey);
+    // The drawer has no file list and no shell output: it says why it sends nothing, where
+    // the message box would show it.
+    const refuse = (why: string) => {
+      if (to) fail(why);
+    };
+    if (to && isCommandDraft(draft)) {
+      refuse(
+        `Commands and shell lines go in the message box: open ${to.thread.name}'s whole conversation to run one.`,
+      );
+      return;
+    }
     // The conversation's uploaded files go with the message, named after its text
     // (`withAttachments`); a composer command and a shell line take none. A message waits
     // while a file is still on its way (Send is disabled, and says why).
     // Files another message on its way reserved are not this one's.
     const attached =
-      target && !isCommandDraft(draft)
+      target && !to && !isCommandDraft(draft)
         ? uploads.available(destination || "orchestrator", workspace)
         : [];
     if (attached.some(unfinished)) {
@@ -1715,17 +1751,19 @@ export default function App({
     if (!permitted("operate") || (!draft.trim() && !files.length) || sending)
       return;
     const spoken = drafts.isSpoken(draftKey);
-    if (spoken && !connected) return;
+    if (spoken && !connected) {
+      refuse("A dictated message waits for the hub: reconnect to send it.");
+      return;
+    }
     if (spoken && (draft.startsWith("/") || draft.startsWith("!"))) {
       reviewDictation(draftKey, draft);
       return;
     }
-    if (!connected && (!journal || isCommandDraft(draft))) return;
+    if (!connected && (!journal || isCommandDraft(draft))) {
+      refuse("Not connected: reconnect to send this message.");
+      return;
+    }
     if (isSlashDraft(draft)) {
-      if (to) {
-        fail("Commands go in the message box under the conversation.");
-        return;
-      }
       await submitSlash(draft);
       return;
     }
@@ -1879,13 +1917,25 @@ export default function App({
       takeFiles();
       if (turnTo && !response.saved_offline)
         setAwaited({ thread: turnTo, endedBefore, at: Date.now() });
-      announce(
-        response.saved_offline
-          ? "Message saved on this device. It sends when the hub reconnects."
-          : isShellDraft(draft)
-            ? "Shell command started"
-            : "Message sent",
-      );
+      // `thread.send` answers with the turn it started; none: the message waits in the
+      // worker's queue (behind its turn, or until it is resumed), where Take back reaches it.
+      const queued =
+        !!destination &&
+        !response.saved_offline &&
+        response.queued !== undefined &&
+        response.turn == null;
+      const words = response.saved_offline
+        ? "Message saved on this device. It sends when the hub reconnects."
+        : isShellDraft(draft)
+          ? "Shell command started"
+          : queued
+            ? response.parked
+              ? `Queued: ${target.name} is parked, and gets it once resumed.`
+              : `Queued: ${target.name} gets it after its current turn.`
+            : "Message sent";
+      announce(words);
+      // The drawer keeps what is not plain sent in view: the message is not in the tail.
+      if (queued || response.saved_offline) to?.outcome?.(words);
       setQueueRefresh((n) => n + 1);
     } catch (e) {
       // Earlier saved messages the hub held went back to their drafts before this failed.
@@ -2005,6 +2055,7 @@ export default function App({
   // Read only when voice checks an utterance: not folded again on every event batch.
   const orchestratorEvents = useRef<HubEvent[]>([]);
   if (!destination && orchestrator) orchestratorEvents.current = events;
+  const shownOrchestratorEvents = orchestratorEvents.current;
   const spokenLately = () => [
     ...blocksOf(orchestratorEvents.current)
       .filter((b) => b.kind === "assistant")
@@ -2037,8 +2088,11 @@ export default function App({
   };
   /** The words of the orchestrator message this computer's speaker reads (by its ids), for
    * the voice dock: only from the orchestrator's conversation as last on screen. */
-  const readingText = (thread: string, seq: number) =>
-    readingWords(orchestratorEvents.current, thread, seq);
+  const readingText = useCallback(
+    (thread: string, seq: number) =>
+      readingWords(shownOrchestratorEvents, thread, seq),
+    [shownOrchestratorEvents],
+  );
   // The tray's Start hands-free (desktop/tray.ts): the dock starts it once it is on screen.
   const [handsFreeRequest, setHandsFreeRequest] = useState(0);
   async function submitSlash(text: string) {
@@ -2472,14 +2526,17 @@ export default function App({
       setQueueBusy([...queueInFlight.current]);
     }
   }
-  const takeBack = (message: Json) =>
-    queueAction(message, () => withdrawMessage(message));
-  const sendNow = (message: Json) =>
-    queueAction(message, () => sendMessageNow(message));
-  async function withdrawMessage(message: Json) {
+  // The conversation's queue, or (`thread`) a worker's in its drawer: Take back puts the
+  // message in that worker's own draft, the drawer's reply.
+  const takeBack = (message: Json, thread?: string) =>
+    queueAction(message, () => withdrawMessage(message, thread));
+  const sendNow = (message: Json, thread?: string) =>
+    queueAction(message, () => sendMessageNow(message, thread));
+  async function withdrawMessage(message: Json, thread = target?.id) {
+    const shown = thread === target?.id;
     try {
       const response = await rpc("message.withdraw", {
-        thread: target?.id,
+        thread,
         ref: message.ref,
       });
       if (!response.withdrawn)
@@ -2487,17 +2544,21 @@ export default function App({
           response.message || "This message can no longer be taken back.",
         );
       // Its files go back on the conversation, its text into the draft: still a message.
-      restoreDraft(draftKey, String(response.prompt ?? ""), true);
+      restoreDraft(
+        shown ? draftKey : workspace + ":" + thread,
+        String(response.prompt ?? ""),
+        true,
+      );
       setQueueRefresh((n) => n + 1);
-      input.current?.focus();
+      if (shown) input.current?.focus();
     } catch (error) {
       fail(error);
     }
   }
-  async function sendMessageNow(message: Json) {
+  async function sendMessageNow(message: Json, thread = target?.id) {
     try {
       const response = await rpc("message.send_now", {
-        thread: target?.id,
+        thread,
         ref: message.ref,
       });
       if (!response.sent_now)
@@ -2585,6 +2646,18 @@ export default function App({
       document.querySelector<HTMLElement>(`.crew-chip[data-thread="${quoted}"]`)
     );
   }, []);
+  /** Closes the thread drawer, giving focus back to what opened it (a crew chip, a box's
+   * ⤢), else the details toggle of the worker's own conversation, else the message box. */
+  const closeDrawer = () => {
+    if (!selected) return;
+    const back = drawerReturn(selected);
+    setSelected(undefined);
+    if (back?.isConnected) back.focus();
+    else if (selected === destination && section === "chat")
+      detailsToggle.current?.focus();
+    else input.current?.focus();
+  };
+  closeDrawerRef.current = closeDrawer;
   const workerBoxes = useMemo<WorkerBoxes>(
     () => ({
       open: openWorker,
@@ -3618,7 +3691,21 @@ export default function App({
           openWorkspace={(id) => openIn(id)}
           manageWorkspaces={() => setWorkspaceModal(true)}
           connected={connected}
-          headerAccessory={headerAccessory}
+          headerAccessory={
+            section !== "chat" && speakerPlaying(localSpeaker.info) ? (
+              <>
+                <SpeakingIndicator
+                  host={hostApi}
+                  rpc={rpc}
+                  speaker={localSpeaker}
+                  onError={fail}
+                />
+                {headerAccessory}
+              </>
+            ) : (
+              headerAccessory
+            )
+          }
           hostApi={hostApi}
           rpc={rpc}
           usageRevision={usageRevision}
@@ -3674,10 +3761,10 @@ export default function App({
                       earliestTurn && earliestTurn > 1 ? earlier : undefined
                     }
                     earlierBusy={earlierBusy}
-                    target={target}
+                    target={conversationTarget}
                     working={working}
                     animate={animate}
-                    threads={view.threads}
+                    threads={conversationThreads}
                     onSetup={setupOrchestrator}
                     connected={connected}
                     summaries={assistance.summaries}
@@ -3808,6 +3895,7 @@ export default function App({
                         }
                       : undefined
                   }
+                  localSpeaker={localSpeaker}
                 />
                 <Composer
                   drafts={drafts}
@@ -3944,10 +4032,8 @@ export default function App({
             <Inspector
               selectedThread={selectedThread}
               setSelected={setSelected}
-              selected={selected}
               destination={destination}
               section={section}
-              detailsToggle={detailsToggle}
               notice={notice}
               error={error}
               noticeInInspector={noticeInInspector}
@@ -3979,11 +4065,17 @@ export default function App({
               setTab={(tab) => setDrawerTab({ thread: selectedThread.id, tab })}
               drafts={drafts}
               draftKey={workspace + ":" + selectedThread.id}
-              sendDirect={(thread, field) => send(undefined, { thread, field })}
+              sendDirect={(thread, field, outcome) =>
+                send(undefined, { thread, field, outcome })
+              }
               sending={sending}
               openFull={openThread}
-              composerInput={input}
-              returnFocus={drawerReturn}
+              onClose={closeDrawer}
+              queueRefresh={queueRefresh}
+              queueBusy={queueBusy}
+              takeBack={takeBack}
+              sendNow={sendNow}
+              setConfirmation={setConfirmation}
             />
           )}
         </div>

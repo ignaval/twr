@@ -964,6 +964,15 @@ export class VoiceSession {
     );
     this.updateDeaf();
   }
+  /**
+   * Changes the options and applies them at once: turning `listenWhileSpeaking` off while a
+   * reply plays deafens hands-free now (and for the echo tail after), not at the speaker's
+   * next report.
+   */
+  setOptions(patch: Partial<VoiceSessionOptions>) {
+    this.options = { ...this.options, ...patch };
+    this.updateDeaf();
+  }
   /** Whether hands-free stops listening while the device's own voice plays. */
   private get gated() {
     return (

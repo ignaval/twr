@@ -302,6 +302,7 @@ function Desktop() {
             </button>
           }
           onReady={() => {
+            window.twrApp?.pageReady();
             const navigation = pendingNavigation.current;
             pendingNavigation.current = undefined;
             if (navigation?.workspace || navigation?.attention)

@@ -29,7 +29,7 @@ export function useAppShortcuts({
   setUsagePanel,
   input,
   selected,
-  setSelected,
+  closeSelected,
   destination,
   setDestination,
 }: {
@@ -50,7 +50,8 @@ export function useAppShortcuts({
   setUsagePanel: Setter<boolean>;
   input: RefObject<HTMLTextAreaElement | null>;
   selected?: string;
-  setSelected: Setter<string | undefined>;
+  /** Closes the thread drawer as its ✕ does, giving focus back to what opened it. */
+  closeSelected: () => void;
   destination?: string;
   setDestination: Setter<string | undefined>;
 }) {
@@ -156,8 +157,11 @@ export function useAppShortcuts({
           return;
         }
         if (needsYou) setNeedsYou(false);
-        else if (selected) setSelected(undefined);
-        else if (destination) setDestination(undefined);
+        else if (selected) {
+          // Wherever focus was: the drawer gives it back to what opened it.
+          closeSelected();
+          return;
+        } else if (destination) setDestination(undefined);
         input.current?.focus();
       }
     };

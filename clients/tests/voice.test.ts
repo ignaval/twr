@@ -1577,6 +1577,32 @@ describe("hands-free while its own voice reads", () => {
     await r.say("what did the docs worker say");
     expect(r.sent).toEqual(["what did the docs worker say"]);
   });
+  it("goes deaf at once when Listen while speaking is turned off mid-reply", async () => {
+    const r = rig();
+    r.session.options.listenWhileSpeaking = true;
+    r.session.options.echoTailMs = 30;
+    await r.session.begin();
+    r.session.speakerState({ playing: true, paused: false, queued: 0 });
+    // Headphones: it listens through the reply.
+    expect(r.session.state.deaf).toBeFalsy();
+    // Turned off while the reply plays: deaf now, without waiting for the speaker.
+    r.session.setOptions({ listenWhileSpeaking: false });
+    expect(r.session.state.deaf).toBe(true);
+    expect(r.log).toContain("deaf:true");
+    r.events().speechStart();
+    await r.say("its own voice heard back");
+    expect(r.sent).toEqual([]);
+    // And for the echo tail once it stops.
+    r.session.speakerState({ playing: false, paused: false, queued: 0 });
+    expect(r.session.state.deaf).toBe(true);
+    await wait(40);
+    expect(r.session.state.deaf).toBe(false);
+    // Turned on again mid-reply: it hears at once.
+    r.session.speakerState({ playing: true, paused: false, queued: 0 });
+    expect(r.session.state.deaf).toBe(true);
+    r.session.setOptions({ listenWhileSpeaking: true });
+    expect(r.session.state.deaf).toBe(false);
+  });
   it("is deaf at once when a session begins over a reply being read", async () => {
     const r = rig();
     r.session.speakerState({ playing: true, paused: false, queued: 0 });

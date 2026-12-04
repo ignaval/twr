@@ -234,3 +234,23 @@ describe("a crew chip with its words hidden", () => {
     expect(new Set(icons).size).toBe(icons.length);
   });
 });
+
+describe("how long a worker is in its state", () => {
+  it("counts a parked worker from when it last worked, as other rest states", async () => {
+    const { stateSince } = await import("../shared/crew");
+    const worked = ago(3 * 60 * 60_000);
+    for (const kind of ["parked", "done", "idle", "failed"] as const)
+      expect(
+        stateSince(
+          thread({ name: "since-" + kind, worked_at: worked }),
+          kind,
+          NOW,
+        ),
+        kind,
+      ).toBe(Date.parse(worked));
+    // Working: since this client first saw it so.
+    expect(
+      stateSince(thread({ name: "busy", worked_at: worked }), "working", NOW),
+    ).toBe(NOW);
+  });
+});

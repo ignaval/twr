@@ -17,9 +17,17 @@ import {
   X,
 } from "lucide-react";
 import type { MenuItem } from "./ActionsMenu";
-import type { Act, HostApi, Permitted, Rpc, Setter } from "./appHelpers";
+import type {
+  Act,
+  Confirmation,
+  HostApi,
+  Permitted,
+  Rpc,
+  Setter,
+} from "./appHelpers";
 import { AttentionCard } from "./AttentionViews";
-import { useDraft, type Drafts } from "./Composer";
+import { sendsOnEnter, useDraft, type Drafts } from "./Composer";
+import { QueuedMessages } from "./Conversation";
 import { errorMessage } from "./errors";
 import { PaneResize } from "./LayoutOptions";
 import { LoopsSection, ReviewLoopOffer } from "./LoopViews";
@@ -29,7 +37,7 @@ import { gitWords, statusIcon } from "./threadStatus";
 import { PermissionModePicker, ThreadActions } from "./ThreadActions";
 import { threadStyle } from "./threadColor";
 import { blocksOf, mergeEvents, messageTime } from "./transcript";
-import type { Attention, DesktopAPI, HubEvent, Thread } from "./types";
+import type { Attention, DesktopAPI, HubEvent, Json, Thread } from "./types";
 import { DataView, Markdown, Spinner } from "./ui";
 import { WorkerStatus } from "./WorkerBox";
 
@@ -39,22 +47,62 @@ export type DrawerTab = "transcript" | "details";
 /** How many of a worker's latest messages and tool rows the drawer's tail keeps. */
 const TAIL_BLOCKS = 40;
 /** The tail is read again this often while the worker works, and less often at rest. */
-const TAIL_WORKING_MS = 2_000;
-const TAIL_RESTING_MS = 10_000;
+export const TAIL_WORKING_MS = 2_000;
+export const TAIL_RESTING_MS = 10_000;
+/** A first read that failed is tried again this soon. */
+export const TAIL_RETRY_MS = 1_500;
+/** Pages read back to back in one go; a backlog bigger than that goes on a moment later. */
+const TAIL_PAGES = 5;
+const TAIL_MORE_MS = 250;
+/** The events the tail keeps. */
+const TAIL_EVENTS = 600;
+
+const working = (thread: Thread) =>
+  ["running", "background", "attached"].includes(thread.status);
+
+/**
+ * What the tail keeps of a worker's events: its messages, tool rows and prompts. Thinking and
+ * heartbeats go (the tail shows neither), and so do a message's streamed parts once its
+ * final text came (it has them all): a long answer doesn't push the turn's rows out.
+ */
+export function tailEvents(events: HubEvent[]): HubEvent[] {
+  const finals = new Set<string>();
+  const kept: HubEvent[] = [];
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    const data = event.data || {};
+    if (event.kind === "agent.thinking") continue;
+    if (event.kind === "task.updated" && data.heartbeat) continue;
+    if (event.kind === "agent.text") {
+      const turn = String(event.turn);
+      if (data.delta) {
+        if (finals.has(turn)) continue;
+      } else if (data.final) finals.add(turn);
+    }
+    kept.push(event);
+  }
+  return kept.reverse().slice(-TAIL_EVENTS);
+}
 
 /**
  * A worker's latest turn as it goes on, for the drawer's Transcript tab. The conversation on
  * screen has the hub's one live subscription (a second would replace it), so the tail reads
- * `thread.transcript` from where it left off, every few seconds while the worker works.
+ * the latest turn (`thread.transcript`), then everything after it (`thread.events`, the text
+ * as it is written too), every few seconds while the worker works and at once when it starts
+ * working or is sent a message (`wake`). Nothing while the page is hidden.
  */
-function useThreadTail(thread: Thread, rpc: Rpc, connected: boolean) {
+function useThreadTail(
+  thread: Thread,
+  rpc: Rpc,
+  connected: boolean,
+  wake: RefObject<() => void>,
+) {
   const [events, setEvents] = useState<HubEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const working = useRef(false);
-  working.current = ["running", "background", "attached"].includes(
-    thread.status,
-  );
+  const isWorking = working(thread);
+  const workingRef = useRef(isWorking);
+  workingRef.current = isWorking;
   const id = thread.id;
   useEffect(() => {
     setEvents([]);
@@ -65,13 +113,21 @@ function useThreadTail(thread: Thread, rpc: Rpc, connected: boolean) {
       return;
     }
     let live = true;
-    let cursor = 0;
+    /** Read up to here; undefined until the first read came. */
+    let cursor: number | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let reading = false;
+    let again = false;
     const keep = (incoming: HubEvent[]) => {
       if (!incoming.length) return;
-      setEvents((old) => mergeEvents(old, incoming).slice(-600));
-      cursor = Math.max(cursor, ...incoming.map((event) => event.seq));
+      setEvents((old) => tailEvents(mergeEvents(old, incoming)));
     };
+    const after = (page: Json, incoming: HubEvent[]) =>
+      Math.max(
+        cursor ?? 0,
+        Number(page.next) || 0,
+        ...incoming.map((event) => event.seq),
+      );
     const first = async () => {
       let page;
       try {
@@ -96,44 +152,88 @@ function useThreadTail(thread: Thread, rpc: Rpc, connected: boolean) {
         });
         all.push(...(page.events || []));
       }
-      if (!live) return;
-      keep(all.slice(-600));
-      cursor = Math.max(cursor, Number(page.next) || 0);
+      if (!live) return false;
+      keep(all.slice(-TAIL_EVENTS));
+      cursor = after(page, all);
+      return false;
     };
+    // Every event after the cursor, the text being written included: the cursor goes past
+    // each one, so nothing is read twice. A backlog is read page after page, up to a few.
     const poll = async () => {
-      const page = await rpc("thread.transcript", {
-        thread: id,
-        since_seq: cursor,
-        limit: 300,
-      });
-      if (!live) return;
-      keep(page.events || []);
-      cursor = Math.max(cursor, Number(page.next) || 0);
+      for (let pages = 0; pages < TAIL_PAGES; pages++) {
+        const page = await rpc("thread.events", {
+          thread: id,
+          since_seq: cursor,
+          limit: 300,
+        });
+        if (!live) return false;
+        const incoming: HubEvent[] = page.events || [];
+        keep(incoming);
+        cursor = after(page, incoming);
+        if (!page.more) return false;
+      }
+      return true;
     };
-    const next = () => {
+    const schedule = (ms: number) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => void read(), ms);
+    };
+    const read = async () => {
       if (!live) return;
-      timer = setTimeout(
-        () =>
-          void poll()
-            .then(() => live && setError(""))
-            .catch((e) => live && setError(errorMessage(e)))
-            .finally(next),
-        working.current ? TAIL_WORKING_MS : TAIL_RESTING_MS,
+      clearTimeout(timer);
+      // Hidden: read again once it shows.
+      if (document.hidden) return;
+      if (reading) {
+        again = true;
+        return;
+      }
+      reading = true;
+      let more = false;
+      try {
+        more = cursor === undefined ? await first() : await poll();
+        if (live) setError("");
+      } catch (e) {
+        if (live) setError(errorMessage(e));
+      } finally {
+        reading = false;
+      }
+      if (!live) return;
+      setLoading(false);
+      const wanted = again;
+      again = false;
+      schedule(
+        wanted
+          ? 0
+          : more
+            ? TAIL_MORE_MS
+            : // The first read failed: it is tried again, not read from the thread's start.
+              cursor === undefined
+              ? TAIL_RETRY_MS
+              : workingRef.current
+                ? TAIL_WORKING_MS
+                : TAIL_RESTING_MS,
       );
     };
-    void first()
-      .catch((e) => live && setError(errorMessage(e)))
-      .finally(() => {
-        if (!live) return;
-        setLoading(false);
-        next();
-      });
+    const shown = () => {
+      if (!document.hidden) void read();
+    };
+    wake.current = () => void read();
+    document.addEventListener("visibilitychange", shown);
+    void read();
     return () => {
       live = false;
+      wake.current = () => {};
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", shown);
     };
-  }, [id, connected, rpc]);
-  return { events, loading, error };
+  }, [id, connected, rpc, wake]);
+  // It started working: what it does is read now, not at the resting pace.
+  const wasWorking = useRef(isWorking);
+  useEffect(() => {
+    if (isWorking && !wasWorking.current) wake.current?.();
+    wasWorking.current = isWorking;
+  }, [isWorking, wake]);
+  return { events, loading, error, working: isWorking };
 }
 
 /** The Transcript tab: the worker's latest messages and tool rows, newest at the bottom. */
@@ -141,15 +241,26 @@ function WorkerTail({
   thread,
   rpc,
   connected,
+  wake,
 }: {
   thread: Thread;
   rpc: Rpc;
   connected: boolean;
+  /** Reads what it says now, at once (after a direct message). */
+  wake: RefObject<() => void>;
 }) {
-  const { events, loading, error } = useThreadTail(thread, rpc, connected);
+  const { events, loading, error, working } = useThreadTail(
+    thread,
+    rpc,
+    connected,
+    wake,
+  );
   const blocks = blocksOf(events)
     .filter((block) => block.kind !== "thinking")
     .slice(-TAIL_BLOCKS);
+  const last = blocks.at(-1);
+  // Working, with nothing being written or run on screen: it thinks, or writes what comes.
+  const busy = working && connected && !last?.pending;
   const list = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
   // Follows the newest row while it is in view; scrolled up, it stays where it was.
@@ -203,6 +314,11 @@ function WorkerTail({
           ),
         )
       )}
+      {busy && blocks.length > 0 && (
+        <p className="worker-tail-working">
+          <Spinner /> {thread.name} is working…
+        </p>
+      )}
       {blocks.length > 0 && error && (
         <p className="worker-tail-empty" role="status">
           {error}
@@ -221,6 +337,7 @@ function DirectReply({
   send,
   disabled,
   sending,
+  outcome,
 }: {
   thread: Thread;
   drafts: Drafts;
@@ -228,48 +345,90 @@ function DirectReply({
   send: (field: HTMLTextAreaElement | null) => Promise<void>;
   disabled: boolean;
   sending: boolean;
+  /** What became of the last message sent from here: queued behind its turn, say. */
+  outcome?: string;
 }) {
   const draft = useDraft(drafts, draftKey);
   const field = useRef<HTMLTextAreaElement>(null);
   const label = `Message ${thread.name} directly`;
   return (
-    <form
-      className="worker-reply"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void send(field.current);
-      }}
-    >
-      <textarea
-        ref={field}
-        rows={1}
-        value={draft}
-        aria-label={label}
-        placeholder={`${label}…`}
-        disabled={disabled}
-        onChange={(event) => drafts.set(draftKey, event.target.value)}
-        onKeyDown={(event) => {
-          if (
-            event.key === "Enter" &&
-            !event.shiftKey &&
-            !event.nativeEvent.isComposing
-          ) {
-            event.preventDefault();
-            void send(field.current);
-          }
+    <>
+      {outcome && (
+        <p className="worker-reply-outcome" role="status">
+          {outcome}
+        </p>
+      )}
+      <form
+        className="worker-reply"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void send(field.current);
         }}
-      />
-      <button
-        type="submit"
-        className="send-button"
-        aria-label={`Send to ${thread.name}`}
-        title={`Send to ${thread.name}`}
-        disabled={disabled || sending || !draft.trim()}
       >
-        {sending ? <Spinner /> : <ArrowUp size={16} />}
-      </button>
-    </form>
+        <textarea
+          ref={field}
+          rows={1}
+          value={draft}
+          aria-label={label}
+          placeholder={`${label}…`}
+          disabled={disabled}
+          onChange={(event) => drafts.set(draftKey, event.target.value)}
+          onKeyDown={(event) => {
+            // As the message box: Enter sends on a computer, a phone's Enter is a new line.
+            if (sendsOnEnter(event)) {
+              event.preventDefault();
+              void send(field.current);
+            }
+          }}
+        />
+        <button
+          type="submit"
+          className="send-button"
+          aria-label={`Send to ${thread.name}`}
+          title={`Send to ${thread.name}`}
+          disabled={disabled || sending || !draft.trim()}
+        >
+          {sending ? <Spinner /> : <ArrowUp size={16} />}
+        </button>
+      </form>
+    </>
   );
+}
+
+/** The messages waiting for this worker (queued behind its turn, or while it is parked),
+ * each with Take back and Send now, read while the drawer shows it. */
+function useWorkerQueue(
+  thread: string,
+  rpc: Rpc,
+  connected: boolean,
+  refresh: number,
+) {
+  const [queue, setQueue] = useState<{ items: Json[]; info: Json }>({
+    items: [],
+    info: {},
+  });
+  useEffect(() => {
+    setQueue({ items: [], info: {} });
+    if (!connected) return;
+    let live = true;
+    const load = () =>
+      void rpc("thread.queue", { thread })
+        .then((value) => {
+          if (!live) return;
+          const items = Array.isArray(value)
+            ? value
+            : value.items || value.messages || value.queue || [];
+          setQueue({ items, info: Array.isArray(value) ? {} : value });
+        })
+        .catch(() => {});
+    load();
+    const timer = setInterval(load, 2500);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [thread, rpc, connected, refresh]);
+  return queue;
 }
 
 /**
@@ -283,10 +442,8 @@ function DirectReply({
 export function Inspector({
   selectedThread,
   setSelected,
-  selected,
   destination,
   section,
-  detailsToggle,
   notice,
   error,
   noticeInInspector,
@@ -317,15 +474,17 @@ export function Inspector({
   sendDirect,
   sending,
   openFull,
-  composerInput,
-  returnFocus,
+  onClose,
+  queueRefresh,
+  queueBusy,
+  takeBack,
+  sendNow,
+  setConfirmation,
 }: {
   selectedThread: Thread;
   setSelected: Setter<string | undefined>;
-  selected?: string;
   destination?: string;
   section: Section;
-  detailsToggle: RefObject<HTMLButtonElement | null>;
   notice: string;
   error: string;
   noticeInInspector: boolean;
@@ -356,39 +515,45 @@ export function Inspector({
   drafts: Drafts;
   /** The worker's conversation's draft: the direct reply's text. */
   draftKey: string;
-  /** Sends the worker's draft to it, as the message box would (App's `send`). */
+  /** Sends the worker's draft to it, as the message box would (App's `send`), and says
+   * what became of it: sent, queued behind the worker's turn, saved for later. */
   sendDirect: (
     thread: Thread,
     field: HTMLTextAreaElement | null,
+    outcome: (words: string) => void,
   ) => Promise<void>;
   sending: boolean;
   /** Opens the worker's whole conversation (a dive), closing the drawer. */
   openFull: (id: string) => void;
-  composerInput: RefObject<HTMLTextAreaElement | null>;
-  /** The control that opened the drawer for this thread, if one did (App). */
-  returnFocus: (thread: string) => HTMLElement | null | undefined;
+  /** Closes the drawer, giving focus back to what opened it (App's `closeDrawer`, which Esc
+   * from anywhere goes through too). */
+  onClose: () => void;
+  /** Changes as a message is sent or taken back: the worker's queue is read again. */
+  queueRefresh: number;
+  queueBusy: unknown[];
+  takeBack: (message: Json, thread: string) => Promise<void>;
+  sendNow: (message: Json, thread: string) => Promise<void>;
+  setConfirmation: Setter<Confirmation | undefined>;
 }) {
   const thread = selectedThread;
   const drawer = useRef<HTMLElement>(null);
-  useLayoutEffect(() => {
-    // Keyboard users land in the drawer (its tabs), not behind it.
-    drawer.current
-      ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
-      ?.focus({ preventScroll: true });
-  }, [thread.id]);
   const diving = section === "chat" && destination === thread.id;
+  useLayoutEffect(() => {
+    // Keyboard users land in the drawer (its tab; diving, it has none: its ✕), not behind it.
+    const node = drawer.current;
+    (
+      node?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ||
+      node?.querySelector<HTMLElement>("[data-drawer-close]")
+    )?.focus({ preventScroll: true });
+  }, [thread.id]);
   // Its whole conversation is on screen already: the details are what the drawer adds.
   const shownTab: DrawerTab = diving ? "details" : tab;
-  const close = () => {
-    // Focus goes back to what opened it (a crew chip, a box's ⤢), else the details toggle
-    // of the worker's own conversation, else the message box.
-    const back = returnFocus(thread.id);
-    setSelected(undefined);
-    if (back?.isConnected) back.focus();
-    else if (selected === destination && section === "chat")
-      detailsToggle.current?.focus();
-    else composerInput.current?.focus();
-  };
+  const close = onClose;
+  // A direct message wakes the tail (what the worker does with it shows at once), and its
+  // fate stays in words above the field until the next one or another worker.
+  const wakeTail = useRef<() => void>(() => {});
+  const [outcome, setOutcome] = useState<{ thread: string; words: string }>();
+  const queue = useWorkerQueue(thread.id, rpc, connected, queueRefresh);
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.key !== "Escape" || event.defaultPrevented) return;
     const field = event.target as HTMLElement;
@@ -489,6 +654,7 @@ export function Inspector({
           aria-label="Close thread details"
           title="Close (Esc)"
           onClick={close}
+          data-drawer-close
         >
           <X size={17} />
         </button>
@@ -526,6 +692,22 @@ export function Inspector({
           ))}
         </div>
       )}
+      {notice && !error && noticeInInspector && (
+        // On a phone the drawer fills the screen under the header, where a toast would
+        // cover its close button: the notice takes its place in it, above either tab.
+        <div role="status" className="inspector-notice">
+          <Check size={15} aria-hidden="true" />
+          <span>{notice}</span>
+          <button
+            className="icon-button"
+            aria-label="Dismiss notice"
+            title="Dismiss"
+            onClick={() => setNotice("")}
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
       {shownTab === "transcript" ? (
         <div
           className="worker-drawer-panel"
@@ -533,28 +715,55 @@ export function Inspector({
           id="twr-drawer-panel-transcript"
           aria-labelledby="twr-drawer-tab-transcript"
         >
-          <WorkerTail thread={thread} rpc={rpc} connected={connected} />
+          <WorkerTail
+            thread={thread}
+            rpc={rpc}
+            connected={connected}
+            wake={wakeTail}
+          />
+          {!thread.is_orchestrator && queue.items.length > 0 && (
+            <QueuedMessages
+              queued={queue.items}
+              queueInfo={queue.info}
+              queueBusy={queueBusy}
+              takeBack={(message) => takeBack(message, thread.id)}
+              sendNow={(message) => sendNow(message, thread.id)}
+              setConfirmation={setConfirmation}
+            />
+          )}
           {!thread.is_orchestrator && (
             <DirectReply
               thread={thread}
               drafts={drafts}
               draftKey={draftKey}
-              send={(field) => sendDirect(thread, field)}
+              send={async (field) => {
+                const id = thread.id;
+                setOutcome(undefined);
+                await sendDirect(thread, field, (words) =>
+                  setOutcome({ thread: id, words }),
+                );
+                wakeTail.current();
+              }}
               disabled={!canSend}
               sending={sending}
+              outcome={
+                outcome?.thread === thread.id ? outcome.words : undefined
+              }
             />
           )}
           <div className="worker-drawer-actions">
             {!thread.is_orchestrator && !thread.loop && (
               <ReviewLoopOffer thread={thread} />
             )}
-            <button
-              type="button"
-              className="worker-drawer-action"
-              onClick={() => openFull(thread.id)}
-            >
-              <Maximize2 size={13} aria-hidden="true" /> Open full
-            </button>
+            {!thread.is_orchestrator && (
+              <button
+                type="button"
+                className="worker-drawer-action"
+                onClick={() => openFull(thread.id)}
+              >
+                <Maximize2 size={13} aria-hidden="true" /> Open full
+              </button>
+            )}
             <button
               type="button"
               className="worker-drawer-action"
@@ -576,22 +785,6 @@ export function Inspector({
           id="twr-drawer-panel-details"
           aria-labelledby={diving ? undefined : "twr-drawer-tab-details"}
         >
-          {notice && !error && noticeInInspector && (
-            // On a phone the drawer fills the screen under the header, where a toast
-            // would cover its close button: the notice takes its place in it.
-            <div role="status" className="inspector-notice">
-              <Check size={15} aria-hidden="true" />
-              <span>{notice}</span>
-              <button
-                className="icon-button"
-                aria-label="Dismiss notice"
-                title="Dismiss"
-                onClick={() => setNotice("")}
-              >
-                <X size={15} />
-              </button>
-            </div>
-          )}
           <span className="thread-runtime">
             {thread.runtime} · {thread.box_name}
           </span>

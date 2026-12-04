@@ -37,26 +37,38 @@ import {
   VoiceSession,
   createNativeCapture,
   createWebCapture,
-  type SpeakerState,
   type VoiceCapture,
   type VoiceCaptureStatus,
   type VoiceSessionState,
   type VoiceSpeaker,
 } from "./voice";
 import {
+  MODAL_OPEN,
+  autoLive,
   dockModel,
   handsFreeHint,
   headphonesFrom,
+  setAutoLive,
   spaceQuiets,
+  voiceShortcut,
   type DockConfirm,
   type DockModel,
 } from "./voiceDockState";
+import {
+  quietSpeaker,
+  sessionSpeakerState,
+  speakerPlaying,
+  useLocalSpeaker,
+  type LocalSpeaker,
+} from "./useLocalSpeaker";
 
 const HOLD_MS = 350;
 /** How long the dock says "Thinking" after a spoken message at most, with no reply read. */
 const AWAIT_MS = 120_000;
 /** A message sent while the orchestrator was idle: it has this long to start working. */
 const AWAIT_START_MS = 4_000;
+/** The tray's Start hands-free waits this long for the workspace to connect. */
+const REQUEST_WAIT_MS = 15_000;
 
 /**
  * Runs a call nobody waits for. A view's host calls fail once its hub connection is closed
@@ -102,9 +114,11 @@ function useScreenReader(host: DesktopAPI) {
 }
 
 /** Whether this desktop's sound goes to headphones (undefined: it can't tell). The browser
- * names devices only once the microphone was allowed, so it is read again as devices change. */
+ * names devices only while the microphone is allowed (the desktop allows it only while armed,
+ * desktop/main.ts), so they are read again as devices change, and by `read` once it is armed. */
 function useHeadphones(enabled: boolean) {
   const [worn, setWorn] = useState<boolean>();
+  const reread = useRef<() => void>(() => {});
   useEffect(() => {
     const media = navigator.mediaDevices;
     if (!enabled || !media?.enumerateDevices) return;
@@ -114,14 +128,17 @@ function useHeadphones(enabled: boolean) {
         .enumerateDevices()
         .then((devices) => live && setWorn(headphonesFrom(devices)))
         .catch(() => {});
+    reread.current = read;
     read();
     media.addEventListener?.("devicechange", read);
     return () => {
       live = false;
+      reread.current = () => {};
       media.removeEventListener?.("devicechange", read);
     };
   }, [enabled]);
-  return worn;
+  const read = useCallback(() => reread.current(), []);
+  return [worn, read] as const;
 }
 
 export interface VoiceDockProps {
@@ -159,6 +176,9 @@ export interface VoiceDockProps {
   /** A phone (PhoneVoice.tsx): the Talk row in place of the dock unless ⌨ Type was chosen,
    * and hands-free as a full-screen sheet. */
   phone?: PhoneVoiceProps;
+  /** This device's speaker as App keeps it across pages (useLocalSpeaker.ts); without it the
+   * dock follows the speaker itself, from when it mounts. */
+  localSpeaker?: LocalSpeaker;
 }
 
 export function VoiceDock(props: VoiceDockProps) {
@@ -174,17 +194,15 @@ export function VoiceDock(props: VoiceDockProps) {
   const [status, setStatus] = useState<VoiceCaptureStatus>();
   /** Downloading the speech model (`twr voice setup`). Success needs no prompt. */
   const [setup, setSetup] = useState(false);
-  const [speakerInfo, setSpeakerInfo] = useState<
-    SpeakerState & {
-      running?: boolean;
-      active?: boolean;
-      name?: string;
-      device?: string;
-      reading?: { workspace: string; thread: string; seq: number };
-    }
-  >();
+  // What the speaker does now: App's, kept across pages, else the dock's own from its mount.
+  const ownSpeaker = useLocalSpeaker(host);
+  const localSpeaker = props.localSpeaker ?? ownSpeaker;
+  const localSpeakerRef = useRef(localSpeaker);
+  localSpeakerRef.current = localSpeaker;
+  const speakerInfo = localSpeaker.info;
   const speakerRef = useRef(speakerInfo);
   speakerRef.current = speakerInfo;
+  const sessionRef = useRef<VoiceSession>(undefined);
   const latest = useRef(props);
   latest.current = props;
   const pressedAt = useRef(0);
@@ -197,7 +215,9 @@ export function VoiceDock(props: VoiceDockProps) {
   // always stop listening while they read).
   const desktopVoice = !host.nativeVoice && !!host.voiceStatus;
   const [listenWhileSpeaking, setListenWhileSpeaking] = useState<boolean>();
-  const headphones = useHeadphones(desktopVoice && !!capture);
+  const [headphones, rereadHeadphones] = useHeadphones(
+    desktopVoice && !!capture,
+  );
 
   // This device's speaker: the desktop's own `twr speak`, or the mobile one. When it is not
   // the one speaking (another speaker of this computer is), controls go through the hub.
@@ -222,25 +242,59 @@ export function VoiceDock(props: VoiceDockProps) {
       },
       async live(on) {
         if (host.voiceSpeaker) {
+          const mark = localSpeakerRef.current.mark();
           const started = await host.voiceSpeaker(on ? "start" : "stop");
+          if (!on) return;
+          // A speaker that ran already answers with what it does and reports nothing: the
+          // session starts from it (a reply being read keeps hands-free deaf).
+          localSpeakerRef.current.seed(mark, started);
+          if (localSpeakerRef.current.mark() === mark)
+            sessionRef.current?.speakerState(sessionSpeakerState(started));
+          const workspace = latest.current.workspace;
+          const device = target() || started.device || started.name;
+          const mine = async () => {
+            const status = await rpc("speech.status");
+            return (status.speakers as Json[] | undefined)?.find(
+              (s) => s.device === device || s.name === device,
+            );
+          };
           // A screen reader reads the conversation already: hands-free leaves live reading
-          // as it was (the dock's switch turns it on), so two voices don't talk at once.
-          if (!on || screenReaderRef.current) return;
+          // off, so two voices don't talk at once. What an earlier session turned on by
+          // itself goes off again; what the user turned on stays (the dock's switch).
+          if (screenReaderRef.current) {
+            if (!autoLive(workspace)) return;
+            try {
+              if ((await mine())?.live)
+                await rpc("speech.control", {
+                  op: "live",
+                  value: false,
+                  speaker: device,
+                });
+              setAutoLive(workspace, false);
+            } catch {}
+            return;
+          }
           // The speaker attaches in a moment; live reading is turned on once one of this
-          // computer's has.
+          // computer's has. On already, it was the user's doing or an earlier session's.
           let last: unknown;
           for (let tries = 0; tries < 20; tries++) {
             try {
-              await rpc("speech.control", {
-                op: "live",
-                value: true,
-                speaker: target() || started.device || started.name,
-              });
-              return;
+              const speaker = await mine();
+              if (speaker?.live) return;
+              if (speaker) {
+                await rpc("speech.control", {
+                  op: "live",
+                  value: true,
+                  speaker: device,
+                });
+                setAutoLive(workspace, true);
+                return;
+              }
+              last = new Error("This computer's speaker has not attached");
             } catch (error) {
               last = error;
-              await new Promise((r) => setTimeout(r, 250));
             }
+            await new Promise((r) => setTimeout(r, 250));
           }
           throw last;
         } else await host.nativeVoice?.speaker?.(on ? "start" : "stop");
@@ -272,21 +326,25 @@ export function VoiceDock(props: VoiceDockProps) {
         : undefined,
     [capture, speaker, rpc],
   );
+  sessionRef.current = session;
 
-  useEffect(() => {
+  // The session hears of the speaker as it reports, at once (it gates the microphone), and
+  // starts from what it did before the dock was on screen: a reply read while another page
+  // showed keeps a hands-free session begun now deaf, and Quiet is there.
+  // (A snapshot taken as the speaker was started, which no report follows, counts too.)
+  useLayoutEffect(() => {
+    if (speakerInfo) session?.speakerState(sessionSpeakerState(speakerInfo));
+  }, [speakerInfo, session]);
+  useLayoutEffect(() => {
     const off = host.onEvent((event) => {
-      if (event.type === "voice-speaker" && event.speaker) {
-        const sp = event.speaker;
-        setSpeakerInfo(sp);
-        // Standing by, it can't see what this computer's speaking speaker plays.
-        session?.speakerState({ ...sp, unknown: sp.running && !sp.active });
-      }
+      if (event.type === "voice-speaker" && event.speaker)
+        session?.speakerState(sessionSpeakerState(event.speaker));
     });
     const native = host.nativeVoice?.onEvent((event) => {
-      if (event.type === "speaker" && event.speaker) {
-        setSpeakerInfo({ ...event.speaker, active: true });
-        session?.speakerState(event.speaker);
-      }
+      if (event.type === "speaker" && event.speaker)
+        session?.speakerState(
+          sessionSpeakerState({ ...event.speaker, active: true }),
+        );
     });
     return () => {
       off();
@@ -321,11 +379,9 @@ export function VoiceDock(props: VoiceDockProps) {
     setStatus(s);
     if (!s.available) return false;
     if (desktopVoice) setListenWhileSpeaking(Boolean(s.listenWhileSpeaking));
-    if (session)
-      session.options = {
-        ...session.options,
-        listenWhileSpeaking: Boolean(s.listenWhileSpeaking),
-      };
+    session?.setOptions({
+      listenWhileSpeaking: Boolean(s.listenWhileSpeaking),
+    });
     await host.voiceArm?.(true);
     if (
       context !== latest.current.context ||
@@ -336,36 +392,35 @@ export function VoiceDock(props: VoiceDockProps) {
       await host.voiceArm?.(false);
       return false;
     }
+    // Armed, the browser names the devices: headphones can be told now.
+    rereadHeadphones();
     return true;
-  }, [capture, host, session, desktopVoice]);
+  }, [capture, host, session, desktopVoice, rereadHeadphones]);
   readyRef.current = ready;
 
-  // With headphones on, the dock offers listening while it speaks: the config says whether
-  // it is on already.
+  // Listen while speaking, as the config says, for the dock's Voice settings and its
+  // headphones offer, from the start (as Settings › Voice reads it).
   useEffect(() => {
-    if (!headphones || listenWhileSpeaking !== undefined || !capture) return;
+    if (!desktopVoice || !capture) return;
     let live = true;
-    void capture
-      .status()
-      .then(
-        (s) =>
-          live &&
-          s.available &&
-          setListenWhileSpeaking(Boolean(s.listenWhileSpeaking)),
-      )
-      .catch(() => {});
+    void host.voiceStatus?.().then(
+      (s) =>
+        live &&
+        setListenWhileSpeaking((old) => old ?? Boolean(s.listenWhileSpeaking)),
+      () => live && setListenWhileSpeaking((old) => old ?? false),
+    );
     return () => {
       live = false;
     };
-  }, [headphones, listenWhileSpeaking, capture]);
+  }, [host, desktopVoice, capture]);
 
   const setListening = useCallback(
     async (on: boolean) => {
       try {
         await host.configSet(["voice"], "listen_while_speaking", on);
         setListenWhileSpeaking(on);
-        if (session)
-          session.options = { ...session.options, listenWhileSpeaking: on };
+        // At once: turned off mid-reply, hands-free stops hearing it now.
+        session?.setOptions({ listenWhileSpeaking: on });
       } catch (error) {
         latest.current.onError(error);
       }
@@ -392,14 +447,17 @@ export function VoiceDock(props: VoiceDockProps) {
   }, [host]);
 
   // The microphone is granted while something is recorded or a session listens, and taken
-  // back once push to talk has finished (or dropped) its recording.
-  const armedFor =
+  // back as soon as it isn't: push to talk finished, cancelled or dropped its recording, a
+  // session ended (by its button, "stop listening", Dismiss) or failed.
+  const armed =
     state.mode === "hands-free"
-      ? state.phase !== "off"
-      : ["hearing"].includes(state.phase);
+      ? !["off", "error"].includes(state.phase)
+      : state.phase === "hearing";
+  const wasArmed = useRef(false);
   useEffect(() => {
-    if (!armedFor && state.phase !== "off") quietly(host.voiceArm?.(false));
-  }, [armedFor, state.phase, host]);
+    if (wasArmed.current && !armed) quietly(host.voiceArm?.(false));
+    wasArmed.current = armed;
+  }, [armed, host]);
 
   // Losing the connection or permission cancels recognition, including late results.
   useEffect(() => {
@@ -472,21 +530,25 @@ export function VoiceDock(props: VoiceDockProps) {
     }
   }, [session, host]);
 
-  // The tray's Start hands-free: once, when the dock can.
+  // The tray's Start hands-free: once, when the dock can. A window it opened is still
+  // connecting to the workspace: the request waits for that a while.
   const request = props.handsFreeRequest;
+  const canTalk = props.connected && props.allowed && props.conversationAllowed;
   useEffect(() => {
     if (!request || !session) return;
-    latest.current.onHandsFreeRequest?.();
-    const p = latest.current;
-    if (!p.connected || !p.allowed || !p.conversationAllowed) {
-      p.onError(
-        "Hands-free needs a connected orchestrator. Open the workspace's orchestrator, then try again.",
-      );
-      return;
+    if (!canTalk) {
+      const timer = setTimeout(() => {
+        latest.current.onHandsFreeRequest?.();
+        latest.current.onError(
+          "Hands-free needs a connected orchestrator. Open the workspace's orchestrator, then try again.",
+        );
+      }, REQUEST_WAIT_MS);
+      return () => clearTimeout(timer);
     }
+    latest.current.onHandsFreeRequest?.();
     if (!(session.state.mode === "hands-free" && session.state.phase !== "off"))
       void toggleHandsFree();
-  }, [request, session, toggleHandsFree]);
+  }, [request, session, toggleHandsFree, canTalk]);
 
   // A phone's hands-free is a sheet over the app: App keeps what it covers from answering.
   const sheetOpen = !!props.phone && handsFree;
@@ -501,7 +563,16 @@ export function VoiceDock(props: VoiceDockProps) {
     void speaker?.control("stop").catch(latest.current.onError);
   }, [speaker]);
 
+  // The words being read, worked out once per message (not on each of the level's ticks).
+  // By its thread's id (a ULID, of one workspace only): the speaker names its workspace as
+  // the hub does, which may not be how this view holds it.
   const reading = speakerInfo?.reading;
+  const readingText = props.readingText;
+  const readingWords = useMemo(
+    () =>
+      reading?.thread ? readingText?.(reading.thread, reading.seq) : undefined,
+    [reading?.thread, reading?.seq, readingText],
+  );
   const modelled: DockModel = dockModel({
     phase: state.phase,
     mode: state.mode,
@@ -509,10 +580,7 @@ export function VoiceDock(props: VoiceDockProps) {
     deaf: state.deaf,
     heard: state.heard,
     speaking: playing,
-    reading:
-      reading && reading.thread
-        ? props.readingText?.(reading.thread, reading.seq)
-        : undefined,
+    reading: readingWords,
     awaiting: awaiting?.text,
     confirming: props.confirming,
     hint: handsFreeHint(
@@ -541,8 +609,16 @@ export function VoiceDock(props: VoiceDockProps) {
   };
 
   keys.current = (event) => {
+    // A dialog over the page, or a terminal, takes its keys (as useAppShortcuts.ts).
+    const modal = !!document.querySelector(MODAL_OPEN);
+    const inTerminal = !!(event.target as Element | null)?.closest?.(
+      ".terminal-surface",
+    );
     if (
       model.state === "speaking" &&
+      !modal &&
+      !inTerminal &&
+      !event.isComposing &&
       spaceQuiets(event, document.activeElement)
     ) {
       event.preventDefault();
@@ -553,13 +629,13 @@ export function VoiceDock(props: VoiceDockProps) {
     const mac = ["darwin", "ios"].includes(
       document.documentElement.dataset.platform || "",
     );
-    if (!(mac ? event.metaKey : event.ctrlKey) || !event.shiftKey) return;
-    if (event.code === "Space") {
+    const shortcut = voiceShortcut(event, { mac, inTerminal, modal });
+    if (shortcut === "push") {
       event.preventDefault();
       if (disabled || handsFree) return;
       if (recording) session.release().catch(props.onError);
       else if (!busy) void start();
-    } else if (event.code === "KeyL") {
+    } else if (shortcut === "hands-free") {
       event.preventDefault();
       if (!disabled && props.conversationAllowed) void toggleHandsFree();
     }
@@ -733,8 +809,11 @@ export function VoiceDock(props: VoiceDockProps) {
     confirming: <ShieldQuestion size={18} aria-hidden="true" />,
   };
   const orbStyle = { "--voice-level": String(level) } as React.CSSProperties;
+  // What the dock says is announced from a live region of its own, beside the row: it stays
+  // in place as the row turns into the Quiet button and back (a region inside a button, or
+  // one mounted afresh, is not reliably read).
   const text = (
-    <span className="voice-dock-text" role="status" aria-live="polite">
+    <span className="voice-dock-text">
       <span className="voice-dock-state">{model.title}</span>
       {model.detail && (
         <span className="voice-dock-detail">{model.detail}</span>
@@ -865,6 +944,14 @@ export function VoiceDock(props: VoiceDockProps) {
     >
       {!sheet && problem}
       {!sheet && review}
+      {/* Kept mounted, and quiet while the hands-free sheet announces the same words. */}
+      <span className="sr-only" role="status" aria-live="polite">
+        {sheet
+          ? ""
+          : model.detail
+            ? `${model.title}: ${model.detail}`
+            : model.title}
+      </span>
       <div className="voice-dock-row">
         {model.state === "speaking" ? (
           <button
@@ -961,6 +1048,7 @@ export function VoiceDock(props: VoiceDockProps) {
             rpc={rpc}
             workspace={props.workspace}
             connected={props.connected}
+            localSpeaker={localSpeaker}
           />
           {menu.length > 0 && (
             <ActionsMenu

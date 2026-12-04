@@ -207,6 +207,67 @@ export function spaceQuiets(
   return !takesSpace(focused);
 }
 
+/** What covers the page and takes every key: a modal dialog (the palette, a form, a picker),
+ * the sidebar drawer. The dock's own "Confirm spoken message" is not one. */
+export const MODAL_OPEN =
+  '[role="dialog"], [role="alertdialog"]:not(.voice-confirm), [aria-modal="true"], dialog[open]';
+
+interface ShortcutEvent {
+  code?: string;
+  key?: string;
+  keyCode?: number;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  repeat?: boolean;
+  isComposing?: boolean;
+  defaultPrevented?: boolean;
+}
+
+/**
+ * Which of the dock's shortcuts a key press is: Mod+Shift+Space (`push`: dictate, then
+ * transcribe) or Mod+Shift+L (`hands-free`: a session on or off), Mod being ⌘ on a Mac and
+ * Ctrl elsewhere, with nothing else held. None while a key repeats, an input method composes,
+ * focus is in a terminal or a modal dialog is open, as the app's own shortcuts
+ * (useAppShortcuts.ts).
+ */
+export function voiceShortcut(
+  event: ShortcutEvent,
+  where: { mac: boolean; inTerminal: boolean; modal: boolean },
+): "push" | "hands-free" | undefined {
+  if (event.defaultPrevented || event.repeat) return undefined;
+  if (event.isComposing || event.keyCode === 229) return undefined;
+  if (where.inTerminal || where.modal) return undefined;
+  const mod = where.mac ? event.metaKey : event.ctrlKey;
+  const other = where.mac ? event.ctrlKey : event.metaKey;
+  if (!mod || other || event.altKey || !event.shiftKey) return undefined;
+  if (event.code === "Space") return "push";
+  if (event.code === "KeyL") return "hands-free";
+  return undefined;
+}
+
+/**
+ * Live reading that hands-free turned on by itself (each session does, docs/voice.md), as
+ * against the read-aloud switch or `/read on`: the speaker keeps the setting, so with a screen
+ * reader running a later session turns off what an earlier one turned on, and leaves alone
+ * what the user chose. Kept per workspace on this device.
+ */
+const AUTO_LIVE = "twr.voice.autoLive:";
+export function autoLive(workspace: string): boolean {
+  try {
+    return localStorage.getItem(AUTO_LIVE + workspace) === "1";
+  } catch {
+    return false;
+  }
+}
+export function setAutoLive(workspace: string, on: boolean) {
+  try {
+    if (on) localStorage.setItem(AUTO_LIVE + workspace, "1");
+    else localStorage.removeItem(AUTO_LIVE + workspace);
+  } catch {}
+}
+
 /** The words of an output device that is worn: no sound comes back to the microphone. */
 const WORN =
   /head(?:phone|set)|ear(?:phone|bud|pod)|airpods|buds\b|beats|bluetooth|hands-?free/i;

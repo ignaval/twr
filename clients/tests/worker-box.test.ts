@@ -112,6 +112,80 @@ describe("a worker's box", () => {
     expect(older.find(".worker-box-status")).toBeNull();
   });
 
+  it("ends a reply's last <thread> section of a worker with its status, when that is its latest box", async () => {
+    const document = installFakeDOM();
+    (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+    const { act, createElement } = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    const { ThreadMessage, sectionThreadIds } =
+      await import("../shared/ThreadMessage");
+    const { WorkerBoxContext, LatestBoxes } =
+      await import("../shared/WorkerBox");
+    const worker = { ...tester, created_at: "2026-11-17T11:00:00Z" };
+    const threads = [worker];
+    const turnStartedAt = "2026-11-17T12:00:00Z";
+    const text = [
+      '<thread name="tester">',
+      "Running the suite.",
+      "</thread>",
+      "",
+      "Meanwhile, the docs.",
+      "",
+      '<thread name="tester">',
+      "All 12 tests pass.",
+      "</thread>",
+      "",
+      "```",
+      '<thread name="tester">',
+      "```",
+    ].join("\n");
+    // The sections the reply has of each thread, as its boxes match them (not in code).
+    expect(sectionThreadIds(text, threads, turnStartedAt)).toEqual([
+      "w2",
+      "w2",
+    ]);
+    expect(sectionThreadIds(text, threads, "2026-11-17T10:00:00Z")).toEqual([]);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const draw = (latest: string[]) =>
+      act(async () =>
+        root.render(
+          createElement(
+            WorkerBoxContext.Provider,
+            {
+              value: {
+                open: () => {},
+                attentionFor: () => [],
+                thread: (id: string) => (id === worker.id ? worker : undefined),
+              },
+            },
+            createElement(
+              LatestBoxes.Provider,
+              { value: latest },
+              createElement(ThreadMessage, {
+                text,
+                streaming: false,
+                threads,
+                turnStartedAt,
+              }),
+            ),
+          ),
+        ),
+      );
+    await draw(["w2"]);
+    const sections = container.querySelectorAll("section.thread-message");
+    expect(sections).toHaveLength(2);
+    expect(sections[0].querySelector(".worker-box-status")).toBeNull();
+    expect(
+      sections[1].querySelector(".worker-box-status")!.textContent,
+    ).toMatch(/^working·/);
+    // A later box of tester elsewhere in the conversation: none here.
+    await draw([]);
+    expect(container.querySelectorAll(".worker-box-status")).toHaveLength(0);
+    await act(async () => root.unmount());
+  });
+
   it("is only a box outside a conversation with workers", async () => {
     const box = await mount(true, false);
     expect(box.find(".thread-message")!.getAttribute("data-opens")).toBeNull();

@@ -161,13 +161,18 @@ export function readingWords(
   let found = blocks.find(
     (block) => block.kind === "assistant" && block.seq === seq,
   );
+  // Else the message the seq is a part of: one being written (from its first part on), or a
+  // finished one whose parts came after the row before it. Never a message for a seq after
+  // it: that one is not on screen yet.
   if (!found)
     for (const [index, block] of blocks.entries()) {
+      if (block.kind !== "assistant") continue;
+      const before = blocks[index - 1];
       const next = blocks[index + 1];
       if (
-        block.kind === "assistant" &&
-        block.seq <= seq &&
-        (!next || next.seq > seq)
+        block.pending
+          ? block.seq <= seq && (!next || next.seq > seq)
+          : !!before && before.seq < seq && seq < block.seq
       )
         found = block;
     }

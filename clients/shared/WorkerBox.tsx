@@ -25,6 +25,10 @@ export interface WorkerBoxes {
 
 export const WorkerBoxContext = createContext<WorkerBoxes | null>(null);
 
+/** The workers whose latest box in the conversation is in the reply drawn under it (an
+ * orchestrator reply's `<thread>` sections): its last section of each ends with their status. */
+export const LatestBoxes = createContext<readonly string[]>([]);
+
 /** A box's click opens the drawer, unless it was on a link or a control, or selected text. */
 export function openFromBox(
   open: (id: string, from?: HTMLElement | null) => void,
@@ -125,22 +129,28 @@ export function WorkerBoxStatus({ thread }: { thread: Thread }) {
 }
 
 /** An orchestrator reply's `<thread>` section (ThreadMessage.tsx): opens with ⤢ or a click
- * when it names a thread of the workspace. */
+ * when it names a thread of the workspace, and, as the worker's latest box in the
+ * conversation (its reply's last section of it), ends with what the worker does now. */
 export function ThreadSection({
   thread: id,
+  last = false,
   className,
   style,
   "aria-label": label,
   children,
 }: {
   thread?: string;
+  /** The reply's last section of this thread. */
+  last?: boolean;
   className?: string;
   style?: React.CSSProperties;
   "aria-label"?: string;
   children?: React.ReactNode;
 }) {
   const boxes = useContext(WorkerBoxContext);
+  const latest = useContext(LatestBoxes);
   const thread = id ? boxes?.thread(id) : undefined;
+  const live = !!thread && last && latest.includes(thread.id);
   return (
     <section
       className={className}
@@ -153,6 +163,7 @@ export function ThreadSection({
         <WorkerOpenButton thread={thread} open={boxes.open} />
       )}
       {children}
+      {live && <WorkerBoxStatus thread={thread} />}
     </section>
   );
 }

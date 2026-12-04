@@ -120,3 +120,31 @@ describe("the tray's voice items", () => {
     expect(items.some((item) => /new thread/i.test(item.label))).toBe(false);
   });
 });
+
+describe("the tray's Start Hands-Free for a window it opens", () => {
+  it("waits for the page to say it is ready, once, and not for ever", async () => {
+    const { ReadyGate, READY_WAIT_MS } = await import("../desktop/ready-gate");
+    let now = 0;
+    const sent: string[] = [];
+    const gate = new ReadyGate<{ type: string }>(
+      (event) => sent.push(event.type),
+      () => now,
+    );
+    const same = (held: { type: string }) => held.type === "menu-hands-free";
+    // No page listens yet (the window was just made): held, and asked twice is once.
+    gate.post({ type: "menu-hands-free" }, same);
+    gate.post({ type: "menu-hands-free" }, same);
+    expect(sent).toEqual([]);
+    gate.open();
+    expect(sent).toEqual(["menu-hands-free"]);
+    // Ready: at once.
+    gate.post({ type: "menu-hands-free" }, same);
+    expect(sent).toHaveLength(2);
+    // Reloading: held again; a request from long before is dropped.
+    gate.reset();
+    gate.post({ type: "menu-hands-free" }, same);
+    now += READY_WAIT_MS + 1;
+    gate.open();
+    expect(sent).toHaveLength(2);
+  });
+});

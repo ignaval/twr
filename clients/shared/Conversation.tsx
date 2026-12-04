@@ -29,11 +29,15 @@ import { QueuedText, SentMessage } from "./ComposerAttachments";
 import { useHostAPI } from "./host";
 import { ReviewLoopOffer } from "./LoopViews";
 import { MessageBody } from "./MessageBody";
-import { ThreadBox, aboutThread } from "./ThreadMessage";
+import { ThreadBox, aboutThread, sectionThreadIds } from "./ThreadMessage";
+import { LatestBoxes } from "./WorkerBox";
 import { blocksOf, foldRoutineBlocks, messageTime } from "./transcript";
 import type { HubEvent, Json, Thread } from "./types";
 import { CopyButton, Empty, Markdown, Spinner } from "./ui";
 import { cursorPlace } from "./working";
+
+/** No worker's latest box is in this reply. */
+const noLatest: readonly string[] = [];
 
 /** Memoized: typing in the composer doesn't redraw the transcript. */
 export const Conversation = memo(function Conversation({
@@ -117,14 +121,28 @@ export const Conversation = memo(function Conversation({
       ),
     [events, showTools, showThinking, summaries],
   );
-  // Each worker's latest box in the conversation: its status line shows there only.
-  const latestBox = useMemo(() => {
+  // Each worker's latest box in the conversation: its status line shows there only. A box
+  // is a hub update about it, or an orchestrator reply's `<thread>` section naming it.
+  const sectioned = !!target?.is_orchestrator;
+  const { latestBox, latestIn } = useMemo(() => {
     const latest = new Map<string, string>();
-    for (const block of blocks)
+    for (const block of blocks) {
       if (block.about && (block.children || block.kind === "notice"))
         latest.set(block.about, block.id);
-    return latest;
-  }, [blocks]);
+      else if (sectioned && block.kind === "assistant")
+        for (const id of sectionThreadIds(
+          block.text,
+          threads,
+          block.turnStartedAt,
+        ))
+          latest.set(id, block.id);
+    }
+    // The workers whose latest box is in each reply.
+    const latestIn = new Map<string, string[]>();
+    for (const [thread, block] of latest)
+      latestIn.set(block, [...(latestIn.get(block) || []), thread]);
+    return { latestBox: latest, latestIn };
+  }, [blocks, sectioned, threads]);
   const virtual = useVirtualizer({
     count: blocks.length,
     getScrollElement: () => parent.current,
@@ -575,18 +593,22 @@ export const Conversation = memo(function Conversation({
                   />
                 </ThreadBox>
               ) : (
-                <MessageBody
-                  text={block.text}
-                  streaming={block.kind === "assistant" && !!block.pending}
-                  working={cursor === "inline" && block === last}
-                  threadTags={
-                    block.kind === "assistant" && !!target?.is_orchestrator
-                  }
-                  threads={threads}
-                  turnStartedAt={block.turnStartedAt}
-                  expanded={opened.get(block.id) ?? false}
-                  onExpandedChange={(open) => setOpen(block.id, open)}
-                />
+                <LatestBoxes.Provider
+                  value={latestIn.get(block.id) || noLatest}
+                >
+                  <MessageBody
+                    text={block.text}
+                    streaming={block.kind === "assistant" && !!block.pending}
+                    working={cursor === "inline" && block === last}
+                    threadTags={
+                      block.kind === "assistant" && !!target?.is_orchestrator
+                    }
+                    threads={threads}
+                    turnStartedAt={block.turnStartedAt}
+                    expanded={opened.get(block.id) ?? false}
+                    onExpandedChange={(open) => setOpen(block.id, open)}
+                  />
+                </LatestBoxes.Provider>
               )}
             </article>
           );

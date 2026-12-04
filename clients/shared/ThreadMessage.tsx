@@ -267,9 +267,53 @@ const remarkThreadSections: Plugin<[Options], Root> = function ({
       }
     }
     flush();
+    // The last section of each thread in the reply: the one that may end with what the
+    // worker does now (WorkerBox.tsx › ThreadSection).
+    const seen = new Set<string>();
+    for (const section of [...sections].reverse()) {
+      const properties = section.data?.hProperties as
+        Record<string, unknown> | undefined;
+      const id = properties?.dataThread;
+      if (typeof id !== "string" || seen.has(id)) continue;
+      seen.add(id);
+      properties!.dataLast = "true";
+    }
     tree.children = sections;
   };
 };
+
+/**
+ * The threads an orchestrator reply's `<thread>` sections name, as its boxes match them
+ * (`remarkThreadSections`: the thread must predate the reply's turn), in order. Lines in a
+ * fenced code block are code, not sections.
+ */
+export function sectionThreadIds(
+  text: string,
+  threads: Thread[],
+  turnStartedAt?: string,
+): string[] {
+  if (!text.includes(OPEN)) return [];
+  const ids: string[] = [];
+  let fence: string | undefined;
+  for (const line of text.split("\n")) {
+    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (marker) {
+      if (!fence) fence = marker[0];
+      else if (marker[0] === fence) fence = undefined;
+      continue;
+    }
+    if (fence) continue;
+    const name = delimiter(line, false)?.name;
+    if (name === undefined) continue;
+    const thread = sectionThread(threads, name);
+    if (
+      thread &&
+      Date.parse(thread.created_at ?? "") < Date.parse(turnStartedAt ?? "")
+    )
+      ids.push(thread.id);
+  }
+  return ids;
+}
 
 export const ThreadMessage = memo(function ThreadMessage({
   text,

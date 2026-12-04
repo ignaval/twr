@@ -105,7 +105,11 @@ export function stateSince(
 ): number {
   const seen = seenSince.get(thread.id);
   if (seen && seen.kind === kind) return seen.since;
-  const rest = kind === "done" || kind === "idle" || kind === "failed";
+  const rest =
+    kind === "done" ||
+    kind === "idle" ||
+    kind === "failed" ||
+    kind === "parked";
   const since = (rest && lastWorked(thread)) || now;
   seenSince.set(thread.id, { kind, since });
   return since;

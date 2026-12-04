@@ -128,6 +128,7 @@ const application: DesktopAppAPI = {
   checkForUpdates: () => ipcRenderer.invoke("twr:app-update-check"),
   downloadUpdate: () => ipcRenderer.invoke("twr:app-update-download"),
   installUpdate: () => ipcRenderer.invoke("twr:app-update-install"),
+  pageReady: () => ipcRenderer.send("twr:app-ready"),
   setAttention: (summary) => ipcRenderer.send("twr:app-attention", summary),
   reportError: (report) => ipcRenderer.send("twr:app-error", report),
   diagnostics: () => ipcRenderer.invoke("twr:app-diagnostics"),

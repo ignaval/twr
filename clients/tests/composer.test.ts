@@ -1707,6 +1707,373 @@ describe("the worker drawer", () => {
   });
 });
 
+describe("reading aloud away from the conversation", () => {
+  afterEach(async () => {
+    await mounted.unmount();
+  });
+
+  it("offers Quiet in the header while this computer reads, on a page without the dock", async () => {
+    vi.resetModules();
+    mounted = await mount({ speaker: true });
+    const ops: string[] = [];
+    const host = app().host as any;
+    const real = host.voiceSpeaker;
+    host.voiceSpeaker = async (op: string) => {
+      ops.push(op);
+      return real(op);
+    };
+    const speaking = (playing: boolean) =>
+      app().act(async () =>
+        app().host.emit({
+          type: "voice-speaker",
+          speaker: {
+            running: true,
+            active: true,
+            device: "computer",
+            name: "desktop",
+            playing,
+            paused: false,
+            queued: 0,
+          },
+        } as DesktopEvent),
+      );
+    // In the conversation, the dock is Quiet: nothing in the header.
+    await speaking(true);
+    await app().settle();
+    expect(app().all(".voice-dock button.voice-quiet")).toHaveLength(1);
+    expect(app().all(".topbar .speaking-indicator")).toHaveLength(0);
+    // The grid: no dock, and the reading goes on: Quiet is in the header.
+    const grid = () =>
+      app().click(
+        app().find(
+          ".conversation-menu .actions-menu-items button",
+          "Thread grid",
+        ),
+      );
+    await grid();
+    await app().settle();
+    expect(app().all(".thread-grid")).toHaveLength(1);
+    expect(app().all(".voice-dock")).toHaveLength(0);
+    await app().click(app().find(".topbar .speaking-indicator"));
+    expect(ops).toContain("silence");
+    await speaking(false);
+    await app().settle();
+    expect(app().all(".topbar .speaking-indicator")).toHaveLength(0);
+    // Back in the conversation, the dock knows it stopped (and knew it read before).
+    await grid();
+    await app().settle();
+    expect(app().find(".voice-dock").getAttribute("data-state")).not.toBe(
+      "speaking",
+    );
+  });
+});
+
+describe("the worker drawer, at its edges", () => {
+  const at = "2026-11-17T12:00:00Z";
+  const turn = [
+    {
+      id: "t1",
+      thread: "w2",
+      seq: 5,
+      turn: 1,
+      ts: at,
+      kind: "turn.started",
+      data: { from: "orchestrator", prompt: "Run the suite" },
+    },
+    {
+      id: "t2",
+      thread: "w2",
+      seq: 6,
+      turn: 1,
+      ts: at,
+      kind: "agent.text",
+      data: { text: "All 12 tests pass.", final: true },
+    },
+  ];
+  /** What a test answers before the drawer's defaults: `undefined` falls through. */
+  let answer: ((method: string, params: Json) => unknown) | undefined;
+  /** Every call the app made, in order. */
+  let calls: { method: string; params: Json }[] = [];
+  const start = async (options: Parameters<typeof mount>[0] = {}) => {
+    vi.resetModules();
+    calls = [];
+    mounted = await mount({
+      ...options,
+      rpc: (method, params) => {
+        calls.push({ method, params });
+        const own = answer?.(method, params);
+        if (own !== undefined) return Promise.resolve(own as Json);
+        if (method === "thread.transcript")
+          return Promise.resolve({
+            events: params.thread === "w2" ? turn : [],
+            turn: 1,
+            more: false,
+            next: params.thread === "w2" ? 6 : 0,
+          });
+        if (method === "thread.events")
+          return Promise.resolve({
+            events: [],
+            more: false,
+            next: params.since_seq,
+          });
+        return undefined;
+      },
+    });
+  };
+  afterEach(async () => {
+    answer = undefined;
+    await mounted.unmount();
+  });
+  const drawer = () => app().find("#twr-inspector");
+  const open = (name = "tester") =>
+    app().click(app().find(".crew .crew-chip", name));
+  const reply = () =>
+    app().find(
+      '#twr-inspector textarea[aria-label="Message tester directly"]',
+    ) as FakeTextArea;
+  const write = async (text: string) => {
+    await app().act(async () => typeInto(reply(), text));
+  };
+  const enter = async (init: Record<string, unknown> = {}) => {
+    await app().act(async () => void press(reply(), "Enter", init));
+    await app().settle();
+  };
+  const sends = () => calls.filter((c) => c.method === "thread.send");
+  const of = (method: string) => calls.filter((c) => c.method === method);
+
+  it("sends the reply's text alone, leaving files staged in the worker's message box", async () => {
+    await start({ uploads: true });
+    await app().talkTo("tester");
+    const input = app().find(".attachment-button input") as FakeElement & {
+      files: unknown[];
+    };
+    input.files = [
+      {
+        name: "notes.txt",
+        size: 5,
+        type: "text/plain",
+        slice: () => ({ text: async () => "hello" }),
+      },
+    ];
+    await app().act(async () => {
+      input.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+    });
+    await app().wait(50);
+    // Back to the orchestrator, then tester's drawer.
+    await app().press("Escape");
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+    await open();
+    await write("Run it again");
+    await enter();
+    expect(app().host.sent).toEqual([
+      {
+        method: "thread.send",
+        params: expect.objectContaining({
+          thread: "w2",
+          prompt: "Run it again",
+        }),
+      },
+    ]);
+    // The file is still in tester's message box, for a message from there.
+    await app().talkTo("tester");
+    expect(
+      app()
+        .all(".composer-attachments li")
+        .map((li) => li.textContent)
+        .join(),
+    ).toContain("notes.txt");
+  });
+
+  it("refuses / and ! lines in so many words, and never runs them there", async () => {
+    await start();
+    await open();
+    await write("!rm -rf build");
+    await enter();
+    expect(of("shell.run")).toEqual([]);
+    expect(sends()).toEqual([]);
+    expect(app().document.body.textContent).toContain(
+      "Commands and shell lines go in the message box",
+    );
+    // Still in the reply, to move or change.
+    expect(reply().value).toBe("!rm -rf build");
+  });
+
+  it("sends on Enter as the message box does: not while an input method composes", async () => {
+    await start();
+    await open();
+    await write("Run it again");
+    await enter({ keyCode: 229 });
+    expect(sends()).toEqual([]);
+    await enter({ shiftKey: true });
+    expect(sends()).toEqual([]);
+    await enter();
+    expect(sends()).toHaveLength(1);
+  });
+
+  it("makes a new line of Enter on a phone, as the message box does", async () => {
+    await start({ mobile: true });
+    await open();
+    await write("Run it again");
+    await enter();
+    expect(sends()).toEqual([]);
+    expect(reply().value).toBe("Run it again");
+  });
+
+  it("says a reply to a busy worker is queued, and takes it back from the drawer", async () => {
+    await start();
+    answer = (method, params) => {
+      if (method !== "thread.send") return undefined;
+      app().host.queues.w2 = [{ ref: 7, prompt: params.prompt, mine: true }];
+      return { thread: "w2", queued: 7, ref: 7, turn: null, pending: 1 };
+    };
+    await open();
+    await write("Run it again");
+    await enter();
+    expect(reply().value).toBe("");
+    expect(app().find("#twr-inspector .worker-reply-outcome").textContent).toBe(
+      "Queued: tester gets it after its current turn.",
+    );
+    // Its queue, with Take back: the words go back into the reply.
+    const queue = app().find("#twr-inspector .queue");
+    expect(queue.textContent).toContain("Run it again");
+    await app().click(app().find("#twr-inspector .queue button", "Take back"));
+    expect(of("message.withdraw").at(-1)!.params).toEqual({
+      thread: "w2",
+      ref: 7,
+    });
+    expect(reply().value).toBe("Run it again");
+    // The orchestrator's message box is untouched.
+    expect(app().box().value).toBe("");
+  });
+
+  it("reads on past what it read, the text as it is written, and at once when the worker starts", async () => {
+    await start();
+    const pages: Json[] = [
+      {
+        events: [
+          {
+            id: "d1",
+            thread: "w2",
+            seq: 9,
+            turn: 2,
+            ts: at,
+            kind: "agent.text",
+            data: { text: "Rerunning ", delta: true },
+          },
+        ],
+        more: true,
+        next: 9,
+      },
+      {
+        events: [
+          {
+            id: "d2",
+            thread: "w2",
+            seq: 11,
+            turn: 2,
+            ts: at,
+            kind: "agent.text",
+            data: { text: "the suite", delta: true },
+          },
+        ],
+        more: false,
+        next: 11,
+      },
+    ];
+    answer = (method) =>
+      method === "thread.events" ? pages.shift() : undefined;
+    await open();
+    expect(drawer().textContent).toContain("All 12 tests pass.");
+    expect(of("thread.events")).toEqual([]);
+    // It starts working: read now, not ten seconds later; a page with more after it is
+    // followed at once.
+    await app().live(
+      "default",
+      views.default.map((t) =>
+        t.id === "w2" ? { ...t, status: "running" } : { ...t },
+      ),
+    );
+    expect(of("thread.events").map((c) => c.params.since_seq)).toEqual([6, 9]);
+    expect(app().find("#twr-inspector .worker-tail").textContent).toContain(
+      "Rerunning the suite",
+    );
+    // A direct reply reads again at once, from past every row read.
+    await write("And the docs");
+    await enter();
+    expect(of("thread.events").map((c) => c.params.since_seq)).toEqual([
+      6, 9, 11,
+    ]);
+  });
+
+  it("tries a failed first read again, never from the thread's first turn", async () => {
+    await start();
+    let failures = 1;
+    answer = (method) => {
+      if (method === "thread.transcript" && failures > 0) {
+        failures--;
+        return Promise.reject(new Error("hub busy"));
+      }
+      return undefined;
+    };
+    await open();
+    expect(app().find("#twr-inspector .worker-tail").textContent).toContain(
+      "hub busy",
+    );
+    await app().wait(1600);
+    expect(app().find("#twr-inspector .worker-tail").textContent).toContain(
+      "All 12 tests pass.",
+    );
+    expect(of("thread.events")).toEqual([]);
+    expect(
+      of("thread.transcript").filter((c) => c.params.since_seq === 0),
+    ).toEqual([]);
+  });
+
+  it("reads nothing while the page is hidden, and reads at once as it shows", async () => {
+    await start();
+    await open();
+    app().document.hidden = true;
+    await app().live(
+      "default",
+      views.default.map((t) =>
+        t.id === "w2" ? { ...t, status: "running" } : { ...t },
+      ),
+    );
+    expect(of("thread.events")).toEqual([]);
+    app().document.hidden = false;
+    await app().act(async () => {
+      app().document.dispatchEvent(new FakeEvent("visibilitychange"));
+    });
+    await app().settle();
+    expect(of("thread.events")).toHaveLength(1);
+  });
+
+  it("gives focus back to what opened it on Esc from outside the drawer too", async () => {
+    await start();
+    await open();
+    // Focus in the orchestrator's message box, beside the open drawer.
+    app().box().focus();
+    await app().press("Escape");
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(
+      app().document.activeElement === app().find(".crew .crew-chip", "tester"),
+      "focus back on the chip",
+    ).toBe(true);
+  });
+
+  it("lands focus on its close button when it has no tabs (the worker's own conversation)", async () => {
+    await start();
+    await app().talkTo("tester");
+    await app().click(app().find('[aria-label="Show thread details"]'));
+    expect(app().all('#twr-inspector [role="tab"]')).toHaveLength(0);
+    expect(
+      app().document.activeElement ===
+        app().find('#twr-inspector [aria-label="Close thread details"]'),
+      "focus on ✕",
+    ).toBe(true);
+  });
+});
+
 describe("thread navigation", () => {
   beforeEach(async () => {
     vi.resetModules();
@@ -1877,6 +2244,26 @@ describe("the message box", () => {
     await app().type(" @bu");
     expect(app().find("#twr-mentions").textContent).toContain("@builder");
     expect(renders.app - app0).toBe(0);
+  });
+
+  it("redraws only the worker boxes, not the conversation, as a worker's status changes", async () => {
+    await app().settle();
+    const before = renders.conversation;
+    const worked = (status: string, at: string) =>
+      views.default.map((t) =>
+        t.id === "w1" ? { ...t, status, worked_at: at } : { ...t },
+      );
+    await app().live("default", worked("running", "2026-11-17T12:00:00Z"));
+    await app().live("default", worked("idle", "2026-11-17T12:01:00Z"));
+    expect(renders.conversation - before).toBe(0);
+    // A rename is drawn: the conversation takes it.
+    await app().live(
+      "default",
+      views.default.map((t) =>
+        t.id === "w1" ? { ...t, name: "maker" } : { ...t },
+      ),
+    );
+    expect(renders.conversation - before).toBeGreaterThan(0);
   });
 
   it("keeps a draft for each thread when you switch between them", async () => {

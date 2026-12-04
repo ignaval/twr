@@ -135,6 +135,26 @@ export class Drafts {
   };
 }
 
+/**
+ * Whether Enter in a message field sends: alone, on a computer, never while an input method
+ * composes (its Enter ends the composition; Safari says so only by `keyCode` 229). On a phone
+ * Enter is a new line and the Send button sends.
+ */
+export function sendsOnEnter(event: {
+  key: string;
+  shiftKey: boolean;
+  keyCode?: number;
+  nativeEvent?: { isComposing?: boolean };
+}) {
+  return (
+    event.key === "Enter" &&
+    !event.shiftKey &&
+    !event.nativeEvent?.isComposing &&
+    event.keyCode !== 229 &&
+    document.documentElement.dataset.mobile !== "true"
+  );
+}
+
 /** One destination's draft, re-rendering the caller when it changes. */
 export function useDraft(drafts: Drafts, key: string) {
   const read = () => drafts.get(key);
@@ -507,12 +527,7 @@ export function Composer({
               );
               return;
             }
-            if (
-              e.key === "Enter" &&
-              !e.shiftKey &&
-              document.documentElement.dataset.mobile !== "true" &&
-              !e.nativeEvent.isComposing
-            ) {
+            if (sendsOnEnter(e)) {
               e.preventDefault();
               submit();
             }

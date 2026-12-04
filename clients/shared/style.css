@@ -4940,8 +4940,9 @@ button.voice-orb:hover:not(:disabled) {
   gap: 8px;
 }
 @media (max-width: 700px) {
+  /* Narrow, Quiet keeps its word and icon: only the key goes (a phone has no Space). */
   .voice-dock-button-words,
-  .voice-dock-key {
+  .voice-dock-key kbd {
     display: none;
   }
 }

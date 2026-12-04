@@ -529,6 +529,9 @@ export interface DesktopAppAPI {
   checkForUpdates(): Promise<UpdateStatus>;
   downloadUpdate(): Promise<UpdateStatus>;
   installUpdate(): Promise<void>;
+  /** The page connected its workspace: the tray's Start Hands-Free, held for a window it
+   * opened, comes now (desktop/ready-gate.ts). */
+  pageReady(): void;
   setAttention(summary: AttentionSummary): void;
   reportError(report: {
     message: string;

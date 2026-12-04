@@ -625,17 +625,19 @@ const markdownComponents = {
   section: ({
     node: _node,
     "data-thread": thread,
+    "data-last": last,
     ...props
   }: {
     node?: unknown;
     "data-thread"?: string;
+    "data-last"?: string;
     className?: string;
     style?: CSSProperties;
     "aria-label"?: string;
     children?: ReactNode;
   }) =>
     thread ? (
-      <ThreadSection thread={thread} {...props} />
+      <ThreadSection thread={thread} last={last === "true"} {...props} />
     ) : (
       <section {...props} />
     ),

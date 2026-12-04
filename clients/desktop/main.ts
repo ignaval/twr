@@ -1320,10 +1320,14 @@ async function createWindow(hidden = false) {
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   rememberPlacement(window, placement, hidden);
+  services?.pageGone();
   window.webContents.on(
     "did-start-navigation",
     (_event, _url, _inPlace, mainFrame) => {
-      if (mainFrame) void remoteTransport?.disconnect();
+      if (mainFrame) {
+        services?.pageGone();
+        void remoteTransport?.disconnect();
+      }
     },
   );
   const current = window;
@@ -1343,6 +1347,7 @@ async function createWindow(hidden = false) {
       });
   });
   window.webContents.on("render-process-gone", (_event, details) => {
+    services?.pageGone();
     void remoteTransport?.disconnect();
     void recoverRenderer(current, details.reason);
   });
