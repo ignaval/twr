@@ -89,9 +89,9 @@ export class AppServices {
         : resolve(__dirname, "../packaging/tray"),
       {
         open: () => host.showWindow(),
-        newThread: () => {
+        startHandsFree: () => {
           host.showWindow();
-          host.emit({ type: "menu-new" });
+          host.emit({ type: "menu-hands-free" });
         },
         openAttention: (thread, workspace) => {
           host.showWindow();

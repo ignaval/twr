@@ -16,7 +16,6 @@ import {
   type Setter,
 } from "./appHelpers";
 import type { Section } from "./Managers";
-import { ReadAloudControl } from "./ReadAloudControl";
 import { threadStyle } from "./threadColor";
 import type { Thread } from "./types";
 import { UsageButton } from "./UsageLimits";
@@ -237,13 +236,6 @@ export function AppHeader({
         <div className="topbar-accessory">{headerAccessory}</div>
       )}
       <div className="topbar-actions">
-        <ReadAloudControl
-          key={workspace}
-          host={hostApi}
-          rpc={rpc}
-          workspace={workspace}
-          connected={connected}
-        />
         <UsageButton
           // Each workspace's limits from its own hub: a switch starts afresh.
           // (Its own key: the read-aloud control beside it is keyed by workspace.)

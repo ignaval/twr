@@ -158,6 +158,9 @@ export interface DesktopEvent {
     instance?: string;
     error?: string;
   };
+  /** `screen-reader`: assistive technology (VoiceOver, Narrator, Orca) started or stopped
+   * (desktop: Electron's `accessibility-support-changed`). */
+  screenReader?: boolean;
 }
 export interface TerminalSession {
   id: string;
@@ -237,6 +240,12 @@ export interface DesktopAPI {
   voiceSpeaker?(
     op: "start" | "stop" | "pause" | "resume" | "skip" | "silence",
   ): Promise<NonNullable<DesktopEvent["speaker"]>>;
+  /**
+   * Whether a screen reader seems to run (desktop: Electron's
+   * `app.isAccessibilitySupportEnabled()`, which other assistive tools can turn on too).
+   * Hands-free then leaves live reading as it was instead of turning it on (VoiceDock.tsx).
+   */
+  screenReader?(): Promise<boolean>;
   /** Voice mode with the platform's own recognizer and voice (mobile). */
   nativeVoice?: import("./voice").NativeVoice;
   /** Settings › Read-aloud voice: this device's voices and twr's natural ones. */

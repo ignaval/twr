@@ -1,0 +1,936 @@
+// The voice dock (docs/voice.md, docs/read-aloud.md): one surface, between the attention dock
+// and the message box, for talking to the orchestrator and hearing it. Its orb is push to talk
+// (click to talk and click again, or hold it and let go); Hands-free listens until stopped;
+// while this device reads a reply aloud the whole dock is Quiet (and so is Space, outside
+// fields and controls); live reading's switch and the voice settings sit at its end.
+// Recognition and playback stay on this device; hands-free sends through `say` with
+// `voice: true`, dictation fills the message box.
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  AudioLines,
+  Download,
+  Headphones,
+  Loader,
+  Mic,
+  MicOff,
+  ShieldQuestion,
+  SlidersHorizontal,
+  Square,
+  VolumeX,
+  X,
+} from "lucide-react";
+import { ActionsMenu, type MenuItem } from "./ActionsMenu";
+import { ReadAloudControl } from "./ReadAloudControl";
+import type { DesktopAPI, Json } from "./types";
+import {
+  VoiceSession,
+  createNativeCapture,
+  createWebCapture,
+  type SpeakerState,
+  type VoiceCapture,
+  type VoiceCaptureStatus,
+  type VoiceSessionState,
+  type VoiceSpeaker,
+} from "./voice";
+import {
+  dockModel,
+  handsFreeHint,
+  headphonesFrom,
+  spaceQuiets,
+  type DockConfirm,
+  type DockModel,
+} from "./voiceDockState";
+
+const HOLD_MS = 350;
+/** How long the dock says "Thinking" after a spoken message at most, with no reply read. */
+const AWAIT_MS = 120_000;
+/** A message sent while the orchestrator was idle: it has this long to start working. */
+const AWAIT_START_MS = 4_000;
+
+/**
+ * Runs a call nobody waits for. A view's host calls fail once its hub connection is closed
+ * (switching hubs, forgetting one): cleanup then has nothing left to undo.
+ */
+const quietly = (call: Promise<unknown> | undefined) => {
+  void call?.catch(() => {});
+};
+
+/** Whether this host can listen (a microphone and a recognizer): hands-free can start. */
+export const voiceAvailable = (host: DesktopAPI) =>
+  !!host.nativeVoice || (!!host.voiceTranscribe && !!host.voiceStatus);
+
+function voiceCapture(host: DesktopAPI): VoiceCapture | undefined {
+  if (host.nativeVoice) return createNativeCapture(host.nativeVoice);
+  if (host.voiceTranscribe && host.voiceStatus && navigator.mediaDevices)
+    return createWebCapture(
+      async (wav, hint, options) =>
+        (await host.voiceTranscribe!(wav, hint, options)).text,
+      () => host.voiceStatus!(),
+    );
+  return undefined;
+}
+
+/** Whether a screen reader seems to run (desktop only: phones' plugins don't say). */
+function useScreenReader(host: DesktopAPI) {
+  const [on, setOn] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void host
+      .screenReader?.()
+      .then((value) => live && setOn(!!value))
+      .catch(() => {});
+    const off = host.onEvent((event) => {
+      if (event.type === "screen-reader") setOn(!!event.screenReader);
+    });
+    return () => {
+      live = false;
+      off();
+    };
+  }, [host]);
+  return on;
+}
+
+/** Whether this desktop's sound goes to headphones (undefined: it can't tell). The browser
+ * names devices only once the microphone was allowed, so it is read again as devices change. */
+function useHeadphones(enabled: boolean) {
+  const [worn, setWorn] = useState<boolean>();
+  useEffect(() => {
+    const media = navigator.mediaDevices;
+    if (!enabled || !media?.enumerateDevices) return;
+    let live = true;
+    const read = () =>
+      void media
+        .enumerateDevices()
+        .then((devices) => live && setWorn(headphonesFrom(devices)))
+        .catch(() => {});
+    read();
+    media.addEventListener?.("devicechange", read);
+    return () => {
+      live = false;
+      media.removeEventListener?.("devicechange", read);
+    };
+  }, [enabled]);
+  return worn;
+}
+
+export interface VoiceDockProps {
+  host: DesktopAPI;
+  /** Changing conversation cancels recognition before it can reach a new draft. */
+  context: string;
+  workspace: string;
+  rpc: (method: string, params?: Json) => Promise<Json>;
+  connected: boolean;
+  allowed: boolean;
+  conversationAllowed: boolean;
+  /** Sends a transcript to the orchestrator (`say`, `voice: true`). */
+  submit(text: string): Promise<Json>;
+  /** Dictation fills the current composer without sending. */
+  draft(text: string): void;
+  hint: string[];
+  /** The orchestrator's last messages: what this device may have read aloud. */
+  spoken(): string[];
+  /** Puts a transcript in the message box, to send as typed. */
+  edit(text: string): void;
+  onError(error: unknown): void;
+  /** The words of the message the speaker reads (its `reading` ids), when they are on screen. */
+  readingText?(thread: string, seq: number): string | undefined;
+  /** The orchestrator runs a turn: a spoken message is being answered. */
+  orchestratorBusy?: boolean;
+  /** Settings › Voice: the read-aloud voice, speed and listening options. */
+  openSettings?(): void;
+  /** A request to start hands-free (the tray's Start hands-free), handled once. */
+  handsFreeRequest?: number;
+  onHandsFreeRequest?(): void;
+  /** A spoken confirmation waiting (Confirming). Nothing raises one yet. */
+  confirming?: DockConfirm;
+  /** Catch me up: a spoken briefing. Shown only once something provides one. */
+  catchUp?: () => void;
+}
+
+export function VoiceDock(props: VoiceDockProps) {
+  const { host, rpc } = props;
+  const capture = useMemo(() => voiceCapture(host), [host]);
+  const mounted = useRef(true);
+  const [state, setState] = useState<VoiceSessionState>({
+    phase: "off",
+    mode: "push",
+    level: 0,
+    partial: "",
+  });
+  const [status, setStatus] = useState<VoiceCaptureStatus>();
+  /** Downloading the speech model (`twr voice setup`). Success needs no prompt. */
+  const [setup, setSetup] = useState(false);
+  const [speakerInfo, setSpeakerInfo] = useState<
+    SpeakerState & {
+      running?: boolean;
+      active?: boolean;
+      name?: string;
+      device?: string;
+      reading?: { workspace: string; thread: string; seq: number };
+    }
+  >();
+  const speakerRef = useRef(speakerInfo);
+  speakerRef.current = speakerInfo;
+  const latest = useRef(props);
+  latest.current = props;
+  const pressedAt = useRef(0);
+  const readyRef = useRef<() => Promise<boolean>>(async () => false);
+  const wasRecording = useRef(false);
+  const screenReader = useScreenReader(host);
+  const screenReaderRef = useRef(screenReader);
+  screenReaderRef.current = screenReader;
+  // `[voice] listen_while_speaking`, as this computer's config says (desktop only: phones
+  // always stop listening while they read).
+  const desktopVoice = !host.nativeVoice && !!host.voiceStatus;
+  const [listenWhileSpeaking, setListenWhileSpeaking] = useState<boolean>();
+  const headphones = useHeadphones(desktopVoice && !!capture);
+
+  // This device's speaker: the desktop's own `twr speak`, or the mobile one. When it is not
+  // the one speaking (another speaker of this computer is), controls go through the hub.
+  const speaker = useMemo<VoiceSpeaker | undefined>(() => {
+    const local = host.voiceSpeaker
+      ? (op: "pause" | "resume" | "skip" | "stop") =>
+          host.voiceSpeaker!(op === "stop" ? "silence" : op)
+      : host.nativeVoice?.speaker
+        ? (op: "pause" | "resume" | "skip" | "stop") =>
+            host.nativeVoice!.speaker!(op === "stop" ? "silence" : op)
+        : undefined;
+    if (!local) return undefined;
+    // Another speaker of this computer (the TUI's own) may speak for it while this one
+    // stands by: they share the device id, so the hub reaches whichever speaks.
+    const target = () =>
+      speakerRef.current?.device || speakerRef.current?.name || undefined;
+    return {
+      async control(op) {
+        const info = speakerRef.current;
+        if (info?.running && info.active !== false) await local(op);
+        else await rpc("speech.control", { op, speaker: target() });
+      },
+      async live(on) {
+        if (host.voiceSpeaker) {
+          const started = await host.voiceSpeaker(on ? "start" : "stop");
+          // A screen reader reads the conversation already: hands-free leaves live reading
+          // as it was (the dock's switch turns it on), so two voices don't talk at once.
+          if (!on || screenReaderRef.current) return;
+          // The speaker attaches in a moment; live reading is turned on once one of this
+          // computer's has.
+          let last: unknown;
+          for (let tries = 0; tries < 20; tries++) {
+            try {
+              await rpc("speech.control", {
+                op: "live",
+                value: true,
+                speaker: target() || started.device || started.name,
+              });
+              return;
+            } catch (error) {
+              last = error;
+              await new Promise((r) => setTimeout(r, 250));
+            }
+          }
+          throw last;
+        } else await host.nativeVoice?.speaker?.(on ? "start" : "stop");
+      },
+    };
+  }, [host, rpc]);
+
+  const session = useMemo(
+    () =>
+      capture
+        ? new VoiceSession({
+            capture,
+            speaker,
+            submit: async (text) => latest.current.submit(text),
+            draft: (text) => latest.current.draft(text),
+            repeat: async () => {
+              await rpc("speech.request", {
+                last: 1,
+                ...(speakerRef.current?.name
+                  ? { speaker: speakerRef.current.name }
+                  : {}),
+              });
+            },
+            hint: () => latest.current.hint,
+            spoken: () => latest.current.spoken(),
+            prepare: () => readyRef.current(),
+            onChange: setState,
+          })
+        : undefined,
+    [capture, speaker, rpc],
+  );
+
+  useEffect(() => {
+    const off = host.onEvent((event) => {
+      if (event.type === "voice-speaker" && event.speaker) {
+        const sp = event.speaker;
+        setSpeakerInfo(sp);
+        // Standing by, it can't see what this computer's speaking speaker plays.
+        session?.speakerState({ ...sp, unknown: sp.running && !sp.active });
+      }
+    });
+    const native = host.nativeVoice?.onEvent((event) => {
+      if (event.type === "speaker" && event.speaker) {
+        setSpeakerInfo({ ...event.speaker, active: true });
+        session?.speakerState(event.speaker);
+      }
+    });
+    return () => {
+      off();
+      native?.();
+    };
+  }, [host, session]);
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      quietly(session?.end());
+      quietly(host.voiceArm?.(false));
+    };
+  }, [props.context, session, host]);
+
+  const ready = useCallback(async () => {
+    if (!capture) return false;
+    const context = latest.current.context;
+    const s = await capture.status().catch((error): VoiceCaptureStatus => ({
+      available: false,
+      local: false,
+      problem: String(error),
+    }));
+    if (
+      context !== latest.current.context ||
+      !mounted.current ||
+      !latest.current.connected ||
+      !latest.current.allowed
+    )
+      return false;
+    setStatus(s);
+    if (!s.available) return false;
+    if (desktopVoice) setListenWhileSpeaking(Boolean(s.listenWhileSpeaking));
+    if (session)
+      session.options = {
+        ...session.options,
+        listenWhileSpeaking: Boolean(s.listenWhileSpeaking),
+      };
+    await host.voiceArm?.(true);
+    if (
+      context !== latest.current.context ||
+      !mounted.current ||
+      !latest.current.connected ||
+      !latest.current.allowed
+    ) {
+      await host.voiceArm?.(false);
+      return false;
+    }
+    return true;
+  }, [capture, host, session, desktopVoice]);
+  readyRef.current = ready;
+
+  // With headphones on, the dock offers listening while it speaks: the config says whether
+  // it is on already.
+  useEffect(() => {
+    if (!headphones || listenWhileSpeaking !== undefined || !capture) return;
+    let live = true;
+    void capture
+      .status()
+      .then(
+        (s) =>
+          live &&
+          s.available &&
+          setListenWhileSpeaking(Boolean(s.listenWhileSpeaking)),
+      )
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [headphones, listenWhileSpeaking, capture]);
+
+  const setListening = useCallback(
+    async (on: boolean) => {
+      try {
+        await host.configSet(["voice"], "listen_while_speaking", on);
+        setListenWhileSpeaking(on);
+        if (session)
+          session.options = { ...session.options, listenWhileSpeaking: on };
+      } catch (error) {
+        latest.current.onError(error);
+      }
+    },
+    [host, session],
+  );
+
+  const downloadModel = useCallback(async () => {
+    if (!host.voiceSetup) return;
+    setSetup(true);
+    try {
+      const s = await host.voiceSetup();
+      setStatus(s.available ? undefined : s);
+      setSetup(false);
+    } catch (error) {
+      setSetup(false);
+      setStatus({
+        available: false,
+        local: false,
+        setup: true,
+        problem: `The speech model did not download: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }, [host]);
+
+  // The microphone is granted while something is recorded or a session listens, and taken
+  // back once push to talk has finished (or dropped) its recording.
+  const armedFor =
+    state.mode === "hands-free"
+      ? state.phase !== "off"
+      : ["hearing"].includes(state.phase);
+  useEffect(() => {
+    if (!armedFor && state.phase !== "off") quietly(host.voiceArm?.(false));
+  }, [armedFor, state.phase, host]);
+
+  // Losing the connection or permission cancels recognition, including late results.
+  useEffect(() => {
+    if ((!props.connected || !props.allowed) && state.phase !== "off")
+      quietly(session?.end().then(() => host.voiceArm?.(false)));
+  }, [props.connected, props.allowed, state.phase, session, host]);
+
+  // Thinking: a spoken message was sent, and its reply has not started. It ends once this
+  // device reads something, the orchestrator has finished (or never started), or a while
+  // passed.
+  const [awaiting, setAwaiting] = useState<{ text: string; at: number }>();
+  const heard = state.heard;
+  useEffect(() => {
+    if (state.mode === "hands-free" && heard?.outcome === "sent")
+      setAwaiting({ text: heard.text, at: Date.now() });
+    else setAwaiting(undefined);
+  }, [heard, state.mode]);
+  const playing = !!speakerInfo?.playing && !speakerInfo.paused;
+  useEffect(() => {
+    if (!awaiting) return;
+    if (playing || state.phase === "off" || state.phase === "hearing") {
+      setAwaiting(undefined);
+      return;
+    }
+    const age = Date.now() - awaiting.at;
+    if (!props.orchestratorBusy && age >= AWAIT_START_MS) {
+      setAwaiting(undefined);
+      return;
+    }
+    const timer = setTimeout(
+      () => setAwaiting((old) => (old === awaiting ? undefined : old)),
+      props.orchestratorBusy
+        ? Math.max(0, AWAIT_MS - age)
+        : Math.max(0, AWAIT_START_MS - age),
+    );
+    return () => clearTimeout(timer);
+  }, [awaiting, playing, state.phase, props.orchestratorBusy]);
+
+  // Mod+Shift+Space: talk, then transcribe. Mod+Shift+L: a hands-free session on or off.
+  // Space alone, while this device speaks: Quiet.
+  const keys = useRef<(event: KeyboardEvent) => void>(() => {});
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => keys.current(event);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+
+  const on = state.phase !== "off";
+  const active = !["off", "ready", "error"].includes(state.phase);
+  const recording = state.mode === "push" && state.phase === "hearing";
+  const handsFree = state.mode === "hands-free" && on;
+  const disabled = !props.allowed || !props.connected;
+  // Busy: a recording is being opened, recognized or sent; a new one waits for it.
+  const busy = !!session && !session.idle && !recording;
+
+  const toggleHandsFree = useCallback(async () => {
+    if (!session) return;
+    try {
+      if (
+        session.state.mode === "hands-free" &&
+        session.state.phase !== "off"
+      ) {
+        await session.end();
+        await host.voiceArm?.(false);
+        return;
+      }
+      await session.begin();
+    } catch (error) {
+      latest.current.onError(error);
+    }
+  }, [session, host]);
+
+  // The tray's Start hands-free: once, when the dock can.
+  const request = props.handsFreeRequest;
+  useEffect(() => {
+    if (!request || !session) return;
+    latest.current.onHandsFreeRequest?.();
+    const p = latest.current;
+    if (!p.connected || !p.allowed || !p.conversationAllowed) {
+      p.onError(
+        "Hands-free needs a connected orchestrator. Open the workspace's orchestrator, then try again.",
+      );
+      return;
+    }
+    if (!(session.state.mode === "hands-free" && session.state.phase !== "off"))
+      void toggleHandsFree();
+  }, [request, session, toggleHandsFree]);
+
+  const quiet = useCallback(() => {
+    void speaker?.control("stop").catch(latest.current.onError);
+  }, [speaker]);
+
+  const reading = speakerInfo?.reading;
+  const modelled: DockModel = dockModel({
+    phase: state.phase,
+    mode: state.mode,
+    partial: state.partial,
+    deaf: state.deaf,
+    heard: state.heard,
+    speaking: playing,
+    reading:
+      reading && reading.thread
+        ? props.readingText?.(reading.thread, reading.seq)
+        : undefined,
+    awaiting: awaiting?.text,
+    confirming: props.confirming,
+    hint: handsFreeHint(
+      document.documentElement.dataset.platform || "",
+      document.documentElement.dataset.mobile === "true",
+    ),
+  });
+  // No microphone here (a speaker without recognition): idle is only reading aloud.
+  const model: DockModel =
+    !session && modelled.state === "idle"
+      ? {
+          state: "idle",
+          title: "Read aloud",
+          detail:
+            "Orchestrator replies, on this computer, while live reading is on",
+        }
+      : modelled;
+
+  const start = async () => {
+    if (!session) return;
+    try {
+      await session.press();
+    } catch (error) {
+      props.onError(error);
+    }
+  };
+
+  keys.current = (event) => {
+    if (
+      model.state === "speaking" &&
+      spaceQuiets(event, document.activeElement)
+    ) {
+      event.preventDefault();
+      quiet();
+      return;
+    }
+    if (!session) return;
+    const mac = ["darwin", "ios"].includes(
+      document.documentElement.dataset.platform || "",
+    );
+    if (!(mac ? event.metaKey : event.ctrlKey) || !event.shiftKey) return;
+    if (event.code === "Space") {
+      event.preventDefault();
+      if (disabled || handsFree) return;
+      if (recording) session.release().catch(props.onError);
+      else if (!busy) void start();
+    } else if (event.code === "KeyL") {
+      event.preventDefault();
+      if (!disabled && props.conversationAllowed) void toggleHandsFree();
+    }
+  };
+
+  if (!session && !host.voiceSpeaker) return null;
+
+  // A click starts recording and the next click transcribes; a long press is hold-to-talk, and
+  // letting go transcribes.
+  const micDown = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (!session || disabled || handsFree || busy || event.button !== 0) return;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    pressedAt.current = Date.now();
+    wasRecording.current = recording;
+    if (!recording) void start();
+  };
+  const micUp = () => {
+    if (!wasRecording.current && Date.now() - pressedAt.current > HOLD_MS)
+      session?.release().catch(props.onError);
+  };
+  const micClick = (event: React.MouseEvent) => {
+    if (!session) return;
+    if (event.detail === 0 && !disabled && !handsFree && !busy) {
+      if (recording) session.release().catch(props.onError);
+      else void start();
+      return;
+    }
+    if (wasRecording.current) session.release().catch(props.onError);
+    wasRecording.current = false;
+  };
+
+  const unavailable = Boolean(status && !status.available);
+  const problem =
+    setup || unavailable || (!!state.error && !active) ? (
+      <div className="voice-bar" role="status" aria-live="polite">
+        {setup ? (
+          <span className="voice-phase">
+            <Download size={14} /> Downloading the speech model (148 MB)…
+          </span>
+        ) : status && !status.available && status.setup && host.voiceSetup ? (
+          <span className="voice-problem voice-setup">
+            <MicOff size={14} />
+            {status.problem?.startsWith("The speech model did not download")
+              ? status.problem
+              : "Voice needs a speech model: whisper’s base.en, 148 MB, downloaded once and kept on this computer."}
+          </span>
+        ) : status && !status.available ? (
+          <span className="voice-problem">
+            <MicOff size={14} /> {status.problem}
+          </span>
+        ) : (
+          <span className="voice-problem">{state.error}</span>
+        )}
+        {!setup && status?.setup && !status.available && host.voiceSetup && (
+          <button type="button" onClick={() => void downloadModel()}>
+            <Download size={14} /> Download model
+          </button>
+        )}
+        {!setup && (
+          <button
+            type="button"
+            onClick={() => {
+              setStatus(undefined);
+              setSetup(false);
+              quietly(session?.end());
+            }}
+          >
+            Dismiss
+          </button>
+        )}
+      </div>
+    ) : state.error && handsFree ? (
+      // A session that goes on with a problem (nothing read aloud here) says so beside it.
+      <div className="voice-bar" role="status" aria-live="polite">
+        <span className="voice-problem">{state.error}</span>
+      </div>
+    ) : null;
+
+  const review = state.confirm && (
+    <div
+      className="voice-confirm"
+      role="alertdialog"
+      aria-label="Confirm spoken message"
+    >
+      <p>
+        Heard <b>“{state.confirm.text}”</b>. It reads as an answer to a request
+        or a mode change, and a spoken message never gives one by itself.
+      </p>
+      <div>
+        <button
+          type="button"
+          className="primary"
+          onClick={() => {
+            props.edit(state.confirm!.text);
+            session?.dismissConfirm();
+          }}
+        >
+          Review in message box
+        </button>
+        <button type="button" onClick={() => session?.dismissConfirm()}>
+          Discard
+        </button>
+      </div>
+    </div>
+  );
+
+  // Headphones: talking interrupts the voice, when the config listens while it speaks.
+  const badge =
+    desktopVoice && headphones && (handsFree || playing) ? (
+      listenWhileSpeaking ? (
+        <span
+          className="voice-dock-badge"
+          title="Headphones: hands-free keeps listening while replies are read ([voice] listen_while_speaking)"
+        >
+          <Headphones size={13} aria-hidden="true" /> Talk to interrupt
+        </span>
+      ) : listenWhileSpeaking === false ? (
+        <button
+          type="button"
+          className="voice-dock-offer"
+          title="Headphones are on: keep listening while replies are read, so talking interrupts them ([voice] listen_while_speaking)"
+          onClick={() => void setListening(true)}
+        >
+          <Headphones size={13} aria-hidden="true" /> Let me talk over replies
+        </button>
+      ) : null
+    ) : null;
+
+  const menu: MenuItem[] = [
+    ...(props.openSettings
+      ? [
+          {
+            key: "settings",
+            label: "Voice and speed…",
+            hint: "Settings › Voice: the read-aloud voice, its speed and speakers",
+            onSelect: props.openSettings,
+          },
+        ]
+      : []),
+    ...(desktopVoice && capture
+      ? [
+          {
+            key: "listen",
+            label: "Listen while speaking",
+            hint: "With headphones: talking interrupts a reply. Without them twr may hear itself.",
+            pressed: !!listenWhileSpeaking,
+            disabled: listenWhileSpeaking === undefined,
+            onSelect: () => void setListening(!listenWhileSpeaking),
+          },
+        ]
+      : []),
+    ...(screenReader
+      ? [
+          {
+            key: "screen-reader",
+            label: "Screen reader detected",
+            hint: "Hands-free leaves live reading off; the read-aloud button beside turns it on.",
+            disabled: true,
+            onSelect: () => {},
+          },
+        ]
+      : []),
+  ];
+
+  const level = Math.max(0, Math.min(1, state.level || 0));
+  const orbIcon: Record<DockModel["state"], ReactNode> = {
+    idle: <Mic size={18} aria-hidden="true" />,
+    listening: <Mic size={18} aria-hidden="true" />,
+    thinking: <Loader size={18} aria-hidden="true" />,
+    speaking: <AudioLines size={18} aria-hidden="true" />,
+    confirming: <ShieldQuestion size={18} aria-hidden="true" />,
+  };
+  const orbStyle = { "--voice-level": String(level) } as React.CSSProperties;
+  const text = (
+    <span className="voice-dock-text" role="status" aria-live="polite">
+      <span className="voice-dock-state">{model.title}</span>
+      {model.detail && (
+        <span className="voice-dock-detail">{model.detail}</span>
+      )}
+      {status && !status.local && active && (
+        <small
+          className="voice-dock-leaves"
+          title="[voice] engine = command: your program receives the audio"
+        >
+          Audio leaves this device
+        </small>
+      )}
+    </span>
+  );
+  // The orb: push to talk while idle and while dictating; Stop hands-free while it listens.
+  const pushes =
+    !!session &&
+    (model.state === "idle" || (model.state === "listening" && !handsFree));
+  const orb =
+    model.state === "speaking" ? (
+      <span className="voice-orb" style={orbStyle} aria-hidden="true">
+        {orbIcon.speaking}
+      </span>
+    ) : pushes ? (
+      <button
+        type="button"
+        className={`voice-orb ${recording ? "recording" : ""}`}
+        style={orbStyle}
+        aria-pressed={recording}
+        aria-label={
+          recording ? "Transcribe what you said" : "Dictate a message"
+        }
+        title={
+          recording
+            ? "Click or let go to add text to the message box"
+            : "Dictate a message (click, or hold) · Mod+Shift+Space"
+        }
+        disabled={disabled || handsFree || busy}
+        onPointerDown={micDown}
+        onPointerUp={micUp}
+        onPointerCancel={() => quietly(session?.end())}
+        onClick={micClick}
+        data-voice-push
+      >
+        {orbIcon[model.state]}
+      </button>
+    ) : model.state === "listening" && handsFree ? (
+      <button
+        type="button"
+        className="voice-orb"
+        style={orbStyle}
+        aria-label="Stop hands-free voice"
+        title="Stop listening · Mod+Shift+L"
+        onClick={() => void toggleHandsFree()}
+      >
+        {orbIcon.listening}
+      </button>
+    ) : (
+      <span className="voice-orb" style={orbStyle} aria-hidden="true">
+        {orbIcon[model.state]}
+      </span>
+    );
+
+  const confirming = props.confirming;
+  return (
+    <section
+      className="voice-dock"
+      data-state={model.state}
+      aria-label="Voice"
+      data-hands-free={handsFree || undefined}
+    >
+      {problem}
+      {review}
+      <div className="voice-dock-row">
+        {model.state === "speaking" ? (
+          <button
+            type="button"
+            className="voice-dock-main voice-quiet"
+            aria-label={`Quiet: stop reading aloud. ${model.detail}`}
+            title="Quiet: stop reading aloud · Space"
+            onClick={quiet}
+          >
+            {orb}
+            {text}
+            <span className="voice-dock-key" aria-hidden="true">
+              <VolumeX size={14} /> Quiet <kbd>Space</kbd>
+            </span>
+          </button>
+        ) : (
+          <div className="voice-dock-main">
+            {orb}
+            {text}
+          </div>
+        )}
+        {confirming && <ConfirmCountdown confirm={confirming} />}
+        <div className="voice-dock-actions">
+          {badge}
+          {props.catchUp && (
+            <button
+              type="button"
+              className="voice-dock-button"
+              onClick={props.catchUp}
+            >
+              Catch me up
+            </button>
+          )}
+          {state.mode === "push" &&
+            ["hearing", "transcribing"].includes(state.phase) && (
+              <button
+                type="button"
+                className="voice-dock-button"
+                aria-label="Cancel dictation"
+                title="Cancel dictation: drop what was recorded"
+                onClick={() => quietly(session?.end())}
+              >
+                <X size={14} aria-hidden="true" />
+                <span className="voice-dock-button-words">
+                  Cancel dictation
+                </span>
+              </button>
+            )}
+          {session && (
+            <button
+              type="button"
+              className={`voice-dock-button voice-hands-free ${handsFree ? "on" : ""}`}
+              aria-pressed={handsFree}
+              aria-label={
+                handsFree ? "Stop hands-free voice" : "Hands-free voice"
+              }
+              title={
+                handsFree
+                  ? "Stop listening · Mod+Shift+L"
+                  : "Hands-free conversation: automatically send to the orchestrator and read replies aloud · Mod+Shift+L"
+              }
+              disabled={!handsFree && (disabled || !props.conversationAllowed)}
+              onClick={() => void toggleHandsFree()}
+              data-voice-hands-free
+            >
+              {handsFree ? (
+                <>
+                  <Square size={12} aria-hidden="true" />
+                  <span className="voice-dock-button-words">Stop</span>
+                </>
+              ) : (
+                <>
+                  <AudioLines size={15} aria-hidden="true" />
+                  <span className="voice-dock-button-words">Hands-free</span>
+                </>
+              )}
+            </button>
+          )}
+          <ReadAloudControl
+            // Each workspace's live setting from its own hub: a switch starts afresh.
+            key={props.workspace}
+            host={host}
+            rpc={rpc}
+            workspace={props.workspace}
+            connected={props.connected}
+          />
+          {menu.length > 0 && (
+            <ActionsMenu
+              label="Voice settings"
+              className="voice-dock-menu"
+              icon={<SlidersHorizontal size={16} aria-hidden="true" />}
+              items={menu}
+            />
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/** Confirming's countdown: the time left to say the confirmation, and its buttons. */
+export function ConfirmCountdown({ confirm }: { confirm: DockConfirm }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, []);
+  const left = Math.max(0, confirm.closesAt - now);
+  const share = confirm.windowMs > 0 ? left / confirm.windowMs : 0;
+  return (
+    <div className="voice-dock-confirm">
+      <span className="voice-dock-countdown">
+        closes in <b>{Math.ceil(left / 1000)}s</b>
+        <span
+          className="voice-dock-countdown-bar"
+          role="progressbar"
+          aria-label="Time left to confirm"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(confirm.windowMs / 1000)}
+          aria-valuenow={Math.ceil(left / 1000)}
+        >
+          <i style={{ width: `${Math.round(share * 100)}%` }} />
+        </span>
+      </span>
+      <button
+        type="button"
+        className="voice-dock-button confirm"
+        onClick={confirm.onConfirm}
+      >
+        {confirm.confirmLabel}
+      </button>
+      <button
+        type="button"
+        className="voice-dock-button"
+        onClick={confirm.onCancel}
+      >
+        Never mind
+      </button>
+    </div>
+  );
+}

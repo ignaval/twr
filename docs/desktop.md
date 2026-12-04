@@ -92,7 +92,7 @@ the other layout settings (Settings › General › Layout & text) and restored 
 ## The header
 
 The window has one header row: **≡** (the [sidebar](#sidebar)), the workspace menu, who you
-talk to, then read aloud, the [usage gauge](#usage-limits), **Commands** (Cmd/Ctrl-K) and
+talk to, then the [usage gauge](#usage-limits), **Commands** (Cmd/Ctrl-K) and
 **⋯**.
 
 - **The workspace menu** shows the workspace's name and, beside it, `⚠` with how many
@@ -127,8 +127,8 @@ colour alone, and its icon only spins when motion is allowed. What waits on you 
 first, then what works, then what failed, then what finished in the last 30 minutes. Idle,
 parked and long-finished threads fold into a `+N` chip that opens the sidebar's thread
 list; while fewer than three chips would show, the most recently active of them fill the
-row first. A click on a chip opens (or closes) that thread's inspector beside the
-conversation; the row scrolls sideways when the chips don't fit. **Pin crew as a rail**
+row first. A click on a chip opens (or closes) that worker's drawer beside the
+conversation ([below](#the-worker-drawer)); the row scrolls sideways when the chips don't fit. **Pin crew as a rail**
 (Settings › General › Layout & text) shows the chips as a column at the conversation's
 left instead, in a window wider than 800 px.
 
@@ -145,6 +145,36 @@ workspace as cards (see [Needs you across workspaces](#needs-you-across-workspac
 or the same button, folds it back, and opening a worker's conversation does too. With
 nothing waiting the dock isn't there. On a phone, the **Needs you** tab is the same expanded
 view.
+
+**The voice dock**, under it and right above the message box, is always there: it says what
+voice is doing (Hold to talk, Listening, Thinking, Speaking) and holds the microphone,
+hands-free, read aloud and the voice settings. See [voice.md](voice.md).
+
+**A worker in the conversation.** A hub update about a worker (a report, a request, a run of
+routine updates) and an orchestrator reply's section about one are drawn in the worker's
+box, in its colour. Each box has **⤢**, and a click on the box (not on a link or a control,
+nor when you select text) does the same: it opens the worker's drawer. The worker's latest
+box ends with what it is doing now and for how long ("working · 4m", "done · 12m ago"); the
+time a worker has been in its state is counted from when this window first saw it in it,
+since the hub doesn't say when a turn started, so it restarts with the app.
+
+### The worker drawer
+
+A worker's drawer, beside the conversation (a sheet from the bottom on a phone or a window
+narrower than 640 px), shows the worker while you stay in the orchestrator's conversation.
+Its header has the worker's colour, name, state and branch, **⤢** (open its whole
+conversation) and **✕**. Two tabs:
+
+- **Transcript**: the end of the worker's conversation, kept up to date (every 2 s while it
+  works, every 10 s otherwise), then **Message <name> directly…**, which sends to the worker
+  as the message box does (Enter sends; the orchestrator's message box keeps its draft), and
+  **Review loop** (when no loop runs on it), **Open full** and **Attach**.
+- **Details & loops**: what the inspector showed: runtime, mode, model, git, its loops, its
+  requests and its actions.
+
+Esc (outside a field with text) or ✕ closes it, and focus goes back to what opened it: the
+crew chip or the box's ⤢, in the orchestrator's conversation too. **Show thread details**
+in a worker's own conversation opens the same drawer on Details & loops, without the tabs.
 
 ## Workflows and CLI coverage
 
@@ -322,8 +352,9 @@ only for what isn't on a row.
 Settings is in tabs, and opens on the one used last on this device: **General** (appearance,
 layout and text, accessibility, and on the desktop the application and its updates),
 **Agents** (the orchestrator, and **New thread defaults**), **Loops**, **Voice** (this
-device's read-aloud voice and the speakers connected to the hub, each with its own pause,
-resume, skip and stop, **Read new messages** and reading speed) and **Advanced** (offline
+device's read-aloud voice, on a computer **Hands-free › Listen while speaking**
+(`[voice] listen_while_speaking`), and the speakers connected to the hub, each with its own
+pause, resume, skip and stop, **Read new messages** and reading speed) and **Advanced** (offline
 history, diagnostics, **Hub & storage**, the config file and the effective configuration).
 Arrow keys move between the tabs. A device without admin access sees General, Loops, Voice
 (its own voice only) and Advanced (its own offline history). New thread defaults are
@@ -386,7 +417,10 @@ including Ctrl-K/Ctrl-W. Outside terminals:
 | Ctrl/Cmd-, | Settings |
 | 1, 2 | answer the attention dock's request with its first or second option (outside fields, dialogs and menus, 600 ms after it showed) |
 | ←, → | the dock's previous or next request (focus in the dock) |
-| Esc | close what is open (a menu, the sidebar, the usage popover); else fold Needs you back into the dock, close the inspector, and go back to the orchestrator from a worker's conversation or a page |
+| Esc | close what is open (a menu, the sidebar, the usage popover); else fold Needs you back into the dock, close the worker drawer (focus back on what opened it), and go back to the orchestrator from a worker's conversation or a page |
+| Cmd-Shift-Space (macOS), Ctrl-Shift-Space (Linux) | dictate into the message box ([voice](voice.md)) |
+| Cmd-Shift-L (macOS), Ctrl-Shift-L (Linux) | start or stop hands-free conversation |
+| Space | while a reply is read aloud, Quiet (outside fields and controls) |
 
 A phone has a tab bar: Chat, Needs you, Threads and More (the sidebar, with every manager
 page). In short windows, expanding a terminal
@@ -417,7 +451,7 @@ theme.
 The message field grows with what you write, wrapped lines included, at every text size,
 up to 240 px or 40% of the window, then scrolls inside. In a window with less room than
 that (a short one at a large text size, or with a notice above the conversation) it stops
-where the composer still fits, so Send, the microphone and Upload stay in view. It shrinks
+where the composer still fits, so Send and Upload, and the voice dock's microphone above it, stay in view. It shrinks
 again when the text is deleted or sent.
 
 Files you attach with the paperclip show inside the message box, above the text: an image as
@@ -435,7 +469,7 @@ app saves it as it goes to the background.
 
 ### Model and effort
 
-The message box's footer row shows, at its right before the microphone and Send, what its
+The message box's footer row shows, at its right before Send, what its
 destination runs: the orchestrator, or the thread you opened. It names the runtime by a
 short mark (`Cl` Claude Code, `Cx` Codex, `Gk` Grok Build), the model (the one the runtime
 reports it runs, else the one you asked for, else **Default**) and the reasoning effort
@@ -693,7 +727,9 @@ device sees the chip, the progress and the report path, with the actions disable
 The app adds a menu bar item on macOS and a tray icon on Linux. It shows how many
 items need you in every workspace of the connected hub, lists up to five of them (the
 shown workspace's first, under their workspace's name when there are several) and has
-quick actions for a new thread, Launch at Login, background mode, updates and Quit.
+quick actions for **Start Hands-Free** (it brings the window forward, opens the
+conversation and starts a [hands-free conversation](voice.md) with the orchestrator), Launch
+at Login, background mode, updates and Quit.
 Choosing an item shows the window, switches to its workspace and opens it in Needs you.
 The Dock icon (macOS) and Unity-style launchers (Linux) show the same count as a badge.
 The shown workspace's items are live; the others' are read every 15 seconds, as the

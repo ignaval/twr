@@ -772,6 +772,13 @@ function register() {
     }),
   );
   handleWithEnvironment("voice-speaker", (op) => voice!.speakerControl(op));
+  // A screen reader (VoiceOver, Narrator, Orca) turns Chromium's accessibility support on:
+  // hands-free then leaves live reading as it was (shared/VoiceDock.tsx). Other assistive
+  // tools can turn it on too; the dock's switch still turns reading on.
+  handle("screen-reader", () => app.isAccessibilitySupportEnabled());
+  app.on("accessibility-support-changed", (_event, enabled) =>
+    emit({ type: "screen-reader", screenReader: enabled }),
+  );
   // Settings › Read-aloud voice (desktop/voices.ts): the config edit goes through the
   // companion's locked, hash-checked save, like Settings › Configuration.
   voices = new DesktopVoices(

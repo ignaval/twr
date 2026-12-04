@@ -549,10 +549,27 @@ export function controlPairs(
       on("bg"),
     );
     check("pressed request filter on bg", filter, on("bg"));
+    // The voice dock (shared/VoiceDock.tsx) on its raised row: the recording orb's fill,
+    // and every state's ring.
     check(
-      "recording microphone on the composer",
-      paint(style(".voice-button.recording", "background"), on("panel")),
-      on("panel"),
+      "recording microphone on the voice dock",
+      paint(style(".voice-orb.recording", "background"), on("raised")),
+      on("raised"),
+    );
+    check(
+      "voice orb's ring on the voice dock",
+      paint(colorOf(style(".voice-orb", "border")), on("raised")),
+      on("raised"),
+    );
+    check(
+      "confirming orb's ring on the voice dock",
+      paint(
+        colorOf(
+          style('.voice-dock[data-state="confirming"] .voice-orb', "border"),
+        ),
+        on("raised"),
+      ),
+      on("raised"),
     );
   });
   part("phone's tab bar", () => {

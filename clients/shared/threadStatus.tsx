@@ -1,4 +1,11 @@
-import { AlertCircle, CheckCircle2, Circle, XCircle } from "lucide-react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  Circle,
+  RefreshCw,
+  XCircle,
+} from "lucide-react";
+import type { CrewState } from "./crew";
 
 /** A thread status's shape, so that it never rests on colour alone: a breathing dot while it
  * works, a warning while it waits on you, a check when done, a cross when it failed and a
@@ -14,6 +21,17 @@ export const statusIcon = (status: string) =>
     <XCircle size={12} />
   ) : (
     <Circle size={10} />
+  );
+
+/** A crew state's shape (the crew chips, a worker's box and its drawer): a warning while it
+ * waits on you, ↻ while a loop runs on it, else its status's. */
+export const crewIcon = (state: CrewState) =>
+  state.kind === "waiting" ? (
+    <AlertCircle size={12} />
+  ) : state.loop && state.kind !== "failed" ? (
+    <RefreshCw size={11} />
+  ) : (
+    statusIcon(state.kind === "working" ? "running" : state.kind)
   );
 
 /** A thread's git state in a line: its branch, `*` with uncommitted changes, and how far it

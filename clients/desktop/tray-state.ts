@@ -51,3 +51,11 @@ export function trayEntries(
 export function attentionKey(summary: AttentionSummary) {
   return JSON.stringify([summary.count, trayEntries(summary)]);
 }
+
+/** The tray's voice items, after Open twr: one entry per voice action of the app, each
+ * focusing the app as it starts. */
+export function trayVoiceItems(actions: {
+  startHandsFree(): void;
+}): { label: string; click: () => void }[] {
+  return [{ label: "Start Hands-Free", click: () => actions.startHandsFree() }];
+}

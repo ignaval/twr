@@ -299,8 +299,9 @@ describe("where a thread's name is drawn in its colour", () => {
     );
     expect(app).toMatch(/style=\{diving \? threadStyle\(target\?\.accent\)/);
     expect(app).toContain('<h1 className="topbar-title thread-ink">');
+    // The worker drawer carries its thread's style; its name is drawn in its ink.
     expect(app).toMatch(
-      /<h2\s+className="thread-ink"\s+style=\{threadStyle\(selectedThread\.accent\)\}\s*>\s*\{selectedThread\.name\}/,
+      /id="twr-inspector"[\s\S]*?style=\{threadStyle\(thread\.accent\)\}[\s\S]*?<h2 className="thread-ink">\{thread\.name\}<\/h2>/,
     );
     expect(app).toContain('className="dive-marker thread-ink"');
     // The "To:" chip's conversation.

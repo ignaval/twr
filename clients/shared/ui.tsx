@@ -1,4 +1,5 @@
 import { useHostAPI } from "./host";
+import { ThreadSection } from "./WorkerBox";
 import {
   isValidElement,
   memo,
@@ -7,6 +8,7 @@ import {
   useId,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from "react";
 import { announce, focusableWithin, useModal } from "./a11y";
@@ -618,6 +620,25 @@ const markdownComponents = {
   img: ({ alt }: { alt?: string }) => (
     <span className="muted">[Image: {alt || "attachment"}]</span>
   ),
+  // An orchestrator reply's `<thread>` section (ThreadMessage.tsx) that names a thread of the
+  // workspace opens its drawer.
+  section: ({
+    node: _node,
+    "data-thread": thread,
+    ...props
+  }: {
+    node?: unknown;
+    "data-thread"?: string;
+    className?: string;
+    style?: CSSProperties;
+    "aria-label"?: string;
+    children?: ReactNode;
+  }) =>
+    thread ? (
+      <ThreadSection thread={thread} {...props} />
+    ) : (
+      <section {...props} />
+    ),
   pre: ({ children }: { children?: ReactNode }) => (
     <div className="code-block">
       <pre>{children}</pre>

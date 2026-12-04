@@ -3899,6 +3899,247 @@ kbd {
 .actions-menu > div > button:hover {
   background: var(--hover);
 }
+/* The worker drawer (shared/Inspector.tsx): the inspector grown into a worker's panel beside
+ * the orchestrator's conversation. Its header carries the thread's colour on its top edge,
+ * its name, what it does and its branch; two tabs; the Transcript tab's tail of what it says,
+ * a direct message and its actions at the bottom. */
+.worker-drawer > .worker-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  min-height: 56px;
+  padding: 10px 8px 10px 14px;
+  border-bottom: 1px solid var(--border);
+  box-shadow: inset 0 3px 0 var(--thread-color, var(--accent));
+}
+.worker-drawer-head > .thread-color-dot {
+  width: 10px;
+  height: 10px;
+}
+.worker-drawer-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.worker-drawer-title > h2 {
+  margin: 0;
+  overflow: hidden;
+  font-size: 1.153846rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.worker-drawer-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.846154rem;
+}
+.worker-drawer-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.worker-drawer-tabs {
+  display: flex;
+  gap: 16px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border);
+}
+.worker-drawer-tabs > button {
+  min-height: 34px;
+  padding: 6px 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 0.923077rem;
+}
+.worker-drawer-tabs > button:hover {
+  color: var(--text);
+}
+.worker-drawer-tabs > button[aria-selected="true"] {
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--thread-color, var(--accent));
+}
+.worker-drawer-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.worker-tail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px;
+  scrollbar-width: thin;
+}
+.worker-tail .markdown {
+  font-size: 0.961538rem;
+}
+.worker-tail-tool {
+  padding: 5px 8px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.846154rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.worker-tail-tool-name {
+  color: var(--text);
+}
+.worker-tail-prompt {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.923077rem;
+}
+.worker-tail-prompt-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.worker-tail-prompt time {
+  color: var(--faint);
+  font-size: 0.846154rem;
+}
+.worker-tail-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--muted);
+}
+.worker-reply {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  margin: 0 12px 8px;
+  padding: 4px 4px 4px 10px;
+  border: 1px solid var(--field-border);
+  border-radius: 9px;
+  background: var(--bg);
+}
+.worker-reply:focus-within {
+  border-color: color-mix(
+    in srgb,
+    var(--thread-color, var(--accent)) 55%,
+    var(--field-border)
+  );
+}
+.worker-reply > textarea {
+  flex: 1;
+  min-width: 0;
+  max-height: 120px;
+  padding: 5px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  resize: none;
+  field-sizing: content;
+}
+.worker-reply > textarea:focus {
+  box-shadow: none;
+}
+.worker-reply > .send-button {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+}
+.worker-drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 12px 12px;
+}
+.worker-drawer-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid var(--field-border);
+  background: none;
+  font-size: 0.846154rem;
+}
+.worker-drawer-action:hover {
+  background: var(--hover);
+}
+/* A worker's box in the orchestrator's conversation (shared/WorkerBox.tsx): ⤢ at its top
+ * right, a click opens its drawer, and its latest box ends with what it does now. */
+.thread-message {
+  position: relative;
+}
+.thread-message[data-opens="drawer"] {
+  cursor: pointer;
+}
+.thread-message[data-opens="drawer"] :is(p, li, code, pre, td) {
+  cursor: text;
+}
+.thread-message > .worker-open {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  color: var(--muted);
+}
+.thread-message[data-opens="drawer"] > .thread-message-name {
+  padding-right: 28px;
+}
+.worker-box-status {
+  display: flex;
+  margin: 10px -16px -12px;
+  padding: 6px 16px;
+  border-top: 1px solid var(--border);
+  font-size: 0.846154rem;
+}
+.worker-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted);
+}
+.worker-status .crew-icon {
+  display: inline-flex;
+}
+.worker-status.crew-waiting {
+  color: var(--warning);
+}
+.worker-status.crew-failed {
+  color: var(--danger);
+}
+.worker-status-words {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.worker-status time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 /* Tool calls and Reasoning are on: a check at the row's end. */
 .actions-menu > div > button[aria-pressed="true"]::after {
   content: "";
@@ -3930,6 +4171,34 @@ kbd {
   }
   .record-field {
     grid-template-columns: 120px minmax(0, 1fr);
+  }
+}
+/* On a phone (a narrow window too) the worker drawer is a sheet from the bottom, the
+ * conversation still in sight above it. */
+@media (max-width: 640px) {
+  .inspector.worker-drawer {
+    position: fixed;
+    top: auto;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 40;
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+    height: min(78vh, 640px);
+    max-height: calc(100% - 56px);
+    border-left: 0;
+    border-top: 1px solid var(--border-strong);
+    border-radius: 14px 14px 0 0;
+    box-shadow: var(--shadow-pop);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .worker-drawer > .pane-resize {
+    display: none;
+  }
+  .worker-drawer > .worker-drawer-head {
+    border-radius: 14px 14px 0 0;
   }
 }
 @media (max-width: 800px) {
@@ -4315,47 +4584,241 @@ kbd {
   border: 0;
 }
 
-/* Voice mode (shared/VoiceControl.tsx): the microphone and hands-free buttons sit beside Send
-   (32 pixels on the desktop, 44 points on a phone: mobile.css). Active status, errors and
-   speech review stay inline in the composer; idle dictation shows no status card. */
-.voice-button {
-  border-radius: 6px;
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  min-height: 32px;
-  padding: 6px;
-  flex-shrink: 0;
-  color: var(--muted);
-  background: transparent;
-  border-color: var(--border);
-}
-.voice-button:hover:not(:disabled) {
-  color: var(--text);
-  background: var(--hover);
-}
-.voice-button.recording {
-  color: var(--accent-fg);
-  background: var(--danger);
-  border-color: var(--danger);
-}
 .composer-actions {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
 }
-.composer-voice-status {
-  grid-column: 1 / -1;
-  grid-row: 4;
+
+/* The voice dock (shared/VoiceDock.tsx), between the attention dock and the message box:
+   one row with the orb, the state in a word and what goes with it, and its buttons. Each
+   state has a shape of its own, never a colour alone: idle a hollow ring, listening a filled
+   ring that grows with the voice, thinking a dashed ring, speaking a filled disc (the whole
+   row is then Quiet), confirming a double ring with its countdown. Problems (no model, an
+   error) and a spoken message to review sit above the row. */
+.voice-dock {
+  flex-shrink: 0;
+  width: calc(100% - 48px);
+  max-width: var(--content-width);
+  margin: 0 auto 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.voice-dock-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 50px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--raised);
+}
+.voice-dock-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
   min-width: 0;
 }
-.composer-voice-status:empty {
-  display: none;
+/* Speaking: the row's main part is one wide Quiet button. */
+button.voice-dock-main {
+  justify-content: flex-start;
+  min-height: 44px;
+  padding: 0 10px 0 0;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+button.voice-dock-main:hover {
+  background: var(--hover);
+}
+.voice-dock-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+  padding: 4px 10px;
+  border: 1px solid var(--field-border);
+  border-radius: 7px;
+  color: var(--text);
+  font-size: 0.923077rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.voice-orb {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border: 2px solid var(--accent);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--accent);
+  transition: box-shadow 90ms linear;
+}
+button.voice-orb:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+.voice-dock[data-state="listening"] .voice-orb {
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 calc(2px + var(--voice-level, 0) * 8px) var(--accent-soft);
+}
+/* Dictating: the orb is the recording button. */
+.voice-orb.recording {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--danger-fg);
+}
+.voice-dock[data-state="listening"] .voice-orb.recording {
+  background: var(--danger);
+}
+.voice-dock[data-state="thinking"] .voice-orb {
+  border-style: dashed;
+}
+.voice-dock[data-state="thinking"] .voice-orb > svg {
+  animation: spin 1.2s linear infinite;
+}
+.voice-dock[data-state="speaking"] .voice-orb {
+  background: var(--accent);
+  color: var(--accent-fg);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+.voice-dock[data-state="confirming"] .voice-orb {
+  border: 4px double var(--warning);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+.voice-dock[data-state="confirming"] .voice-dock-row {
+  border-color: var(--warning);
+}
+.voice-dock-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.voice-dock-state {
+  color: var(--accent);
+  font-size: 0.807692rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.voice-dock[data-state="idle"] .voice-dock-state {
+  color: var(--muted);
+}
+.voice-dock[data-state="confirming"] .voice-dock-state,
+.voice-dock-leaves {
+  color: var(--warning);
+}
+.voice-dock-detail {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 0.961538rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.voice-dock[data-state="idle"] .voice-dock-detail {
+  color: var(--muted);
+}
+.voice-dock-leaves {
+  font-size: 0.846154rem;
+}
+.voice-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.voice-dock-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-color: var(--field-border);
+  border-radius: 7px;
+  font-size: 0.923077rem;
+  white-space: nowrap;
+}
+.voice-hands-free.on {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.voice-dock-badge,
+.voice-dock-offer {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  color: var(--text);
+  font-size: 0.846154rem;
+  white-space: nowrap;
+}
+.voice-dock-offer {
+  border-style: dashed;
+  background: transparent;
+}
+.voice-dock-confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.voice-dock-countdown {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 0.846154rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.voice-dock-countdown > b {
+  color: var(--warning);
+}
+.voice-dock-countdown-bar {
+  display: block;
+  width: 72px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--field-border);
+}
+.voice-dock-countdown-bar > i {
+  display: block;
+  height: 100%;
+  background: var(--warning);
+  transition: width 250ms linear;
+}
+.voice-dock-button.confirm {
+  border-color: var(--warning);
+  background: var(--warning-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+/* The settings menu opens upwards, from the dock at the bottom of the window. */
+.voice-dock-menu > div {
+  top: auto;
+  bottom: calc(100% + 6px);
+  right: 0;
+  left: auto;
 }
 .voice-bar,
 .voice-confirm {
-  margin: 0 12px 8px;
   font-size: 0.923077rem;
 }
 .voice-bar {
@@ -4363,6 +4826,7 @@ kbd {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  padding: 0 6px;
 }
 .voice-bar button {
   display: inline-flex;
@@ -4378,30 +4842,6 @@ kbd {
   color: var(--text);
   font-weight: 600;
 }
-.voice-phase small {
-  color: var(--warning);
-  font-weight: 400;
-}
-.voice-level {
-  display: inline-block;
-  width: 4px;
-  height: 14px;
-  border-radius: 2px;
-  background: var(--accent);
-  transform-origin: center;
-  transition: transform 90ms linear;
-}
-.voice-error .voice-level {
-  background: var(--danger);
-}
-.voice-heard {
-  color: var(--muted);
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .voice-problem {
   display: inline-flex;
   align-items: center;
@@ -4414,6 +4854,7 @@ kbd {
   border: 1px solid var(--warning);
   border-radius: 6px;
   padding: 8px 10px;
+  background: var(--raised);
 }
 .voice-confirm p {
   margin: 0 0 8px;
@@ -4423,9 +4864,22 @@ kbd {
   display: flex;
   gap: 8px;
 }
+@media (max-width: 700px) {
+  .voice-dock-button-words,
+  .voice-dock-key {
+    display: none;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
-  .voice-level {
+  .voice-orb,
+  .voice-dock-countdown-bar > i {
     transition: none;
+  }
+  .voice-dock[data-state="listening"] .voice-orb {
+    box-shadow: 0 0 0 4px var(--accent-soft);
+  }
+  .voice-dock[data-state="thinking"] .voice-orb > svg {
+    animation: none;
   }
 }
 .read-aloud-voice {

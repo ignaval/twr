@@ -117,6 +117,14 @@ export const Conversation = memo(function Conversation({
       ),
     [events, showTools, showThinking, summaries],
   );
+  // Each worker's latest box in the conversation: its status line shows there only.
+  const latestBox = useMemo(() => {
+    const latest = new Map<string, string>();
+    for (const block of blocks)
+      if (block.about && (block.children || block.kind === "notice"))
+        latest.set(block.about, block.id);
+    return latest;
+  }, [blocks]);
   const virtual = useVirtualizer({
     count: blocks.length,
     getScrollElement: () => parent.current,
@@ -497,7 +505,12 @@ export const Conversation = memo(function Conversation({
                 />
               </div>
               {block.children ? (
-                <ThreadBox thread={aboutThread(threads, block.about)}>
+                <ThreadBox
+                  thread={aboutThread(threads, block.about)}
+                  live={
+                    !!block.about && latestBox.get(block.about) === block.id
+                  }
+                >
                   <details
                     className="routine-updates"
                     open={opened.get("details:" + block.id) ?? false}
@@ -547,6 +560,11 @@ export const Conversation = memo(function Conversation({
                     block.kind === "notice"
                       ? aboutThread(threads, block.about)
                       : undefined
+                  }
+                  live={
+                    block.kind === "notice" &&
+                    !!block.about &&
+                    latestBox.get(block.about) === block.id
                   }
                 >
                   <SentMessage

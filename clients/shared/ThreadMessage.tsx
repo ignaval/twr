@@ -2,8 +2,14 @@ import type { Blockquote, Root, RootContent } from "mdast";
 import type { Extension as FromMarkdownExtension } from "mdast-util-from-markdown";
 import type { Extension, State, Tokenizer } from "micromark-util-types";
 import type { Plugin } from "unified";
-import { memo, type ReactNode } from "react";
+import { memo, useContext, type ReactNode } from "react";
 import { Markdown } from "./ui";
+import {
+  WorkerBoxContext,
+  WorkerBoxStatus,
+  WorkerOpenButton,
+  openFromBox,
+} from "./WorkerBox";
 import { threadStyle } from "./threadColor";
 import type { Thread } from "./types";
 
@@ -225,6 +231,11 @@ const remarkThreadSections: Plugin<[Options], Root> = function ({
                     className: ["thread-message"],
                     ariaLabel: name,
                     ...(style ? { style } : {}),
+                    // The thread it is (the same match its colour needs): its box opens
+                    // the worker's drawer (WorkerBox.tsx › ThreadSection).
+                    ...(predatesTurn && thread
+                      ? { dataThread: thread.id }
+                      : {}),
                   },
                 },
                 children: [
@@ -291,23 +302,33 @@ export function aboutThread(
 
 /** A hub update about `thread` (a report, a request, a run of routine updates), drawn in
  * the same box as an orchestrator reply's `<thread>` section: framed in the thread's colour
- * and titled with its name. Without a thread, the content as it is. */
+ * and titled with its name. In a conversation with workers (WorkerBox.tsx), ⤢ or a click
+ * opens the worker's drawer, and the box drawn `live` (the worker's latest) ends with what
+ * it does now. Without a thread, the content as it is. */
 export function ThreadBox({
   thread,
   children,
+  live = false,
 }: {
   thread?: Thread;
   children: ReactNode;
+  /** The worker's latest box in the conversation: its status line shows. */
+  live?: boolean;
 }) {
+  const boxes = useContext(WorkerBoxContext);
   if (!thread) return <>{children}</>;
   return (
     <section
       className="thread-message"
       aria-label={thread.name}
       style={threadStyle(thread.accent)}
+      onClick={boxes ? openFromBox(boxes.open, thread.id) : undefined}
+      data-opens={boxes ? "drawer" : undefined}
     >
+      {boxes && <WorkerOpenButton thread={thread} open={boxes.open} />}
       <div className="thread-message-name thread-ink">{thread.name}</div>
       {children}
+      {live && <WorkerBoxStatus thread={thread} />}
     </section>
   );
 }

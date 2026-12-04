@@ -68,7 +68,8 @@ export function Settings({
   const hostApi = useHostAPI();
   const editors = useEditorSessions();
   const ids = useId();
-  const voicePrefs = !!hostApi.readAloudVoices;
+  // Voice: the phone's voices, or this computer's hands-free voice.
+  const voicePrefs = !!hostApi.readAloudVoices || !!hostApi.voiceStatus;
   const tabs = settingsTabs(canAdmin, voicePrefs);
   const [tab, setTab] = useState<SettingsTab>(() =>
     initialSettingsTab(section, savedSettingsTab(), tabs),
@@ -190,6 +191,7 @@ export function Settings({
         {hostApi.readAloudVoices && (
           <ReadAloudVoiceOptions voices={hostApi.readAloudVoices} />
         )}
+        {hostApi.voiceStatus && <HandsFreeOptions fail={fail} />}
         {canAdmin && (
           <SpeakersPanel
             rpc={rpc}
@@ -307,6 +309,46 @@ function AccessibilityOptions() {
         onChange={(on) => {
           setReader(on);
           setTerminalScreenReader(on);
+        }}
+      />
+    </section>
+  );
+}
+
+/** Settings › Voice › Hands-free, on a computer: whether hands-free keeps listening while
+ * replies are read (`[voice] listen_while_speaking`). The dock offers it when it can tell
+ * headphones are on; here it is for when it cannot. Phones always stop listening while
+ * they speak. */
+function HandsFreeOptions({ fail }: { fail: (error: unknown) => void }) {
+  const host = useHostAPI();
+  const [on, setOn] = useState<boolean>();
+  useEffect(() => {
+    let live = true;
+    void host.voiceStatus?.().then(
+      (s) => live && setOn(Boolean(s.listenWhileSpeaking)),
+      () => live && setOn(false),
+    );
+    return () => {
+      live = false;
+    };
+  }, [host]);
+  return (
+    <section className="settings-section">
+      <h2>Hands-free</h2>
+      <Toggle
+        label="Listen while speaking"
+        detail="With headphones on, talking interrupts a reply as it is read. Leave it off with speakers: the microphone would hear the reply."
+        title="[voice] listen_while_speaking"
+        checked={!!on}
+        disabled={on === undefined}
+        onChange={(value) => {
+          setOn(value);
+          host
+            .configSet(["voice"], "listen_while_speaking", value)
+            .catch((error) => {
+              setOn(!value);
+              fail(error);
+            });
         }}
       />
     </section>

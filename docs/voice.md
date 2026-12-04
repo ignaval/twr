@@ -5,7 +5,26 @@ device you talk to turns speech into text. Ordinary microphone input fills the m
 for you to edit and send; hands-free conversation sends each utterance automatically to the
 orchestrator and reads its replies aloud ([read-aloud.md](read-aloud.md)) on that same device.
 
-- **Dictation (push to talk):** click the microphone beside Send, talk, and click again to
+Voice lives in the **voice dock**, the row between the requests ([attention
+dock](desktop.md#crew-and-attention-dock)) and the message box, on the desktop and on a phone.
+It is always there, and says in words what voice is doing, each state with a shape of its own
+so it reads without colour (and without motion, under reduced motion):
+
+| State | The dock shows |
+|---|---|
+| Idle | "Hold to talk · ⌘⇧L hands-free" (`Ctrl+Shift+L` on Linux; on a phone, what a tap does) |
+| Listening | a ring that follows your voice, and what it hears so far; a tap stops it |
+| Thinking | "Transcribing", "Sending to orchestrator", then "Thinking · Sent “…”" until a reply starts |
+| Speaking | the sentence being read; the whole dock is one **Quiet** button, and Space quiets too |
+| Confirming | an amber ring, the request in words and a countdown, with Confirm and Never mind |
+
+Confirming is built and tested, but nothing reaches it yet: a spoken answer to a request is
+never an answer ([below](#spoken-messages-never-answer-by-themselves)), so for now the dock only shows
+the state when a later change hands it a confirmation. Beside the words are hands-free, on the local desktop app the
+[read-aloud](read-aloud.md) control (moved from the header), and **Voice settings** (Voice and
+speed…, and on a computer Listen while speaking). Every one is a button and has a key path.
+
+- **Dictation (push to talk):** click the dock's microphone, talk, and click again to
   transcribe. Or hold it down while you talk and let go. Text is appended to the current
   conversation's draft, preserving anything typed while recognition was running. The editor
   receives focus with the caret at the end; edit the text and explicitly press **Send** (or
@@ -13,14 +32,17 @@ orchestrator and reads its replies aloud ([read-aloud.md](read-aloud.md)) on tha
   **Cancel dictation** drops a recording or pending recognition. Silence and errors leave
   the draft intact. Switching conversations or workspaces, leaving the composer, losing the
   connection or losing permission cancels capture and drops late results. There is no idle
-  ready popup: recording, recognition and errors appear inline in the composer and disappear
-  when finished or dismissed. Downloading a missing model also needs no success dialog.
-- **Hands-free conversation:** the waveform button beside it (`Cmd-Shift-L`) listens until you stop it.
+  ready popup: recording, recognition and errors appear in the dock and disappear when
+  finished or dismissed. Downloading a missing model also needs no success dialog.
+- **Hands-free conversation:** **Hands-free** in the dock (`Cmd-Shift-L`, or **Start
+  Hands-Free** in the menu bar or tray menu, which brings the window forward) listens until
+  you stop it.
   Each thing you say is one message, sent once you pause for two seconds (`[voice] pause_ms`),
   so a pause to think mid-sentence doesn't send half of it. The orchestrator's replies are read
   aloud as they come, and it stops listening while they are (below). Each new hands-free
-  session turns live reading on. Turning it off in the read-aloud toolbar during a session
-  leaves listening and automatic sending active; the next session turns reading on again.
+  session turns live reading on, unless a screen reader is running (below). Turning it off
+  with the dock's read-aloud control during a session leaves listening and automatic sending
+  active; the next session turns reading on again.
 
 The audio stays on your device. The hub gets the text, never a recording.
 
@@ -28,15 +50,31 @@ The audio stays on your device. The hub gets the text, never a recording.
 
 **Hands-free doesn't listen while twr reads a reply aloud,** nor for 0.8 s after it stops:
 what the microphone hears then is twr's own voice, and it would come back as a message. The
-voice bar says "Speaking · listening again when it ends". To cut a reply short, click
-**Quiet** (it stops reading, and listening starts again a moment later), or **Stop listening**.
+dock shows Speaking, then "Listening again in a moment". To cut a reply short, click the dock
+(the whole of it is **Quiet** while it speaks) or press Space with the focus outside a field
+or a control (it stops reading, and listening starts again a moment later), or **Stop
+hands-free voice**.
 If you are already talking when a reply starts, the reply waits until what you said is sent,
 then is read in full.
 
 With headphones, where nothing comes back, you can talk over the voice instead:
 `listen_while_speaking = true` in `[voice]` keeps hands-free listening while it reads, as push
 to talk always does. Then start talking and the voice stops at once, without waiting for the
-hub. In hands-free conversation, what you said is recognized, and then:
+hub. The desktop dock turns it on for you: when the default output's name says headphones
+(AirPods, a headset, "Headphones" and the like, from the browser's list of audio devices) it
+offers **Let me talk over replies**, and once it is on it shows **Talk to interrupt**. That
+is a guess from a name: a wired jack on some Linux systems, or an output the browser doesn't
+name before the microphone is allowed, reads as speakers, and nothing is offered. **Listen
+while speaking** in the dock's Voice settings and in Settings › Voice › Hands-free sets it
+either way. On a phone, hands-free always stops listening while it speaks.
+
+**With a screen reader,** hands-free doesn't turn live reading on, so twr's voice doesn't
+talk over the screen reader's; replies still show, and the read-aloud control turns reading on
+if you want both. The desktop app knows a screen reader is running from Electron
+(`app.isAccessibilitySupportEnabled()`, which VoiceOver, NVDA, JAWS and Orca turn on, and some
+other assistive tools too, such as a few window managers and automation tools). The phone
+apps can't tell: their web view exposes no such signal to the page, so on a phone live
+reading turns on with hands-free as before, and `/read off` turns it off. In hands-free conversation, what you said is recognized, and then:
 
 - **A message.** It goes to the orchestrator, marked as spoken. The message that was being read
   is skipped, and the queue goes on.
@@ -383,10 +421,13 @@ way), so an app can wait for its own hub's workspace (`speech.status`'s `workspa
 it speaks through that hub, and aim its requests at its own speaker's `attachment` rather
 than at the device id the TUI's speaker shares ([read-aloud.md](read-aloud.md)).
 
-The local desktop conversation toolbar also attaches this speaker for its read-aloud
-button, restoring the saved live setting without enabling the microphone. Hands-free uses
-the same speaker and turns live reading on; the toolbar follows that change. Turning live
-reading off in the toolbar leaves hands-free listening under its usual rules.
+The voice dock's read-aloud control (on the local desktop app) also attaches this speaker,
+restoring the saved live setting without enabling the microphone. Hands-free uses the same
+speaker and turns live reading on (not with a screen reader running: [above](#what-you-hear-and-say));
+the control follows that change. Turning live reading off there leaves hands-free listening
+under its usual rules. While the speaker reads, the dock shows the sentence: the speaker's
+`reading` names the message (workspace, thread and event), and the app shows the start of
+that message from the conversation it has, never text from a permission prompt.
 
 `twr speak --control stdio` is how any program can drive a speaker: controls on stdin, one per
 line (`pause`, `resume`, `stop`, `skip`, `quit`; anything else is ignored; `stop` also ends a
@@ -413,7 +454,7 @@ stdin quits it.
 
 ## On a phone
 
-The iOS and Android apps have the same two buttons. Recognition is the platform's own (iOS's
+The iOS and Android apps have the same voice dock, its controls at least 44 points. Recognition is the platform's own (iOS's
 Speech framework, Android's `SpeechRecognizer`), on the device where the platform supports it,
 and the replies are said with the platform's voice. The phone can't run `twr speak`, so the
 mobile gateway runs a speaker for it on the hub's machine and sends it each sentence to say;

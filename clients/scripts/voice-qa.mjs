@@ -248,28 +248,27 @@ try {
   await page
     .getByRole("button", { name: "Transcribe what you said" })
     .waitFor({ timeout: 10000 });
-  const placement = await page.locator(".voice-bar").evaluate((bar) => {
-    const composer = bar.closest(".composer");
-    const field = composer.querySelector("textarea");
-    const bounds = bar.getBoundingClientRect();
-    const box = composer.getBoundingClientRect();
-    return {
-      inline: bar.parentElement.classList.contains("composer-voice-status"),
-      position: getComputedStyle(bar).position,
-      belowEditor: bounds.top >= field.getBoundingClientRect().bottom,
-      withinComposer:
-        bounds.left >= box.left &&
-        bounds.right <= box.right &&
-        bounds.bottom <= box.bottom,
-    };
-  });
+  // The voice dock, between the requests and the message box, says it is listening; it
+  // takes its own row and covers nothing.
+  const placement = await page
+    .locator('.voice-dock[data-state="listening"]')
+    .evaluate((dock) => {
+      const composer = document.querySelector(".composer");
+      const bounds = dock.getBoundingClientRect();
+      return {
+        words: dock.querySelector(".voice-dock-text")?.textContent || "",
+        position: getComputedStyle(dock).position,
+        aboveComposer:
+          bounds.bottom <= composer.getBoundingClientRect().top + 1,
+      };
+    });
   assert(
-    placement.inline && placement.belowEditor && placement.withinComposer,
+    /Listening/.test(placement.words) && placement.aboveComposer,
     JSON.stringify(placement),
   );
   assert(
     !["absolute", "fixed"].includes(placement.position),
-    "voice status must not cover the UI",
+    "the voice dock must not cover the UI",
   );
   // The recording plays from its start once capture opens; leave it time to be heard.
   await wait(5000);
@@ -289,6 +288,7 @@ try {
     0,
     "dictation opens no ready dialog",
   );
+  await page.locator('.voice-dock[data-state="idle"]').waitFor();
   const heard = await page
     .getByRole("textbox", { name: "Message orchestrator" })
     .inputValue();
@@ -327,6 +327,11 @@ try {
 
   // 2. Hands-free: the app's own speaker starts and reads the orchestrator's replies.
   await page.getByRole("button", { name: "Hands-free voice" }).click();
+  await page
+    .locator(
+      '.voice-dock[data-state="listening"], .voice-dock[data-state="thinking"]',
+    )
+    .waitFor({ timeout: 10000 });
   const speakers = await until(
     async () => {
       const s = await page.evaluate(() => window.twr.rpc("speech.status"));
@@ -347,7 +352,11 @@ try {
   console.log(
     "PASS: the reply to a spoken message was read aloud on this computer",
   );
-  await page.getByRole("button", { name: "Stop hands-free voice" }).click();
+  await page
+    .getByRole("button", { name: "Stop hands-free voice" })
+    .first()
+    .click();
+  await page.locator('.voice-dock[data-state="idle"]').waitFor();
   await app.close();
   app = undefined;
 
@@ -397,7 +406,13 @@ try {
   if (current) {
     const text = await current
       .evaluate(() =>
-        [".voice-bar", ".voice-confirm", ".error-banner", "[role=alert]"]
+        [
+          ".voice-dock",
+          ".voice-bar",
+          ".voice-confirm",
+          ".error-banner",
+          "[role=alert]",
+        ]
           .map((q) =>
             [...document.querySelectorAll(q)]
               .map((e) => q + ": " + e.textContent)

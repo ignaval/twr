@@ -1710,8 +1710,8 @@ const SURFACE_THREADS = [
  * clipping, safe areas) as the loop screens are: the thread cards in several colours, a
  * selected card and its details (the name in the thread's colour), the conversation's
  * header, and the whole composer, the keyboard open and a draft in it (the "To:" chip in
- * the thread's colour, the message, Upload, the microphone, hands-free, Send and Send as
- * implementation loop) in portrait, in landscape, at the largest text and, where the
+ * the thread's colour, the message, Upload, Send and Send as implementation loop, and the
+ * voice dock above it: the microphone, hands-free, read aloud and its settings) in portrait, in landscape, at the largest text and, where the
  * driver can narrow the screen (`driver.width`), at 360 and 390 points; each in the light
  * and the dark appearance. Each composer screen's control boxes go in the report.
  */
@@ -1797,7 +1797,8 @@ export async function surfacesQA(driver, fixture, options) {
     await run.shots(name, { root: ".composer", ...opts });
     const boxes = await run.ev(`async (a, lq) => {
       const composer = lq.need('.composer');
-      const controls = lq.all('button, label.attachment-button, textarea', composer);
+      const dock = document.querySelector('.voice-dock');
+      const controls = [...(dock ? lq.all('button, summary', dock) : []), ...lq.all('button, label.attachment-button, textarea', composer)];
       return {
         viewport: { width: innerWidth, height: Math.round(visualViewport?.height || innerHeight) },
         composer: composer.getBoundingClientRect().toJSON(),

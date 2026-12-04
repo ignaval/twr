@@ -144,6 +144,46 @@ export function blocksOf(events: HubEvent[]): Block[] {
   }
   return output;
 }
+/**
+ * The words of the message a speaker says (its `reading` ids: thread and seq), from that
+ * thread's events as they are on screen, as plain text for the voice dock: the message whose
+ * final text has that seq, or the one being written that the seq falls in. Undefined when it
+ * is not there (another thread's, or older than what is loaded).
+ */
+export function readingWords(
+  events: HubEvent[],
+  thread: string,
+  seq: number,
+): string | undefined {
+  if (!events.length || !events.some((event) => event.thread === thread))
+    return undefined;
+  const blocks = blocksOf(events.filter((event) => event.thread === thread));
+  let found = blocks.find(
+    (block) => block.kind === "assistant" && block.seq === seq,
+  );
+  if (!found)
+    for (const [index, block] of blocks.entries()) {
+      const next = blocks[index + 1];
+      if (
+        block.kind === "assistant" &&
+        block.seq <= seq &&
+        (!next || next.seq > seq)
+      )
+        found = block;
+    }
+  if (!found) return undefined;
+  const text = found.text
+    .replace(/```[\s\S]*?(```|$)/g, " code ")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/<\/?thread[^>]*>/g, " ")
+    .replace(/[*_#>~|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text
+    ? `“${text.length > 160 ? text.slice(0, 159) + "…" : text}”`
+    : undefined;
+}
 /** A `config.changed` (a key of config.toml set through the hub) as the TUI's hub line says
  * it (`ConfigChanged::line`): `Set tui.suggest = false (was true) (by you); takes effect
  * now`. `orchestrator.access`'s effect may come as the hub's `restart` word. */

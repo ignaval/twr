@@ -1,0 +1,229 @@
+// The voice dock's words and state (VoiceDock.tsx): pure, so they are tested without a DOM.
+// The dock is one surface for voice mode (docs/voice.md) and reading aloud (docs/read-aloud.md):
+// idle, listening, thinking, speaking, confirming. Each state has a word and a shape of its
+// own (the orb's ring), never a colour alone.
+import type { VoicePhase, VoiceMode, VoiceSessionState } from "./voice";
+
+export type DockState =
+  "idle" | "listening" | "thinking" | "speaking" | "confirming";
+
+/**
+ * A spoken confirmation the dock waits for (Confirming). Nothing raises one yet: spoken
+ * approvals (step 4 of the voice-first plan) will. The words are the hub's own read-back,
+ * never text an agent wrote, and the answer is bound to the request's revision by whoever
+ * raises it. Every voice answer has these buttons too.
+ */
+export interface DockConfirm {
+  /** What is being confirmed, in the hub's words: "Allow web to run git push". */
+  what: string;
+  /** What was heard that raised it, when it was said. */
+  heard?: string;
+  /** When the window closes (ms since the epoch), and how long it was. */
+  closesAt: number;
+  windowMs: number;
+  /** The confirming button's words ("Confirm allow"). */
+  confirmLabel: string;
+  onConfirm(): void;
+  onCancel(): void;
+}
+
+export interface DockInput {
+  phase: VoicePhase;
+  mode: VoiceMode;
+  partial: string;
+  /** Hands-free is not listening: this device's voice plays (or just did). */
+  deaf?: boolean;
+  heard?: VoiceSessionState["heard"];
+  /** This device reads a reply aloud now (playing, not paused). */
+  speaking: boolean;
+  /** The words being read, when the speaker says which message it is. */
+  reading?: string;
+  /** A spoken message that was sent, whose reply has not started yet. */
+  awaiting?: string;
+  confirming?: Pick<DockConfirm, "what">;
+  /** Idle's second line: how to start hands-free ("⌘⇧L hands-free"). */
+  hint: string;
+}
+
+export interface DockModel {
+  state: DockState;
+  /** The state in a word or two, shown in capitals: "Listening". */
+  title: string;
+  /** What goes with it: the words heard, the sentence read, how to start. */
+  detail: string;
+}
+
+/** A transcript's fate, in the words the voice bar used. */
+function heardWords(heard: NonNullable<VoiceSessionState["heard"]>) {
+  switch (heard.outcome) {
+    case "echo":
+      return "Ignored its own voice";
+    case "control":
+      return `“${heard.text}”`;
+    case "draft":
+      return "Added to message box · edit, then Send";
+    case "confirm":
+      return `Not sent yet: “${heard.text}”`;
+    case "sent":
+      return `Sent “${heard.text}”`;
+    default:
+      return "";
+  }
+}
+
+/**
+ * Which of the five states the dock shows, and its words. A confirmation waiting comes first;
+ * then the user talking (they are never talked over on screen); then this device's voice;
+ * then what was said being recognized, sent or answered; then hands-free listening; idle last.
+ */
+export function dockModel(input: DockInput): DockModel {
+  const { phase, mode } = input;
+  if (input.confirming)
+    return {
+      state: "confirming",
+      title: "Waiting for confirmation",
+      detail: input.confirming.what,
+    };
+  if (mode === "push" && phase === "hearing")
+    return {
+      state: "listening",
+      title: "Listening",
+      detail:
+        input.partial || "Tap again, or let go, to add it to the message box",
+    };
+  if (mode === "hands-free" && phase === "hearing")
+    return { state: "listening", title: "Hearing you", detail: input.partial };
+  if (input.speaking)
+    return {
+      state: "speaking",
+      title: "Speaking",
+      detail: input.reading || "Reading a reply aloud",
+    };
+  if (phase === "transcribing")
+    return { state: "thinking", title: "Transcribing", detail: input.partial };
+  if (phase === "sending")
+    return {
+      state: "thinking",
+      title: "Sending to orchestrator",
+      detail: input.partial,
+    };
+  if (mode === "hands-free" && input.awaiting && phase === "listening")
+    return {
+      state: "thinking",
+      title: "Thinking",
+      detail: `Sent “${input.awaiting}”`,
+    };
+  if (mode === "hands-free" && phase === "listening")
+    return {
+      state: "listening",
+      title: input.deaf ? "Listening again in a moment" : "Listening",
+      detail: input.heard
+        ? heardWords(input.heard)
+        : "Talk to the orchestrator · each pause sends",
+    };
+  return {
+    state: "idle",
+    title: "Hold to talk",
+    detail: input.heard ? heardWords(input.heard) : input.hint,
+  };
+}
+
+/** The hands-free shortcut in this platform's words: ⌘⇧L on a Mac, Ctrl+Shift+L elsewhere.
+ * A phone has none: tap Hands-free. */
+export function handsFreeHint(platform: string, phone: boolean): string {
+  if (phone) return "The wave button: hands-free";
+  return ["darwin", "ios"].includes(platform)
+    ? "⌘⇧L hands-free"
+    : "Ctrl+Shift+L hands-free";
+}
+
+const SPACE_ROLES = new Set([
+  "button",
+  "checkbox",
+  "combobox",
+  "link",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "option",
+  "radio",
+  "slider",
+  "spinbutton",
+  "switch",
+  "tab",
+  "textbox",
+]);
+const SPACE_TAGS = new Set([
+  "a",
+  "button",
+  "input",
+  "option",
+  "select",
+  "summary",
+  "textarea",
+]);
+
+interface SpaceTarget {
+  tagName?: string;
+  isContentEditable?: boolean;
+  getAttribute?(name: string): string | null;
+}
+
+/** Whether Space already means something where focus is: typing in a field, or pressing the
+ * focused control. The dock's Quiet key leaves those alone. */
+export function takesSpace(target: SpaceTarget | null | undefined): boolean {
+  if (!target) return false;
+  if (target.isContentEditable) return true;
+  if (SPACE_TAGS.has(String(target.tagName || "").toLowerCase())) return true;
+  const role = target.getAttribute?.("role");
+  return !!role && SPACE_ROLES.has(role);
+}
+
+/** Whether a key press is the dock's Quiet key: Space alone, focus outside text fields and
+ * controls (which keep their own Space). */
+export function spaceQuiets(
+  event: {
+    code?: string;
+    key?: string;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
+    altKey?: boolean;
+    shiftKey?: boolean;
+    repeat?: boolean;
+    defaultPrevented?: boolean;
+  },
+  focused: SpaceTarget | null | undefined,
+): boolean {
+  if (event.code !== "Space" && event.key !== " ") return false;
+  if (
+    event.ctrlKey ||
+    event.metaKey ||
+    event.altKey ||
+    event.shiftKey ||
+    event.repeat ||
+    event.defaultPrevented
+  )
+    return false;
+  return !takesSpace(focused);
+}
+
+/** The words of an output device that is worn: no sound comes back to the microphone. */
+const WORN =
+  /head(?:phone|set)|ear(?:phone|bud|pod)|airpods|buds\b|beats|bluetooth|hands-?free/i;
+
+/**
+ * Whether the system's audio goes to headphones, as the browser names its default output
+ * (`navigator.mediaDevices.enumerateDevices`: "Default - AirPods Pro"). Undefined when it
+ * can't tell: no labels (before the microphone was allowed), or no default output listed.
+ * A heuristic: a speaker named "Bluetooth" counts as worn.
+ */
+export function headphonesFrom(
+  devices: readonly { kind: string; deviceId: string; label: string }[],
+): boolean | undefined {
+  const outputs = devices.filter((d) => d.kind === "audiooutput");
+  const chosen =
+    outputs.find((d) => d.deviceId === "default") ||
+    (outputs.length === 1 ? outputs[0] : undefined);
+  if (!chosen?.label) return undefined;
+  return WORN.test(chosen.label);
+}

@@ -203,14 +203,26 @@ select {
   display: none;
 }
 [data-mobile="true"] .send-button,
-[data-mobile="true"] .voice-button {
+[data-mobile="true"] .voice-orb {
   min-width: 44px;
   min-height: 44px;
   width: 44px;
   height: 44px;
 }
-/* Every control beside the message is a 44-point target: Upload, the microphone,
- * hands-free, Send and Send as implementation loop take 248 points. A phone in portrait
+/* The voice dock's buttons (shared/VoiceDock.tsx) are 44-point targets too; on a phone the
+ * dock sits right above the message box, in the thumb's reach. */
+[data-mobile="true"] .voice-dock-button,
+[data-mobile="true"] .voice-dock-menu > summary,
+[data-mobile="true"] .voice-dock .icon-button {
+  min-width: 44px;
+  min-height: 44px;
+}
+[data-mobile="true"] .voice-dock {
+  width: calc(100% - 16px);
+  margin-bottom: 6px;
+}
+/* Every control beside the message is a 44-point target: Upload, Send and Send as
+ * implementation loop. A phone in portrait
  * (and a fold's narrow pane) gives them their own row under the message, Upload at its
  * start and the rest at its end, and the message the composer's whole width; a wider
  * screen (landscape, a tablet) keeps them beside it. */
@@ -806,6 +818,18 @@ select {
     bottom: 0;
   }
 }
+/* The worker drawer's sheet sits on the tab bar, not under it (shared/style.css). */
+@media (max-width: 640px) {
+  [data-mobile="true"] .inspector.worker-drawer {
+    bottom: var(--mobile-bottom);
+    max-height: calc(100% - 56px - var(--mobile-bottom));
+    padding-bottom: 0;
+  }
+  :root[data-mobile="true"][data-keyboard="true"] .inspector.worker-drawer {
+    bottom: 0;
+    max-height: calc(100% - 56px);
+  }
+}
 [data-mobile="true"] .key-hint {
   display: none;
 }
@@ -957,11 +981,6 @@ select {
 [data-mobile="true"] .composer:has(> .composer-attachments) > textarea,
 [data-mobile="true"] .composer:has(> .composer-attachments) > .composer-bottom {
   grid-row: 3;
-}
-[data-mobile="true"]
-  .composer:has(> .composer-attachments)
-  > .composer-voice-status {
-  grid-row: 5;
 }
 @media (max-width: 519px) {
   [data-mobile="true"]

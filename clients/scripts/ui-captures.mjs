@@ -303,6 +303,18 @@ export async function captureUI(page, { hubPids } = {}) {
         .locator(".thread-card-summary"),
     ).toHaveText(summary);
   await snap("dark-conversation");
+  // A crew chip opens the worker's drawer beside the orchestrator, on its transcript; ✕
+  // gives focus back to the chip.
+  const chip = page
+    .locator(".crew .crew-chip")
+    .filter({ hasText: "search-api" });
+  await chip.click();
+  await page.locator("#twr-inspector .worker-tail").waitFor();
+  await snap("dark-worker-drawer");
+  await page
+    .getByRole("button", { name: "Close thread details", exact: true })
+    .click();
+  await expect(chip).toBeFocused();
   // Responsive viewport checks run inside the real native client and Chromium engine.
   for (const width of [1000, 1440]) {
     await page.setViewportSize({ width, height: 900 });

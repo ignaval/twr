@@ -90,12 +90,13 @@ import type {
   Json,
   OperationOptions,
   TerminalSession,
+  Thread,
 } from "./types";
 import { DataView, LinkConfirm, Spinner } from "./ui";
 import { findThread, pickerSources, splitFields } from "./fieldChoices";
 import { AssistanceNotice, useAssistance } from "./assistance";
 import { announcements, voiceHint } from "./voice";
-import { blocksOf, mergeEvents } from "./transcript";
+import { blocksOf, mergeEvents, readingWords } from "./transcript";
 import { Manager, type Section } from "./Managers";
 import type { MenuItem } from "./ActionsMenu";
 // Drawn in AppHeader and Inspector now, and imported here still: their stylesheets
@@ -158,9 +159,11 @@ import { AttentionDock } from "./AttentionDock";
 import { CrewStrip } from "./CrewStrip";
 import { Conversation, QueuedMessages, ShellRuns } from "./Conversation";
 import { ThreadGrid } from "./ThreadGrid";
-import { Inspector } from "./Inspector";
+import { Inspector, type DrawerTab } from "./Inspector";
+import { WorkerBoxContext, type WorkerBoxes } from "./WorkerBox";
 import { MobileTabs } from "./MobileTabs";
 import { TerminalDock } from "./TerminalDock";
+import { VoiceDock, voiceAvailable } from "./VoiceDock";
 import {
   CommandPalette,
   ConfirmationDialog,
@@ -1132,6 +1135,16 @@ export default function App({
         setTerminals((old) => old.filter((t) => t.id !== event.id));
       }
       if (event.type === "menu-new") actionRef.current("new");
+      if (event.type === "menu-hands-free") {
+        if (!voiceAvailable(hostApi))
+          fail(
+            "Hands-free needs this computer's microphone: open a workspace of this computer.",
+          );
+        else {
+          setSection("chat");
+          setHandsFreeRequest((n) => n + 1);
+        }
+      }
       if (event.type === "menu-settings") {
         setSection("settings");
         setSidebar(false);
@@ -1625,8 +1638,23 @@ export default function App({
       },
     });
   };
-  const send = async (event?: FormEvent) => {
+  const shownTarget = target;
+  const shownDestination = destination;
+  const shownDraftKey = draftKey;
+  /**
+   * Sends the message box's draft to the conversation on screen, or (`to`, the worker
+   * drawer's direct reply) a worker's own draft to that worker, the same way: its files, the
+   * outbox, a spoken draft's review. Focus goes back to the field it was sent from.
+   */
+  const send = async (
+    event?: FormEvent,
+    to?: { thread: Thread; field: HTMLTextAreaElement | null },
+  ) => {
     event?.preventDefault();
+    const target = to ? to.thread : shownTarget;
+    const destination = to ? to.thread.id : shownDestination;
+    const draftKey = to ? workspace + ":" + to.thread.id : shownDraftKey;
+    const field = to ? to.field : input.current;
     const draft = drafts.get(draftKey);
     // The conversation's uploaded files go with the message, named after its text
     // (`withAttachments`); a composer command and a shell line take none. A message waits
@@ -1653,6 +1681,10 @@ export default function App({
     }
     if (!connected && (!journal || isCommandDraft(draft))) return;
     if (isSlashDraft(draft)) {
+      if (to) {
+        fail("Commands go in the message box under the conversation.");
+        return;
+      }
       await submitSlash(draft);
       return;
     }
@@ -1669,7 +1701,10 @@ export default function App({
     setSending(true);
     // A message (not a `!` command) to a hub that is there starts a turn: its
     // conversation shows the working cursor from now on.
-    const turnTo = connected && !isShellDraft(draft) ? target.id : undefined;
+    const turnTo =
+      connected && !isShellDraft(draft) && target.id === shownTarget?.id
+        ? target.id
+        : undefined;
     const endedBefore = lastTurnEnd(events);
     setSendingTo(turnTo);
     const key = draftKey;
@@ -1820,7 +1855,7 @@ export default function App({
       uploads.release(fileIds);
       setSending(false);
       setSendingTo(undefined);
-      input.current?.focus();
+      field?.focus();
     }
   };
   /** Send as implementation loop: the draft is the task of a loop on the thread whose
@@ -1936,6 +1971,35 @@ export default function App({
       .map((b) => b.text),
     ...announcements(view.threads),
   ];
+  // Dictation fills the message box on screen (with its spoken origin), never another one:
+  // a result that comes after the conversation changed is dropped.
+  const dictationKey = useRef(draftKey);
+  dictationKey.current = draftKey;
+  const dictate = (text: string) => {
+    const key = draftKey;
+    if (dictationKey.current !== key) return;
+    forgetAcceptedSuggestion();
+    drafts.dictate(key, text);
+    const field = input.current;
+    field?.focus();
+    // React applies the controlled value before placing the caret.
+    requestAnimationFrame(() => {
+      if (dictationKey.current !== key || !field?.isConnected) return;
+      field.setSelectionRange(field.value.length, field.value.length);
+    });
+  };
+  /** A spoken message the hub handed back: into the orchestrator's box, to send as typed. */
+  const reviewSpoken = (text: string) => {
+    setDestination(undefined);
+    drafts.set(workspace + ":orchestrator", (old) => appendDraft(old, text));
+    input.current?.focus();
+  };
+  /** The words of the orchestrator message this computer's speaker reads (by its ids), for
+   * the voice dock: only from the orchestrator's conversation as last on screen. */
+  const readingText = (thread: string, seq: number) =>
+    readingWords(orchestratorEvents.current, thread, seq);
+  // The tray's Start hands-free (desktop/tray.ts): the dock starts it once it is on screen.
+  const [handsFreeRequest, setHandsFreeRequest] = useState(0);
   async function submitSlash(text: string) {
     if (drafts.isSpoken(draftKey)) {
       reviewDictation(draftKey, drafts.get(draftKey));
@@ -2438,11 +2502,56 @@ export default function App({
     (id: string) => attentionByThread.get(id) || noAttention,
     [attentionByThread],
   );
-  /** A crew chip's click: the thread's details, beside the conversation (one place, for the
-   * worker drawer to take over). Again: they close. */
+  /** The worker drawer's tab, for the thread it was chosen for (any other opening shows its
+   * details). */
+  const [drawerTab, setDrawerTab] = useState<{
+    thread: string;
+    tab: DrawerTab;
+  }>();
+  /** A crew chip's click: the worker's drawer, beside the conversation, at what it says now.
+   * Again: it closes. */
   const showWorker = useCallback((id: string) => {
+    drawerOpener.current = { thread: id };
+    setDrawerTab({ thread: id, tab: "transcript" });
     setSelected((old) => (old === id ? undefined : id));
   }, []);
+  /** A worker's box in the conversation (⤢, or a click): its drawer, staying open. */
+  const openWorker = useCallback((id: string, from?: HTMLElement | null) => {
+    drawerOpener.current = { thread: id, element: from };
+    setDrawerTab({ thread: id, tab: "transcript" });
+    setSelected(id);
+  }, []);
+  /** What opened the worker drawer (a crew chip, a box's ⤢), which gets focus back as it
+   * closes: the element, or else the chip of that thread. */
+  const drawerOpener = useRef<{ thread: string; element?: HTMLElement | null }>(
+    undefined,
+  );
+  // Closed, or opened another way (the details toggle, a loop): no opener to go back to.
+  useEffect(() => {
+    if (drawerOpener.current?.thread !== selected)
+      drawerOpener.current = undefined;
+  }, [selected]);
+  const drawerReturn = useCallback((thread: string) => {
+    const opener = drawerOpener.current;
+    if (opener?.thread !== thread) return null;
+    if (opener.element?.isConnected) return opener.element;
+    const quoted = thread.replace(/["\\]/g, "\\$&");
+    const boxes = document.querySelectorAll<HTMLElement>(
+      `.worker-open[data-thread="${quoted}"]`,
+    );
+    return (
+      (opener.element !== undefined ? boxes[boxes.length - 1] : undefined) ||
+      document.querySelector<HTMLElement>(`.crew-chip[data-thread="${quoted}"]`)
+    );
+  }, []);
+  const workerBoxes = useMemo<WorkerBoxes>(
+    () => ({
+      open: openWorker,
+      attentionFor,
+      thread: (id) => view.threads.find((t) => t.id === id),
+    }),
+    [openWorker, attentionFor, view.threads],
+  );
   const showThreadList = useCallback(() => setSidebar(true), []);
   const openThread = useCallback((id: string) => {
     setDestination(id);
@@ -2691,6 +2800,7 @@ export default function App({
   }, [revealSetup, view.attention, selected]);
   /** Selects thread `id` and brings its inspector's Loops section into view. */
   const showLoop = useCallback((id: string) => {
+    setDrawerTab({ thread: id, tab: "details" });
     setSelected(id);
     setLoopFocus(id);
   }, []);
@@ -2729,6 +2839,7 @@ export default function App({
             // The conversation shows its thread's requests above the transcript.
           } else if (nav.narrow) openNeedsYou();
           else {
+            setDrawerTab({ thread: found.id, tab: "details" });
             setSelected(found.id);
             setRevealSetup(found.id);
           }
@@ -3453,35 +3564,37 @@ export default function App({
           <div className="content-column">
             {section === "chat" && (
               <>
-                <Conversation
-                  key={target?.id || "orchestrator"}
-                  events={presentedEvents}
-                  showTools={showTools}
-                  showThinking={showThinking}
-                  loading={transcriptLoading && !presentedEvents.length}
-                  error={transcriptError || earlierError}
-                  earlier={
-                    earliestTurn && earliestTurn > 1 ? earlier : undefined
-                  }
-                  earlierBusy={earlierBusy}
-                  target={target}
-                  working={working}
-                  animate={animate}
-                  threads={view.threads}
-                  onSetup={setupOrchestrator}
-                  connected={connected}
-                  summaries={assistance.summaries}
-                  onError={fail}
-                  sentImage={uploads.sentImage}
-                  onVisibleRoutines={setVisibleRoutines}
-                  offer={
-                    destination &&
-                    target &&
-                    offersReview(target, offerReview, view.attention)
-                      ? target
-                      : undefined
-                  }
-                />
+                <WorkerBoxContext.Provider value={workerBoxes}>
+                  <Conversation
+                    key={target?.id || "orchestrator"}
+                    events={presentedEvents}
+                    showTools={showTools}
+                    showThinking={showThinking}
+                    loading={transcriptLoading && !presentedEvents.length}
+                    error={transcriptError || earlierError}
+                    earlier={
+                      earliestTurn && earliestTurn > 1 ? earlier : undefined
+                    }
+                    earlierBusy={earlierBusy}
+                    target={target}
+                    working={working}
+                    animate={animate}
+                    threads={view.threads}
+                    onSetup={setupOrchestrator}
+                    connected={connected}
+                    summaries={assistance.summaries}
+                    onError={fail}
+                    sentImage={uploads.sentImage}
+                    onVisibleRoutines={setVisibleRoutines}
+                    offer={
+                      destination &&
+                      target &&
+                      offersReview(target, offerReview, view.attention)
+                        ? target
+                        : undefined
+                    }
+                  />
+                </WorkerBoxContext.Provider>
                 <Outbox
                   journal={journal}
                   workspace={workspace}
@@ -3549,13 +3662,35 @@ export default function App({
                     }}
                   />
                 )}
+                <VoiceDock
+                  context={draftKey + ":" + target?.id}
+                  host={hostApi}
+                  workspace={workspace}
+                  rpc={rpc}
+                  connected={connected}
+                  allowed={permitted("operate") && Boolean(target)}
+                  conversationAllowed={Boolean(orchestrator)}
+                  submit={submitVoice}
+                  draft={dictate}
+                  hint={voiceHintWords}
+                  spoken={spokenLately}
+                  edit={reviewSpoken}
+                  onError={fail}
+                  readingText={readingText}
+                  orchestratorBusy={
+                    !!orchestrator &&
+                    ["running", "background"].includes(orchestrator.status)
+                  }
+                  openSettings={() => setSection("speech")}
+                  handsFreeRequest={handsFreeRequest}
+                  onHandsFreeRequest={() => setHandsFreeRequest(0)}
+                />
                 <Composer
                   drafts={drafts}
                   draftKey={draftKey}
                   memory={composer}
                   input={input}
                   hostApi={hostApi}
-                  rpc={rpc}
                   operate={permitted("operate")}
                   connected={connected}
                   journal={journal}
@@ -3579,9 +3714,6 @@ export default function App({
                       : undefined
                   }
                   uploads={uploads}
-                  submitVoice={submitVoice}
-                  voiceHint={voiceHintWords}
-                  spokenLately={spokenLately}
                   onDismissKeyboard={onDismissKeyboard}
                   fail={fail}
                   modelPicker={
@@ -3700,6 +3832,19 @@ export default function App({
               dismissAttention={dismissAttention}
               loopFocus={loopFocus}
               setLoopFocus={setLoopFocus}
+              tab={
+                drawerTab?.thread === selectedThread.id
+                  ? drawerTab.tab
+                  : "details"
+              }
+              setTab={(tab) => setDrawerTab({ thread: selectedThread.id, tab })}
+              drafts={drafts}
+              draftKey={workspace + ":" + selectedThread.id}
+              sendDirect={(thread, field) => send(undefined, { thread, field })}
+              sending={sending}
+              openFull={openThread}
+              composerInput={input}
+              returnFocus={drawerReturn}
             />
           )}
         </div>

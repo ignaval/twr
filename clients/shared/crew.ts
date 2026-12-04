@@ -90,6 +90,39 @@ export function crewState(
   return make("idle", loopLine || "idle");
 }
 
+/** When this client first saw each thread in its present state, by thread id. */
+const seenSince = new Map<string, { kind: CrewKind; since: number }>();
+
+/**
+ * Since when a thread is in the state it is in, for a box's "working · 4m": since this client
+ * first saw it so (the hub's view has no time a turn or a request started), or, for a thread
+ * at rest, since it last worked (`worked_at`), when its view says.
+ */
+export function stateSince(
+  thread: Thread,
+  kind: CrewKind,
+  now = Date.now(),
+): number {
+  const seen = seenSince.get(thread.id);
+  if (seen && seen.kind === kind) return seen.since;
+  const rest = kind === "done" || kind === "idle" || kind === "failed";
+  const since = (rest && lastWorked(thread)) || now;
+  seenSince.set(thread.id, { kind, since });
+  return since;
+}
+
+/** A state's age in a few characters: "now", "45s", "4m", "2h", "3d". */
+export function elapsedWords(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 10) return "now";
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h`;
+  return `${Math.floor(h / 24)}d`;
+}
+
 const RANK: Record<CrewKind, number> = {
   waiting: 0,
   working: 1,

@@ -175,6 +175,7 @@ function Desktop() {
                   if (
                     [
                       "menu-new",
+                      "menu-hands-free",
                       "menu-palette",
                       "menu-text-larger",
                       "menu-text-smaller",

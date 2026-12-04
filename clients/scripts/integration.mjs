@@ -850,8 +850,8 @@ try {
   // The message field grows with its text, wrapped lines included, at the largest text
   // size, in a full window and a phone-width one: up to its cap (or the room the window
   // has), then it scrolls inside;
-  // it shrinks again when the text goes, and Send, the microphone and Upload stay on
-  // screen.
+  // it shrinks again when the text goes, and Send, Upload and the voice dock's microphone
+  // (above the message box) stay on screen.
   await settings(page);
   await page.getByRole("tab", { name: "General", exact: true }).click();
   const interfaceText = page.getByRole("combobox", { name: "Interface text" });
@@ -870,7 +870,7 @@ try {
       const style = getComputedStyle(field);
       const controls = [
         ...document.querySelectorAll(
-          ".composer-bottom button, .composer-bottom label",
+          ".composer-bottom button, .composer-bottom label, .voice-dock [data-voice-push]",
         ),
       ].map((e) => e.getBoundingClientRect());
       const composer = field.parentElement;
@@ -887,6 +887,7 @@ try {
         lineHeight: parseFloat(style.lineHeight),
         hidden: field.scrollHeight - field.clientHeight,
         controls: controls.length,
+        controlsTop: Math.min(...controls.map((r) => r.top)),
         controlsBottom: Math.max(...controls.map((r) => r.bottom)),
         controlsRight: Math.max(...controls.map((r) => r.right)),
         width: innerWidth,
@@ -935,9 +936,10 @@ try {
     for (const box of [some, long])
       assert(
         box.controls >= 3 &&
+          box.controlsTop >= -1 &&
           box.controlsBottom <= box.viewport + 1 &&
           box.controlsRight <= box.width + 1,
-        `${where}: Send, the microphone and Upload stay on screen: ${JSON.stringify(box)}`,
+        `${where}: Send, Upload and the microphone stay on screen: ${JSON.stringify(box)}`,
       );
   }
   await page.setViewportSize(fullViewport);

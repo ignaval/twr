@@ -201,9 +201,9 @@ function pairs(properties: Record<string, string>): Pair[] {
     TEXT_CONTRAST,
   );
   check(
-    "accent-fg on .voice-button.recording",
-    token("accent-fg"),
-    fill(".voice-button.recording"),
+    "danger-fg on .voice-orb.recording",
+    token("danger-fg"),
+    fill(".voice-orb.recording"),
     TEXT_CONTRAST,
   );
   check(

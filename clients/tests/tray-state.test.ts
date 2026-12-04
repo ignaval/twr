@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { attentionKey, trayEntries } from "../desktop/tray-state";
+import {
+  attentionKey,
+  trayEntries,
+  trayVoiceItems,
+} from "../desktop/tray-state";
 import type { AttentionSummary } from "../shared/types";
 
 const item = (
@@ -101,5 +105,18 @@ describe("tray entries", () => {
     expect(entries[0].label).toHaveLength(60);
     expect(entries[0].label).not.toContain("\n");
     expect(entries[0].label.endsWith("…")).toBe(true);
+  });
+});
+
+describe("the tray's voice items", () => {
+  it("starts hands-free where New thread was", () => {
+    const started: string[] = [];
+    const items = trayVoiceItems({
+      startHandsFree: () => started.push("hands-free"),
+    });
+    expect(items.map((item) => item.label)).toEqual(["Start Hands-Free"]);
+    items[0].click();
+    expect(started).toEqual(["hands-free"]);
+    expect(items.some((item) => /new thread/i.test(item.label))).toBe(false);
   });
 });

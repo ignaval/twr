@@ -1,8 +1,7 @@
 import { memo, useMemo } from "react";
-import { AlertCircle, RefreshCw } from "lucide-react";
 import { crewOrder, type CrewEntry } from "./crew";
 import { threadStyle } from "./threadColor";
-import { statusIcon } from "./threadStatus";
+import { crewIcon } from "./threadStatus";
 import type { Attention, Thread } from "./types";
 
 /**
@@ -103,6 +102,7 @@ function CrewChip({
     <button
       type="button"
       className={`crew-chip crew-${state.kind} ${selected ? "selected" : ""} ${current ? "current" : ""}`}
+      data-thread={thread.id}
       style={threadStyle(thread.accent)}
       aria-label={state.label}
       aria-expanded={selected}
@@ -115,13 +115,7 @@ function CrewChip({
       <span className="crew-name thread-ink">{thread.name}</span>
       <span className="crew-state">
         <span className="crew-icon" aria-hidden="true">
-          {state.kind === "waiting" ? (
-            <AlertCircle size={12} />
-          ) : state.loop && state.kind !== "failed" ? (
-            <RefreshCw size={11} />
-          ) : (
-            statusIcon(state.kind === "working" ? "running" : state.kind)
-          )}
+          {crewIcon(state)}
         </span>
         <span className="crew-words">{state.short}</span>
       </span>
