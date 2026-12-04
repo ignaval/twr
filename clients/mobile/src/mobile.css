@@ -1074,13 +1074,11 @@ select {
   scrollbar-width: none;
 }
 
-/* The thumb zone. The message box shows once ⌨ Type is chosen or it holds a draft; with the
- * Talk row, the box comes first and the row last, under the thumb. */
+/* The thumb zone. The message box shows once ⌨ Type is chosen, while it holds a draft or
+ * files, or while focus is in it; with the Talk row, the box comes first and the row last,
+ * under the thumb (App renders them in that order). */
 .app.phone[data-composer="hidden"] .composer {
   display: none;
-}
-.app.phone[data-input="voice"] .phone-voice {
-  order: 1;
 }
 .app.phone .voice-dock.phone-voice {
   width: 100%;
@@ -1116,6 +1114,28 @@ select {
 }
 .phone-voice-side.spacer {
   visibility: hidden;
+}
+/* Dictate where Catch me up takes its place in the row: kept for a keyboard, a switch or a
+ * screen reader (which can't hold Talk), shown while it has focus. */
+.phone-voice-dictate.sr-only-focusable:not(:focus) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-width: 0;
+  min-height: 0;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+.phone-voice-dictate.sr-only-focusable:focus {
+  justify-self: center;
+}
+.phone-voice-dictate[aria-pressed="true"] {
+  border-color: var(--danger);
+  color: var(--danger);
 }
 /* Talk: a 72-point disc, its state a shape of its own. Idle, a filled disc with the
  * microphone; dictating, red with a ring that follows your voice; thinking, a dashed ring;
@@ -1311,44 +1331,59 @@ select {
   color: var(--accent);
 }
 
-/* The worker peek (shared/Inspector.tsx): a sheet from the bottom, over everything but a
- * dialog, its grab handle on top, its answers full width. */
-@media (max-width: 640px) {
-  [data-mobile="true"] .inspector.worker-drawer {
-    z-index: 45;
-    height: min(74vh, 640px);
-    max-height: calc(100% - 40px);
-    border-radius: 20px 20px 0 0;
-  }
-  [data-mobile="true"] .worker-drawer-scrim {
-    z-index: 44;
-  }
-  [data-mobile="true"] .worker-drawer > .worker-drawer-head {
-    min-height: 52px;
-    border-radius: 0;
-  }
-  [data-mobile="true"] .worker-drawer-actions {
-    padding: 0 16px 12px;
-    gap: 8px;
-  }
-  [data-mobile="true"] .worker-drawer-actions > * {
-    flex: 1 1 0;
-  }
-  [data-mobile="true"] .worker-drawer-action {
-    justify-content: center;
-    min-height: 44px;
-    border-radius: 10px;
-    font-size: 0.961538rem;
-  }
-  [data-mobile="true"] .worker-reply {
-    margin-inline: 16px;
-  }
-  [data-mobile="true"] .worker-reply > .send-button {
-    width: 44px;
-    height: 44px;
-    min-width: 44px;
-    min-height: 44px;
-  }
+/* The worker peek (shared/Inspector.tsx): a modal sheet from the bottom wherever the phone
+ * is laid out as one (`data-sheet`, under 800 points), its grab handle on top, its answers
+ * full width. Above the ⋯ sheet (41–42) and below hands-free's (90) and a dialog's (100):
+ * each over what can open it. */
+[data-mobile="true"] .inspector.worker-drawer[data-sheet] {
+  z-index: 45;
+  height: min(74vh, 640px);
+  max-height: calc(100% - 40px);
+  border-radius: 20px 20px 0 0;
+}
+[data-mobile="true"] .worker-drawer-scrim {
+  z-index: 44;
+}
+[data-mobile="true"] .worker-drawer[data-sheet] > .worker-drawer-head {
+  min-height: 52px;
+  border-radius: 0;
+}
+[data-mobile="true"] .worker-drawer[data-sheet] .worker-drawer-actions {
+  padding: 0 16px 12px;
+  gap: 8px;
+}
+[data-mobile="true"] .worker-drawer[data-sheet] .worker-drawer-actions > * {
+  flex: 1 1 0;
+}
+/* The review offers (Review once, Review loop) take a row of their own, each half of it;
+   * Open full and Attach share the next. */
+[data-mobile="true"]
+  .worker-drawer[data-sheet]
+  .worker-drawer-actions
+  > .loop-offers {
+  display: flex;
+  flex: 1 1 100%;
+  gap: 8px;
+}
+[data-mobile="true"] .worker-drawer[data-sheet] .worker-drawer-action,
+[data-mobile="true"]
+  .worker-drawer[data-sheet]
+  .worker-drawer-actions
+  .loop-offer {
+  flex: 1 1 0;
+  justify-content: center;
+  min-height: 44px;
+  border-radius: 10px;
+  font-size: 0.961538rem;
+}
+[data-mobile="true"] .worker-drawer[data-sheet] .worker-reply {
+  margin-inline: 16px;
+}
+[data-mobile="true"] .worker-drawer[data-sheet] .worker-reply > .send-button {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
 }
 
 /* Hands-free on a phone (shared/HandsFreeSheet.tsx): the whole screen, large type, one

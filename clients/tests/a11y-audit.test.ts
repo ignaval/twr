@@ -481,9 +481,13 @@ describe("styles that keep controls usable", () => {
     const drawer = mobile.slice(mobile.indexOf(scrim) + scrim.length);
     const sidebar = Number(/\.sidebar \{\s*z-index: (\d+)/.exec(drawer)![1]);
     expect(sidebar).toBeGreaterThan(Number(/z-index: (\d+)/.exec(scrim)![1]));
-    // The worker peek over its own scrim, and over the ⋯ sheet.
-    const peek = z(mobile, '  [data-mobile="true"] .inspector.worker-drawer');
-    const peekScrim = z(mobile, '  [data-mobile="true"] .worker-drawer-scrim');
+    // The worker peek (a sheet wherever the phone is laid out as one) over its own scrim,
+    // and over the ⋯ sheet.
+    const peek = z(
+      mobile,
+      '[data-mobile="true"] .inspector.worker-drawer[data-sheet]',
+    );
+    const peekScrim = z(mobile, '[data-mobile="true"] .worker-drawer-scrim');
     expect(peek).toBeGreaterThan(peekScrim);
     expect(peekScrim).toBeGreaterThan(sidebar);
     // Hands-free over everything but a dialog.

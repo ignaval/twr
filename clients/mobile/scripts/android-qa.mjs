@@ -22,7 +22,11 @@ import { terminalUIQA } from "./terminal-ui-qa.mjs";
 import { captureMobileUI } from "./ui-captures.mjs";
 import { multiHubQA } from "./multi-hub-qa.mjs";
 import { systemPickerQA } from "./system-picker-qa.mjs";
-import { shellAction } from "./native-actions.mjs";
+import {
+  closeHeaderActions,
+  headerAction,
+  shellAction,
+} from "./native-actions.mjs";
 import {
   adbTap,
   loopFixture,
@@ -985,12 +989,8 @@ try {
     assert.equal(await input.inputValue(), "FOLD_TRANSITION_DRAFT");
     await assertFoldComposer("book");
     const foldDialog = async (orientation) => {
-      // New thread is in the header's ⋯ menu.
-      await page.locator(".topbar .conversation-menu > summary").click();
-      await page
-        .locator(".topbar .conversation-menu")
-        .getByRole("button", { name: "New thread", exact: true })
-        .click();
+      // New thread is in the header's ⋯ (a menu here, a sheet on a phone).
+      await (await headerAction(page, "New thread")).click();
       const dialog = page.getByRole("dialog", {
         name: "New thread",
         exact: true,
@@ -1105,13 +1105,7 @@ try {
         chat?.click();
       });
     await page.locator(".composer textarea").waitFor();
-    const shellButton = page.getByRole("button", {
-      name: "Open shell",
-      exact: true,
-    });
-    if (!(await shellButton.isVisible()))
-      await page.locator(".conversation-menu summary").click();
-    await shellButton.click();
+    await (await shellAction(page)).click();
     await page
       .locator(".terminal-session")
       .filter({ visible: true })
@@ -1939,8 +1933,7 @@ try {
       .getByRole("button", { name: "Pair and connect", exact: true })
       .click();
     await expect(await shellAction(page)).toBeDisabled();
-    const overflow = page.locator(".conversation-menu[open] summary");
-    if (await overflow.isVisible()) await overflow.click();
+    await closeHeaderActions(page);
     await phoneGo();
     await expect(
       page.getByRole("button", { name: "Machines & accounts", exact: true }),

@@ -4435,7 +4435,13 @@ describe("the phone's single screen", () => {
   };
   const talk = () => app().find("[data-voice-talk]");
   const sheet = () => app().all(".hands-free-sheet");
-  const pointer = async (node: FakeElement, type: string) => {
+  /** A pointer event on `node`; the fake DOM's boxes are all at 0,0, so (0, 0) is over
+   * the button and anything else is off it. */
+  const pointer = async (
+    node: FakeElement,
+    type: string,
+    init: Record<string, unknown> = {},
+  ) => {
     await app().act(async () => {
       node.dispatchEvent(
         new FakeEvent(type, {
@@ -4443,10 +4449,39 @@ describe("the phone's single screen", () => {
           cancelable: true,
           pointerId: 1,
           button: 0,
+          clientX: 0,
+          clientY: 0,
+          ...init,
         }),
       );
     });
     await app().settle();
+  };
+  /** The decision buttons count as on screen as soon as they are drawn (the fake DOM has no
+   * layout to observe): the 600 ms guard counts from there. */
+  const visibleButtons = () => {
+    class Visible {
+      constructor(
+        private callback: (
+          entries: { isIntersecting: boolean; target: unknown }[],
+        ) => void,
+      ) {}
+      observe(target: unknown) {
+        this.callback([{ isIntersecting: true, target }]);
+      }
+      disconnect() {}
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+    }
+    const before = (window as any).IntersectionObserver;
+    (window as any).IntersectionObserver = Visible;
+    (globalThis as any).IntersectionObserver = Visible;
+    onTestFinished(() => {
+      (window as any).IntersectionObserver = before;
+      (globalThis as any).IntersectionObserver = before;
+    });
   };
   const speaking = (playing: boolean) =>
     voiceEvent({
@@ -4479,12 +4514,16 @@ describe("the phone's single screen", () => {
     expect(app().find(".phone-voice-hint").textContent).toBe(
       "Hold to talk · tap for hands-free",
     );
-    // Catch me up waits for a briefing to give (step 4): no button until then.
+    // Catch me up waits for a briefing to give (step 4): until then its place is Dictate's,
+    // dictation by a plain tap for whoever can't hold Talk.
     expect(
       app()
         .all(".phone-voice button")
         .map((button) => button.textContent),
-    ).toEqual(["", "Type"]);
+    ).toEqual(["Dictate", "", "Type"]);
+    expect(app().find(".phone-voice-dictate").getAttribute("aria-label")).toBe(
+      "Dictate a draft",
+    );
     expect(app().find(".phone-voice", "Type")).toBeTruthy();
     // The header: ⋯ opens the sheet (the phone's stylesheet hides the ≡).
     expect(app().all(".topbar .conversation-menu")).toHaveLength(0);
@@ -4720,6 +4759,376 @@ describe("the phone's single screen", () => {
     await app().settle();
     expect(app().all(".attention-dock.expanded")).toHaveLength(0);
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+  });
+
+  it("starts hands-free only at a tap that stays on Talk", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    const ops = () =>
+      app().host.voiceOps.filter((op) => op.startsWith("start"));
+    // Dragged off before the hold: no tap, no hold, and its click does nothing.
+    await pointer(talk(), "pointerdown");
+    await pointer(talk(), "pointermove", { clientX: 40, clientY: 0 });
+    await pointer(talk(), "pointerup", { clientX: 40, clientY: 0 });
+    await app().click(talk());
+    await app().wait(400);
+    expect(ops()).toEqual([]);
+    expect(sheet()).toHaveLength(0);
+    // A slow drag that wanders a few points at a time never becomes dictation either.
+    await pointer(talk(), "pointerdown");
+    await pointer(talk(), "pointermove", { clientX: 8, clientY: 0 });
+    await pointer(talk(), "pointermove", { clientX: 16, clientY: 0 });
+    await app().wait(400);
+    await pointer(talk(), "pointerup", { clientX: 16, clientY: 0 });
+    await app().click(talk());
+    expect(ops()).toEqual([]);
+    // Lifted where it came down: hands-free, once (its click is the same tap).
+    await pointer(talk(), "pointerdown");
+    await pointer(talk(), "pointerup");
+    await app().click(talk());
+    expect(ops()).toEqual(["start:hands-free"]);
+    expect(sheet()).toHaveLength(1);
+  });
+
+  it("never starts hands-free from a touch that began while it spoke", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await speaking(true);
+    await pointer(talk(), "pointerdown");
+    // The reply ends before the finger lifts: the touch was a Quiet, now with nothing to quiet.
+    await speaking(false);
+    await pointer(talk(), "pointerup");
+    await app().click(talk());
+    await app().wait(400);
+    expect(app().host.voiceOps.filter((op) => op.startsWith("start"))).toEqual(
+      [],
+    );
+    expect(sheet()).toHaveLength(0);
+    // While it speaks, a tap is Quiet.
+    await speaking(true);
+    await pointer(talk(), "pointerdown");
+    await pointer(talk(), "pointerup");
+    await app().click(talk());
+    expect(app().host.voiceOps).toContain("speaker:silence");
+    expect(sheet()).toHaveLength(0);
+  });
+
+  it("cancels a hold dragged off Talk, lost by the system, or outlived by the button", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    /** What the microphone was told since the last push to talk started. */
+    const sinceStart = () => {
+      const ops = app().host.voiceOps;
+      return ops.slice(ops.lastIndexOf("start:push") + 1);
+    };
+    const idle = () =>
+      app().find(".phone-voice").getAttribute("data-state") === "idle";
+    // Slid off before letting go: cancelled, nothing transcribed.
+    await pointer(talk(), "pointerdown");
+    await app().wait(380);
+    expect(app().host.voiceOps).toContain("start:push");
+    await pointer(talk(), "pointermove", { clientX: 60, clientY: -60 });
+    await pointer(talk(), "pointerup", { clientX: 60, clientY: -60 });
+    expect(sinceStart()).toEqual(["cancel"]);
+    expect(idle()).toBe(true);
+    // The system takes the touch (a scroll, a call): cancelled.
+    await pointer(talk(), "pointerdown");
+    await app().wait(380);
+    expect(sinceStart()).toEqual([]);
+    await pointer(talk(), "lostpointercapture");
+    expect(sinceStart()).toEqual(["cancel"]);
+    expect(idle()).toBe(true);
+    // A second finger's lift is not the first's.
+    await pointer(talk(), "pointerdown");
+    await app().wait(380);
+    await pointer(talk(), "pointerdown", { pointerId: 2 });
+    await pointer(talk(), "pointerup", { pointerId: 2 });
+    expect(sinceStart()).toEqual([]);
+    await pointer(talk(), "pointerup");
+    expect(sinceStart()).toEqual(["stop"]);
+    // A press whose button goes (⌨ Type, a turn past 800 points) leaves no timer behind:
+    // nothing starts after it.
+    const starts = app().host.voiceOps.length;
+    await pointer(talk(), "pointerdown");
+    await app().click(app().find(".phone-voice button", "Type"));
+    await app().wait(400);
+    expect(app().host.voiceOps.slice(starts)).not.toContain("start:push");
+  });
+
+  it("dictates by Dictate's plain taps, for a keyboard or a screen reader", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    const dictate = () => app().find(".phone-voice-dictate");
+    await app().click(dictate(), { detail: 0 });
+    expect(app().host.voiceOps).toContain("start:push");
+    expect(dictate().getAttribute("aria-pressed")).toBe("true");
+    expect(dictate().getAttribute("aria-label")).toBe(
+      "Stop dictating: add it to the message box",
+    );
+    await app().click(dictate(), { detail: 0 });
+    expect(app().host.voiceOps).toContain("stop");
+    await voiceEvent({ type: "final", text: "Check the logs" });
+    expect(app().box().value).toBe("Check the logs");
+    expect(sheet()).toHaveLength(0);
+  });
+
+  it("answers a sheet's request only from a press that began once it was armed", async () => {
+    const answers: Json[] = [];
+    mounted = await mount({
+      phone: true,
+      voice: true,
+      rpc: (method, params) => {
+        if (method === "attention.respond") {
+          answers.push(params);
+          return Promise.resolve({});
+        }
+      },
+    });
+    visibleButtons();
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    await app().click(talk());
+    const allow = () =>
+      app().find(".hands-free-card .attention-options button", "Allow");
+    // No number keys on the sheet's card.
+    expect(allow().getAttribute("aria-keyshortcuts")).toBeNull();
+    expect(
+      app()
+        .find(".hands-free-card .attention-card")
+        .getAttribute("aria-keyshortcuts"),
+    ).toBeNull();
+    await app().wait(700);
+    await app().act(
+      async () =>
+        void press(app().find(".hands-free-card .attention-card"), "1"),
+    );
+    expect(answers).toEqual([]);
+    // The card arms afresh: a new revision of the request.
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1", revision: 2 }),
+    ]);
+    await app().wait(350);
+    // Down before 600 ms, up after: the finger came down before the guard let go.
+    await pointer(allow(), "pointerdown");
+    expect(
+      app()
+        .find(".hands-free-card .attention-options")
+        .getAttribute("data-armed"),
+    ).toBe("false");
+    await app().wait(400);
+    expect(
+      app()
+        .find(".hands-free-card .attention-options")
+        .getAttribute("data-armed"),
+    ).toBe("true");
+    await app().click(allow());
+    expect(answers).toEqual([]);
+    // A press that begins armed answers.
+    await pointer(allow(), "pointerdown");
+    await app().click(allow());
+    expect(answers).toMatchObject([
+      { attn_id: "a1", revision: 2, answer: "allow" },
+    ]);
+  });
+
+  it("lets a keyboard or a screen reader answer the sheet's armed request", async () => {
+    const answers: Json[] = [];
+    mounted = await mount({
+      phone: true,
+      voice: true,
+      rpc: (method, params) => {
+        if (method === "attention.respond") {
+          answers.push(params);
+          return Promise.resolve({});
+        }
+      },
+    });
+    visibleButtons();
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    await app().click(talk());
+    const allow = () =>
+      app().find(".hands-free-card .attention-options button", "Allow");
+    // An earlier unarmed tap that never lifted on it holds no later key.
+    await pointer(allow(), "pointerdown");
+    await app().wait(700);
+    await app().act(async () => void press(allow(), "Enter"));
+    await app().click(allow(), { detail: 0 });
+    expect(answers).toMatchObject([{ attn_id: "a1", answer: "allow" }]);
+  });
+
+  it("ends hands-free before Review in message box, which then shows the words", async () => {
+    const calls: Json[] = [];
+    mounted = await mount({
+      phone: true,
+      voice: true,
+      rpc: (method, params) => {
+        if (method === "say") {
+          calls.push(params);
+          return Promise.resolve({ action: "confirm" });
+        }
+      },
+    });
+    await app().click(talk());
+    expect(sheet()).toHaveLength(1);
+    await voiceEvent({ type: "speechStart" });
+    await voiceEvent({ type: "final", text: "allow it" });
+    expect(calls).toHaveLength(1);
+    const review = app().find(
+      ".hands-free-sheet button",
+      "Review in message box",
+    );
+    await app().click(review);
+    // Hands-free is over: no sheet, the page no longer inert, the microphone let go.
+    expect(sheet()).toHaveLength(0);
+    expect(app().find(".phone-voice").getAttribute("data-state")).toBe("idle");
+    expect((app().find(".app").parentElement as any)?.inert).toBeFalsy();
+    // The words wait in the message box, which shows and has the focus.
+    expect(app().find(".app").getAttribute("data-composer")).toBeNull();
+    expect(app().box().value).toBe("allow it");
+    expect(app().document.activeElement).toBe(app().box());
+    expect(calls).toHaveLength(1);
+  });
+
+  it("stacks a dialog over the sheet: the dialog answers, then the sheet again", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().click(talk());
+    const [hands] = sheet();
+    // A dialog opened from the sheet (here a form from the ⋯ actions' code path): one
+    // rendered inside the app, which the sheet made inert.
+    const { openModalLayer } = await import("../shared/a11y");
+    const scrim = app().document.createElement("div");
+    const dialog = app().document.createElement("div");
+    scrim.appendChild(dialog);
+    app().find(".work-area").appendChild(scrim);
+    const appRoot = app().find(".app").parentElement as any;
+    expect(appRoot.inert).toBe(true);
+    let close!: () => void;
+    await app().act(async () => {
+      close = openModalLayer(dialog as any, scrim as any);
+    });
+    // The dialog's ancestors are reachable; the sheet, now under it, is not.
+    expect(appRoot.inert).toBe(false);
+    expect((scrim as any).inert).toBeFalsy();
+    expect((hands as any).inert).toBe(true);
+    await app().act(async () => close());
+    expect((hands as any).inert).toBe(false);
+    expect(appRoot.inert).toBe(true);
+    scrim.remove();
+  });
+
+  it("makes the worker peek modal, and Esc or back steps back through it", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    const escape = async () => {
+      let event!: FakeEvent;
+      await app().act(async () => {
+        event = new FakeEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+          isTrusted: false,
+        });
+        app().document.dispatchEvent(event);
+      });
+      await app().settle();
+      return event.defaultPrevented;
+    };
+    const chip = () => app().find(".crew .crew-chip", "builder");
+    await app().click(chip());
+    const peek = app().find("#twr-inspector");
+    expect(peek.getAttribute("role")).toBe("dialog");
+    expect(peek.getAttribute("aria-modal")).toBe("true");
+    expect(peek.getAttribute("data-sheet")).toBe("true");
+    // The page behind is inert; the scrim, which closes it, is not.
+    expect((app().find(".content-column") as any).inert).toBe(true);
+    expect((app().find(".worker-drawer-scrim") as any).inert).toBeFalsy();
+    // Back (a cancelable Esc at the document): the peek closes, and back goes no further.
+    expect(await escape()).toBe(true);
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect((app().find(".content-column") as any).inert).toBeFalsy();
+    // Needs you expanded: closed by it too.
+    await app().click(app().find(".topbar-badge"));
+    expect(app().all(".attention-dock.expanded")).toHaveLength(1);
+    expect(await escape()).toBe(true);
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    // Another page: back to the conversation.
+    await app().click(app().find(".topbar-more"));
+    await app().click(
+      app().find("#twr-sidebar .sidebar-action", "Thread grid"),
+    );
+    expect(await escape()).toBe(true);
+    expect(app().all(".thread-grid, .grid")).toHaveLength(0);
+    // Nothing left to step back from: back leaves the app.
+    expect(await escape()).toBe(false);
+  });
+
+  it("closes a worker's peek for a notification's tap or Brief me", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().click(app().find(".crew .crew-chip", "builder"));
+    expect(app().all("#twr-inspector")).toHaveLength(1);
+    await app().act(async () => {
+      window.dispatchEvent(
+        new FakeEvent("twr:open-attention", {
+          detail: { workspace: "default", action: "brief" },
+        }) as unknown as Event,
+      );
+    });
+    await app().settle();
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect((app().find(".content-column") as any).inert).toBeFalsy();
+  });
+
+  it("keeps the message box while it has focus, and skips to Talk while it is hidden", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    const shell = () => app().find(".app");
+    expect(app().find(".skip-link").textContent).toBe("Skip to Talk button");
+    await app().click(app().find(".skip-link"));
+    expect(app().document.activeElement).toBe(talk());
+    // A dictated draft shows the box; backspaced away while editing, it stays.
+    await app().click(app().find(".phone-voice-dictate"), { detail: 0 });
+    await app().click(app().find(".phone-voice-dictate"), { detail: 0 });
+    await voiceEvent({ type: "final", text: "x" });
+    expect(shell().getAttribute("data-composer")).toBeNull();
+    expect(app().document.activeElement).toBe(app().box());
+    await app().act(async () => {
+      app()
+        .box()
+        .dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+    });
+    await app().replace("");
+    await app().settle();
+    expect(shell().getAttribute("data-composer")).toBeNull();
+    expect(app().find(".skip-link").textContent).toBe(
+      "Skip to message composer",
+    );
+    // Focus elsewhere, empty: the Talk row has the thumb zone again.
+    await app().act(async () => {
+      app()
+        .box()
+        .dispatchEvent(
+          new FakeEvent("focusout", { bubbles: true, relatedTarget: talk() }),
+        );
+    });
+    await app().settle();
+    expect(shell().getAttribute("data-composer")).toBe("hidden");
+  });
+
+  it("puts the message box before the Talk row, as they are seen", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    const zone = () =>
+      app()
+        .all("form.composer, .voice-dock")
+        .map((node) => (node.className.includes("composer") ? "box" : "voice"));
+    expect(zone()).toEqual(["box", "voice"]);
+    await app().click(app().find(".phone-voice button", "Type"));
+    expect(zone()).toEqual(["voice", "box"]);
+  });
+
+  it("lays a half-open foldable's panes out as a tablet", async () => {
+    mounted = await mount({ phone: true, voice: true, fold: "vertical" });
+    expect(app().find(".app").className).not.toContain("phone");
+    expect(app().all("[data-voice-talk]")).toHaveLength(0);
   });
 
   it("keeps the desktop's layout on a tablet", async () => {

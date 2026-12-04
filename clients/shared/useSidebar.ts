@@ -21,11 +21,15 @@ export function useMediaQuery(query: string) {
 
 /** Whether the app is laid out for a phone: the mobile app (`data-mobile`) in a window
  * narrower than 800 points, followed as it turns or folds (LoopViews' `isPhone`, live). A
- * tablet, a phone sideways or an unfolded foldable is laid out as on the desktop. */
+ * tablet, a phone sideways or an unfolded foldable is laid out as on the desktop, and so is
+ * a half-open foldable whose left pane holds the sidebar (`data-fold="vertical"`): its
+ * pinned sidebar and the phone's ⋯ sheet would be two of the same. */
 export function usePhone() {
   const narrow = useMediaQuery("(max-width: 799px)");
+  const foldPane = useFoldPane();
   return (
     narrow &&
+    !foldPane &&
     typeof document !== "undefined" &&
     document.documentElement.dataset.mobile === "true"
   );

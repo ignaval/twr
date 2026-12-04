@@ -51,9 +51,12 @@ export async function clearDeliveredNotifications() {
  * twr's one notification action, **Brief me**: it opens the app into the workspace's
  * conversation and asks for a spoken briefing (App's catch-up). Like a tap, it answers
  * nothing and the notification still says nothing of what waits. Registered with the local
- * notifications plugin, so it shows on the notifications the app posts itself (Android's
- * relay of a push, the test notification); an iOS remote push would show it only if the
- * gateway's APNs payload named this category (`aps.category`), which it does not yet.
+ * notifications plugin (on iOS a notification category of the app's), so it shows on the
+ * notifications the app posts itself (Android's relay of a push received in the foreground,
+ * the test notification) and on an iOS remote push, whose APNs payload names this category
+ * (`aps.category`, crates/twr-app/src/remote/push.rs). Android shows a push that arrives in
+ * the background itself, from its FCM `notification` block, without the button: a data-only
+ * message, which the app would post with it, goes unseen once the app is not running.
  */
 export const ATTENTION_ACTIONS = "twr-attention";
 export const BRIEF_ACTION = "brief";

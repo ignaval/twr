@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 
 /* Shared accessibility helpers: one screen-reader announcer, modal focus
  * management, roving arrow-key navigation, and motion preferences. The pure
@@ -194,12 +194,22 @@ export function handleRovingKey(
   return items[next];
 }
 
-/** Hide everything outside `node` from assistive technology and pointer/keyboard input. */
+/** Hide everything outside `node` from assistive technology and pointer/keyboard input.
+ * `node` and its ancestors are made reachable while it is: a modal opened from inside one
+ * that made them inert (a dialog from the hands-free sheet's card, whose page the sheet
+ * made inert) is the one on top. The returned function undoes both. */
 export function inertOutside(node: HTMLElement) {
   const changed: HTMLElement[] = [];
+  const lifted: HTMLElement[] = [];
   let current: HTMLElement | null = node;
-  while (current?.parentElement && current !== document.body) {
-    for (const sibling of current.parentElement.children) {
+  while (current && current !== document.body) {
+    if (current.inert) {
+      current.inert = false;
+      lifted.push(current);
+    }
+    const parent: HTMLElement | null = current.parentElement;
+    if (!parent) break;
+    for (const sibling of parent.children) {
       if (sibling === current || !(sibling instanceof HTMLElement)) continue;
       if (
         sibling.inert ||
@@ -211,18 +221,77 @@ export function inertOutside(node: HTMLElement) {
       sibling.inert = true;
       changed.push(sibling);
     }
-    current = current.parentElement;
+    current = parent;
   }
   return () => {
     for (const element of changed) element.inert = false;
+    for (const element of lifted) element.inert = true;
   };
 }
 
-const modals: HTMLElement[] = [];
+/** An open modal: its root, and what its inert background is made around (none: it leaves
+ * the page as it is). */
+interface ModalLayer {
+  root: HTMLElement;
+  container?: HTMLElement;
+}
+const modals: ModalLayer[] = [];
+/** Only the top modal's background is inert, worked out afresh as modals open and close:
+ * one opened over another makes that one inert too, and closing either (in any order) gives
+ * the one left on top its own. */
+let restoreInert: (() => void) | undefined;
+const modalWatchers = new Set<() => void>();
+function modalsChanged() {
+  restoreInert?.();
+  restoreInert = undefined;
+  const top = modals.at(-1);
+  if (top?.container) restoreInert = inertOutside(top.container);
+  for (const watcher of [...modalWatchers]) watcher();
+}
+/** Opens a modal layer over the page (useModal's): it goes on top of the modal stack, its
+ * background (around `container`, none: left as it is) inert. The returned function closes
+ * it. */
+export function openModalLayer(
+  root: HTMLElement,
+  container: HTMLElement | undefined,
+) {
+  const layer: ModalLayer = { root, container };
+  modals.push(layer);
+  modalsChanged();
+  return () => {
+    const index = modals.indexOf(layer);
+    if (index < 0) return;
+    modals.splice(index, 1);
+    modalsChanged();
+  };
+}
 /** Whether a modal (a dialog, a sheet, the drawer) is open: Escape closes the top one. The
- * phone's back button does the same (mobile/src/main.tsx). */
+ * phone's back button sends it (mobile/src/back.ts). */
 export function modalOpen() {
   return modals.length > 0;
+}
+/** Whether `root` is the top modal: nothing was opened over it. */
+export function topModal(root: HTMLElement | null | undefined) {
+  return !!root && modals.at(-1)?.root === root;
+}
+/** Whether something was opened over the modal `ref` (a dialog over the hands-free sheet),
+ * followed as modals open and close. False while `ref` is no open modal. */
+export function useCoveredModal(ref: RefObject<HTMLElement | null>) {
+  const [covered, setCovered] = useState(false);
+  useEffect(() => {
+    const read = () => {
+      const root = ref.current;
+      setCovered(
+        !!root && modals.some((m) => m.root === root) && !topModal(root),
+      );
+    };
+    modalWatchers.add(read);
+    read();
+    return () => {
+      modalWatchers.delete(read);
+    };
+  }, [ref]);
+  return covered;
 }
 // Recent focus targets, so a modal whose field autofocuses during render can
 // still return focus to the control that opened it.
@@ -249,7 +318,10 @@ function opener(root: HTMLElement) {
 }
 
 /** Modal behavior for dialogs and sheets: initial focus, Tab trap, Escape,
- * background inertness and focus restoration to the opener. */
+ * background inertness and focus restoration to the opener. Modals stack: the last one
+ * opened is on top, and only it takes keys and focus, with all else (the modals under it
+ * too) inert. `escape: false` leaves Escape to the modal's own handlers (the worker peek,
+ * whose draft and menus keep their Esc). */
 export function useModal(
   ref: RefObject<HTMLElement | null>,
   {
@@ -258,6 +330,7 @@ export function useModal(
     initialFocus,
     inertBackground = true,
     container,
+    escape = true,
   }: {
     active?: boolean;
     onClose: () => void;
@@ -265,20 +338,24 @@ export function useModal(
     inertBackground?: boolean;
     /** The outermost element of the modal (for example its scrim). */
     container?: (root: HTMLElement) => HTMLElement | null | undefined;
+    /** Escape closes it (the default); false leaves Escape to the modal's own handlers. */
+    escape?: boolean;
   },
 ) {
   const close = useRef(onClose);
   close.current = onClose;
   const focusFirst = useRef(initialFocus);
   focusFirst.current = initialFocus;
+  const outer = useRef(container);
+  outer.current = container;
   useEffect(() => {
     const root = ref.current;
     if (!active || !root) return;
     const previous = opener(root);
-    modals.push(root);
-    const restoreInert = inertBackground
-      ? inertOutside(container?.(root) || root)
-      : undefined;
+    const closeLayer = openModalLayer(
+      root,
+      inertBackground ? outer.current?.(root) || root : undefined,
+    );
     const first = () => {
       // An autofocused field inside the modal already has focus; keep it.
       if (root.contains(document.activeElement)) return;
@@ -290,10 +367,11 @@ export function useModal(
       }
     };
     first();
-    const top = () => modals.at(-1) === root;
+    const top = () => topModal(root);
     const keyboard = (event: KeyboardEvent) => {
       if (!top() || event.defaultPrevented || event.isComposing) return;
       if (event.key === "Escape") {
+        if (!escape) return;
         event.preventDefault();
         event.stopPropagation();
         close.current();
@@ -324,9 +402,8 @@ export function useModal(
     return () => {
       document.removeEventListener("keydown", keyboard);
       document.removeEventListener("focusin", focusIn);
-      const index = modals.lastIndexOf(root);
-      if (index >= 0) modals.splice(index, 1);
-      restoreInert?.();
+      // The modal under it (if any) is reachable again before focus goes back into it.
+      closeLayer();
       const current = document.activeElement;
       if (
         previous?.isConnected &&
@@ -338,7 +415,7 @@ export function useModal(
           previous.closest("details")?.querySelector("summary")?.focus();
       }
     };
-  }, [active, inertBackground]);
+  }, [active, inertBackground, escape]);
 }
 
 export function prefersReducedMotion() {

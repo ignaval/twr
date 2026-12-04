@@ -50,6 +50,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
   type FormEvent,
   type ReactNode,
@@ -254,9 +255,13 @@ export default function App({
   } = useSidebar();
   // At 1100 px and less the inspector lies over the conversation, not beside it.
   const inspectorOverlays = useMediaQuery("(max-width:1100px)");
+  const narrowDrawer = useMediaQuery("(max-width: 640px)");
   /** A phone (the mobile app under 800 points): one screen, the conversation, with the
    * Talk button in the thumb zone (docs/mobile.md). Wider it is laid out as on the desktop. */
   const phone = usePhone();
+  /** A worker's drawer is a modal sheet from the bottom on a phone (the peek) and in a
+   * window 640 px wide or less; beside or over the conversation otherwise. */
+  const drawerSheet = phone || narrowDrawer;
   /** The phone's input: the Talk button, or (⌨ Type) the message box; this device's choice. */
   const [phoneInput, setPhoneInputState] = useState<PhoneInput>(readPhoneInput);
   /** Hands-free's sheet covers a phone's screen. */
@@ -583,6 +588,34 @@ export default function App({
   // Whether the box is empty, not what it says: App renders again when typing starts or
   // the box is cleared, never on each key.
   const hasDraft = useHasDraft(drafts, draftKey);
+  // The conversation's attached files (the message box lists them): a phone keeps the box
+  // on screen while there are any, a draft or not.
+  const hasFiles = useSyncExternalStore(uploads.subscribe, () =>
+    uploads
+      .getSnapshot()
+      .some(
+        (item) =>
+          item.conversation === (destination || "orchestrator") &&
+          item.workspace === workspace,
+      ),
+  );
+  /** Focus is in the message box (or its controls): a phone keeps it on screen meanwhile. */
+  const [composerFocused, setComposerFocused] = useState(false);
+  useEffect(() => {
+    const inBox = (node: EventTarget | null) =>
+      node instanceof Element && !!node.closest(".composer");
+    const focusIn = (event: FocusEvent) =>
+      setComposerFocused(inBox(event.target));
+    // Leaving for another of its controls, it still has it.
+    const focusOut = (event: FocusEvent) =>
+      setComposerFocused(inBox(event.relatedTarget));
+    document.addEventListener("focusin", focusIn);
+    document.addEventListener("focusout", focusOut);
+    return () => {
+      document.removeEventListener("focusin", focusIn);
+      document.removeEventListener("focusout", focusOut);
+    };
+  }, []);
   const selectedThread = view.threads.find((t) => t.id === selected);
   // A phone shows the inspector over the conversation: a notice goes inside it, in the
   // flow, never over its controls.
@@ -1053,6 +1086,8 @@ export default function App({
       const brief = detail?.action === "brief";
       const show = () => {
         setSidebar(false);
+        // What it opens is the page: a worker's drawer (a phone's peek) over it closes.
+        setSelected(undefined);
         if (!brief) {
           openNeedsYou();
           return;
@@ -2071,7 +2106,8 @@ export default function App({
     const key = draftKey;
     if (dictationKey.current !== key) return;
     forgetAcceptedSuggestion();
-    drafts.dictate(key, text);
+    // On a phone the box shows once it holds a draft: rendered before it takes focus.
+    flushSync(() => drafts.dictate(key, text));
     const field = input.current;
     field?.focus();
     // React applies the controlled value before placing the caret.
@@ -2082,8 +2118,11 @@ export default function App({
   };
   /** A spoken message the hub handed back: into the orchestrator's box, to send as typed. */
   const reviewSpoken = (text: string) => {
-    setDestination(undefined);
-    drafts.set(workspace + ":orchestrator", (old) => appendDraft(old, text));
+    // On screen (a phone shows the box once it holds a draft) before it takes focus.
+    flushSync(() => {
+      setDestination(undefined);
+      drafts.set(workspace + ":orchestrator", (old) => appendDraft(old, text));
+    });
     input.current?.focus();
   };
   /** The words of the orchestrator message this computer's speaker reads (by its ids), for
@@ -2651,7 +2690,8 @@ export default function App({
   const closeDrawer = () => {
     if (!selected) return;
     const back = drawerReturn(selected);
-    setSelected(undefined);
+    // Gone (and, as a sheet, the page it made inert back) before focus goes back.
+    flushSync(() => setSelected(undefined));
     if (back?.isConnected) back.focus();
     else if (selected === destination && section === "chat")
       detailsToggle.current?.focus();
@@ -3606,7 +3646,18 @@ export default function App({
    * once ⌨ Type is chosen or it holds a draft (dictated, or typed before). Without a
    * microphone here the box is the input, as on the desktop. */
   const phoneTalk = phone && voiceAvailable(hostApi);
-  const composerHidden = phoneTalk && phoneInput === "voice" && !hasDraft;
+  // Shown while it holds focus (a dictated draft backspaced away while editing stays, the
+  // keyboard up) or files for this conversation, as well as a draft.
+  const composerHidden =
+    phoneTalk &&
+    phoneInput === "voice" &&
+    !hasDraft &&
+    !composerFocused &&
+    !hasFiles;
+  /** The thumb zone in the order it is seen: with the Talk row, the message box above it;
+   * otherwise the voice dock above the box. Keyed, so neither remounts as they swap. */
+  const thumbZone = (dock: ReactNode, box: ReactNode) =>
+    phoneTalk && phoneInput === "voice" ? [box, dock] : [dock, box];
   /** ⌨ Type, or back to the Talk button: the message box, focused within the tap so the
    * keyboard opens; or the Talk button, the keyboard closed. */
   const choosePhoneInput = (next: PhoneInput) => {
@@ -3634,12 +3685,19 @@ export default function App({
         className="skip-link"
         onClick={() => {
           const composer = input.current;
-          if (composer && !composer.disabled && section === "chat")
+          const talk = document.querySelector<HTMLElement>("[data-voice-talk]");
+          if (section === "chat" && composerHidden && talk) talk.focus();
+          else if (composer && !composer.disabled && section === "chat")
             composer.focus();
           else document.getElementById("twr-main")?.focus();
         }}
       >
-        Skip to {section === "chat" ? "message composer" : "main content"}
+        Skip to{" "}
+        {section !== "chat"
+          ? "main content"
+          : composerHidden
+            ? "Talk button"
+            : "message composer"}
       </button>
       <Sidebar
         sidebar={sidebar}
@@ -3848,114 +3906,120 @@ export default function App({
                     }}
                   />
                 )}
-                <VoiceDock
-                  context={draftKey + ":" + target?.id}
-                  host={hostApi}
-                  workspace={workspace}
-                  rpc={rpc}
-                  connected={connected}
-                  allowed={permitted("operate") && Boolean(target)}
-                  conversationAllowed={Boolean(orchestrator)}
-                  submit={submitVoice}
-                  draft={dictate}
-                  hint={voiceHintWords}
-                  spoken={spokenLately}
-                  edit={reviewSpoken}
-                  onError={fail}
-                  readingText={readingText}
-                  orchestratorBusy={
-                    !!orchestrator &&
-                    ["running", "background"].includes(orchestrator.status)
-                  }
-                  openSettings={() => setSection("speech")}
-                  handsFreeRequest={handsFreeRequest}
-                  onHandsFreeRequest={() => setHandsFreeRequest(0)}
-                  catchUp={catchUp}
-                  phone={
-                    phoneTalk
-                      ? {
-                          typing: phoneInput === "type",
-                          setTyping: (typing) =>
-                            choosePhoneInput(typing ? "type" : "voice"),
-                          onSheet: setHandsFreeSheet,
-                          place:
-                            entries.find((entry) => entry.current)?.name ||
-                            workspace,
-                          attention: (
-                            <SheetAttention
-                              items={view.attention}
-                              threads={view.threads}
-                              readOnly={!connected || !permitted("operate")}
-                              onRespond={respond}
-                              onDismiss={dismissAttention}
-                              rpc={rpc}
-                              fail={fail}
-                            />
-                          ),
+                {thumbZone(
+                  <VoiceDock
+                    key="voice"
+                    context={draftKey + ":" + target?.id}
+                    host={hostApi}
+                    workspace={workspace}
+                    rpc={rpc}
+                    connected={connected}
+                    allowed={permitted("operate") && Boolean(target)}
+                    conversationAllowed={Boolean(orchestrator)}
+                    submit={submitVoice}
+                    draft={dictate}
+                    hint={voiceHintWords}
+                    spoken={spokenLately}
+                    edit={reviewSpoken}
+                    onError={fail}
+                    readingText={readingText}
+                    orchestratorBusy={
+                      !!orchestrator &&
+                      ["running", "background"].includes(orchestrator.status)
+                    }
+                    openSettings={() => setSection("speech")}
+                    handsFreeRequest={handsFreeRequest}
+                    onHandsFreeRequest={() => setHandsFreeRequest(0)}
+                    catchUp={catchUp}
+                    phone={
+                      phoneTalk
+                        ? {
+                            typing: phoneInput === "type",
+                            setTyping: (typing) =>
+                              choosePhoneInput(typing ? "type" : "voice"),
+                            onSheet: setHandsFreeSheet,
+                            place:
+                              entries.find((entry) => entry.current)?.name ||
+                              workspace,
+                            attention: (
+                              <SheetAttention
+                                items={view.attention}
+                                threads={view.threads}
+                                readOnly={!connected || !permitted("operate")}
+                                onRespond={respond}
+                                onDismiss={dismissAttention}
+                                rpc={rpc}
+                                fail={fail}
+                              />
+                            ),
+                          }
+                        : undefined
+                    }
+                    localSpeaker={localSpeaker}
+                  />,
+                  <Composer
+                    key="composer"
+                    drafts={drafts}
+                    draftKey={draftKey}
+                    memory={composer}
+                    input={input}
+                    hostApi={hostApi}
+                    operate={permitted("operate")}
+                    connected={connected}
+                    journal={journal}
+                    sending={sending}
+                    workspace={workspace}
+                    target={target}
+                    destination={destination}
+                    setDestination={setDestination}
+                    orchestrator={orchestrator}
+                    workers={workers}
+                    slashCommands={composerCommands}
+                    shellCwd={shellCwd}
+                    assistance={assistance}
+                    acceptSuggestion={acceptSuggestion}
+                    onEdit={forgetAcceptedSuggestion}
+                    send={send}
+                    submitSlash={submitSlash}
+                    sendAsLoop={
+                      target && !target.is_orchestrator && destination
+                        ? sendAsImplementation
+                        : undefined
+                    }
+                    uploads={uploads}
+                    onDismissKeyboard={onDismissKeyboard}
+                    fail={fail}
+                    modelPicker={
+                      <ModelPicker
+                        target={target}
+                        kind={
+                          target?.is_orchestrator ? "orchestrator" : "thread"
                         }
-                      : undefined
-                  }
-                  localSpeaker={localSpeaker}
-                />
-                <Composer
-                  drafts={drafts}
-                  draftKey={draftKey}
-                  memory={composer}
-                  input={input}
-                  hostApi={hostApi}
-                  operate={permitted("operate")}
-                  connected={connected}
-                  journal={journal}
-                  sending={sending}
-                  workspace={workspace}
-                  target={target}
-                  destination={destination}
-                  setDestination={setDestination}
-                  orchestrator={orchestrator}
-                  workers={workers}
-                  slashCommands={composerCommands}
-                  shellCwd={shellCwd}
-                  assistance={assistance}
-                  acceptSuggestion={acceptSuggestion}
-                  onEdit={forgetAcceptedSuggestion}
-                  send={send}
-                  submitSlash={submitSlash}
-                  sendAsLoop={
-                    target && !target.is_orchestrator && destination
-                      ? sendAsImplementation
-                      : undefined
-                  }
-                  uploads={uploads}
-                  onDismissKeyboard={onDismissKeyboard}
-                  fail={fail}
-                  modelPicker={
-                    <ModelPicker
-                      target={target}
-                      kind={target?.is_orchestrator ? "orchestrator" : "thread"}
-                      catalog={modelCatalog}
-                      rpc={rpc}
-                      connected={connected}
-                      operate={permitted("operate")}
-                      // The local app has no device scopes: it is the user, with all of them.
-                      admin={permitted("admin")}
-                      confirm={setConfirmation}
-                      withdraw={(asked) => {
-                        if (confirmation !== asked) return false;
-                        setConfirmation(undefined);
-                        return true;
-                      }}
-                      fail={fail}
-                      input={input}
-                      queued={
-                        destination
-                          ? 0
-                          : Number(queueInfo.total) || queued.length
-                      }
-                      switched={afterSwitch}
-                      notify={setNotice}
-                    />
-                  }
-                />
+                        catalog={modelCatalog}
+                        rpc={rpc}
+                        connected={connected}
+                        operate={permitted("operate")}
+                        // The local app has no device scopes: it is the user, with all of them.
+                        admin={permitted("admin")}
+                        confirm={setConfirmation}
+                        withdraw={(asked) => {
+                          if (confirmation !== asked) return false;
+                          setConfirmation(undefined);
+                          return true;
+                        }}
+                        fail={fail}
+                        input={input}
+                        queued={
+                          destination
+                            ? 0
+                            : Number(queueInfo.total) || queued.length
+                        }
+                        switched={afterSwitch}
+                        notify={setNotice}
+                      />
+                    }
+                  />,
+                )}
               </>
             )}
             {section === "grid" && (
@@ -4013,19 +4077,17 @@ export default function App({
               />
             )}
           </div>
-          {selectedThread && (
+          {selectedThread && drawerSheet && (
             // Where the drawer is a sheet from the bottom (a phone, a narrow window), it
-            // lies over a scrim: a tap there closes it, focus back to what opened it.
+            // lies over a scrim, which stays reachable while the sheet is modal: a tap
+            // there closes it, focus back to what opened it.
             <button
               type="button"
               className="worker-drawer-scrim"
               aria-label="Dismiss thread details"
               tabIndex={-1}
-              onClick={() => {
-                const back = drawerReturn(selectedThread.id);
-                setSelected(undefined);
-                if (back?.isConnected) back.focus();
-              }}
+              data-modal-keep
+              onClick={closeDrawer}
             />
           )}
           {selectedThread && (
@@ -4071,6 +4133,7 @@ export default function App({
               sending={sending}
               openFull={openThread}
               onClose={closeDrawer}
+              sheet={drawerSheet}
               queueRefresh={queueRefresh}
               queueBusy={queueBusy}
               takeBack={takeBack}

@@ -1214,10 +1214,12 @@ function placeOf(node: Element | null | undefined): string | undefined {
   return "list";
 }
 
-/** Whether the app is laid out for a phone: the mobile app in a window narrower than 800. */
+/** Whether the app is laid out for a phone: the mobile app in a window narrower than 800,
+ * but for a half-open foldable's pane layout (as usePhone). */
 export const isPhone = () =>
   typeof document !== "undefined" &&
   document.documentElement.dataset.mobile === "true" &&
+  document.documentElement.dataset.fold !== "vertical" &&
   typeof window.matchMedia === "function" &&
   window.matchMedia("(max-width: 799px)").matches;
 

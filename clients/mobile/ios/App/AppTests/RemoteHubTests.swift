@@ -509,7 +509,9 @@ final class RemoteHubTests: XCTestCase {
         // workspace list (a phone's ⋯ sheet), and Needs you closed (a phone's header badge).
         _ = try await js("document.querySelector('.workspace-entry.current .workspace-orchestrator').click();await new Promise(r=>setTimeout(r,300));document.querySelector('.topbar-badge[aria-pressed=\"true\"]')?.click();return true")
         try await until("return !!document.querySelector('.composer textarea')")
-        _ = try await js("const shell=[...document.querySelectorAll('button[aria-label=\"Open shell\"]')].find(e=>e.getClientRects().length);if(shell)shell.click();else{document.querySelector('.conversation-menu summary').click();[...document.querySelectorAll('.conversation-menu button')].find(e=>e.textContent.includes('Open shell')).click();}return true")
+        // Open shell is one of the header's actions: a phone's ⋯ sheet (.topbar-more), or the
+        // header's ⋯ menu wider.
+        _ = try await js("const more=document.querySelector('.topbar .topbar-more');(more?.getClientRects().length?more:document.querySelector('.conversation-menu>summary')).click();await new Promise(r=>setTimeout(r,300));[...document.querySelectorAll('#twr-sidebar .sidebar-action, .conversation-menu button')].find(e=>e.getClientRects().length&&e.textContent.includes('Open shell')).click();return true")
         try await until("return !!document.querySelector('.terminal-session .xterm-helper-textarea') && !!document.querySelector('.terminal-tab.active button[aria-label^=\"Close \"]')")
         let (fontScript, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:47423/typography-script")!)
         let typography = try await js(String(decoding: fontScript, as: UTF8.self)) as? [String: Any]
@@ -569,16 +571,18 @@ final class RemoteHubTests: XCTestCase {
             try await assertContentClearOfOcclusions("half-open")
             try await assertComposerReachable("half-open")
             try await capture("half-open")
+            // The header's ⋯: a sheet of actions where the layout is a phone's (.topbar-more),
+            // a menu where it is wider (.conversation-menu).
             try await until("""
-              const summary=document.querySelector('.conversation-menu>summary'),box=summary?.getBoundingClientRect();
+              const more=document.querySelector('.topbar .topbar-more'),summary=more?.getClientRects().length?more:document.querySelector('.conversation-menu>summary'),box=summary?.getBoundingClientRect();
               return !!box && box.width>=44 && box.height>=44 && summary.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
               """)
-            _ = try await js("document.querySelector('.conversation-menu>summary').click();return true")
+            _ = try await js("const more=document.querySelector('.topbar .topbar-more');(more?.getClientRects().length?more:document.querySelector('.conversation-menu>summary')).click();return true")
             try await until("""
-              const button=[...document.querySelectorAll('.conversation-menu button')].find(e=>e.textContent.trim()==='New thread'),box=button?.getBoundingClientRect();
+              const button=[...document.querySelectorAll('#twr-sidebar .sidebar-action, .conversation-menu button')].find(e=>e.getClientRects().length&&e.textContent.trim()==='New thread'),box=button?.getBoundingClientRect();
               return !!box && !button.disabled && box.width>=44 && box.height>=44 && button.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
               """)
-            _ = try await js("[...document.querySelectorAll('.conversation-menu button')].find(e=>e.textContent.trim()==='New thread').click();return true")
+            _ = try await js("[...document.querySelectorAll('#twr-sidebar .sidebar-action, .conversation-menu button')].find(e=>e.getClientRects().length&&e.textContent.trim()==='New thread').click();return true")
             try await until("return !!document.querySelector('[role=dialog]')")
             let safeDialog = try await js("""
               const box=document.querySelector('[role=dialog]').getBoundingClientRect();

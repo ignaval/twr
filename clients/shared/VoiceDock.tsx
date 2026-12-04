@@ -28,6 +28,7 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import { flushSync } from "react-dom";
 import { ActionsMenu, type MenuItem } from "./ActionsMenu";
 import { HandsFreeSheet } from "./HandsFreeSheet";
 import { PhoneTalk, type PhoneVoiceProps } from "./PhoneVoice";
@@ -729,8 +730,18 @@ export function VoiceDock(props: VoiceDockProps) {
           type="button"
           className="primary"
           onClick={() => {
-            props.edit(state.confirm!.text);
+            const text = state.confirm!.text;
             session?.dismissConfirm();
+            // From a phone's hands-free sheet, which covers the message box: hands-free
+            // ends first, so the box is there (and nothing more is heard) when it gets the
+            // words and the focus.
+            if (props.phone && handsFree && session)
+              void toggleHandsFree().then(() => {
+                // The sheet goes (and the page it made inert comes back) now, not later.
+                flushSync(() => setState(session.state));
+                latest.current.edit(text);
+              });
+            else props.edit(text);
           }}
         >
           Review in message box

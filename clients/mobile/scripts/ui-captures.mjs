@@ -225,12 +225,28 @@ export async function captureMobileUI(page, { label, thread }) {
   await sheet.getByRole("button", { name: "Done", exact: true }).click();
   await theme("Light");
   await snap("light-chat");
-  const menu = page.locator(".conversation-menu");
-  await targets(menu.locator(":scope > summary"), "thread-more-trigger");
-  await menu.locator(":scope > summary").click();
-  await targets(menu.locator("button"), "thread-more-actions");
-  await snap("light-thread-menu");
-  await menu.locator(":scope > summary").click();
+  // The header's ⋯: a sheet of actions on a phone, a menu wider.
+  const more = page.locator(".topbar .topbar-more");
+  if (await more.isVisible()) {
+    await targets(more, "thread-more-trigger");
+    await more.click();
+    await targets(
+      page.locator("#twr-sidebar .sidebar-action"),
+      "thread-more-actions",
+    );
+    await snap("light-thread-menu");
+    await page
+      .locator("#twr-sidebar")
+      .getByRole("button", { name: "Hide sidebar", exact: true })
+      .click();
+  } else {
+    const menu = page.locator(".conversation-menu");
+    await targets(menu.locator(":scope > summary"), "thread-more-trigger");
+    await menu.locator(":scope > summary").click();
+    await targets(menu.locator("button"), "thread-more-actions");
+    await snap("light-thread-menu");
+    await menu.locator(":scope > summary").click();
+  }
 
   // Empty-shell validation exercises the app's real error path without executing a command.
   await input().fill("!");

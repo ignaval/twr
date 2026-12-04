@@ -16,6 +16,7 @@ import {
   TerminalSquare,
   X,
 } from "lucide-react";
+import { useModal } from "./a11y";
 import type { MenuItem } from "./ActionsMenu";
 import type {
   Act,
@@ -436,8 +437,9 @@ function useWorkerQueue(
  * on screen: its colour, name, state and branch; ⤢ opens its whole conversation and ✕ (or
  * Esc) closes it, giving focus back to what opened it. Transcript shows what it says now and
  * takes a direct message; Details & loops holds its details, actions, requests and loops. On
- * a phone it is a sheet from the bottom, over a scrim (App's, which a tap closes it on): its
- * grab handle or header pulled down closes it as ✕ does.
+ * a phone (and in a window 640 px wide or less) it is a modal sheet from the bottom, over a
+ * scrim (App's, which a tap closes it on): its grab handle or header pulled down closes it as
+ * ✕ does.
  */
 export function Inspector({
   selectedThread,
@@ -475,6 +477,7 @@ export function Inspector({
   sending,
   openFull,
   onClose,
+  sheet = false,
   queueRefresh,
   queueBusy,
   takeBack,
@@ -528,6 +531,8 @@ export function Inspector({
   /** Closes the drawer, giving focus back to what opened it (App's `closeDrawer`, which Esc
    * from anywhere goes through too). */
   onClose: () => void;
+  /** A sheet from the bottom (a phone's peek, a narrow window): modal, over App's scrim. */
+  sheet?: boolean;
   /** Changes as a message is sent or taken back: the worker's queue is read again. */
   queueRefresh: number;
   queueBusy: unknown[];
@@ -549,6 +554,10 @@ export function Inspector({
   // Its whole conversation is on screen already: the details are what the drawer adds.
   const shownTab: DrawerTab = diving ? "details" : tab;
   const close = onClose;
+  // As a sheet it is modal: the page behind it inert (but App's scrim, which closes it),
+  // focus kept in it and given back when it goes. Its Esc stays its own (a draft and an open
+  // menu keep theirs, below), and the phone's back closes it through App's Esc.
+  useModal(drawer, { active: sheet, onClose: close, escape: false });
   // A direct message wakes the tail (what the worker does with it shows at once), and its
   // fate stays in words above the field until the next one or another worker.
   const wakeTail = useRef<() => void>(() => {});
@@ -578,7 +587,7 @@ export function Inspector({
       if (
         event.button !== 0 ||
         (event.target as Element).closest?.("button, a, input, textarea") ||
-        !window.matchMedia?.("(max-width: 640px)").matches
+        !sheet
       )
         return;
       pull.current = { y: event.clientY, id: event.pointerId };
@@ -616,6 +625,9 @@ export function Inspector({
       className="inspector worker-drawer"
       id="twr-inspector"
       aria-label={`Thread details: ${thread.name}`}
+      role={sheet ? "dialog" : undefined}
+      aria-modal={sheet || undefined}
+      data-sheet={sheet || undefined}
       style={threadStyle(thread.accent)}
       onKeyDown={onKeyDown}
     >

@@ -6,6 +6,8 @@
 // it and the app behind is inert. It asks the screen to stay awake while it shows, where
 // the web view can (the Screen Wake Lock API).
 import {
+  createContext,
+  useContext,
   useEffect,
   useId,
   useMemo,
@@ -15,7 +17,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { AudioLines, Loader, Mic, ShieldQuestion, X } from "lucide-react";
-import { useModal } from "./a11y";
+import { useCoveredModal, useModal } from "./a11y";
 import { AttentionCard } from "./AttentionViews";
 import { dockIndex, dockOrder } from "./crew";
 import type { DockModel } from "./voiceDockState";
@@ -25,39 +27,80 @@ import type { Attention, Json, Thread } from "./types";
 const OWN_TAP =
   "button, a, input, textarea, select, summary, label, [role=button], [role=link]";
 
+/** A screen wake lock as the web view hands it out (`navigator.wakeLock`). */
+export interface WakeLockSentinelLike {
+  readonly released?: boolean;
+  release(): Promise<void>;
+}
+export interface WakeLockLike {
+  request(type: "screen"): Promise<WakeLockSentinelLike>;
+}
+
+/**
+ * Holds one screen wake lock while the page shows, from now until the returned function is
+ * called. The system lets go of it when the app leaves the screen; it is asked for again on
+ * return, one request at a time: a lock that arrives once another is held, the page has
+ * gone or the keeper stopped is let go at once, so none is left behind.
+ */
+export function keepScreenOn(
+  wakeLock: WakeLockLike,
+  doc: Pick<
+    Document,
+    "visibilityState" | "addEventListener" | "removeEventListener"
+  > = document,
+) {
+  let live = true;
+  let asking = false;
+  let lock: WakeLockSentinelLike | undefined;
+  const drop = (sentinel: WakeLockSentinelLike | undefined) =>
+    void sentinel?.release().catch(() => {});
+  const take = () => {
+    if (!live || asking || doc.visibilityState !== "visible") return;
+    if (lock && !lock.released) return;
+    asking = true;
+    wakeLock.request("screen").then(
+      (taken) => {
+        asking = false;
+        if (!live || doc.visibilityState !== "visible") drop(taken);
+        else if (lock && !lock.released) drop(taken);
+        else lock = taken;
+      },
+      () => {
+        asking = false;
+      },
+    );
+  };
+  const changed = () => {
+    if (doc.visibilityState === "visible") take();
+    else {
+      // The system has let go of it already; its sentinel is not used again.
+      drop(lock);
+      lock = undefined;
+    }
+  };
+  take();
+  doc.addEventListener("visibilitychange", changed);
+  return () => {
+    live = false;
+    doc.removeEventListener("visibilitychange", changed);
+    drop(lock);
+    lock = undefined;
+  };
+}
+
 /** Keeps the screen on while `on`, where the web view offers a wake lock; nothing elsewhere. */
 function useWakeLock(on: boolean) {
   useEffect(() => {
-    const wakeLock = (
-      navigator as Navigator & {
-        wakeLock?: {
-          request(type: "screen"): Promise<{ release(): Promise<void> }>;
-        };
-      }
-    ).wakeLock;
+    const wakeLock = (navigator as Navigator & { wakeLock?: WakeLockLike })
+      .wakeLock;
     if (!on || !wakeLock) return;
-    let live = true;
-    let lock: { release(): Promise<void> } | undefined;
-    const take = () => {
-      if (document.visibilityState !== "visible") return;
-      void wakeLock
-        .request("screen")
-        .then((taken) => {
-          if (live) lock = taken;
-          else void taken.release().catch(() => {});
-        })
-        .catch(() => {});
-    };
-    take();
-    // The system lets go of it when the app leaves the screen: taken again on return.
-    document.addEventListener("visibilitychange", take);
-    return () => {
-      live = false;
-      document.removeEventListener("visibilitychange", take);
-      void lock?.release().catch(() => {});
-    };
+    return keepScreenOn(wakeLock);
   }, [on]);
 }
+
+/** Something (a dialog the card opened, a link's confirmation) lies over the hands-free
+ * sheet: its request card answers nothing meanwhile, and arms afresh once it is gone. */
+const SheetCovered = createContext(false);
 
 const orbIcons: Record<DockModel["state"], ReactNode> = {
   idle: <Mic size={44} aria-hidden="true" />,
@@ -103,6 +146,8 @@ export function HandsFreeSheet({
     initialFocus: () => close.current,
   });
   useWakeLock(true);
+  // A dialog opened from the sheet (a link's confirmation, a loop's setup) lies over it.
+  const covered = useCoveredModal(root);
   const speaking = model.state === "speaking";
   const sheet = (
     <div
@@ -157,7 +202,13 @@ export function HandsFreeSheet({
         {confirm ? (
           <div className="hands-free-card hands-free-confirm">{confirm}</div>
         ) : (
-          attention && <div className="hands-free-card">{attention}</div>
+          attention && (
+            <div className="hands-free-card">
+              <SheetCovered.Provider value={covered}>
+                {attention}
+              </SheetCovered.Provider>
+            </div>
+          )
         )}
         {headset && <p className="hands-free-headset">{headset}</p>}
       </div>
@@ -182,8 +233,9 @@ export function HandsFreeSheet({
 /**
  * The hands-free sheet's request: one at a time, as the attention dock shows them (the most
  * urgent and then the longest waiting first), staying on screen until it goes (one that
- * arrives never swaps it out). Its buttons keep the 600 ms guard of every request card; no
- * number keys answer it.
+ * arrives never swaps it out). Its buttons keep the 600 ms guard of every request card, a
+ * tap counts only from a press that began once they were armed, and while a dialog lies over
+ * the sheet they answer nothing (arming afresh once it closes). No number keys answer it.
  */
 export function SheetAttention({
   items,
@@ -206,6 +258,7 @@ export function SheetAttention({
   rpc: (method: string, params?: Json) => Promise<Json>;
   fail: (e: unknown) => void;
 }) {
+  const covered = useContext(SheetCovered);
   const ordered = useMemo(() => dockOrder(items), [items]);
   const [shownId, setShownId] = useState<string>();
   const lastIndex = useRef(0);
@@ -230,6 +283,8 @@ export function SheetAttention({
         onDismiss={onDismiss}
         rpc={rpc}
         fail={fail}
+        obscured={covered}
+        numberKeys={false}
       />
     </section>
   );

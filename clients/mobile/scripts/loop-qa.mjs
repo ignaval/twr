@@ -1600,8 +1600,9 @@ async function implementQA(run, d, f) {
 
   // 7. The New thread form's switch, on the saved settings.
   await run.tab("Chat");
-  await run.tap(".topbar .conversation-menu > summary");
-  await run.tap(".topbar .conversation-menu button", "New thread");
+  // The header's actions are the ⋯ sheet's on a phone.
+  await run.tab("More");
+  await run.tap("#twr-sidebar .sidebar-action", "New thread");
   await run.until(
     "async (a, lq) => !!lq.find('[role=dialog] [role=switch]', 'Run as an implementation loop')",
     {},

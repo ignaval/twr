@@ -1,13 +1,14 @@
 // The phone's thumb zone (docs/mobile.md › Voice): voice is the phone's default input. Under
-// the attention card sits one row, Catch me up, the Talk button and ⌨ Type: hold Talk to
-// dictate (push to talk, into the message box, as the dock's microphone does), tap it for
-// hands-free (which opens HandsFreeSheet). ⌨ Type shows the message box with the keyboard,
+// the attention card sits one row, Catch me up (or Dictate), the Talk button and ⌨ Type:
+// hold Talk to dictate (push to talk, into the message box, as the dock's microphone does),
+// tap it for hands-free (which opens HandsFreeSheet); Dictate dictates by a plain tap, for
+// whoever can't hold. ⌨ Type shows the message box with the keyboard,
 // and the full voice dock above it, whose ⌨̸ comes back here; the choice is this device's.
 // The button is the voice dock's state too: a ring that follows your voice while it
 // listens, a dashed ring while it thinks, a filled disc while it speaks (then a tap is
 // Quiet), each with its word under it. No speech code of its own: VoiceDock hands it the
 // session's calls.
-import { useRef, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, type ReactNode } from "react";
 import {
   AudioLines,
   Keyboard,
@@ -17,9 +18,19 @@ import {
   VolumeX,
 } from "lucide-react";
 import { handsFreeHint, type DockModel } from "./voiceDockState";
-
-/** How long a press must last to be push to talk rather than a tap (as the dock's orb). */
-export const TALK_HOLD_MS = 350;
+import {
+  TALK_HOLD_MS,
+  talkCancel,
+  talkClick,
+  talkContextChanged,
+  talkDown,
+  talkHold,
+  talkMove,
+  talkUp,
+  type TalkContext,
+  type TalkGesture,
+  type TalkStep,
+} from "./talkGesture";
 
 /** Where this device keeps its choice of input on a phone: the Talk button or the keyboard. */
 export const PHONE_INPUT_KEY = "twr.phone.input";
@@ -64,10 +75,13 @@ const icons: Record<DockModel["state"], ReactNode> = {
 };
 
 /**
- * The Talk row. A press that lasts `TALK_HOLD_MS` starts dictation and letting go
- * transcribes it into the message box; a shorter tap (or Enter/Space) starts hands-free,
- * or, where hands-free can't start (no orchestrator here), dictates until the next tap.
- * While this device reads aloud the tap is Quiet; while it thinks the button waits.
+ * The Talk row. A press that lasts `TALK_HOLD_MS` starts dictation and letting go over the
+ * button transcribes it into the message box (dragged off first, it is cancelled); a
+ * shorter tap (or Enter/Space) starts hands-free, or, where hands-free can't start (no
+ * orchestrator here), dictates until the next tap. While this device reads aloud the tap is
+ * Quiet; while it thinks the button waits. The gestures are talkGesture.ts's. Dictate (beside
+ * it) starts and ends a dictation by an ordinary activation, for a keyboard, a switch or a
+ * screen reader that can't hold.
  */
 export function PhoneTalk({
   model,
@@ -109,33 +123,94 @@ export function PhoneTalk({
   problem?: ReactNode;
   review?: ReactNode;
 }) {
-  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  // The press became push to talk: its click (as the finger lifts) is not a tap.
-  const held = useRef(false);
   const speaking = model.state === "speaking";
   const thinking = model.state === "thinking";
-  const tap = () => {
-    if (speaking) quiet();
-    else if (recording) release();
-    else if (thinking || busy || !canTalk) return;
-    else if (canHandsFree) handsFree();
-    else press();
+  const ctx: TalkContext = {
+    speaking,
+    recording,
+    thinking,
+    busy,
+    canTalk,
+    canHandsFree,
+  };
+  const latest = useRef({ ctx, press, release, cancel, handsFree, quiet });
+  latest.current = { ctx, press, release, cancel, handsFree, quiet };
+  const gesture = useRef<TalkGesture>(undefined);
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const apply = useCallback((step: TalkStep) => {
+    gesture.current = step.gesture;
+    const run = latest.current;
+    for (const effect of step.effects)
+      switch (effect) {
+        case "startTimer":
+          clearTimeout(timer.current);
+          timer.current = setTimeout(() => {
+            timer.current = undefined;
+            apply(
+              talkHold(gesture.current, latest.current.ctx, performance.now()),
+            );
+          }, TALK_HOLD_MS);
+          break;
+        case "clearTimer":
+          clearTimeout(timer.current);
+          timer.current = undefined;
+          break;
+        case "press":
+          run.press();
+          break;
+        case "release":
+          run.release();
+          break;
+        case "cancel":
+          run.cancel();
+          break;
+        case "quiet":
+          run.quiet();
+          break;
+        case "handsFree":
+          run.handsFree();
+          break;
+      }
+  }, []);
+  // What the button can do changed under a press (speaking began, the hub went away).
+  useEffect(() => {
+    apply(talkContextChanged(gesture.current, ctx, performance.now()));
+  }, [speaking, recording, thinking, busy, canTalk, canHandsFree, apply]);
+  // Gone mid-press (turned past 800 points, ⌨ Type, another page): no timer outlives it,
+  // and a dictation it held open is cancelled.
+  useEffect(
+    () => () => {
+      clearTimeout(timer.current);
+      timer.current = undefined;
+      apply(talkCancel(gesture.current, performance.now()));
+    },
+    [apply],
+  );
+  const inside = (event: React.PointerEvent<HTMLButtonElement>) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    return (
+      event.clientX >= box.left &&
+      event.clientX <= box.right &&
+      event.clientY >= box.top &&
+      event.clientY <= box.bottom
+    );
   };
   const down = (event: React.PointerEvent<HTMLButtonElement>) => {
-    held.current = false;
-    if (event.button !== 0 || speaking || recording || busy || !canTalk) return;
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-    clearTimeout(timer.current);
-    timer.current = setTimeout(() => {
-      timer.current = undefined;
-      held.current = true;
-      press();
-    }, TALK_HOLD_MS);
-  };
-  const up = () => {
-    clearTimeout(timer.current);
-    timer.current = undefined;
-    if (held.current) release();
+    const before = gesture.current;
+    apply(
+      talkDown(
+        before,
+        {
+          pointerId: event.pointerId,
+          x: event.clientX,
+          y: event.clientY,
+          button: event.button,
+        },
+        ctx,
+      ),
+    );
+    if (gesture.current !== before)
+      event.currentTarget.setPointerCapture?.(event.pointerId);
   };
   const label = speaking
     ? `Quiet: stop reading aloud. ${model.detail}`
@@ -151,6 +226,26 @@ export function PhoneTalk({
         ? "Hold to talk · tap for hands-free"
         : "Hold to talk · tap to dictate"
       : model.detail;
+  // Dictation by an ordinary activation: Talk's tap is hands-free here, its hold needs a
+  // finger that can stay down.
+  const dictate = canHandsFree && (
+    <button
+      type="button"
+      className={`phone-voice-side phone-voice-dictate ${catchUp ? "sr-only-focusable" : ""}`}
+      aria-label={
+        recording
+          ? "Stop dictating: add it to the message box"
+          : "Dictate a draft"
+      }
+      title="Dictate into the message box, to send as typed"
+      aria-pressed={recording}
+      disabled={!recording && (speaking || thinking || busy || !canTalk)}
+      onClick={() => (recording ? release() : press())}
+    >
+      <Mic size={16} aria-hidden="true" />
+      {recording ? "Done" : "Dictate"}
+    </button>
+  );
   return (
     <section
       className="voice-dock phone-voice"
@@ -166,7 +261,9 @@ export function PhoneTalk({
             Catch me up
           </button>
         ) : (
-          <span className="phone-voice-side spacer" aria-hidden="true" />
+          dictate || (
+            <span className="phone-voice-side spacer" aria-hidden="true" />
+          )
         )}
         <button
           type="button"
@@ -175,23 +272,51 @@ export function PhoneTalk({
           aria-label={label}
           aria-describedby="twr-phone-voice-hint"
           aria-pressed={recording || undefined}
-          disabled={!speaking && !recording && (thinking || busy || !canTalk)}
+          // Not `disabled`: a button disabled mid-press (busy as dictation opens) would lose
+          // the press. What it can do now is the gesture's to tell (talkGesture.ts).
+          aria-disabled={
+            (!speaking && !recording && (thinking || busy || !canTalk)) ||
+            undefined
+          }
           onPointerDown={down}
-          onPointerUp={up}
-          onPointerCancel={() => {
-            clearTimeout(timer.current);
-            timer.current = undefined;
-            if (held.current) cancel();
-            held.current = false;
-          }}
+          onPointerMove={(event) =>
+            apply(
+              talkMove(
+                gesture.current,
+                {
+                  pointerId: event.pointerId,
+                  x: event.clientX,
+                  y: event.clientY,
+                  inside: inside(event),
+                },
+                performance.now(),
+              ),
+            )
+          }
+          onPointerUp={(event) =>
+            apply(
+              talkUp(
+                gesture.current,
+                { pointerId: event.pointerId, inside: inside(event) },
+                ctx,
+                performance.now(),
+              ),
+            )
+          }
+          onPointerCancel={(event) =>
+            apply(
+              talkCancel(gesture.current, performance.now(), event.pointerId),
+            )
+          }
+          onLostPointerCapture={(event) =>
+            apply(
+              talkCancel(gesture.current, performance.now(), event.pointerId),
+            )
+          }
           onContextMenu={(event) => event.preventDefault()}
-          onClick={() => {
-            if (held.current) {
-              held.current = false;
-              return;
-            }
-            tap();
-          }}
+          onClick={() =>
+            apply(talkClick(gesture.current, ctx, performance.now()))
+          }
           data-voice-talk
         >
           {speaking ? (
@@ -224,6 +349,7 @@ export function PhoneTalk({
         )}
         <span className="phone-voice-detail">{hint}</span>
       </p>
+      {catchUp && dictate}
     </section>
   );
 }

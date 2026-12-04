@@ -4214,67 +4214,62 @@ kbd {
     grid-template-columns: 120px minmax(0, 1fr);
   }
 }
-.worker-drawer-grab,
-.worker-drawer-scrim {
+.worker-drawer-grab {
   display: none;
 }
-/* On a phone (a narrow window too) the worker drawer is a sheet from the bottom, the
- * conversation still in sight above it. */
-@media (max-width: 640px) {
-  .inspector.worker-drawer {
-    position: fixed;
-    top: auto;
-    right: 0;
-    bottom: 0;
-    left: 0;
-    z-index: 40;
-    width: 100%;
-    max-width: none;
-    min-width: 0;
-    height: min(78vh, 640px);
-    max-height: calc(100% - 56px);
-    border-left: 0;
-    border-top: 1px solid var(--border-strong);
-    border-radius: 14px 14px 0 0;
-    box-shadow: var(--shadow-pop);
-    padding-bottom: env(safe-area-inset-bottom);
-  }
-  .worker-drawer > .pane-resize {
-    display: none;
-  }
-  .worker-drawer > .worker-drawer-head {
-    border-radius: 14px 14px 0 0;
-  }
-  /* Its grab handle, and its header, pull it down to close it; the scrim (App) dims the
-   * conversation behind it and closes it at a tap. */
-  .worker-drawer > .worker-drawer-grab {
-    display: block;
-    flex: none;
-    height: 18px;
-    margin-bottom: -6px;
-    touch-action: none;
-    cursor: grab;
-  }
-  .worker-drawer > .worker-drawer-grab::before {
-    content: "";
-    display: block;
-    width: 40px;
-    height: 5px;
-    margin: 8px auto 0;
-    border-radius: 3px;
-    background: var(--field-border);
-  }
-  .worker-drawer:has(> .worker-drawer-grab) > .worker-drawer-head {
-    box-shadow: none;
-    touch-action: none;
-  }
-  .worker-drawer-scrim {
-    display: block;
-    position: fixed;
-    inset: 0;
-    z-index: 39;
-    background: var(--scrim);
-  }
+/* On a phone (a window 640 px wide or less too) the worker drawer is a modal sheet from
+ * the bottom (`data-sheet`, App's `drawerSheet`), the conversation still in sight above it. */
+.inspector.worker-drawer[data-sheet] {
+  position: fixed;
+  top: auto;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 40;
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  height: min(78vh, 640px);
+  max-height: calc(100% - 56px);
+  border-left: 0;
+  border-top: 1px solid var(--border-strong);
+  border-radius: 14px 14px 0 0;
+  box-shadow: var(--shadow-pop);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.worker-drawer[data-sheet] > .pane-resize {
+  display: none;
+}
+.worker-drawer[data-sheet] > .worker-drawer-head {
+  border-radius: 14px 14px 0 0;
+  box-shadow: none;
+  touch-action: none;
+}
+/* Its grab handle, and its header, pull it down to close it; the scrim (App, rendered with
+ * the sheet only) dims the conversation behind it and closes it at a tap. */
+.worker-drawer[data-sheet] > .worker-drawer-grab {
+  display: block;
+  flex: none;
+  height: 18px;
+  margin-bottom: -6px;
+  touch-action: none;
+  cursor: grab;
+}
+.worker-drawer[data-sheet] > .worker-drawer-grab::before {
+  content: "";
+  display: block;
+  width: 40px;
+  height: 5px;
+  margin: 8px auto 0;
+  border-radius: 3px;
+  background: var(--field-border);
+}
+.worker-drawer-scrim {
+  display: block;
+  position: fixed;
+  inset: 0;
+  z-index: 39;
+  background: var(--scrim);
 }
 @media (max-width: 800px) {
   .topbar {

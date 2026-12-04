@@ -11,7 +11,7 @@ import { DeleteBriefView } from "./DeleteBrief";
 import { NeedsYouInbox } from "./InboxSearch";
 import { LoopSetupCard } from "./LoopViews";
 import type { OfflineJournal } from "./offline";
-import { mayAnswer } from "./arming";
+import { mayAnswer, pressAllows, type Press } from "./arming";
 import { approvalShortcut, canRespond } from "./attention";
 import { attentionKindLabel } from "./connectivity";
 import { errorMessage } from "./errors";
@@ -175,6 +175,7 @@ export function AttentionCard({
   globalKeys = false,
   keysEngaged,
   obscured = false,
+  numberKeys = true,
 }: {
   item: Attention;
   readOnly?: boolean;
@@ -190,6 +191,8 @@ export function AttentionCard({
   /** Something covers the card (a dialog, the sidebar drawer, an inspector over it): it
    * answers nothing, and its 600 ms start again once it is uncovered. */
   obscured?: boolean;
+  /** 1 and 2 answer the card while focus is on it (the hands-free sheet's card: none). */
+  numberKeys?: boolean;
   /** Answers through App's live-view guard; rejects when it can't be answered now. */
   onRespond: (
     item: Attention,
@@ -211,11 +214,12 @@ export function AttentionCard({
   const ids = useId();
   // The decision buttons: what the guard watches, and what a click or key must reach.
   const decisions = useRef<HTMLDivElement>(null);
-  const arming = useArming(
-    decisions,
-    item.attn_id + ":" + item.revision,
-    obscured,
-  );
+  const identity = item.attn_id + ":" + item.revision;
+  const arming = useArming(decisions, identity, obscured);
+  // The press a tap on a decision button began with: it answers only if that press came
+  // down once the buttons were armed (pressAllows). A key clears it: what it activates is
+  // the keyboard's, under the arming alone.
+  const press = useRef<Press<Element>>(undefined);
   const optionButtons = useRef<(HTMLButtonElement | null)[]>([]);
   const answerButton = useRef<HTMLButtonElement>(null);
   const pending = useRef(false);
@@ -226,8 +230,12 @@ export function AttentionCard({
   ) => {
     // Clicks and keys that land before the options have been on screen for 600 ms were
     // meant for whatever was there before (a card that just slid away, the previous
-    // revision): they answer nothing. Nor does one whose button is covered or off screen now.
+    // revision): they answer nothing. Nor does one whose button is covered or off screen now,
+    // nor a tap whose finger came down before they were armed.
+    const pressed = press.current;
+    press.current = undefined;
     if (
+      !pressAllows<Element | null | undefined>(pressed, button, identity) ||
       pending.current ||
       answered.current ||
       obscured ||
@@ -262,6 +270,7 @@ export function AttentionCard({
   const shortcut = (event: KeyboardEvent | ReactKeyboardEvent) => {
     const value = approvalShortcut(item, busy, event);
     if (value === undefined) return;
+    press.current = undefined;
     return { value, button: optionButtons.current[Number(event.key) - 1] };
   };
   const locked = readOnly || busy || sent || !item.revision || item.incomplete;
@@ -317,12 +326,18 @@ export function AttentionCard({
       aria-labelledby={`${ids}-kind ${ids}-thread`}
       aria-describedby={`${ids}-summary`}
       aria-keyshortcuts={
-        options.length && !readOnly
+        numberKeys && options.length && !readOnly
           ? options.map((_, i) => String(i + 1)).join(" ")
           : undefined
       }
+      onKeyDownCapture={() => {
+        // What a key activates (Enter or Space on a button, Enter in the answer field)
+        // goes by the arming alone, never by an earlier tap's press.
+        press.current = undefined;
+      }}
       onKeyDown={(event) => {
         if (
+          !numberKeys ||
           event.target !== event.currentTarget ||
           locked ||
           event.nativeEvent.isComposing ||
@@ -408,6 +423,27 @@ export function AttentionCard({
           ref={decisions}
           className={`attention-options ${waiting ? "arming" : ""}`}
           data-armed={arming.armed && !locked ? "true" : "false"}
+          onPointerDownCapture={(event) => {
+            const button =
+              event.target instanceof Element
+                ? event.target.closest("button")
+                : null;
+            press.current = button
+              ? {
+                  button,
+                  identity,
+                  armed:
+                    !obscured &&
+                    mayAnswer({
+                      arming: arming.state(),
+                      now: performance.now(),
+                      busy,
+                      sent,
+                      readOnly,
+                    }),
+                }
+              : undefined;
+          }}
         >
           {options.map((option, i) => (
             <button
@@ -417,10 +453,10 @@ export function AttentionCard({
               ref={(node) => {
                 optionButtons.current[i] = node;
               }}
-              aria-keyshortcuts={String(i + 1)}
+              aria-keyshortcuts={numberKeys ? String(i + 1) : undefined}
               onClick={(event) => void respond(option, event.currentTarget)}
             >
-              <kbd aria-hidden="true">{i + 1}</kbd>
+              {numberKeys && <kbd aria-hidden="true">{i + 1}</kbd>}
               {option === "allow"
                 ? "Allow"
                 : option === "deny"
