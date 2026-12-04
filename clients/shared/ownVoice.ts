@@ -25,6 +25,12 @@ export interface OwnVoiceState {
 
 export type OwnVoiceControl = "quiet" | "pause" | "resume" | "skip" | "repeat";
 
+/** How a text or a reading ended: `said` to its end (or there was nothing to say, or no
+ * voice here: it is all on screen), `cut` short (Quiet, Skip, or something else said
+ * instead), or `failed` (the voice stopped: the host's speech refused, or voice ended). A
+ * spoken approval's window opens only after a read-back that was `said`. */
+export type OwnVoiceOutcome = "said" | "cut" | "failed";
+
 interface Job {
   kind: OwnVoiceKind;
   id?: string;
@@ -33,7 +39,7 @@ interface Job {
   paused: boolean;
   /** What a control asked of the line being said (it was cut short for it). */
   next?: "skip" | "repeat" | "stop" | "pause";
-  resolve(): void;
+  resolve(outcome: OwnVoiceOutcome): void;
   wake?: () => void;
 }
 
@@ -82,24 +88,29 @@ export class OwnVoice {
   get reading() {
     return !!this.job && this.job.kind === "briefing";
   }
-  /** Says one text. Resolves once said, cut short, or replaced by something else. */
-  say(text: string, kind: OwnVoiceKind = "notice") {
+  /** Says one text. Resolves once said, cut short, replaced by something else, or failed:
+   * which, as `OwnVoiceOutcome` (it never rejects). */
+  say(text: string, kind: OwnVoiceKind = "notice"): Promise<OwnVoiceOutcome> {
     return this.read([text], { kind });
   }
   /**
    * Says `lines` in turn, replacing whatever it was saying. Resolves once they were said,
-   * or the reading was stopped or replaced. Without a voice here, at once.
+   * or the reading was stopped, replaced or failed (`OwnVoiceOutcome`). Without a voice
+   * here, at once, as said.
    */
-  read(lines: string[], options: { kind: OwnVoiceKind; id?: string }) {
+  read(
+    lines: string[],
+    options: { kind: OwnVoiceKind; id?: string },
+  ): Promise<OwnVoiceOutcome> {
     this.stop(false);
     const said = lines.map((l) => l.trim()).filter(Boolean);
     if (!this.speech || !said.length) {
       const restore = this.restore;
       this.restore = undefined;
       restore?.();
-      return Promise.resolve();
+      return Promise.resolve("said");
     }
-    return new Promise<void>((resolve) => {
+    return new Promise<OwnVoiceOutcome>((resolve) => {
       const job: Job = {
         kind: options.kind,
         id: options.id,
@@ -136,8 +147,10 @@ export class OwnVoice {
       try {
         await speech.say(job.lines[job.index]);
       } catch {
-        // Nothing more can be said: what was asked stays on screen.
-        break;
+        // Nothing more can be said (the voice failed, or ended with voice on the phone):
+        // what was asked stays on screen, and nothing plays any more.
+        this.finish(job, false, "failed");
+        return;
       }
       if (this.job !== job) return;
       const next = job.next;
@@ -149,13 +162,13 @@ export class OwnVoice {
       }
       job.index++;
     }
-    if (this.job === job) this.finish(job, false);
+    if (this.job === job) this.finish(job, false, "said");
   }
-  private finish(job: Job, quieted: boolean) {
+  private finish(job: Job, quieted: boolean, outcome: OwnVoiceOutcome) {
     if (this.job !== job) return;
     this.job = undefined;
     job.wake?.();
-    job.resolve();
+    job.resolve(outcome);
     this.set(idle);
     const restore = this.restore;
     this.restore = undefined;
@@ -173,7 +186,7 @@ export class OwnVoice {
         if (job.paused) {
           job.index++;
           job.paused = false;
-          if (job.index >= job.lines.length) this.finish(job, false);
+          if (job.index >= job.lines.length) this.finish(job, false, "cut");
           else job.wake?.();
           return true;
         }
@@ -208,7 +221,7 @@ export class OwnVoice {
     if (!job) return;
     this.job = undefined;
     job.wake?.();
-    job.resolve();
+    job.resolve("cut");
     this.speech?.stop();
     if (quieted) this.restore = undefined;
     this.set(idle);

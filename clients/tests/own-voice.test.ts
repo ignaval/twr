@@ -139,11 +139,11 @@ describe("this device's own voice", () => {
     const reading = own.read(["summary", "one"], { kind: "briefing" });
     await flush();
     const back = own.say("To allow it, say confirm allow.", "readback");
-    await reading;
+    expect(await reading).toBe("cut");
     expect(own.state).toMatchObject({ playing: true, strict: true });
     await flush();
     await f.finish();
-    await back;
+    expect(await back).toBe("said");
     expect(own.state).toMatchObject({ playing: false, strict: false });
   });
   it("pauses the hub's speaker while it speaks, and lets it go on after (not after Quiet)", async () => {
@@ -162,15 +162,39 @@ describe("this device's own voice", () => {
     const second = own.read(["a", "b"], { kind: "briefing" });
     await flush();
     own.control("quiet");
-    await second;
+    expect(await second).toBe("cut");
     await flush();
     expect(log).toEqual(["duck:notice", "resume", "duck:briefing"]);
   });
   it("without a voice, says nothing and resolves at once", async () => {
     const own = new OwnVoice(undefined);
     expect(own.available).toBe(false);
-    await own.read(["summary"], { kind: "briefing" });
+    expect(await own.read(["summary"], { kind: "briefing" })).toBe("said");
     expect(own.state.playing).toBe(false);
+  });
+  it("stops playing and says it failed when the voice refuses (voice ended on the phone)", async () => {
+    let fail!: (error: Error) => void;
+    const said: string[] = [];
+    const own = new OwnVoice({
+      say(text) {
+        said.push(text);
+        return new Promise<void>((_, reject) => (fail = reject));
+      },
+      stop() {},
+    });
+    const log: string[] = [];
+    own.duck = async () => () => log.push("resume");
+    const back = own.read(["To allow it, say confirm allow.", "more"], {
+      kind: "readback",
+    });
+    await flush();
+    expect(own.state).toMatchObject({ playing: true, strict: true });
+    fail(new Error("Voice ended"));
+    expect(await back).toBe("failed");
+    // Nothing more is said, and hands-free is not kept deaf by it.
+    expect(said).toEqual(["To allow it, say confirm allow."]);
+    expect(own.state).toMatchObject({ playing: false, strict: false });
+    expect(log).toEqual(["resume"]);
   });
 });
 

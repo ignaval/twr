@@ -2162,23 +2162,34 @@ export default function App({
       readingWords(shownOrchestratorEvents, thread, seq),
     [shownOrchestratorEvents],
   );
-  // The sentence being read aloud, highlighted in the orchestrator's conversation
-  // (docs/read-aloud.md#highlighting): what the speaker says, found in the conversation as
-  // last on screen. Its message body marks it; nothing else redraws.
+  // The sentence being read aloud, highlighted in the conversation
+  // (docs/read-aloud.md#highlighting): what the speaker says, found in the orchestrator's
+  // conversation as last on screen, or in the worker's on screen when it names that worker
+  // (`/read N` in a dive). Its message body marks it; nothing else redraws.
   const [readingStore] = useState(() => new ReadingStore());
   const utterances = localSpeaker.utterance;
   useEffect(() => {
-    const update = () =>
+    const update = () => {
+      const utterance = utterances.get();
       readingStore.set(
         readingTarget(
-          shownOrchestratorEvents,
-          utterances.get(),
+          destination && utterance?.thread === destination
+            ? presentedEvents
+            : shownOrchestratorEvents,
+          utterance,
           readingStore.get()?.id,
         ),
       );
+    };
     update();
     return utterances.subscribe(update);
-  }, [readingStore, utterances, shownOrchestratorEvents]);
+  }, [
+    readingStore,
+    utterances,
+    shownOrchestratorEvents,
+    destination,
+    presentedEvents,
+  ]);
   // The tray's Start hands-free (desktop/tray.ts): the dock starts it once it is on screen.
   const [handsFreeRequest, setHandsFreeRequest] = useState(0);
   async function submitSlash(text: string) {

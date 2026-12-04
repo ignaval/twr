@@ -10,6 +10,7 @@ import {
 } from "../shared/spokenApprovals";
 import { ECHO_TAIL_MS } from "../shared/voice";
 import type { Attention, Json, VoiceProposal } from "../shared/types";
+import type { OwnVoiceOutcome } from "../shared/ownVoice";
 
 const proposal = (over: Partial<VoiceProposal> = {}): VoiceProposal => ({
   token: "tok-1",
@@ -48,7 +49,8 @@ function rig(
   const calls: { method: string; params?: Json }[] = [];
   const said: { text: string; kind: string }[] = [];
   const notices: string[] = [];
-  let finishSay: (() => void) | undefined;
+  let finishSay: ((outcome?: OwnVoiceOutcome) => void) | undefined;
+  let failSay: ((error: Error) => void) | undefined;
   const approvals = new SpokenApprovals({
     async rpc(method, params) {
       calls.push({ method, params });
@@ -64,8 +66,11 @@ function rig(
       said.push({ text, kind });
       // The read-back takes as long as the test says; anything else is said at once.
       if (kind === "readback")
-        return new Promise<void>((resolve) => (finishSay = resolve));
-      return Promise.resolve();
+        return new Promise<OwnVoiceOutcome>((resolve, reject) => {
+          finishSay = (outcome = "said") => resolve(outcome);
+          failSay = reject;
+        });
+      return Promise.resolve("said");
     },
     notice: (text) => void notices.push(text),
     onChange: () => {},
@@ -84,7 +89,8 @@ function rig(
     notices,
     methods,
     readBack,
-    finish: () => finishSay?.(),
+    finish: (outcome?: OwnVoiceOutcome) => finishSay?.(outcome),
+    fail: (error: Error) => failSay?.(error),
   };
 }
 
@@ -278,6 +284,28 @@ describe("confirming a spoken answer", () => {
     });
     expect(r.said.at(-1)?.text).toBe("Nothing was answered.");
     expect(r.approvals.state).toBeUndefined();
+  });
+  it("never opens the window after a read-back that was cut short or not said", async () => {
+    for (const end of ["cut", "failed", "rejected"] as const) {
+      const r = rig();
+      await proposed(r);
+      if (end === "rejected") r.fail(new Error("Voice ended"));
+      else r.finish(end);
+      await vi.advanceTimersByTimeAsync(0);
+      // Cancelled at once, at the hub too, said on screen only.
+      expect(r.approvals.state).toBeUndefined();
+      expect(r.calls.at(-1)).toEqual({
+        method: "voice.cancel",
+        params: { token: "tok-1", session: "s-1" },
+      });
+      expect(r.notices.at(-1)).toMatch(/wasn't read back in full/);
+      expect(r.said).toHaveLength(1);
+      // Its echo gap passing opens nothing, and a confirmation is not taken.
+      await vi.advanceTimersByTimeAsync(ECHO_TAIL_MS + CONFIRM_WINDOW_MS);
+      expect(r.approvals.state).toBeUndefined();
+      expect(await r.approvals.heard("confirm allow")).toBe(false);
+      expect(r.methods()).not.toContain("voice.confirm");
+    }
   });
   it("cancels when the window runs out", async () => {
     const r = rig();

@@ -171,12 +171,15 @@ same way.
 
 The speaker says what it reads: the message by its thread and event, which of its utterances
 (`chunk` of `of`), and that utterance's words. The app finds the message in the conversation
-by its ids, then those words in the message's text as shown, in reading order: after the
-previous utterance's, case, punctuation and the words of a link aside, with a word or two
-said differently tolerated. Code blocks, buttons and status lines are not searched, as they
-are not read. When the words can't be found surely (a sentence of a collapsed long message
-that isn't shown, the same sentence twice and none after the last, a message not loaded),
-nothing is highlighted: never a wrong sentence. A phone gateway older than this release says
+by its ids (the orchestrator's, or in a dive the worker's that `/read N` reads there), then
+those words in the message's text as shown, in reading order: after the previous
+utterance's, case, punctuation and the words of a link aside, with a word or two said
+differently tolerated. Code blocks, buttons and status lines are not searched, as they are
+not read. A message scrolled out of a long conversation and back goes on where the reading
+is. When the words can't be found surely (a sentence of a collapsed long message that isn't
+shown, the same sentence twice and none after the last, or twice in a message that came into
+view after its reading began, a message not loaded), nothing is highlighted: never a wrong
+sentence. A phone gateway older than this release says
 only the words; the app then looks for them in the last few replies and highlights only one
 that has them alone.
 

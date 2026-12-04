@@ -606,21 +606,25 @@ export function VoiceDock(props: VoiceDockProps) {
   const on = state.phase !== "off";
   const active = !["off", "ready", "error"].includes(state.phase);
   const recording = state.mode === "push" && state.phase === "hearing";
+  // Hands-free is shown (its sheet, its error, its Stop button) until it is turned off; it
+  // listens only while it hasn't failed (`armed`: a failed one has the microphone back).
   const handsFree = state.mode === "hands-free" && on;
+  const handsFreeActive = handsFree && state.phase !== "error";
   const disabled = !props.allowed || !props.connected;
   // Busy: a recording is being opened, recognized or sent; a new one waits for it.
   const busy = !!session && !session.idle && !recording;
-  // Hands-free ended (its button, "stop listening", a lost connection): a spoken approval
-  // under way is cancelled, said on screen, and the session is let go.
+  // Hands-free ended or failed (its button, "stop listening", a lost connection, voice
+  // ended on the phone): a spoken approval under way is cancelled, said on screen, and the
+  // session is let go. One that listens again after a failure asks for a new one.
   const wasHandsFree = useRef(false);
   useEffect(() => {
-    if (wasHandsFree.current && !handsFree) {
+    if (wasHandsFree.current && !handsFreeActive) {
       const approvals = latest.current.approvals;
       quietly(approvals?.cancel("left"));
       approvals?.forget();
     }
-    wasHandsFree.current = handsFree;
-  }, [handsFree]);
+    wasHandsFree.current = handsFreeActive;
+  }, [handsFreeActive]);
 
   const toggleHandsFree = useCallback(async () => {
     if (!session) return;
@@ -641,6 +645,17 @@ export function VoiceDock(props: VoiceDockProps) {
       latest.current.onError(error);
     }
   }, [session, host]);
+  // Hands-free from a phone's control: begun again where it failed (not ended, as its
+  // button would).
+  const startHandsFree = useCallback(async () => {
+    if (!session) return;
+    try {
+      latest.current.approvals?.prepare();
+      await session.begin();
+    } catch (error) {
+      latest.current.onError(error);
+    }
+  }, [session]);
 
   // The tray's Start hands-free: once, when the dock can. A window it opened is still
   // connecting to the workspace: the request waits for that a while.
@@ -766,15 +781,18 @@ export function VoiceDock(props: VoiceDockProps) {
   const phoneControls = usePhoneControls(host.nativeVoice?.phone, {
     state: model.state,
     waiting: props.waiting ?? 0,
-    handsFree,
+    // Hands-free that listens: one that failed (voice ended on the phone) has no Live
+    // Activity, and the headset starts it again.
+    handsFree: handsFreeActive,
     speaking: model.state === "speaking",
     talking: recording,
-    session: handsFree || recording || !!speakerInfo?.running || ownPlaying,
+    session:
+      handsFreeActive || recording || !!speakerInfo?.running || ownPlaying,
     approvals: props.approvals,
     quiet,
     startHandsFree: () => {
-      if (!handsFree && !disabled && props.conversationAllowed)
-        void toggleHandsFree();
+      if (!handsFreeActive && !disabled && props.conversationAllowed)
+        void startHandsFree();
     },
     endHandsFree: () => {
       if (handsFree) void toggleHandsFree();

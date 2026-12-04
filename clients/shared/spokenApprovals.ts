@@ -10,6 +10,7 @@
 // the revision that was read back; the token is burned first, so voice can't answer it too.
 import { ECHO_TAIL_MS, isLikelyEcho, localCommand } from "./voice";
 import { errorMessage } from "./errors";
+import type { OwnVoiceOutcome } from "./ownVoice";
 import type {
   Attention,
   Json,
@@ -74,8 +75,9 @@ export interface ApprovalState {
 export interface SpokenApprovalsDeps {
   rpc(method: string, params?: Json): Promise<Json>;
   /** Says twr's own words on this device (OwnVoice); `readback` keeps hands-free deaf
-   * through it. Resolves once said (at once where nothing can be said). */
-  say(text: string, kind: "readback" | "notice"): Promise<void>;
+   * through it. Resolves once said (at once where nothing can be said), with how it ended:
+   * only a read-back `said` to its end opens the window. */
+  say(text: string, kind: "readback" | "notice"): Promise<OwnVoiceOutcome>;
   /** Shows a sentence for a screen reader and on screen (the dock's live region). */
   notice(text: string): void;
   onChange(): void;
@@ -267,9 +269,16 @@ export class SpokenApprovals {
     };
     void this.deps
       .say(proposal.readback, "readback")
-      .catch(() => {})
-      .then(() => {
+      .catch((): OwnVoiceOutcome => "failed")
+      .then((outcome) => {
         if (generation !== this.generation) return;
+        // Cut short (Quiet, something else said over it) or not said at all (the voice
+        // failed, or voice ended off screen): what was heard can't be checked against it,
+        // so nothing listens for a confirmation.
+        if (outcome !== "said") {
+          void this.cancel("cut");
+          return;
+        }
         // Its echo is still in the room: the window opens after the same gap hands-free
         // keeps after any of this device's speech.
         this.timer = setTimeout(open, ECHO_TAIL_MS);
@@ -381,10 +390,14 @@ export class SpokenApprovals {
   }
   /**
    * Drops what waits and burns it at the hub. `never mind` (said or the button), `timeout`,
-   * `left` (hands-free stopped, the page, workspace or hub changed), `resolved` (answered or
-   * changed elsewhere), `off` (the setting). Says why where it helps.
+   * `left` (hands-free stopped or failed, the page, workspace or hub changed), `resolved`
+   * (answered or changed elsewhere), `off` (the setting), `cut` (the read-back was cut
+   * short or couldn't be said). Says why where it helps; on screen only where speaking
+   * would be unwanted (left, off, Quiet) or can't be done.
    */
-  async cancel(reason: "never mind" | "timeout" | "left" | "resolved" | "off") {
+  async cancel(
+    reason: "never mind" | "timeout" | "left" | "resolved" | "off" | "cut",
+  ) {
     const s = this.s;
     if (!s) return;
     ++this.generation;
@@ -401,9 +414,11 @@ export class SpokenApprovals {
           ? "That took too long, so nothing was answered; look at the screen."
           : reason === "resolved"
             ? "That request was answered or changed elsewhere; nothing was answered by voice."
-            : "Spoken confirmation cancelled; nothing was answered.";
+            : reason === "cut"
+              ? "The request wasn't read back in full, so nothing was answered; look at the screen."
+              : "Spoken confirmation cancelled; nothing was answered.";
     this.deps.notice(words);
-    if (reason !== "left" && reason !== "off")
+    if (reason !== "left" && reason !== "off" && reason !== "cut")
       void this.deps.say(words, "notice");
   }
   /** The open requests changed: a proposal whose request went or was raised again ends. */

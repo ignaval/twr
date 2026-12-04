@@ -5178,6 +5178,14 @@ describe("the sentence read aloud, in the conversation", () => {
     ),
     reply(3, "Also: the docs build is green."),
   ];
+  /** The builder's conversation, in its deep dive. */
+  const workerTranscript = [
+    {
+      ...reply(11, "Tests pass on the builder. Shall I push the branch?"),
+      id: "w1:11",
+      thread: "w1",
+    },
+  ];
   /** The Highlight API (Chromium, Safari 17.2), on the page the app runs in. */
   const highlights = () => {
     const registry = new Map<string, any>();
@@ -5252,9 +5260,13 @@ describe("the sentence read aloud, in the conversation", () => {
     mounted = await mount({
       speaker: true,
       voice: true,
-      rpc: (method) =>
+      rpc: (method, params) =>
         method === "thread.transcript"
-          ? Promise.resolve({ events: transcript, turn: 1, more: false })
+          ? Promise.resolve({
+              events: params.thread === "w1" ? workerTranscript : transcript,
+              turn: 1,
+              more: false,
+            })
           : undefined,
     });
   };
@@ -5321,6 +5333,32 @@ describe("the sentence read aloud, in the conversation", () => {
     expect(app().find(".voice-dock").getAttribute("data-state")).not.toBe(
       "speaking",
     );
+  });
+
+  it("highlights a worker's message read in its deep dive (/read N there)", async () => {
+    await desktop();
+    const highlighted = highlights();
+    await app().talkTo("builder");
+    await app().settle();
+    await reads({
+      thread: "w1",
+      seq: 11,
+      chunk: 2,
+      of: 2,
+      text: "Shall I push the branch?",
+    });
+    await app().settle();
+    expect(highlighted()).toBe("Shall I push the branch?");
+    // The orchestrator's message, read meanwhile, isn't on screen: nothing.
+    await reads({
+      thread: "orch",
+      seq: 2,
+      chunk: 2,
+      of: 2,
+      text: "Shall I push it now?",
+    });
+    await app().settle();
+    expect(highlighted()).toBeUndefined();
   });
 
   it("marks the sentence's block where the browser has no Highlight API", async () => {
@@ -5529,6 +5567,81 @@ describe("a phone's voice controls", () => {
     ).not.toContain(
       "Voice stopped when twr left the screen · Settings › Voice can keep it on",
     );
+  });
+
+  it("cancels a spoken approval and ends the Live Activity once hands-free fails (voice ended on the phone)", async () => {
+    const phone = fakePhone();
+    const calls: { method: string; params: Json }[] = [];
+    const proposal = {
+      token: "tok-1",
+      attn_id: "a1",
+      revision: 1,
+      thread: "w1",
+      thread_name: "web",
+      reason: "permission",
+      option: "allow",
+      verb: "allow",
+      readback: "web wants to run npm test. Say confirm allow, or never mind.",
+      confirm_phrase: "confirm allow",
+      expires_at: "2026-12-04T10:00:20Z",
+      window_ms: 20_000,
+    };
+    mounted = await mount({
+      phone: true,
+      voice: true,
+      nativePhone: phone,
+      local: { "twr.voice.spokenApprovals": "1" },
+      rpc: (method, params) => {
+        if (!method.startsWith("voice.") && method !== "say") return undefined;
+        calls.push({ method, params });
+        if (method === "voice.session")
+          return Promise.resolve({ session: "s-1" });
+        if (method === "say")
+          return Promise.resolve({ action: "confirm", proposal });
+        return Promise.resolve({});
+      },
+    });
+    await app().live("default", views.default, [
+      {
+        attn_id: "a1",
+        thread: "w1",
+        revision: 1,
+        reason: "permission",
+        summary: "Run npm test",
+        options: ["allow", "deny"],
+      },
+    ]);
+    await app().click(talk());
+    await app().settle();
+    expect(phone.calls).toContain("activity:start:listening");
+    await voiceEvent({ type: "speechStart" });
+    await voiceEvent({ type: "final", text: "allow it" });
+    expect(calls.find((c) => c.method === "say")?.params.voice_confirm).toEqual(
+      { session: "s-1" },
+    );
+    expect(app().find(".phone-voice").getAttribute("data-state")).toBe(
+      "confirming",
+    );
+    // The adapter ends voice natively (the background setting turned off, a call): the
+    // session fails, but the sheet stays to say so.
+    phone.calls.length = 0;
+    await voiceEvent({ type: "error", message: "Voice ended" });
+    expect(calls.at(-1)).toEqual({
+      method: "voice.cancel",
+      params: { token: "tok-1", session: "s-1" },
+    });
+    expect(app().find(".phone-voice").getAttribute("data-state")).not.toBe(
+      "confirming",
+    );
+    expect(phone.calls).toContain("activity:end");
+    // The headset starts hands-free again (it doesn't end the failed one), with a new
+    // spoken-approvals session.
+    await speaker(true);
+    const starts = handsFreeStarts();
+    await phone.press("togglePlayPause");
+    await app().settle();
+    expect(handsFreeStarts()).toBe(starts + 1);
+    expect(calls.filter((c) => c.method === "voice.session")).toHaveLength(2);
   });
 
   it("shows the sentence being read in the hands-free sheet", async () => {

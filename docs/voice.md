@@ -221,7 +221,10 @@ asks for a read-back.
   a reply being read pauses for it and goes on after. Hands-free doesn't listen while it is
   said, nor for 0.8 s after, even with Listen while speaking on (the read-back says the
   confirmation phrase itself), and what began during it is dropped; a transcript that reads
-  as the read-back heard back is dropped too. The 10 s start only then.
+  as the read-back heard back is dropped too. The 10 s start only then. A read-back cut
+  short (Quiet, a briefing started over it) or that couldn't be said (the voice failed, or
+  voice ended on the phone) opens no window: it is cancelled at the hub, with a sentence on
+  screen only.
 - **While it waits, only four things are heard:** the confirmation, "never mind" (or
   "cancel"), "stop" (Quiet) and "stop listening". Anything else goes to the hub as heard, and
   the hub answers only the exact phrase; nothing goes to the orchestrator.
@@ -236,8 +239,9 @@ asks for a read-back.
   nothing over it, and only at the revision read back (once the request changed it answers
   nothing). The waiting confirmation is cancelled at the hub first, so no transcript can
   answer it too, and the log records a tap, not a spoken answer.
-- **Never mind** (said or tapped), the window running out, leaving hands-free, another page,
-  workspace or hub, losing the connection, and the request answered or changed elsewhere all
+- **Never mind** (said or tapped), the window running out, leaving hands-free or its failing
+  (voice ended on the phone), another page, workspace or hub, losing the connection, and the
+  request answered or changed elsewhere all
   cancel it at the hub (`voice.cancel`), with a sentence on screen ("Nothing was answered.")
   and, where you are still listening, said. What the hub says back, an answer or a refusal,
   is said as it is, once; nothing is tried again.

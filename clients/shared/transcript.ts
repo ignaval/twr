@@ -144,20 +144,68 @@ export function blocksOf(events: HubEvent[]): Block[] {
   }
   return output;
 }
+/** What was worked out of one list of events for reading aloud: its blocks (of all its
+ * threads under "", else of one thread), and the message found for each seq read. A list is
+ * never changed in place (`mergeEvents` makes a new one), so it is kept by the list itself
+ * and goes with it. */
+interface ReadingCache {
+  blocks: Map<string, Block[]>;
+  found: Map<string, Block | undefined>;
+}
+const readingCache = new WeakMap<HubEvent[], ReadingCache>();
+function cacheOf(events: HubEvent[]) {
+  let cache = readingCache.get(events);
+  if (!cache) {
+    cache = { blocks: new Map(), found: new Map() };
+    readingCache.set(events, cache);
+  }
+  return cache;
+}
+/**
+ * `blocksOf(events)`, or of one thread's events, worked out once per list: each utterance
+ * read aloud asks again, and only a new event makes a new list. The blocks are shared: read
+ * them, never change them.
+ */
+export function readingBlocks(events: HubEvent[], thread?: string): Block[] {
+  const cache = cacheOf(events);
+  const key = thread ?? "";
+  let blocks = cache.blocks.get(key);
+  if (!blocks) {
+    blocks = blocksOf(
+      thread === undefined || events.every((event) => event.thread === thread)
+        ? events
+        : events.filter((event) => event.thread === thread),
+    );
+    cache.blocks.set(key, blocks);
+  }
+  return blocks;
+}
 /**
  * The message a speaker says (its `reading` ids: thread and seq), from that thread's events as
  * they are on screen: the message whose final text has that seq, or the one being written
  * that the seq falls in. Undefined when it is not there (another thread's, or older than what
- * is loaded).
+ * is loaded). Worked out once per list of events and seq (`readingBlocks`).
  */
 export function readingBlock(
   events: HubEvent[],
   thread: string,
   seq: number,
 ): Block | undefined {
-  if (!events.length || !events.some((event) => event.thread === thread))
-    return undefined;
-  const blocks = blocksOf(events.filter((event) => event.thread === thread));
+  if (!events.length) return undefined;
+  const cache = cacheOf(events);
+  const key = `${seq}\u0000${thread}`;
+  if (cache.found.has(key)) return cache.found.get(key);
+  const found = findReadingBlock(events, thread, seq);
+  cache.found.set(key, found);
+  return found;
+}
+function findReadingBlock(
+  events: HubEvent[],
+  thread: string,
+  seq: number,
+): Block | undefined {
+  if (!events.some((event) => event.thread === thread)) return undefined;
+  const blocks = readingBlocks(events, thread);
   let found = blocks.find(
     (block) => block.kind === "assistant" && block.seq === seq,
   );

@@ -15,7 +15,7 @@ import {
   useLayoutEffect,
   type RefObject,
 } from "react";
-import { blocksOf, readingBlock } from "./transcript";
+import { readingBlock, readingBlocks } from "./transcript";
 import type { HubEvent } from "./types";
 import type { SpeakerReading } from "./speakerReading";
 
@@ -100,14 +100,16 @@ function align(hay: Token[], needle: string[], at: number, from: number) {
  * Where the utterance `chunk` is in the words `hay`: the first place at or after word `from`
  * where enough of its words are found in order (an utterance is read after the one before it),
  * else the only such place anywhere. Undefined when it isn't there, or is in several places
- * none of which follows `from`: nothing is better than the wrong sentence. An utterance of one
- * word matches only a text of that one word (a workspace's name said before a message, "a:",
- * must not light up the first "a").
+ * none of which follows `from`: nothing is better than the wrong sentence. `from` null: where
+ * the reading is in the text isn't known (it began before the message was on screen), so
+ * only a place that is the only one counts. An utterance of one word matches only a text of
+ * that one word (a workspace's name said before a message, "a:", must not light up the
+ * first "a").
  */
 export function matchChunk(
   hay: Token[],
   chunk: string,
-  from = 0,
+  from: number | null = 0,
 ): Match | undefined {
   const needle = tokens(chunk).map((t) => t.word);
   if (!needle.length || !hay.length) return undefined;
@@ -143,7 +145,8 @@ export function matchChunk(
       at = best.last;
     }
   }
-  const next = candidates.find((c) => c.first >= from);
+  const next =
+    from === null ? undefined : candidates.find((c) => c.first >= from);
   if (next) return next;
   return candidates.length === 1 ? candidates[0] : undefined;
 }
@@ -190,7 +193,7 @@ export function readingTarget(
     return block ? { id: block.id, text, chunk } : undefined;
   }
   if (!text || !events.length) return undefined;
-  const replies = blocksOf(events)
+  const replies = readingBlocks(events)
     .filter((b) => b.kind === "assistant")
     .slice(-8)
     .filter((b) => !!matchChunk(tokens(plainWords(b.text)), text));
@@ -226,10 +229,49 @@ export class Watched<T> {
   };
 }
 
+/**
+ * How far the reading of a message has got in its text. The store keeps it, not the message's
+ * row: a long conversation unmounts a row scrolled away and mounts it again (virtualized), and
+ * the row goes on from where the reading is, never back to the first place a sentence said
+ * twice is found.
+ */
+export interface ReadingProgress {
+  /** Where each utterance was found (by the speaker's count). */
+  found: Map<number, Match>;
+  /** Where the last one found ended (a word index): the next is looked for after it. */
+  after: number;
+  /** Where the utterance being said was found: as the text changes under it (streamed,
+   * expanded), it is looked for there again, not after itself. */
+  current?: { text: string; chunk?: number; match: Match };
+  /** How many utterances of this message were said so far, this one with them: past the
+   * first, a row that found none of them doesn't know where the reading is. */
+  said: number;
+}
+
 /** What the conversation highlights now: App sets it; each message body subscribes. */
 export class ReadingStore extends Watched<ReadingNow> {
+  private reading?: { id: string; progress: ReadingProgress };
   constructor() {
     super((a, b) => a.id === b.id && a.text === b.text && a.chunk === b.chunk);
+  }
+  override set(next: ReadingNow | undefined) {
+    const was = this.get();
+    if (!next) this.reading = undefined;
+    else if (next.id !== this.reading?.id)
+      this.reading = {
+        id: next.id,
+        progress: { found: new Map(), after: 0, said: next.text ? 1 : 0 },
+      };
+    else if (
+      next.text &&
+      (!was || was.text !== next.text || was.chunk !== next.chunk)
+    )
+      this.reading.progress.said++;
+    super.set(next);
+  }
+  /** How far the reading of message `id` has got, while it is the one read. */
+  progress(id: string): ReadingProgress | undefined {
+    return this.reading?.id === id ? this.reading.progress : undefined;
   }
 }
 
@@ -381,14 +423,15 @@ function blockOf(node: Node, root: Element): Element | undefined {
 }
 
 /**
- * Marks the utterance `text` in `root`'s text, from word `from` on (matchChunk): a CSS
- * highlight of exactly its words where the browser has the Highlight API (Chromium, Safari
- * 17.2), else an attribute on the blocks that hold them. Undefined when it isn't found.
+ * Marks the utterance `text` in `root`'s text, from word `from` on (matchChunk; null: only
+ * where it is in one place): a CSS highlight of exactly its words where the browser has the
+ * Highlight API (Chromium, Safari 17.2), else an attribute on the blocks that hold them.
+ * Undefined when it isn't found.
  */
 export function markReading(
   root: Element,
   text: string,
-  from = 0,
+  from: number | null = 0,
 ): Marked | undefined {
   const { text: shown, pieces } = textOf(root);
   const words = tokens(shown);
@@ -443,8 +486,10 @@ export function markReading(
 /**
  * While the message `id` is read aloud, marks the utterance being said in `ref`'s element,
  * as the store says (no render: a subscription of its own). Each utterance is looked for
- * after the one before it (by the speaker's count when it gives one); the text changing
- * under it (a reply still written, Show full message) has it looked for again.
+ * after the one before it (by the speaker's count when it gives one), from where the store
+ * says the reading is (a row mounted again goes on from there); the text changing under it (a
+ * reply still written, Show full message) has it looked for again where it was, and is
+ * watched only while this message is read.
  */
 export function useReadingHighlight(
   ref: RefObject<HTMLElement | null>,
@@ -457,20 +502,38 @@ export function useReadingHighlight(
     if (!store || !id || !root) return;
     let marked: Marked | undefined;
     let shown: ReadingNow | undefined;
-    // Where each utterance was found (by the speaker's count), and where the last ended.
-    let found = new Map<number, Match>();
-    let after = 0;
+    // The text changed under it (streamed, expanded): found again, where it now is. Watched
+    // only while this message is read: every reply on screen has a body.
+    const observer =
+      typeof MutationObserver === "function"
+        ? new MutationObserver(() => {
+            if (store.get()?.id === id) apply(true);
+          })
+        : undefined;
+    let watching = false;
+    const watch = (on: boolean) => {
+      if (!observer || on === watching) return;
+      watching = on;
+      if (on)
+        observer.observe(root, {
+          childList: true,
+          characterData: true,
+          subtree: true,
+        });
+      else observer.disconnect();
+    };
     const apply = (again: boolean) => {
       const now = store.get();
       const mine = now?.id === id ? now : undefined;
-      if (!mine) {
+      const progress = mine && store.progress(id);
+      if (!mine || !progress) {
         marked?.clear();
         marked = undefined;
         shown = undefined;
-        found = new Map();
-        after = 0;
+        watch(false);
         return;
       }
+      watch(true);
       if (
         !again &&
         shown &&
@@ -478,43 +541,58 @@ export function useReadingHighlight(
         shown.chunk === mine.chunk
       )
         return;
+      // The same utterance as the store last placed: the text changed under it, or this row
+      // was mounted again while it is said. Found where it was, and not brought into view
+      // again.
+      const current =
+        progress.current &&
+        progress.current.text === mine.text &&
+        progress.current.chunk === mine.chunk
+          ? progress.current
+          : undefined;
       const fresh =
-        !shown || shown.text !== mine.text || shown.chunk !== mine.chunk;
+        !current &&
+        (!shown || shown.text !== mine.text || shown.chunk !== mine.chunk);
       shown = mine;
       marked?.clear();
       marked = undefined;
       if (!mine.text) return;
-      // Said again (a pause restarts it): where it was. Else after the one before it.
+      const { found } = progress;
+      // Said again (a pause restarts it): where it was. Else after the one before it. Where
+      // nothing of this reading was found here and it is past its first utterance (it began
+      // before this row was on screen), where it is isn't known: only a sentence found in
+      // one place is marked.
       const same = mine.chunk !== undefined ? found.get(mine.chunk) : undefined;
       const before =
         mine.chunk !== undefined ? found.get(mine.chunk - 1) : undefined;
-      const from = same
-        ? same.first
-        : before
-          ? before.last + 1
-          : mine.chunk === 1
-            ? 0
-            : after;
+      const known =
+        found.size > 0 ||
+        progress.after > 0 ||
+        (mine.chunk !== undefined ? mine.chunk <= 1 : progress.said <= 1);
+      const from = current
+        ? current.match.first
+        : same
+          ? same.first
+          : before
+            ? before.last + 1
+            : mine.chunk === 1
+              ? 0
+              : known
+                ? progress.after
+                : null;
       marked = markReading(root, mine.text, from);
       if (!marked) return;
+      progress.current = {
+        text: mine.text,
+        chunk: mine.chunk,
+        match: marked.match,
+      };
       if (mine.chunk !== undefined) found.set(mine.chunk, marked.match);
-      after = marked.match.last + 1;
+      progress.after = marked.match.last + 1;
       if (fresh) reveal?.(marked.rect);
     };
     apply(false);
     const off = store.subscribe(() => apply(false));
-    // The text changed under it (streamed, expanded): found again, where it now is.
-    const observer =
-      typeof MutationObserver === "function"
-        ? new MutationObserver(() => {
-            if (store.get()?.id === id) apply(true);
-          })
-        : undefined;
-    observer?.observe(root, {
-      childList: true,
-      characterData: true,
-      subtree: true,
-    });
     return () => {
       off();
       observer?.disconnect();

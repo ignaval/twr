@@ -8,6 +8,7 @@ import {
 } from "../shared/readingHighlight";
 import { phoneRemoteAction } from "../shared/phoneControls";
 import { speakerReading } from "../shared/speakerReading";
+import { readingBlock, readingBlocks } from "../shared/transcript";
 import type { HubEvent } from "../shared/types";
 import { installFakeDOM, type FakeDocument } from "./fake-dom";
 
@@ -128,6 +129,21 @@ describe("which message an utterance is of", () => {
     expect(readingTarget(events, { text: "Nothing like this." })).toBe(
       undefined,
     );
+  });
+
+  it("works out a list's messages once, for every utterance read from it", () => {
+    const blocks = readingBlocks(events, "orch");
+    expect(readingBlocks(events, "orch")).toBe(blocks);
+    const found = readingBlock(events, "orch", 3);
+    expect(found?.id).toBe("e3");
+    // The same message (not one built again) for each utterance of it.
+    expect(readingBlock(events, "orch", 3)).toBe(found);
+    expect(readingTarget(events, { thread: "orch", seq: 3 })?.id).toBe("e3");
+    // A new event makes a new list: what it has is found.
+    const more = [...events, event(7, "Done.")];
+    expect(readingBlocks(more, "orch")).not.toBe(blocks);
+    expect(readingBlock(events, "orch", 7)).toBeUndefined();
+    expect(readingBlock(more, "orch", 7)?.id).toBe("e7");
   });
 
   it("tells only of a change", () => {
@@ -297,5 +313,148 @@ describe("a phone's headset buttons", () => {
         phoneRemoteAction("togglePlayPause", { ...context, handsFree: true }),
       ).toBe("endHandsFree");
     }
+  });
+});
+
+describe("following a reading in a message on screen", () => {
+  /** A message body of four paragraphs, a sentence said twice, read through
+   * `useReadingHighlight` (blocks marked: no Highlight API here), mounted and unmounted as a
+   * long conversation does. */
+  async function rig() {
+    const doc = installFakeDOM() as FakeDocument;
+    (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+    // A MutationObserver that tells when it is asked to: the text changed under it.
+    const observers: { observing: boolean; changed: () => void }[] = [];
+    const g = globalThis as any;
+    const before = g.MutationObserver;
+    g.MutationObserver = class {
+      entry: { observing: boolean; changed: () => void };
+      constructor(callback: () => void) {
+        this.entry = { observing: false, changed: () => callback() };
+        observers.push(this.entry);
+      }
+      observe() {
+        this.entry.observing = true;
+      }
+      disconnect() {
+        this.entry.observing = false;
+      }
+    };
+    const React = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    const {
+      ReadingContext,
+      ReadingStore,
+      useReadingHighlight,
+      READING_ATTRIBUTE,
+    } = await import("../shared/readingHighlight");
+    const store = new ReadingStore();
+    const lines = [
+      "Tests pass.",
+      "Then I pushed.",
+      "Tests pass.",
+      "All done now.",
+    ];
+    function Body() {
+      const ref = React.useRef<HTMLDivElement>(null);
+      useReadingHighlight(ref, "e1");
+      return React.createElement(
+        "div",
+        { ref },
+        ...lines.map((line, i) => React.createElement("p", { key: i }, line)),
+      );
+    }
+    let root: ReturnType<typeof createRoot> | undefined;
+    let container: any;
+    const mount = () =>
+      React.act(async () => {
+        container = doc.createElement("div");
+        doc.body.appendChild(container);
+        root = createRoot(container as unknown as Element);
+        root.render(
+          React.createElement(
+            ReadingContext.Provider,
+            { value: store },
+            React.createElement(Body),
+          ),
+        );
+      });
+    const unmount = () =>
+      React.act(async () => {
+        root?.unmount();
+        root = undefined;
+        container?.remove?.();
+      });
+    const read = (text: string, chunk?: number, id = "e1") =>
+      React.act(async () => store.set({ id, text, chunk }));
+    /** Which paragraphs are marked, by index. */
+    const marked = () =>
+      (container?.querySelectorAll("p") ?? [])
+        .map((p: any, i: number) =>
+          p.getAttribute(READING_ATTRIBUTE) !== null ? i : -1,
+        )
+        .filter((i: number) => i >= 0);
+    const done = async () => {
+      await unmount();
+      g.MutationObserver = before;
+    };
+    return { store, mount, unmount, read, marked, observers, React, done };
+  }
+
+  it("goes on where the reading is when its row is mounted again", async () => {
+    const r = await rig();
+    await r.mount();
+    await r.read("Tests pass.", 1);
+    expect(r.marked()).toEqual([0]);
+    await r.read("Then I pushed.", 2);
+    expect(r.marked()).toEqual([1]);
+    // Scrolled away and back (virtualized) while the sentence said twice is read: its
+    // second place, not its first.
+    await r.unmount();
+    await r.read("Tests pass.", 3);
+    await r.mount();
+    expect(r.marked()).toEqual([2]);
+    await r.done();
+  });
+
+  it("marks only a sentence found in one place when the reading began before its row was on screen", async () => {
+    const r = await rig();
+    await r.read("Tests pass.", 1);
+    await r.read("Then I pushed.", 2);
+    await r.read("Tests pass.", 3);
+    await r.mount();
+    // Which "Tests pass." is read isn't known here: neither is marked.
+    expect(r.marked()).toEqual([]);
+    await r.read("All done now.", 4);
+    expect(r.marked()).toEqual([3]);
+    await r.done();
+  });
+
+  it("with words only, keeps the sentence where it is as the text changes under it", async () => {
+    const r = await rig();
+    await r.mount();
+    await r.read("Tests pass.");
+    expect(r.marked()).toEqual([0]);
+    // Streamed or expanded: found again where it was, not after itself.
+    const watching = r.observers.filter((o) => o.observing);
+    expect(watching).toHaveLength(1);
+    await r.React.act(async () => watching[0].changed());
+    expect(r.marked()).toEqual([0]);
+    await r.read("Then I pushed.");
+    await r.read("Tests pass.");
+    expect(r.marked()).toEqual([2]);
+    await r.done();
+  });
+
+  it("watches its text only while it is read", async () => {
+    const r = await rig();
+    await r.mount();
+    expect(r.observers.filter((o) => o.observing)).toHaveLength(0);
+    await r.read("Tests pass.", 1);
+    expect(r.observers.filter((o) => o.observing)).toHaveLength(1);
+    await r.read("Something else.", 1, "e2");
+    expect(r.observers.filter((o) => o.observing)).toHaveLength(0);
+    expect(r.marked()).toEqual([]);
+    await r.done();
   });
 });
