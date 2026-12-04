@@ -6,8 +6,8 @@
 //   TWR_VOICE_QA_MODEL=/path/ggml-base.en.bin node scripts/voice-qa.mjs
 //
 // Checks: push to talk fills an editable draft; explicit Send marks it spoken; the reply is
-// read aloud by the app's own speaker (a command engine that logs what it is given); a
-// transcript that reads as a mode change is held for confirmation, nothing sent; "Catch me
+// read aloud by the app's own speaker (a command engine that logs what it is given), its
+// sentence highlighted in the reply as it is read; a transcript that reads as a mode change is held for confirmation, nothing sent; "Catch me
 // up" said alone in hands-free, and the dock's What needs me, show a briefing in the
 // conversation and send nothing to the orchestrator.
 import { floatTestWindow } from "./hyprland-window.mjs";
@@ -51,7 +51,8 @@ const home = realpathSync(mkdtempSync(join(tmpdir(), "twr-voice-qa-")));
 const bin = resolve("../target/debug");
 const spoken = join(home, "spoken.log");
 const engine = join(home, "say-to-log");
-writeFileSync(engine, `#!/bin/sh\ncat >> "${spoken}"\n`);
+// A second per utterance, as a voice would take, so the highlight can be seen while it reads.
+writeFileSync(engine, `#!/bin/sh\ncat >> "${spoken}"\nsleep 1\n`);
 chmodSync(engine, 0o755);
 writeFileSync(
   join(home, "config.toml"),
@@ -345,6 +346,23 @@ try {
   );
   assert(speakers);
   console.log("PASS: hands-free started the app's speaker, live reading on");
+  // The sentence being read is highlighted in the reply (docs/read-aloud.md#highlighting).
+  const highlighted = page.waitForFunction(
+    () => {
+      const ranges = globalThis.CSS?.highlights?.get("twr-reading");
+      const range = ranges && [...ranges][0];
+      const node = range
+        ? range.commonAncestorContainer
+        : document.querySelector(".message-body [data-reading-sentence]");
+      const text = range ? range.toString() : node?.textContent;
+      const element = node?.nodeType === 1 ? node : node?.parentElement;
+      return text?.trim() && element?.closest(".message-body")
+        ? text.trim()
+        : undefined;
+    },
+    undefined,
+    { timeout: 60000, polling: 100 },
+  );
   await until(
     () =>
       existsSync(spoken) && /docs worker/i.test(readFileSync(spoken, "utf8")),
@@ -354,6 +372,8 @@ try {
   console.log(
     "PASS: the reply to a spoken message was read aloud on this computer",
   );
+  const marked = await (await highlighted).jsonValue();
+  console.log(`PASS: the sentence being read was highlighted: "${marked}"`);
   await page
     .getByRole("button", { name: "Stop hands-free voice" })
     .first()

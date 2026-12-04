@@ -12,6 +12,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import {
@@ -34,6 +35,7 @@ import { flushSync } from "react-dom";
 import { ActionsMenu, type MenuItem } from "./ActionsMenu";
 import { HandsFreeSheet } from "./HandsFreeSheet";
 import { PhoneTalk, type PhoneVoiceProps } from "./PhoneVoice";
+import { usePhoneControls } from "./phoneControls";
 import { ReadAloudControl } from "./ReadAloudControl";
 import type { BriefingKind, DesktopAPI, Json } from "./types";
 import type { OwnVoice, OwnVoiceState } from "./ownVoice";
@@ -196,6 +198,9 @@ export interface VoiceDockProps {
   /** This device's speaker as App keeps it across pages (useLocalSpeaker.ts); without it the
    * dock follows the speaker itself, from when it mounts. */
   localSpeaker?: LocalSpeaker;
+  /** Requests waiting on the user in the workspace: a phone's notification and Live
+   * Activity count them. */
+  waiting?: number;
 }
 
 export function VoiceDock(props: VoiceDockProps) {
@@ -666,10 +671,17 @@ export function VoiceDock(props: VoiceDockProps) {
     return () => onSheet(false);
   }, [sheetOpen, onSheet]);
 
+  // A phone's tick (phoneControls.ts), for Quiet and Skip.
+  const tickRef = useRef<() => void>(() => {});
   const quiet = useCallback(() => {
+    tickRef.current();
     latest.current.ownVoice?.stop();
     void speaker?.control("stop").catch(latest.current.onError);
   }, [speaker]);
+  const skipBriefing = () => {
+    tickRef.current();
+    void latest.current.ownVoice?.control("skip");
+  };
 
   // The words being read, worked out once per message (not on each of the level's ticks).
   // By its thread's id (a ULID, of one workspace only): the speaker names its workspace as
@@ -681,6 +693,15 @@ export function VoiceDock(props: VoiceDockProps) {
       reading?.thread ? readingText?.(reading.thread, reading.seq) : undefined,
     [reading?.thread, reading?.seq, readingText],
   );
+  // The sentence being said, when the speaker says it (docs/read-aloud.md#highlighting): the
+  // dock and the hands-free sheet show it, else the start of its message.
+  const utterance = useSyncExternalStore(
+    localSpeaker.utterance.subscribe,
+    localSpeaker.utterance.get,
+  );
+  const sentence = utterance?.text?.trim()
+    ? `“${utterance.text.trim()}”`
+    : undefined;
   // Confirming: a spoken approval waits. The dock says what it listens for (a phone's sheet
   // says the read-back in large words), and its countdown once the window opened.
   const approval = props.approval;
@@ -708,7 +729,8 @@ export function VoiceDock(props: VoiceDockProps) {
     deaf: state.deaf,
     heard: state.heard,
     speaking: playing || ownPlaying,
-    reading: ownPlaying && own?.text ? `“${own.text}”` : readingWords,
+    reading:
+      ownPlaying && own?.text ? `“${own.text}”` : (sentence ?? readingWords),
     awaiting: awaiting?.text,
     confirming: confirming && {
       what: confirming.what,
@@ -738,6 +760,38 @@ export function VoiceDock(props: VoiceDockProps) {
       props.onError(error);
     }
   };
+
+  // A phone: its notification and Live Activity follow the dock, haptics mark the changes,
+  // and the headset's buttons are the dock's (phoneControls.ts).
+  const phoneControls = usePhoneControls(host.nativeVoice?.phone, {
+    state: model.state,
+    waiting: props.waiting ?? 0,
+    handsFree,
+    speaking: model.state === "speaking",
+    talking: recording,
+    session: handsFree || recording || !!speakerInfo?.running || ownPlaying,
+    approvals: props.approvals,
+    quiet,
+    startHandsFree: () => {
+      if (!handsFree && !disabled && props.conversationAllowed)
+        void toggleHandsFree();
+    },
+    endHandsFree: () => {
+      if (handsFree) void toggleHandsFree();
+    },
+    talkStart: () => {
+      if (!disabled && !handsFree && !busy && !recording) void start();
+    },
+    talkEnd: () => {
+      if (recording) session?.release().catch(props.onError);
+    },
+    stop: () => {
+      quiet();
+      if (handsFree) void toggleHandsFree();
+      else if (recording) quietly(session?.end());
+    },
+  });
+  tickRef.current = phoneControls.tick;
 
   keys.current = (event) => {
     // A dialog over the page, or a terminal, takes its keys (as useAppShortcuts.ts).
@@ -799,51 +853,65 @@ export function VoiceDock(props: VoiceDockProps) {
   };
 
   const unavailable = Boolean(status && !status.available);
-  const problem =
-    setup || unavailable || (!!state.error && !active) ? (
-      <div className="voice-bar" role="status" aria-live="polite">
-        {setup ? (
-          <span className="voice-phase">
-            <Download size={14} /> Downloading the speech model (148 MB)…
-          </span>
-        ) : status && !status.available && status.setup && host.voiceSetup ? (
-          <span className="voice-problem voice-setup">
-            <MicOff size={14} />
-            {status.problem?.startsWith("The speech model did not download")
-              ? status.problem
-              : "Voice needs a speech model: whisper’s base.en, 148 MB, downloaded once and kept on this computer."}
-          </span>
-        ) : status && !status.available ? (
-          <span className="voice-problem">
-            <MicOff size={14} /> {status.problem}
-          </span>
-        ) : (
-          <span className="voice-problem">{state.error}</span>
-        )}
-        {!setup && status?.setup && !status.available && host.voiceSetup && (
-          <button type="button" onClick={() => void downloadModel()}>
-            <Download size={14} /> Download model
-          </button>
-        )}
-        {!setup && (
-          <button
-            type="button"
-            onClick={() => {
-              setStatus(undefined);
-              setSetup(false);
-              quietly(session?.end());
-            }}
-          >
-            Dismiss
-          </button>
-        )}
-      </div>
-    ) : state.error && handsFree ? (
-      // A session that goes on with a problem (nothing read aloud here) says so beside it.
-      <div className="voice-bar" role="status" aria-live="polite">
+  const awayNotice = phoneControls.notice;
+  const problem = awayNotice ? (
+    // Voice stopped while twr was off the screen: one line, said on return.
+    <div className="voice-bar" role="status" aria-live="polite">
+      <span className="voice-problem">{awayNotice}</span>
+      <button
+        type="button"
+        onClick={() => {
+          phoneControls.dismissNotice();
+          if (state.error && !active) quietly(session?.end());
+        }}
+      >
+        Dismiss
+      </button>
+    </div>
+  ) : setup || unavailable || (!!state.error && !active) ? (
+    <div className="voice-bar" role="status" aria-live="polite">
+      {setup ? (
+        <span className="voice-phase">
+          <Download size={14} /> Downloading the speech model (148 MB)…
+        </span>
+      ) : status && !status.available && status.setup && host.voiceSetup ? (
+        <span className="voice-problem voice-setup">
+          <MicOff size={14} />
+          {status.problem?.startsWith("The speech model did not download")
+            ? status.problem
+            : "Voice needs a speech model: whisper’s base.en, 148 MB, downloaded once and kept on this computer."}
+        </span>
+      ) : status && !status.available ? (
+        <span className="voice-problem">
+          <MicOff size={14} /> {status.problem}
+        </span>
+      ) : (
         <span className="voice-problem">{state.error}</span>
-      </div>
-    ) : null;
+      )}
+      {!setup && status?.setup && !status.available && host.voiceSetup && (
+        <button type="button" onClick={() => void downloadModel()}>
+          <Download size={14} /> Download model
+        </button>
+      )}
+      {!setup && (
+        <button
+          type="button"
+          onClick={() => {
+            setStatus(undefined);
+            setSetup(false);
+            quietly(session?.end());
+          }}
+        >
+          Dismiss
+        </button>
+      )}
+    </div>
+  ) : state.error && handsFree ? (
+    // A session that goes on with a problem (nothing read aloud here) says so beside it.
+    <div className="voice-bar" role="status" aria-live="polite">
+      <span className="voice-problem">{state.error}</span>
+    </div>
+  ) : null;
 
   const review = state.confirm && (
     <div
@@ -1088,7 +1156,7 @@ export function VoiceDock(props: VoiceDockProps) {
               text: briefingRead.text || "",
               at: (briefingRead.index ?? 0) + 1,
               of: briefingRead.count ?? 1,
-              skip: () => void ownVoice?.control("skip"),
+              skip: skipBriefing,
             }
           }
           confirm={
@@ -1190,7 +1258,7 @@ export function VoiceDock(props: VoiceDockProps) {
               className="voice-dock-button"
               aria-label="Skip to the next line of the briefing"
               title="Skip: the next line of the briefing"
-              onClick={() => void ownVoice?.control("skip")}
+              onClick={skipBriefing}
             >
               Skip ›
             </button>

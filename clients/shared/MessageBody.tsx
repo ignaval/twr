@@ -9,6 +9,7 @@ import {
 } from "react";
 import { Markdown } from "./ui";
 import { ThreadMessage } from "./ThreadMessage";
+import { useReadingHighlight } from "./readingHighlight";
 import type { Thread } from "./types";
 import { cursorHost } from "./working";
 
@@ -94,6 +95,7 @@ export function MessageBody({
   turnStartedAt,
   expanded: controlled,
   onExpandedChange,
+  readingId,
 }: {
   text: string;
   mono?: boolean;
@@ -108,6 +110,9 @@ export function MessageBody({
   turnStartedAt?: string;
   expanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
+  /** This message's id in the conversation: while it is read aloud, the sentence being
+   * said is highlighted in it (readingHighlight.ts). */
+  readingId?: string;
 }) {
   const [local, setLocal] = useState(false);
   const expanded = controlled ?? local;
@@ -142,6 +147,7 @@ export function MessageBody({
   const content = collapsed ? preview : parsed;
   // A collapsed reply hides its end: the cursor waits beside "Show full message" instead.
   useWorkingCursor(body, working && !collapsed);
+  useReadingHighlight(body, readingId);
   return (
     <>
       <div

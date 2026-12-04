@@ -581,9 +581,12 @@ The voice dock's read-aloud control (on the local desktop app) also attaches thi
 restoring the saved live setting without enabling the microphone. Hands-free uses the same
 speaker and turns live reading on (not with a screen reader running: [above](#what-you-hear-and-say));
 the control follows that change. Turning live reading off there leaves hands-free listening
-under its usual rules. While the speaker reads, the dock shows the sentence: the speaker's
-`reading` names the message (workspace, thread and event), and the app shows the start of
-that message from the conversation it has, never text from a permission prompt.
+under its usual rules. While the speaker reads, the dock shows the sentence being said, and
+the conversation highlights it ([read-aloud.md](read-aloud.md#highlighting)): the speaker's
+`reading` names the message (workspace, thread and event), which of its utterances, and that
+utterance's words, which the app finds in the message it shows. A speaker without the words
+(an older `twr`) gets the start of that message from the conversation instead. Never text
+from a permission prompt.
 
 `twr speak --control stdio` is how any program can drive a speaker: controls on stdin, one per
 line (`pause`, `resume`, `stop`, `skip`, `quit`; anything else is ignored; `stop` also ends a
@@ -591,8 +594,9 @@ followed answer on the hub, which sends nothing more of it), and what it plays
 on stdout, one JSON object per line when it changes: `{"type": "state", "workspace", "playing",
 "paused", "queued", "live", "following", "error"}` (`playing` counts an announcement being said
 too; `following`, a followed answer under way, also between its messages:
-[read-aloud.md](read-aloud.md#speakers)). No text of the conversation is written there. The end of
-stdin quits it.
+[read-aloud.md](read-aloud.md#speakers)), with `reading` while a message is said: its ids,
+which utterance, and that utterance's words, the only text of the conversation written
+there. The end of stdin quits it.
 
 ## Microphone and privacy
 
@@ -617,7 +621,8 @@ it thinks, a filled disc while it speaks, an amber double ring while it confirms
 its word under it. **Hold** it (350 ms) to dictate and let go to transcribe into the message
 box; **tap** it for hands-free. While the phone reads aloud a tap is **Quiet**. Hands-free
 opens a full-screen sheet: a large orb with the state in words, one sentence in large type
-(what you say, or what is read), the request that waits as one large card with its buttons,
+(what you say, as it is heard, or the sentence being read, also highlighted in the
+conversation behind it), the request that waits as one large card with its buttons,
 or the confirming card with its countdown, **Confirm allow** and **Never mind**, and ✕ (or
 Esc, or Android's back) to leave hands-free; while it speaks a tap anywhere but a button is
 Quiet. **Catch me up** asks for a [briefing](#briefings); **Dictate** keeps its place for a

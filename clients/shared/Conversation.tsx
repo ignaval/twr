@@ -1,6 +1,7 @@
 import {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -39,6 +40,7 @@ import {
 } from "./transcript";
 import type { LocalBriefing } from "./briefing";
 import { LiveBriefing } from "./BriefingBlock";
+import { ReadingContext, ReadingReveal, type Reveal } from "./readingHighlight";
 import type { HubEvent, Json, Thread } from "./types";
 import { CopyButton, Empty, Markdown, Spinner } from "./ui";
 import { cursorPlace } from "./working";
@@ -327,6 +329,8 @@ export const Conversation = memo(function Conversation({
     if (steppedFrom && !jumpTarget && !atStep) setSteppedFrom(undefined);
   }, [steppedFrom, jumpTarget, atStep]);
   function cancelMessageJump() {
+    // Scrolling yourself: the reading aloud no longer moves the view.
+    followsReading.current = false;
     setSteppedFrom(undefined);
     setJumpTarget(undefined);
     virtual.cancelScroll();
@@ -341,6 +345,43 @@ export const Conversation = memo(function Conversation({
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
+  // The sentence read aloud (readingHighlight.ts) is brought into view only while the
+  // conversation followed its end when the reading began, and until you scroll yourself:
+  // then the reading goes on where it is, and the view stays where you put it. Once it is
+  // over, a conversation that followed the reading follows its end again.
+  const readingStore = useContext(ReadingContext);
+  const followsReading = useRef(false);
+  const reveal = useCallback<Reveal>((rectOf) => {
+    const scroller = parent.current;
+    if (!scroller || (!follow.current && !followsReading.current)) return;
+    const box = scroller.getBoundingClientRect?.();
+    const rect = rectOf();
+    if (!box?.height || !rect?.height) return;
+    followsReading.current = true;
+    // In view with a line to spare: left where it is.
+    const margin = Math.min(48, box.height / 6);
+    if (rect.top >= box.top + margin && rect.bottom <= box.bottom - margin)
+      return;
+    scroller.scrollBy?.({
+      top: rect.top - box.top - box.height / 3,
+      behavior: scrollBehavior(),
+    });
+  }, []);
+  useEffect(() => {
+    if (!readingStore) return;
+    return readingStore.subscribe(() => {
+      if (readingStore.get() || !followsReading.current) return;
+      followsReading.current = false;
+      const scroller = parent.current;
+      if (!scroller || follow.current) return;
+      follow.current = true;
+      setFollowing(true);
+      scroller.scrollTo?.({
+        top: scroller.scrollHeight,
+        behavior: scrollBehavior(),
+      });
+    });
+  }, [readingStore]);
 
   const visibleRoutineKey = [
     ...new Set(
@@ -669,6 +710,9 @@ export const Conversation = memo(function Conversation({
                     turnStartedAt={block.turnStartedAt}
                     expanded={opened.get(block.id) ?? false}
                     onExpandedChange={(open) => setOpen(block.id, open)}
+                    readingId={
+                      block.kind === "assistant" ? block.id : undefined
+                    }
                   />
                 </LatestBoxes.Provider>
               )}
@@ -743,7 +787,7 @@ export const Conversation = memo(function Conversation({
           </span>
         )}
       </div>
-      {history}
+      <ReadingReveal.Provider value={reveal}>{history}</ReadingReveal.Provider>
     </>
   );
 });

@@ -198,9 +198,13 @@ Listening needs only the `read` scope: the speaker carries what the hub's speech
 By default voice is foreground only: locking the screen or switching apps ends listening and the
 voice, and the phone's speaker stops. **Keep voice on in the background** (off by default, kept
 on the phone) lets a hands-free session, or the phone reading aloud, go on with the screen
-locked or another app open. The native side and the bridge are built; the switch in Settings ›
-Voice, and the dock's use of the headset's buttons and the Live Activity, come with a later
-change.
+locked or another app open. The switch is in **Settings › Voice › In the background**, shown
+only where the phone can do it; turning it on asks for notifications on Android 13 and later,
+and Settings says when they are off ("voice goes on, without its notification"). With it off,
+voice that was on as twr left the screen stops there, and once twr is back the dock says so in
+one line, "Voice stopped when twr left the screen · Settings › Voice can keep it on", until you
+dismiss it or start hands-free again. The same line, without the hint, tells of voice that
+went on in the background and then ended there (a call, the system).
 
 - **What goes on.** Only what was on when twr left the screen, and only while it stays on: a
   hands-free session keeps listening and sending, and replies keep being read. The microphone
@@ -232,9 +236,15 @@ takes them from a music app otherwise. The plugin only reports each press; the p
 | Press | Does |
 |---|---|
 | Play/pause | **Quiet** while twr speaks; otherwise hands-free on or off |
-| Play, pause (the lock screen's, a watch's) | hands-free on; Quiet or hands-free off |
+| Pause (the lock screen's, a watch's) | Quiet while twr speaks; otherwise hands-free off |
+| Play alone | nothing (it never opens the microphone) |
 | Held (Android) | push to talk while held, when hands-free is off |
 | Stop, the notification's Stop | voice off |
+
+Nothing a button does starts listening while twr is off the screen, or within 2 seconds of twr
+falling silent (a press meant as Quiet that came late): there, play/pause can only quiet twr
+or end hands-free. A press while no voice session is on (hands-free, a recording, the phone
+reading aloud) is ignored. Quiet by a button plays a tick, as Quiet and Skip on screen do.
 
 iOS gives apps no long press of a headset's button, so there is no push to talk from it there.
 On Android a wired headset's hook held is the system's voice assistant, and many Bluetooth
@@ -242,8 +252,9 @@ headsets keep a long press for themselves; Android sends the buttons to the app 
 audio last, so before twr has spoken another app's player may still get them. Now Playing (the
 lock screen, Control Center, a watch) says "twr" and the state ("Listening"), nothing else.
 
-**Haptics.** `haptic` plays a short tick for a state change, a firmer one when listening starts,
-a success for a taken answer and a warning: `UIImpactFeedbackGenerator` and
+**Haptics.** The dock plays a tick for Quiet and a briefing's Skip, a firmer one when listening
+starts, a success as a spoken answer waits for its confirmation and again when it is taken,
+and a warning when it is refused or kept for the screen. `haptic` plays them with `UIImpactFeedbackGenerator` and
 `UINotificationFeedbackGenerator` on iOS (allowed while the microphone records), the web view's
 `performHapticFeedback` on Android (it follows the phone's touch feedback setting), the
 vibrator's own short effects when no view is on screen.
@@ -251,8 +262,9 @@ vibrator's own short effects when no view is on screen.
 **Live Activity (iOS).** The app's widget extension (`TwrWidgets`, ActivityKit, iOS 17.4 and
 later) shows a hands-free session on the lock screen and in the Dynamic Island: "twr" and
 "3 waiting · Listening", with a shape per state, never content. It starts with hands-free while
-twr is on screen (iOS requires it) and ends with it; one an earlier run left is ended at
-launch. Where Live Activities are off it is not shown, and `liveActivity` is false. Android's
+twr is on screen (iOS requires it) and once it listens, follows the dock's state and the
+count of requests waiting, and ends with it and when the page goes away; one an earlier run
+left is ended at launch. Where Live Activities are off it is not shown, and `liveActivity` is false. Android's
 equivalent is the background notification.
 
 The bridge (`clients/mobile/src/voice.ts`, the adapter's `phone`): `capabilities()`
@@ -263,8 +275,11 @@ The bridge (`clients/mobile/src/voice.ts`, the adapter's `phone`): `capabilities
 plugin itself whether a session is on (hands-free it started, or the phone's speaker running);
 `haptic(kind)` (`tick`, `listening`, `confirm`, `warning`); `liveActivity.start/update/end`;
 `onRemote(command, source)` (`togglePlayPause`, `play`, `pause`, `stop`, `talkStart`,
-`talkEnd`; `remoteAction` maps one to what voice does); `onBackground({background, kept})`;
-`keepsInBackground()`. The plugin's own events are `background` and `remote` on its `voice`
+`talkEnd`; `remoteAction(command, now)` maps one to what voice does, and `remoteState()` says
+what the adapter knows of `now`); `onBackground({background, kept})`; `keepsInBackground()`.
+The page's side is `clients/shared/phoneControls.ts`: it shows the dock's state, plays the
+haptics, keeps the Live Activity and hands each press to the dock's own actions, following
+the table above when an adapter has no `remoteAction`. The plugin's own events are `background` and `remote` on its `voice`
 listener.
 
 Not verified on hardware: real microphone input, recognition, on-device availability, echo cancellation, the platform voices and the playback of natural voices' audio have only been built (iOS Simulator and Android debug builds), not exercised; Simulators and emulators have no usable microphone path in this repository's QA. Voice in the background has been built and unit tested (`AppTests` `VoiceBackgroundTests`, Android's `VoiceBackgroundTest`, `tests/mobile-voice.test.ts`) and not exercised on a phone, in particular: whether iOS keeps the web view's scripts running in the background while twr's audio runs (the page receives each sentence and sends each utterance; if WebKit suspends it, voice stalls until twr is back on screen, and the fix is to move that loop into the plugin), recognition with the screen locked on both platforms, the Bluetooth and AirPods routes and their buttons, Android's routing of media buttons, battery use, and the Live Activity on a real lock screen (the extension builds and embeds for the Simulator; a store build needs its App ID, `tools.twr.mobile.widgets`, which Xcode's automatic signing creates).

@@ -524,6 +524,7 @@ describe("the dock on screen", () => {
 
   it("starts from what the speaker does: Quiet, and a hands-free session deaf at once", async () => {
     const { useLocalSpeaker } = await import("../shared/useLocalSpeaker");
+    const { UtteranceStore } = await import("../shared/readingHighlight");
     // App's speaker, as it was while another page showed: a reply is being read, and the
     // speaker reported it before this dock was there to hear.
     const speaker = (playing: boolean) =>
@@ -537,6 +538,7 @@ describe("the dock on screen", () => {
         },
         mark: () => 0,
         seed: () => {},
+        utterance: new UtteranceStore(),
       }) as ReturnType<typeof useLocalSpeaker>;
     const dock = await mount(undefined, {
       props: { localSpeaker: speaker(true) },

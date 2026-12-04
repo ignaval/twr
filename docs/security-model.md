@@ -331,8 +331,12 @@ word and a microphone left on:
   `TWR_VOICE_NO_SERVER=1` in its environment (the same as `twr voice serve --no-server`), and
   each recording goes to the CLI through a 0600 file as above; or set `[voice] engine = "command"`.
 - **The speaker it drives says only the log.** The app's speaker is an ordinary `twr speak`:
-  `--control stdio` reads five fixed control words and writes playback state with no text, and
-  its device id and the workspace's id once a hub has registered it (`attached`).
+  `--control stdio` reads five fixed control words and writes playback state, its device id
+  and the workspace's id once a hub has registered it (`attached`). The only text it writes is
+  the utterance it says now (`reading.text`, so the app can highlight it), over its own pipe to
+  the app that started it: words of a reply already on that app's screen, never a permission
+  prompt's. The phone gateway's speaker reports the same to its paired phone, which shows that
+  conversation anyway.
 
 ## Terminal setup from the TUI
 

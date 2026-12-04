@@ -33,6 +33,7 @@ import {
 import { ThreadDefaults, type SaveContext } from "./ThreadDefaults";
 import { Toggle } from "./Toggle";
 import type { Json } from "./types";
+import type { NativePhone, PhoneCapabilities } from "./voice";
 import { DataView, Spinner } from "./ui";
 import "./settings.css";
 
@@ -75,7 +76,10 @@ export function Settings({
   const editors = useEditorSessions();
   const ids = useId();
   // Voice: the phone's voices, or this computer's hands-free voice.
-  const voicePrefs = !!hostApi.readAloudVoices || !!hostApi.voiceStatus;
+  const voicePrefs =
+    !!hostApi.readAloudVoices ||
+    !!hostApi.voiceStatus ||
+    !!hostApi.nativeVoice?.phone;
   const tabs = settingsTabs(canAdmin, voicePrefs);
   const [tab, setTab] = useState<SettingsTab>(() =>
     initialSettingsTab(section, savedSettingsTab(), tabs),
@@ -198,6 +202,12 @@ export function Settings({
           <ReadAloudVoiceOptions voices={hostApi.readAloudVoices} />
         )}
         {hostApi.voiceStatus && <HandsFreeOptions fail={fail} />}
+        {hostApi.nativeVoice?.phone && (
+          <BackgroundVoiceOptions
+            phone={hostApi.nativeVoice.phone}
+            fail={fail}
+          />
+        )}
         {(hostApi.voiceStatus || hostApi.nativeVoice) && (
           <SpokenApprovalsOptions />
         )}
@@ -360,6 +370,66 @@ function HandsFreeOptions({ fail }: { fail: (error: unknown) => void }) {
             });
         }}
       />
+    </section>
+  );
+}
+
+/** What the background switch says it does (docs/mobile.md, "Voice in the background"). */
+export const BACKGROUND_VOICE_DETAIL =
+  "Hands-free and reading aloud go on with the screen locked or another app open, and the headset's buttons control them. Off by default: voice stops when twr leaves the screen.";
+
+/** Settings › Voice › In the background, on a phone that can (`capabilities().background`):
+ * whether voice goes on off the screen, kept on the phone. Android 13 and later ask for
+ * notifications as it is turned on; without them voice goes on unseen in the shade. */
+export function BackgroundVoiceOptions({
+  phone,
+  fail,
+}: {
+  phone: NativePhone;
+  fail: (error: unknown) => void;
+}) {
+  const [caps, setCaps] = useState<PhoneCapabilities>();
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    phone
+      .capabilities()
+      .then((c) => live && setCaps(c))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [phone]);
+  if (!caps?.background) return null;
+  return (
+    <section className="settings-section">
+      <h2>In the background</h2>
+      <Toggle
+        label="Keep voice on in the background"
+        detail={BACKGROUND_VOICE_DETAIL}
+        title="On this phone only"
+        checked={caps.backgroundEnabled}
+        disabled={busy}
+        onChange={(value) => {
+          setBusy(true);
+          setCaps({ ...caps, backgroundEnabled: value });
+          phone
+            .setBackground(value)
+            .then(setCaps)
+            .catch((error) => {
+              setCaps({ ...caps, backgroundEnabled: !value });
+              fail(error);
+            })
+            .finally(() => setBusy(false));
+        }}
+      >
+        {caps.backgroundEnabled && caps.notifications === "denied" && (
+          <small className="app-option-status" role="status">
+            Notifications are off for twr: voice goes on, without its
+            notification.
+          </small>
+        )}
+      </Toggle>
     </section>
   );
 }

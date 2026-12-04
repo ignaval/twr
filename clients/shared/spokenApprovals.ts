@@ -124,6 +124,9 @@ export class SpokenApprovals {
   /** Called as a proposal ends (answered, cancelled, replaced): the hub's speaker paused
    * for it goes on (VoiceDock). */
   onEnd?: () => void;
+  /** How a spoken answer went: the hub took it (`confirmed`), refused it, or keeps the
+   * request for the screen. A phone plays a haptic for it (phoneControls.ts). */
+  onOutcome?: (outcome: "confirmed" | "refused" | "screen") => void;
   constructor(private deps: SpokenApprovalsDeps) {}
   private now() {
     return this.deps.now?.() ?? Date.now();
@@ -216,6 +219,7 @@ export class SpokenApprovals {
       const reason = back.screen_only_reason || "it is answered on screen only";
       if (back.attn_id) this.screenOnly.set(back.attn_id, reason);
       this.deps.onChange();
+      this.onOutcome?.("screen");
       void this.deps.say(`That one needs the screen: ${reason}.`, "notice");
       return "screen";
     }
@@ -313,6 +317,7 @@ export class SpokenApprovals {
     this.clearTimers();
     this.set({ ...s, phase: "answering" });
     let said: string;
+    let taken = false;
     try {
       const result = (await this.deps.rpc("voice.confirm", {
         token: s.proposal.token,
@@ -323,12 +328,14 @@ export class SpokenApprovals {
         typeof result?.said === "string" && result.said
           ? result.said
           : "Answered.";
+      taken = true;
     } catch (error) {
       // The hub's sentence, verbatim; the proposal is used up, and is not tried again.
       said = spokenRefusal(error);
     }
     if (generation !== this.generation) return;
     this.end();
+    this.onOutcome?.(taken ? "confirmed" : "refused");
     this.deps.notice(said);
     void this.deps.say(said, "notice");
   }

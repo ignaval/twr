@@ -145,16 +145,16 @@ export function blocksOf(events: HubEvent[]): Block[] {
   return output;
 }
 /**
- * The words of the message a speaker says (its `reading` ids: thread and seq), from that
- * thread's events as they are on screen, as plain text for the voice dock: the message whose
- * final text has that seq, or the one being written that the seq falls in. Undefined when it
- * is not there (another thread's, or older than what is loaded).
+ * The message a speaker says (its `reading` ids: thread and seq), from that thread's events as
+ * they are on screen: the message whose final text has that seq, or the one being written
+ * that the seq falls in. Undefined when it is not there (another thread's, or older than what
+ * is loaded).
  */
-export function readingWords(
+export function readingBlock(
   events: HubEvent[],
   thread: string,
   seq: number,
-): string | undefined {
+): Block | undefined {
   if (!events.length || !events.some((event) => event.thread === thread))
     return undefined;
   const blocks = blocksOf(events.filter((event) => event.thread === thread));
@@ -176,6 +176,18 @@ export function readingWords(
       )
         found = block;
     }
+  return found;
+}
+/**
+ * The words of the message a speaker says (`readingBlock`), as plain text for the voice dock
+ * when the speaker doesn't say its sentence.
+ */
+export function readingWords(
+  events: HubEvent[],
+  thread: string,
+  seq: number,
+): string | undefined {
+  const found = readingBlock(events, thread, seq);
   if (!found) return undefined;
   const text = found.text
     .replace(/```[\s\S]*?(```|$)/g, " code ")

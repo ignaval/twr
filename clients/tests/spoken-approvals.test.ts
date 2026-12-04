@@ -362,6 +362,38 @@ describe("confirming a spoken answer", () => {
   });
 });
 
+describe("how a spoken answer went (a phone's haptic)", () => {
+  it("tells a taken answer, a refusal and a request kept for the screen", async () => {
+    const outcomes: string[] = [];
+    const taken = rig();
+    taken.approvals.onOutcome = (o) => void outcomes.push(o);
+    await proposed(taken);
+    await taken.readBack();
+    await taken.approvals.heard("confirm allow");
+    const refused = rig({
+      confirm: () => Promise.reject(new Error("voice_mismatch: Not that.")),
+    });
+    refused.approvals.onOutcome = (o) => void outcomes.push(o);
+    await proposed(refused);
+    await refused.readBack();
+    await refused.approvals.heard("confirm allows");
+    const screen = rig();
+    screen.approvals.onOutcome = (o) => void outcomes.push(o);
+    screen.approvals.setEnabled(true);
+    screen.approvals.handBack(
+      { action: "confirm", screen_only: true, attn_id: "a9" },
+      "delete them",
+    );
+    // A cancelled one is no answer: nothing.
+    const cancelled = rig();
+    cancelled.approvals.onOutcome = (o) => void outcomes.push(o);
+    await proposed(cancelled);
+    await cancelled.readBack();
+    await cancelled.approvals.heard("never mind");
+    expect(outcomes).toEqual(["confirmed", "refused", "screen"]);
+  });
+});
+
 describe("spoken approval words", () => {
   it("labels and answers in the proposal's own words", () => {
     expect(confirmLabel(proposal())).toBe("Confirm allow");

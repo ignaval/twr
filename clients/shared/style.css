@@ -4633,6 +4633,10 @@ kbd {
   font-size: 0.923077rem;
   color: var(--muted);
 }
+.app-option > .app-option-status {
+  grid-column: 1 / -1;
+  margin-top: -6px;
+}
 .app-option:has(input:disabled) > label {
   opacity: 0.6;
 }
@@ -5091,11 +5095,28 @@ button.voice-orb:hover:not(:disabled) {
   font-size: 1rem;
   font-weight: 500;
 }
+/* What is read aloud now (docs/read-aloud.md#highlighting) has one look wherever it is: the
+   accent's tint and a mark of the accent, never the tint alone. A briefing's line and a
+   message's block (where the browser has no Highlight API) get a bar beside them; the
+   sentence in a message, and a briefing line's words, an underline. Nothing moves. */
 .briefing-row.reading {
   background: var(--accent-soft);
   box-shadow: inset 3px 0 0 var(--accent);
 }
 .briefing-summary.reading {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.briefing-row.reading .briefing-text,
+.briefing-summary.reading {
+  text-decoration: underline 2px var(--accent);
+  text-underline-offset: 3px;
+}
+::highlight(twr-reading) {
+  background-color: var(--accent-soft);
+  text-decoration: underline 2px var(--accent);
+}
+.message-body [data-reading-sentence] {
   background: var(--accent-soft);
   box-shadow: inset 3px 0 0 var(--accent);
 }

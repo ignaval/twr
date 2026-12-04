@@ -1574,6 +1574,13 @@ select {
   -webkit-line-clamp: 6;
   line-clamp: 6;
 }
+/* The sentence being read aloud: whole (an utterance is at most 300 characters), a little
+   smaller so it fits. */
+.hands-free-sheet[data-state="speaking"] .hands-free-say {
+  font-size: 1.230769rem;
+  -webkit-line-clamp: 12;
+  line-clamp: 12;
+}
 .hands-free-card {
   width: 100%;
   max-width: 480px;

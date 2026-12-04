@@ -23,7 +23,7 @@ import {
   press,
   replaceValue,
   typeInto,
-  type FakeDocument,
+  FakeDocument,
   type FakeElement,
   type FakeTextArea,
 } from "./fake-dom";
@@ -111,6 +111,8 @@ type HostOptions = {
   catalog?: Json[];
   /** A phone: the mobile app at 390 points (its speaker, too, says what it reads). */
   phone?: boolean;
+  /** The phone's background voice, headset buttons, haptics and Live Activity. */
+  nativePhone?: Json;
 };
 
 function fakeHost(options: HostOptions = {}) {
@@ -148,6 +150,7 @@ function fakeHost(options: HostOptions = {}) {
           },
         }
       : {}),
+    ...(options.nativePhone ? { phone: options.nativePhone } : {}),
   };
   const host = {
     sent,
@@ -5143,5 +5146,423 @@ describe("the phone's single screen", () => {
     expect(app().all("[data-voice-push]")).toHaveLength(1);
     expect(app().all(".topbar-drawer")).toHaveLength(1);
     expect(app().all(".topbar .conversation-menu")).toHaveLength(1);
+  });
+});
+
+describe("the sentence read aloud, in the conversation", () => {
+  afterEach(async () => {
+    await mounted.unmount();
+  });
+  const reply = (seq: number, text: string): Json => ({
+    id: `orch:${seq}`,
+    thread: "orch",
+    seq,
+    turn: 1,
+    ts: "2026-12-01T10:00:00Z",
+    kind: "agent.text",
+    data: { text },
+  });
+  const transcript = [
+    {
+      id: "orch:1",
+      thread: "orch",
+      seq: 1,
+      turn: 1,
+      ts: "2026-12-01T10:00:00Z",
+      kind: "turn.started",
+      data: { from: "user", prompt: "How is it going?" },
+    },
+    reply(
+      2,
+      "The api tests pass. **Web** is ready to push.\n\nShall I push it now?",
+    ),
+    reply(3, "Also: the docs build is green."),
+  ];
+  /** The Highlight API (Chromium, Safari 17.2), on the page the app runs in. */
+  const highlights = () => {
+    const registry = new Map<string, any>();
+    const g = globalThis as any;
+    g.CSS = { highlights: registry };
+    g.Highlight = class {
+      ranges: any[];
+      constructor(...ranges: any[]) {
+        this.ranges = ranges;
+      }
+    };
+    (app().document as any).createRange = (): any => ({
+      setStart(node: any, offset: number) {
+        this.start = { node, offset };
+      },
+      setEnd(node: any, offset: number) {
+        this.end = { node, offset };
+      },
+      getBoundingClientRect: () => ({ top: 0, bottom: 0, height: 0 }),
+    });
+    onTestFinished(() => {
+      delete g.CSS;
+      delete g.Highlight;
+    });
+    /** The words highlighted now, and the message they are in. */
+    return () => {
+      const range = registry.get("twr-reading")?.ranges[0];
+      if (!range) return undefined;
+      let words = "";
+      let on = false;
+      const walk = (node: any) => {
+        for (const child of node.childNodes) {
+          if (child.nodeType === 3) {
+            const from = child === range.start.node ? range.start.offset : 0;
+            if (child === range.start.node) on = true;
+            const to =
+              child === range.end.node ? range.end.offset : child.data.length;
+            if (on) words += child.data.slice(from, to);
+            if (child === range.end.node) on = false;
+          } else walk(child);
+        }
+      };
+      const article = range.start.node.parentElement.closest("article");
+      walk(article);
+      return words;
+    };
+  };
+  const desktop = async () => {
+    vi.resetModules();
+    // The conversation's rows are drawn only in a scroller with a height: the fake DOM's
+    // has one here.
+    const create = FakeDocument.prototype.createElement;
+    FakeDocument.prototype.createElement = function (
+      this: FakeDocument,
+      ...args: Parameters<typeof create>
+    ) {
+      const element = create.apply(this, args);
+      let own = 0;
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        get: () =>
+          String(element.className).includes("conversation-scroll") ? 800 : own,
+        set: (value: number) => {
+          own = value;
+        },
+      });
+      return element;
+    };
+    onTestFinished(() => {
+      FakeDocument.prototype.createElement = create;
+    });
+    mounted = await mount({
+      speaker: true,
+      voice: true,
+      rpc: (method) =>
+        method === "thread.transcript"
+          ? Promise.resolve({ events: transcript, turn: 1, more: false })
+          : undefined,
+    });
+  };
+  /** This computer's speaker, as desktop/voice.ts reports it. */
+  const reads = (reading?: Json, playing = !!reading) =>
+    app().act(async () =>
+      app().host.emit({
+        type: "voice-speaker",
+        speaker: {
+          running: true,
+          active: true,
+          device: "computer",
+          name: "desktop",
+          playing,
+          paused: false,
+          queued: 0,
+          ...(reading ? { reading: { workspace: "default", ...reading } } : {}),
+        },
+      } as DesktopEvent),
+    );
+
+  it("highlights the utterance the speaker says, one after another, without redrawing the conversation", async () => {
+    await desktop();
+    const highlighted = highlights();
+    await app().settle();
+    const at = (chunk: number, text: string) =>
+      reads({ thread: "orch", seq: 2, chunk, of: 2, text });
+    await at(1, "The api tests pass. Web is ready to push.");
+    await app().settle();
+    expect(highlighted()).toBe("The api tests pass. Web is ready to push.");
+    // The dock says the sentence, not the start of the message.
+    expect(app().find(".voice-dock-detail").textContent).toBe(
+      "“The api tests pass. Web is ready to push.”",
+    );
+    const before = renders.conversation;
+    const app0 = renders.app;
+    await at(2, "Shall I push it now?");
+    await app().settle();
+    expect(highlighted()).toBe("Shall I push it now?");
+    expect(app().find(".voice-dock-detail").textContent).toBe(
+      "“Shall I push it now?”",
+    );
+    // Neither the conversation nor App drew again for it: the message marks it alone.
+    expect(renders.conversation - before).toBe(0);
+    expect(renders.app - app0).toBe(0);
+    // Words that are not in it (the speaker's own, an older message's): nothing.
+    await at(2, "Something this message never says at all.");
+    await app().settle();
+    expect(highlighted()).toBeUndefined();
+    // The reading over: nothing stays highlighted.
+    await at(1, "Also: the docs build is green.");
+    await reads({
+      thread: "orch",
+      seq: 3,
+      chunk: 1,
+      of: 1,
+      text: "Also: the docs build is green.",
+    });
+    await app().settle();
+    expect(highlighted()).toBe("Also: the docs build is green.");
+    await reads(undefined);
+    await app().settle();
+    expect(highlighted()).toBeUndefined();
+    expect(app().find(".voice-dock").getAttribute("data-state")).not.toBe(
+      "speaking",
+    );
+  });
+
+  it("marks the sentence's block where the browser has no Highlight API", async () => {
+    await desktop();
+    await reads({
+      thread: "orch",
+      seq: 2,
+      chunk: 2,
+      of: 2,
+      text: "Shall I push it now?",
+    });
+    await app().settle();
+    expect(
+      app()
+        .all("[data-reading-sentence]")
+        .map((node) => node.textContent),
+    ).toEqual(["Shall I push it now?"]);
+    await reads(undefined);
+    await app().settle();
+    expect(app().all("[data-reading-sentence]")).toHaveLength(0);
+  });
+});
+
+describe("a phone's voice controls", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+  afterEach(async () => {
+    await mounted.unmount();
+  });
+  /** The adapter's `phone` (mobile/src/voice.ts), recording what it is told. */
+  const fakePhone = (caps: Json = {}) => {
+    const calls: string[] = [];
+    let remote: ((command: string, source: string) => void) | undefined;
+    let background:
+      ((state: { background: boolean; kept: boolean }) => void) | undefined;
+    let capabilities = {
+      background: true,
+      backgroundEnabled: false,
+      backgroundActive: false,
+      headsetControls: true,
+      headsetLongPress: false,
+      haptics: true,
+      liveActivity: true,
+      ...caps,
+    };
+    const phone = {
+      calls,
+      capabilities: async () => capabilities,
+      setBackground: async (enabled: boolean) => {
+        calls.push(`background:${enabled}`);
+        capabilities = { ...capabilities, backgroundEnabled: enabled };
+        return capabilities;
+      },
+      show: (status: Json) =>
+        calls.push(`show:${status.state}:${status.waiting}`),
+      haptic: (kind: string) => calls.push(`haptic:${kind}`),
+      liveActivity: {
+        start: async (status: Json) => {
+          calls.push(`activity:start:${status.state}`);
+          return true;
+        },
+        update: (status: Json) =>
+          calls.push(`activity:update:${status.state}:${status.waiting}`),
+        end: () => calls.push("activity:end"),
+      },
+      onRemote: (callback: typeof remote) => {
+        remote = callback;
+        return () => (remote = undefined);
+      },
+      onBackground: (callback: typeof background) => {
+        background = callback;
+        return () => (background = undefined);
+      },
+      keepsInBackground: () => false,
+      press: (command: string) =>
+        app().act(async () => remote?.(command, "media")),
+      leave: (state: { background: boolean; kept: boolean }) =>
+        app().act(async () => background?.(state)),
+    };
+    return phone;
+  };
+  const voiceEvent = async (event: NativeVoiceEvent) => {
+    await app().act(async () => app().host.voiceEvent(event));
+    await app().settle();
+  };
+  const speaker = (running: boolean, playing = false) =>
+    voiceEvent({
+      type: "speaker",
+      speaker: { running, playing, paused: false, queued: 0 },
+    } as NativeVoiceEvent);
+  const talk = () => app().find("[data-voice-talk]");
+  const sheet = () => app().all(".hands-free-sheet");
+  const handsFreeStarts = () =>
+    app().host.voiceOps.filter((op) => op === "start:hands-free").length;
+
+  it("tells the phone the dock's state and what waits, with a haptic as it changes", async () => {
+    const phone = fakePhone();
+    mounted = await mount({ phone: true, voice: true, nativePhone: phone });
+    expect(phone.calls).toContain("show:idle:0");
+    await app().live("default", views.default, [
+      {
+        attn_id: "a1",
+        thread: "w1",
+        revision: 1,
+        reason: "permission",
+        summary: "Run npm test",
+        options: ["allow", "deny"],
+      },
+    ]);
+    expect(phone.calls).toContain("show:idle:1");
+    // Hands-free: listening, its haptic once, the Live Activity started for it.
+    phone.calls.length = 0;
+    await app().click(talk());
+    await app().settle();
+    expect(phone.calls).toContain("show:listening:1");
+    expect(phone.calls.filter((c) => c === "haptic:listening")).toHaveLength(1);
+    expect(phone.calls).toContain("activity:start:listening");
+    // Speaking: told, and a tap is Quiet with a tick.
+    await speaker(true, true);
+    expect(phone.calls).toContain("show:speaking:1");
+    expect(phone.calls).toContain("activity:update:speaking:1");
+    phone.calls.length = 0;
+    await app().click(app().find(".hands-free-quiet"));
+    expect(phone.calls).toContain("haptic:tick");
+    // No haptic for a render that changes nothing.
+    phone.calls.length = 0;
+    await app().settle();
+    expect(phone.calls.filter((c) => c.startsWith("haptic"))).toEqual([]);
+    // ✕ ends hands-free, and the Live Activity with it.
+    await speaker(true, false);
+    await app().click(app().find(".hands-free-close"));
+    expect(sheet()).toHaveLength(0);
+    expect(phone.calls).toContain("activity:end");
+  });
+
+  it("hands the headset's buttons to the dock, only while voice is on and twr is on screen", async () => {
+    const phone = fakePhone();
+    mounted = await mount({ phone: true, voice: true, nativePhone: phone });
+    // No voice session: a press does nothing.
+    await phone.press("togglePlayPause");
+    await app().settle();
+    expect(handsFreeStarts()).toBe(0);
+    // Reading aloud is on (the speaker runs): play/pause starts hands-free…
+    await speaker(true);
+    await phone.press("togglePlayPause");
+    await app().settle();
+    expect(handsFreeStarts()).toBe(1);
+    expect(sheet()).toHaveLength(1);
+    // …and ends it, the Live Activity with it.
+    await phone.press("togglePlayPause");
+    await app().settle();
+    expect(sheet()).toHaveLength(0);
+    expect(phone.calls).toContain("activity:end");
+    // A bare play never starts it.
+    await phone.press("play");
+    await app().settle();
+    expect(handsFreeStarts()).toBe(1);
+    // While twr speaks, play/pause is Quiet.
+    await speaker(true, true);
+    await phone.press("togglePlayPause");
+    await app().settle();
+    expect(app().host.voiceOps).toContain("speaker:silence");
+    expect(handsFreeStarts()).toBe(1);
+    // Off the screen nothing starts listening, even a moment after it fell silent.
+    await speaker(true, false);
+    await phone.leave({ background: true, kept: true });
+    await phone.press("togglePlayPause");
+    await app().settle();
+    expect(handsFreeStarts()).toBe(1);
+  });
+
+  it("says once twr is back that voice stopped as it left the screen", async () => {
+    const phone = fakePhone();
+    mounted = await mount({ phone: true, voice: true, nativePhone: phone });
+    await app().click(talk());
+    await app().settle();
+    await phone.leave({ background: true, kept: false });
+    // The adapter ended the session there.
+    await voiceEvent({
+      type: "error",
+      message: "Voice mode stops while twr is in the background",
+    });
+    // Nothing is shown off the screen: only once it is back.
+    expect(
+      app()
+        .all(".voice-problem")
+        .map((n) => n.textContent),
+    ).not.toContain(
+      "Voice stopped when twr left the screen · Settings › Voice can keep it on",
+    );
+    await phone.leave({ background: false, kept: false });
+    await app().settle();
+    expect(
+      app()
+        .all(".voice-problem")
+        .map((n) => n.textContent),
+    ).toContain(
+      "Voice stopped when twr left the screen · Settings › Voice can keep it on",
+    );
+    await app().click(app().find(".voice-bar button", "Dismiss"));
+    expect(
+      app()
+        .all(".voice-problem")
+        .map((n) => n.textContent),
+    ).not.toContain(
+      "Voice stopped when twr left the screen · Settings › Voice can keep it on",
+    );
+  });
+
+  it("shows the sentence being read in the hands-free sheet", async () => {
+    const phone = fakePhone();
+    mounted = await mount({ phone: true, voice: true, nativePhone: phone });
+    await app().click(talk());
+    await voiceEvent({ type: "speechStart" });
+    await voiceEvent({ type: "partial", text: "is web ready" });
+    expect(app().find(".hands-free-say").textContent).toBe("is web ready");
+    // The gateway's speaker says what it reads, sentence by sentence.
+    const reading = (text: string) =>
+      app().act(async () =>
+        app().host.emit({
+          type: "voice-device-speaker",
+          speaker: {
+            running: true,
+            playing: true,
+            paused: false,
+            queued: 0,
+            reading: { thread: "orch", seq: 9, chunk: 1, of: 2, text },
+          },
+        } as unknown as DesktopEvent),
+      );
+    await voiceEvent({ type: "final", text: "is web ready" });
+    await speaker(true, true);
+    await reading("Web is ready to push, and its checks are green.");
+    await app().settle();
+    expect(app().find(".hands-free-say").textContent).toBe(
+      "“Web is ready to push, and its checks are green.”",
+    );
+    await reading("Shall I push it?");
+    await app().settle();
+    expect(app().find(".hands-free-say").textContent).toBe(
+      "“Shall I push it?”",
+    );
   });
 });

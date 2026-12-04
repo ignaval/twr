@@ -619,6 +619,60 @@ export function controlPairs(
       paint(colorOf(style(".briefing-row.reading", "box-shadow")), reading),
       reading,
     );
+    // The sentence read aloud in a message (shared/readingHighlight.ts): its words on the
+    // tint, and the underline that marks it besides the tint; the block's bar where the
+    // browser has no Highlight API; a briefing line's underline on its own tint.
+    for (const name of ["bg", "panel"] as const) {
+      const tint = paint(
+        style("::highlight(twr-reading)", "background-color"),
+        on(name),
+      );
+      check(
+        `sentence read aloud: its words on ${name}`,
+        token("text"),
+        tint,
+        TEXT,
+      );
+      check(
+        `sentence read aloud: its underline on ${name}`,
+        paint(
+          colorOf(style("::highlight(twr-reading)", "text-decoration")),
+          tint,
+        ),
+        tint,
+      );
+      const block = paint(
+        style(".message-body [data-reading-sentence]", "background"),
+        on(name),
+      );
+      check(
+        `sentence read aloud (no Highlight API): its bar on ${name}`,
+        paint(
+          colorOf(style(".message-body [data-reading-sentence]", "box-shadow")),
+          block,
+        ),
+        block,
+      );
+      check(
+        `sentence read aloud (no Highlight API): its words on ${name}`,
+        token("text"),
+        block,
+        TEXT,
+      );
+    }
+    check(
+      "briefing line being read: its underline",
+      paint(
+        colorOf(
+          style(
+            ".briefing-row.reading .briefing-text,\n.briefing-summary.reading",
+            "text-decoration",
+          ),
+        ),
+        reading,
+      ),
+      reading,
+    );
     check(
       "briefing tag on its block",
       paint(style(".briefing-tag", "color"), on("panel")),

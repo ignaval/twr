@@ -794,7 +794,8 @@ if (cmd === "speech" && sub === "silence") {
   setTimeout(() => attached("default"), 300);
   if (mode === "reading") {
     const state = (reading) => console.log(JSON.stringify({ type: "state", workspace: "default", playing: !!reading, paused: false, queued: 0, live: false, following: false, error: null, ...(reading ? { reading } : {}), request_only: true }));
-    setTimeout(() => state({ thread: "c-1", seq: 7 }), 350);
+    setTimeout(() => state({ thread: "c-1", seq: 7, chunk: 2, of: 3, text: "The api tests pass." }), 350);
+    setTimeout(() => state({ thread: "c-1", seq: 7, chunk: "two", text: 5 }), 375);
     setTimeout(() => state(undefined), 400);
   }
   if (mode === "follow") {
@@ -987,7 +988,16 @@ if (cmd === "speech" && sub === "silence") {
       only.events.map((e) => (e.speaker as { reading?: unknown }).reading);
     await until(() => reading().some((r) => r !== undefined));
     await until(() => reading().at(-1) === undefined);
+    // With the utterance being said and its words; what is not a count or words is left out.
     expect(reading().filter((r) => r !== undefined)).toEqual([
+      {
+        workspace: "default",
+        thread: "c-1",
+        seq: 7,
+        chunk: 2,
+        of: 3,
+        text: "The api tests pass.",
+      },
       { workspace: "default", thread: "c-1", seq: 7 },
     ]);
     await only.voice.speakerControl("stop");

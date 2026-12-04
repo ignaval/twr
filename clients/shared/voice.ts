@@ -164,6 +164,93 @@ export interface NativeVoice {
    */
   say?(text: string): Promise<void>;
   stopSaying?(): Promise<void>;
+  /** What only a phone has (mobile/src/voice.ts `phone`, docs/mobile.md "Voice in the
+   * background"); the shared UI drives it from one place (phoneControls.ts). */
+  phone?: NativePhone;
+}
+
+/** What voice does, as the dock shows it: the phone's notification, Now Playing and Live
+ * Activity say it in a word. */
+export type PhoneVoiceState =
+  "idle" | "listening" | "thinking" | "speaking" | "confirming";
+/** A haptic: a state changed (Quiet, skip), listening began, an answer was taken, a warning. */
+export type PhoneHaptic = "tick" | "listening" | "confirm" | "warning";
+/** A media control: the headset's button, the lock screen's, a watch's, or (Android) the
+ * background notification's Stop; `talkStart`/`talkEnd`, the button held (Android). */
+export type PhoneRemoteCommand =
+  "togglePlayPause" | "play" | "pause" | "stop" | "talkStart" | "talkEnd";
+/** What a media control does (`remoteAction`). */
+export type PhoneRemoteAction =
+  | "quiet"
+  | "startHandsFree"
+  | "endHandsFree"
+  | "talkStart"
+  | "talkEnd"
+  | "stop";
+/** What voice does now, as `remoteAction` is told it. */
+export interface PhoneRemoteContext {
+  speaking: boolean;
+  handsFree: boolean;
+  talking?: boolean;
+  /** twr is off the screen: nothing starts listening there. */
+  background?: boolean;
+  /** This phone's speaker is reading a reply (playing or paused in it). */
+  reading?: boolean;
+  /** twr fell silent a moment ago: a press then is taken as Quiet, never as a start. */
+  recentlySpoke?: boolean;
+}
+/** What the phone offers (`capabilities`). */
+export interface PhoneCapabilities {
+  /** Voice can go on in the background. */
+  background: boolean;
+  /** Settings › Voice › Keep voice on in the background (off by default). */
+  backgroundEnabled: boolean;
+  /** twr is in the background now and voice goes on. */
+  backgroundActive: boolean;
+  /** The headset's play/pause comes as `remote` events while a session is on. */
+  headsetControls: boolean;
+  /** Holding the headset's button comes as `talkStart`/`talkEnd` (Android only). */
+  headsetLongPress: boolean;
+  haptics: boolean;
+  /** iOS with Live Activities allowed. */
+  liveActivity: boolean;
+  /** Android: whether notifications may show (the background notification). */
+  notifications?: "granted" | "denied";
+}
+/** The dock's state and the requests waiting, for the notification and the Live Activity. */
+export interface PhoneStatus {
+  state: PhoneVoiceState;
+  waiting: number;
+}
+/** A phone's background voice, headset controls, haptics and Live Activity. */
+export interface NativePhone {
+  capabilities(): Promise<PhoneCapabilities>;
+  setBackground(enabled: boolean): Promise<PhoneCapabilities>;
+  show(status: Partial<PhoneStatus>): void;
+  haptic(kind: PhoneHaptic): void;
+  liveActivity: {
+    start(status?: Partial<PhoneStatus>): Promise<boolean>;
+    update(status?: Partial<PhoneStatus>): void;
+    end(): void;
+  };
+  onRemote(
+    callback: (
+      command: PhoneRemoteCommand,
+      source: "media" | "notification",
+    ) => void,
+  ): () => void;
+  onBackground(
+    callback: (state: { background: boolean; kept: boolean }) => void,
+  ): () => void;
+  keepsInBackground(): boolean;
+  /** What voice does now as the adapter sees it, for `remoteAction` (a newer adapter). */
+  remoteState?(): Partial<PhoneRemoteContext>;
+  /** The adapter's own mapping of a control (mobile/src/voice.ts `remoteAction`), when it
+   * hands it over; phoneControls.ts has the same rules otherwise. */
+  remoteAction?(
+    command: PhoneRemoteCommand,
+    now: PhoneRemoteContext,
+  ): PhoneRemoteAction | undefined;
 }
 
 /** A `VoiceCapture` over the platform's own recognizer. */

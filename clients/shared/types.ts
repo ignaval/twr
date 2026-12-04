@@ -1,3 +1,4 @@
+import type { SpeakerReading } from "./speakerReading";
 import type { Appearance } from "./appearance";
 export type Json = any;
 /** How an action's form opens (App's `action`). `fixed`: opened from one thread (its
@@ -253,8 +254,9 @@ export interface DesktopEvent {
     queued: number;
     /** A followed answer is being read, also between its messages (desktop/voice.ts). */
     following?: boolean;
-    /** The message being said, by its ids (desktop/voice.ts). */
-    reading?: { workspace: string; thread: string; seq: number };
+    /** The message being said, by its ids, with the utterance being said and its words
+     * from a `twr` that reports them (desktop/voice.ts). */
+    reading?: { workspace: string } & SpeakerReading;
     /** Each registration says it is request-only (desktop/voice.ts). */
     requestOnly?: boolean;
     /**

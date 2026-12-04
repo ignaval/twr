@@ -102,6 +102,11 @@ import { findThread, pickerSources, splitFields } from "./fieldChoices";
 import { AssistanceNotice, useAssistance } from "./assistance";
 import { announcements, voiceHint } from "./voice";
 import { blocksOf, mergeEvents, readingWords } from "./transcript";
+import {
+  ReadingContext,
+  ReadingStore,
+  readingTarget,
+} from "./readingHighlight";
 import { Manager, type Section } from "./Managers";
 import type { MenuItem } from "./ActionsMenu";
 // Drawn in AppHeader and Inspector now, and imported here still: their stylesheets
@@ -2157,6 +2162,23 @@ export default function App({
       readingWords(shownOrchestratorEvents, thread, seq),
     [shownOrchestratorEvents],
   );
+  // The sentence being read aloud, highlighted in the orchestrator's conversation
+  // (docs/read-aloud.md#highlighting): what the speaker says, found in the conversation as
+  // last on screen. Its message body marks it; nothing else redraws.
+  const [readingStore] = useState(() => new ReadingStore());
+  const utterances = localSpeaker.utterance;
+  useEffect(() => {
+    const update = () =>
+      readingStore.set(
+        readingTarget(
+          shownOrchestratorEvents,
+          utterances.get(),
+          readingStore.get()?.id,
+        ),
+      );
+    update();
+    return utterances.subscribe(update);
+  }, [readingStore, utterances, shownOrchestratorEvents]);
   // The tray's Start hands-free (desktop/tray.ts): the dock starts it once it is on screen.
   const [handsFreeRequest, setHandsFreeRequest] = useState(0);
   async function submitSlash(text: string) {
@@ -3028,9 +3050,13 @@ export default function App({
       canRead: ownVoice.available,
       onOpenThread: (id) => openWorker(id),
       onRead: readBriefing,
-      onControl: (control) => void ownVoice.control(control),
+      onControl: (control) => {
+        // A phone's tick for Quiet and Skip, as the dock's (phoneControls.ts).
+        if (control !== "repeat") hostApi.nativeVoice?.phone?.haptic("tick");
+        void ownVoice.control(control);
+      },
     }),
-    [ownState, view.threads, ownVoice, openWorker, readBriefing],
+    [ownState, view.threads, ownVoice, openWorker, readBriefing, hostApi],
   );
   useEffect(() => {
     if (!notice) return;
@@ -4014,36 +4040,38 @@ export default function App({
               <>
                 <WorkerBoxContext.Provider value={workerBoxes}>
                   <BriefingContext.Provider value={briefingEnv}>
-                    <Conversation
-                      key={target?.id || "orchestrator"}
-                      events={presentedEvents}
-                      showTools={showTools}
-                      showThinking={showThinking}
-                      loading={transcriptLoading && !presentedEvents.length}
-                      error={transcriptError || earlierError}
-                      earlier={
-                        earliestTurn && earliestTurn > 1 ? earlier : undefined
-                      }
-                      earlierBusy={earlierBusy}
-                      target={conversationTarget}
-                      working={working}
-                      animate={animate}
-                      threads={conversationThreads}
-                      onSetup={setupOrchestrator}
-                      connected={connected}
-                      summaries={assistance.summaries}
-                      onError={fail}
-                      sentImage={uploads.sentImage}
-                      onVisibleRoutines={setVisibleRoutines}
-                      briefings={destination ? undefined : shownBriefings}
-                      offer={
-                        destination &&
-                        target &&
-                        offersReview(target, offerReview, view.attention)
-                          ? target
-                          : undefined
-                      }
-                    />
+                    <ReadingContext.Provider value={readingStore}>
+                      <Conversation
+                        key={target?.id || "orchestrator"}
+                        events={presentedEvents}
+                        showTools={showTools}
+                        showThinking={showThinking}
+                        loading={transcriptLoading && !presentedEvents.length}
+                        error={transcriptError || earlierError}
+                        earlier={
+                          earliestTurn && earliestTurn > 1 ? earlier : undefined
+                        }
+                        earlierBusy={earlierBusy}
+                        target={conversationTarget}
+                        working={working}
+                        animate={animate}
+                        threads={conversationThreads}
+                        onSetup={setupOrchestrator}
+                        connected={connected}
+                        summaries={assistance.summaries}
+                        onError={fail}
+                        sentImage={uploads.sentImage}
+                        onVisibleRoutines={setVisibleRoutines}
+                        briefings={destination ? undefined : shownBriefings}
+                        offer={
+                          destination &&
+                          target &&
+                          offersReview(target, offerReview, view.attention)
+                            ? target
+                            : undefined
+                        }
+                      />
+                    </ReadingContext.Provider>
                   </BriefingContext.Provider>
                 </WorkerBoxContext.Provider>
                 <Outbox
@@ -4179,6 +4207,7 @@ export default function App({
                         : undefined
                     }
                     localSpeaker={localSpeaker}
+                    waiting={dockAttention.length}
                   />,
                   <Composer
                     key="composer"

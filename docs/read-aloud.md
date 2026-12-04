@@ -160,6 +160,32 @@ an unknown state instead of claiming live mode is off; reconnecting reads the ac
 The button needs no microphone or speech recognition model. It is not offered for remote hub
 views or phones, whose speaker bridge does not expose the same local device controls.
 
+### Highlighting
+
+In the desktop and phone apps, the sentence being read is highlighted in the conversation:
+a tinted background with an underline in the accent colour (not colour alone), in the light,
+dark and Omarchy themes. Browsers without the CSS Custom Highlight API mark the paragraph or
+list item instead, with a bar at its start. The dock shows the same sentence in quotes, and
+the phone's hands-free sheet in large type; a briefing's line read aloud is underlined the
+same way.
+
+The speaker says what it reads: the message by its thread and event, which of its utterances
+(`chunk` of `of`), and that utterance's words. The app finds the message in the conversation
+by its ids, then those words in the message's text as shown, in reading order: after the
+previous utterance's, case, punctuation and the words of a link aside, with a word or two
+said differently tolerated. Code blocks, buttons and status lines are not searched, as they
+are not read. When the words can't be found surely (a sentence of a collapsed long message
+that isn't shown, the same sentence twice and none after the last, a message not loaded),
+nothing is highlighted: never a wrong sentence. A phone gateway older than this release says
+only the words; the app then looks for them in the last few replies and highlights only one
+that has them alone.
+
+The page follows the reading only while you follow it: if the conversation is at its bottom
+when reading starts, the highlighted sentence is scrolled into view (instantly with reduced
+motion); scrolling up yourself stops that until reading ends. Each sentence changes only the
+message's highlight, not the conversation, so long conversations don't redraw as it reads.
+Reading ends, is quieted or stopped: the highlight goes.
+
 A speaker that was away (the laptop slept, the connection dropped, the hub restarted) reads
 what was said meanwhile, if it was said in the last two minutes (`[speech] catchup_secs`).
 Older messages are counted: "4 earlier messages came while I was disconnected; they're on
@@ -244,9 +270,14 @@ what it plays on stdout, one line each. The desktop app's voice mode runs one
   between two of its messages (a Codex answer written in several, a tool call between them),
   when `playing` is false. A program waits for `following` to go false, not `playing`, to know
   the answer was read. An older `twr` has no `following`. Two keys follow when they apply:
-  `"reading":{"thread":"<thread id>","seq":<n>}`, the message of that workspace being said
-  (or paused in; a followed answer's message by the seq its latest piece came with), absent
-  when none is (idle, between two messages, an announcement being said), ids only; and
+  `"reading":{"thread":"<thread id>","seq":<n>,"chunk":<i>,"of":<n>,"text":"…"}`, the
+  message of that workspace being said (or paused in; a followed answer's message by the seq
+  its latest piece came with), absent when none is (idle, between two messages, an
+  announcement being said): `chunk` is which of its `of` utterances (1-based; a workspace's
+  name said before a message is one), and `text` that utterance's words as said, absent while
+  a followed answer waits for its next piece. `text` is only on this line, for the program
+  that started the speaker (an app highlighting it: [above](#highlighting)), never sent to or
+  taken from a hub. An older `twr` has ids only; and
   `"request_only":true` with `--request-only` (below). An older `twr` has neither;
 - `{"type":"stopped","silenced":true}` last, as it quits (`quit`, the end of its input,
   SIGTERM, SIGINT, SIGHUP; also while it stands by), once it ran its engine's stop for what
