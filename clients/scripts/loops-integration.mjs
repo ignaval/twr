@@ -367,6 +367,16 @@ try {
       .getByRole("button", { name: "Show sidebar", exact: true })
       .click();
   };
+  /** Looks at the drawer's cards (`look`) and closes it again, leaving what it lay over as
+   * it was. */
+  const inDrawer = async (look) => {
+    await sidebar();
+    await look();
+    await page
+      .getByRole("button", { name: "Hide sidebar", exact: true })
+      .click();
+    await page.locator("#twr-sidebar").waitFor({ state: "hidden" });
+  };
   const sidebarCard = () =>
     page.locator(".thread-list .thread-item").filter({ hasText: "api" });
   const inspector = page.locator("#twr-inspector");
@@ -675,6 +685,7 @@ try {
     const t = thread("api");
     return t && t.status === "done" && Number(t.git?.dirty_files) > 0;
   }, "api's turn never ended with changes");
+  await sidebar();
   await sidebarCard().waitFor();
   // The hub starts with `[loops] offer_review = false` (see startHub below): no button.
   await page.waitForTimeout(1000);
@@ -701,6 +712,7 @@ try {
   // The hub's shutdown stopped the thread, which goes on when it is sent something: it is
   // offered a review all the same.
   assert.equal(thread("api").stopped, true);
+  await sidebar();
   await offer.waitFor({ timeout: 30000 });
   assert.equal(await offer.innerText(), "Review loop");
   assert.equal(
@@ -987,6 +999,7 @@ try {
   await ariaOf("10-running-card", sidebarCard());
   // A click on the chip opens the inspector at its Loops section.
   await toOrchestrator();
+  await sidebar();
   await chip.click();
   await loopsSection.waitFor();
   assert(
@@ -2515,11 +2528,14 @@ exit 1
     () => boxer().loop?.box_away === "lab",
     "The loop never waited on its box",
   );
-  // The loop line on the card and the inspector say so, in words, by the box's name.
-  await boxChip
-    .locator(".loop-line")
-    .filter({ hasText: /^low · ladder m1 · waiting on box lab$/ })
-    .waitFor();
+  // The loop line on the card (in the drawer, over the same inspector) and the inspector
+  // say so, in words, by the box's name.
+  await inDrawer(() =>
+    boxChip
+      .locator(".loop-line")
+      .filter({ hasText: /^low · ladder m1 · waiting on box lab$/ })
+      .waitFor(),
+  );
   await boxStatus
     .filter({ hasText: /REVIEW LOOP\s+low · waiting on box lab$/ })
     .waitFor();
@@ -2604,10 +2620,12 @@ exit 1
   await startRunner({ codex: true });
   await until(() => boxRuns() === 2, "The round's retry never started");
   await announced("boxer's review loop goes on: box lab is back");
-  await boxChip
-    .locator(".loop-line")
-    .filter({ hasText: /^low · ladder m1$/ })
-    .waitFor();
+  await inDrawer(() =>
+    boxChip
+      .locator(".loop-line")
+      .filter({ hasText: /^low · ladder m1$/ })
+      .waitFor(),
+  );
   await boxStatus
     .filter({ hasText: /REVIEW LOOP\s+low · waiting on the review$/ })
     .waitFor();

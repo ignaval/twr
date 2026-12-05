@@ -585,7 +585,8 @@ try {
   assert(terminalText.includes("ATTACH_INPUT:desktop-input"), terminalText);
   await page.evaluate((id) => window.twr.terminalClose(id), session.id);
   // The actual xterm UI accepts keys, preserves terminal editing shortcuts, and survives reload.
-  await page.getByRole("button", { name: "Open shell", exact: true }).click();
+  // Open shell is in the header's ⋯ menu (one header: it has no button of its own).
+  await more(page, "Open shell");
   const surface = page.locator(".terminal-session:visible");
   await surface.waitFor();
   const shellId = await surface.getAttribute("data-session-id");
@@ -1163,9 +1164,9 @@ try {
     .getByRole("heading", { name: /accounts/i })
     .first()
     .waitFor();
-  await page
-    .getByRole("button", { name: "Back to orchestrator", exact: true })
-    .click();
+  // Opened over api's conversation: the way back goes to it, not the orchestrator.
+  await page.getByRole("button", { name: "Back to api", exact: true }).click();
+  await page.getByRole("textbox", { name: "Message api directly" }).waitFor();
   await openThread(page, "api");
   await page.setViewportSize({ width: 420, height: 480 });
   assert(

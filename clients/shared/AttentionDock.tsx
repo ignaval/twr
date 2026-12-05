@@ -13,7 +13,7 @@ import { ChevronLeft, ChevronRight, Maximize2, Minimize2 } from "lucide-react";
 import { AttentionCard, typingTarget } from "./AttentionViews";
 import { attentionKindLabel } from "./connectivity";
 import { dockIndex, dockOrder } from "./crew";
-import { scrollCue } from "./scrollCue";
+import { revealFirstAnswers, scrollCue } from "./scrollCue";
 import type { Attention, Json, Thread } from "./types";
 import type { ApprovalState } from "./spokenApprovals";
 import { ScreenOnlyBadge, VoiceConfirmCard } from "./VoiceConfirmCard";
@@ -332,7 +332,11 @@ export const AttentionDock = memo(function AttentionDock({
         </span>
       </div>
       {expanded ? (
-        <div className="attention-dock-all" id={`${ids}-all`}>
+        <div
+          className="attention-dock-all"
+          id={`${ids}-all`}
+          ref={revealFirstAnswers}
+        >
           {expandedView?.()}
         </div>
       ) : (
