@@ -23,6 +23,11 @@ import assert from "node:assert/strict";
 // The sidebar is a drawer, closed until the header's ≡ (or Ctrl/⌘ B) opens it; going
 // somewhere from it closes it.
 async function drawer(page) {
+  // A focused skip link shows over the header's corner, on top of ≡: let it go first.
+  await page.evaluate(() => {
+    if (document.activeElement?.classList.contains("skip-link"))
+      document.activeElement.blur();
+  });
   if (!(await page.locator("#twr-sidebar").isVisible()))
     await page
       .getByRole("button", { name: "Show sidebar", exact: true })
