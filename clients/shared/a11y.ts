@@ -234,8 +234,11 @@ export function inertOutside(node: HTMLElement) {
 interface ModalLayer {
   root: HTMLElement;
   container?: HTMLElement;
+  /** When it was first opened: the stack keeps this order. */
+  order: number;
 }
 const modals: ModalLayer[] = [];
+let modalOrder = 0;
 /** Only the top modal's background is inert, worked out afresh as modals open and close:
  * one opened over another makes that one inert too, and closing either (in any order) gives
  * the one left on top its own. */
@@ -250,20 +253,28 @@ function modalsChanged() {
 }
 /** Opens a modal layer over the page (useModal's): it goes on top of the modal stack, its
  * background (around `container`, none: left as it is) inert. The returned function closes
- * it. */
+ * it, and its `order` is the layer's place in the stack.
+ *
+ * `order`, a place an earlier layer of the same modal had: it goes back there, under what
+ * was opened after it (the worker drawer, a sheet again once the phone turns back upright,
+ * goes back under the report opened from it). */
 export function openModalLayer(
   root: HTMLElement,
   container: HTMLElement | undefined,
+  order?: number,
 ) {
-  const layer: ModalLayer = { root, container };
-  modals.push(layer);
+  const layer: ModalLayer = { root, container, order: order ?? ++modalOrder };
+  const above = modals.findIndex((other) => other.order > layer.order);
+  if (above < 0) modals.push(layer);
+  else modals.splice(above, 0, layer);
   modalsChanged();
-  return () => {
+  const close = () => {
     const index = modals.indexOf(layer);
     if (index < 0) return;
     modals.splice(index, 1);
     modalsChanged();
   };
+  return Object.assign(close, { order: layer.order });
 }
 /** Whether a modal (a dialog, a sheet, the drawer) is open: Escape closes the top one. The
  * phone's back button sends it (mobile/src/back.ts). */
@@ -331,6 +342,7 @@ export function useModal(
     inertBackground = true,
     container,
     escape = true,
+    keepPlace = false,
   }: {
     active?: boolean;
     onClose: () => void;
@@ -340,6 +352,10 @@ export function useModal(
     container?: (root: HTMLElement) => HTMLElement | null | undefined;
     /** Escape closes it (the default); false leaves Escape to the modal's own handlers. */
     escape?: boolean;
+    /** `active` follows the layout, not the person (the worker drawer: a sheet on a phone
+     * upright, a panel beside the conversation sideways): coming back it takes its old place
+     * in the stack, under any modal opened over it meanwhile, not the top. */
+    keepPlace?: boolean;
   },
 ) {
   const close = useRef(onClose);
@@ -348,6 +364,7 @@ export function useModal(
   focusFirst.current = initialFocus;
   const outer = useRef(container);
   outer.current = container;
+  const place = useRef<number>(undefined);
   useEffect(() => {
     const root = ref.current;
     if (!active || !root) return;
@@ -355,10 +372,13 @@ export function useModal(
     const closeLayer = openModalLayer(
       root,
       inertBackground ? outer.current?.(root) || root : undefined,
+      keepPlace ? place.current : undefined,
     );
+    if (keepPlace) place.current = closeLayer.order;
     const first = () => {
-      // An autofocused field inside the modal already has focus; keep it.
-      if (root.contains(document.activeElement)) return;
+      // An autofocused field inside the modal already has focus; keep it. One back under
+      // another (keepPlace) leaves focus in the one on top.
+      if (root.contains(document.activeElement) || !topModal(root)) return;
       const target = focusFirst.current?.(root) || focusableWithin(root)[0];
       if (target) target.focus();
       else {
@@ -415,7 +435,7 @@ export function useModal(
           previous.closest("details")?.querySelector("summary")?.focus();
       }
     };
-  }, [active, inertBackground, escape]);
+  }, [active, inertBackground, escape, keepPlace]);
 }
 
 export function prefersReducedMotion() {

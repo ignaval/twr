@@ -1189,7 +1189,11 @@ async function openSendAsLoop(run, name) {
  * home indicator, the keyboard or the edge). */
 const LAST_REACHABLE = `async (a, lq) => {
   const last = lq.all('[role=dialog] ' + a.selector).at(-1);
-  if (!last) return { reachable: false, why: 'none' };
+  if (!last) {
+    // Why none shows: each match's box, style and what makes it inert.
+    const raw = [...document.querySelectorAll('[role=dialog] ' + a.selector)];
+    return { reachable: false, why: 'none', dialogs: document.querySelectorAll('[role=dialog]').length, raw: raw.map((e) => ({ rects: e.getClientRects().length, box: e.getBoundingClientRect().toJSON(), visibility: getComputedStyle(e).visibility, display: getComputedStyle(e).display, inert: e.closest('[inert]')?.className ?? null, closedDetails: !!e.closest('details:not([open]) > :not(summary)') })), footer: document.querySelector('[role=dialog] .loop-report-footer')?.outerHTML.slice(0, 600) };
+  }
   last.scrollIntoView({ block: 'end' });
   await lq.settle();
   const r = last.getBoundingClientRect(), vh = visualViewport?.height || innerHeight, safe = lq.insets();
@@ -1563,10 +1567,13 @@ async function implementQA(run, d, f) {
     root: "[role=dialog]",
     modes: ["dark"],
   });
+  const largestFooter = await run.ev(LAST_REACHABLE, {
+    selector: ".loop-report-footer button",
+  });
   assert(
-    (await run.ev(LAST_REACHABLE, { selector: ".loop-report-footer button" }))
-      .reachable,
-    "At the largest text the report sheet reaches its footer",
+    largestFooter.reachable,
+    "At the largest text the report sheet reaches its footer: " +
+      JSON.stringify(largestFooter),
   );
   const largeBody = await run.ev(
     "async (a, lq) => { const b = [...document.querySelectorAll('[role=dialog]')].at(-1).querySelector('.loop-report-body'); return { height: Math.round(b.clientHeight), font: parseFloat(getComputedStyle(b).fontSize) }; }",
@@ -2050,7 +2057,7 @@ export async function loopReadOnlyQA(driver, fixture, options) {
   );
   await delay(800);
   const card = await run.ev(
-    "async (a, lq) => ({ buttons: lq.all('[role=dialog] .attention-options button').map((b) => ({ name: lq.nameOf(b), disabled: b.disabled })), why: lq.text(document.querySelector('[role=dialog] .loop-readonly')) })",
+    "async (a, lq) => ({ buttons: lq.all('[role=dialog] .attention-options button').map((b) => ({ name: lq.nameOf(b), disabled: b.disabled })), why: lq.text(lq.find('[role=dialog] .loop-readonly')) })",
   );
   assert(
     card.buttons.length === 3 && card.buttons.every((b) => b.disabled),
@@ -2600,7 +2607,7 @@ exit 1
       { what: "the setup card's sheet, armed" },
     );
     return run.ev(
-      "async (a, lq) => lq.text(document.querySelector('[role=dialog] .attention-loop-setup'))",
+      "async (a, lq) => lq.text(lq.find('[role=dialog] .attention-loop-setup'))",
     );
   };
   const said = () => run.ev("async () => (window.__said || []).join(' | ')");
@@ -2867,7 +2874,7 @@ exit 1
     );
     await run.tap(".inspector-loops button", "Open report");
     const report = await run.until(
-      "async (a, lq) => { const t = lq.text(document.querySelector('[role=dialog] .loop-report-body')); return t.includes('failed run: box lab disconnected') && t; }",
+      "async (a, lq) => { const t = lq.text(lq.find('[role=dialog] .loop-report-body')); return t.includes('failed run: box lab disconnected') && t; }",
       {},
       { what: "the report says the run that failed", timeout: 30000 },
     );
@@ -3046,9 +3053,10 @@ exit 1
     );
     await run.tap("[role=dialog] button", "Save to the card");
     // The card is raised again at a new revision: one sheet, the one it was opened from,
-    // and it can be used (two sheets would each make the other inert).
+    // and it can be used (two sheets would each make the other inert). The worker drawer it
+    // was opened from is a sheet of its own on a phone (#twr-inspector), under it.
     const sheets = await run.until(
-      "async (a, lq) => { const d = [...document.querySelectorAll('[role=dialog]')]; return d.length === 1 && !!d[0].querySelector('.attention-loop-setup') && !d[0].closest('[inert]') && d.length; }",
+      "async (a, lq) => { const d = [...document.querySelectorAll('[role=dialog]')].filter((e) => e.id !== 'twr-inspector'); return d.length === 1 && !!d[0].querySelector('.attention-loop-setup') && !d[0].closest('[inert]') && d.length; }",
       {},
       { what: "one setup sheet after the editor saved" },
     );
@@ -3102,7 +3110,7 @@ exit 1
     );
     await run.tap(".inspector-loops button", "Open report");
     await run.until(
-      "async (a, lq) => lq.text(document.querySelector('[role=dialog] .loop-report-body')).includes('Reviewer: ex m-large')",
+      "async (a, lq) => lq.text(lq.find('[role=dialog] .loop-report-body')).includes('Reviewer: ex m-large')",
       {},
       { what: "the report names the ACP reviewer", timeout: 30000 },
     );

@@ -170,7 +170,35 @@ try {
     const font = parseFloat(style.fontSize),
       line = parseFloat(style.lineHeight);
     if (box.height < 43.5 || box.bottom > dock.getBoundingClientRect().top + 1)
-      throw new Error("Large composer is clipped above collapsed terminals");
+      throw new Error(
+        "Large composer is clipped above collapsed terminals: " +
+          JSON.stringify({
+            size,
+            composer: box.toJSON(),
+            dock: dock.getBoundingClientRect().toJSON(),
+            voice: document
+              .querySelector(".phone-voice")
+              ?.getBoundingClientRect()
+              .toJSON(),
+            viewport: { inner: innerHeight, visual: visualViewport?.height },
+            // What fills the composer's column, from the page down to it.
+            column: (() => {
+              const rows = [];
+              for (
+                let node = input;
+                node && node !== document.body;
+                node = node.parentElement
+              )
+                rows.push(
+                  [...(node.parentElement?.children || [])].map((child) => {
+                    const r = child.getBoundingClientRect();
+                    return `${child.tagName.toLowerCase()}.${[...child.classList].join(".")}${child.contains(input) ? "*" : ""} ${Math.round(r.top)}+${Math.round(r.height)}`;
+                  }),
+                );
+              return rows.slice(-6);
+            })(),
+          }),
+      );
     if (line < font * 1.2) throw new Error("Large composer lines overlap");
     if (document.body.scrollWidth > innerWidth + 1)
       throw new Error("Connected large text overflows viewport");

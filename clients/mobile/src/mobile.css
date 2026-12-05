@@ -90,8 +90,13 @@ select {
   height: 18px;
   transform: translateX(18px);
 }
-[data-mobile="true"] .icon-button {
+[data-mobile="true"] .icon-button,
+/* Back to the orchestrator, its words hidden on a narrow screen: the arrow alone. */
+[data-mobile="true"] .topbar-back {
   min-width: 44px;
+}
+[data-mobile="true"] .topbar-back {
+  justify-content: center;
 }
 /* The workspace menu's button is a 44-point target too (its own rule sets it lower). */
 [data-mobile="true"] .workspace-menu > summary.actions-menu-labelled {
@@ -707,6 +712,13 @@ select {
    in a tiny viewport with the keyboard open even that would push the message box down, so
    the panel steps aside while you type and comes back when the keyboard closes. */
 :root[data-mobile="true"].tiny-content[data-keyboard="true"] .usage-panel {
+  display: none;
+}
+/* The voice dock too (a phone sideways: the Talk row's rule below covers one upright): with
+   the keyboard up it would leave the message box no room to grow. A spoken approval waiting
+   on its confirmation stays. */
+:root[data-mobile="true"].tiny-content[data-keyboard="true"]
+  .voice-dock:not([data-state="confirming"]) {
   display: none;
 }
 :root[data-mobile="true"].tiny-content .toast {

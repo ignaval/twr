@@ -556,8 +556,15 @@ export function Inspector({
   const close = onClose;
   // As a sheet it is modal: the page behind it inert (but App's scrim, which closes it),
   // focus kept in it and given back when it goes. Its Esc stays its own (a draft and an open
-  // menu keep theirs, below), and the phone's back closes it through App's Esc.
-  useModal(drawer, { active: sheet, onClose: close, escape: false });
+  // menu keep theirs, below), and the phone's back closes it through App's Esc. A sheet only
+  // while the layout says so: turned sideways and back, it goes back under a report or a
+  // dialog opened from it (keepPlace), not over them.
+  useModal(drawer, {
+    active: sheet,
+    onClose: close,
+    escape: false,
+    keepPlace: true,
+  });
   // A direct message wakes the tail (what the worker does with it shows at once), and its
   // fate stays in words above the field until the next one or another worker.
   const wakeTail = useRef<() => void>(() => {});

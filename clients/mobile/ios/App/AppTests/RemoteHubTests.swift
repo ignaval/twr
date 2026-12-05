@@ -49,6 +49,20 @@ final class RemoteHubTests: XCTestCase {
         try await Task.sleep(nanoseconds: 350_000_000)
     }
 
+    /// One of the header's ⋯ actions (the redesign took Thread grid and Needs you out of the
+    /// main navigation): a phone's ⋯ sheet (the sidebar's Actions, which answer while the sheet
+    /// is closed too), or the header's ⋯ menu wider.
+    private func headerAction(_ label: String) async throws {
+        _ = try await js("""
+          const sheet=[...document.querySelectorAll('#twr-sidebar .sidebar-action')].find(e=>e.textContent.trim()===label);
+          if(sheet){sheet.click();return true}
+          const menu=document.querySelector('.conversation-menu');
+          if(!menu.open)menu.querySelector(':scope>summary').click();
+          await new Promise(r=>setTimeout(r,300));
+          [...menu.querySelectorAll('.actions-menu-items>button')].find(e=>e.getClientRects().length&&e.textContent.trim()===label).click();return true;
+          """, ["label": label])
+    }
+
     private func assertViewportCoordinates(_ stage: String) async throws {
         let deadline = Date().addingTimeInterval(10)
         var latest: Any?
@@ -465,12 +479,7 @@ final class RemoteHubTests: XCTestCase {
           """) as? String
         XCTAssertNotEqual(typing, "failed", "A phone's ⌨ Type must show the message box and keep the choice")
         try await dismissKeyboard()
-        _ = try await js("""
-          const visible=e=>e.getClientRects().length>0;
-          // A phone's ⋯ sheet's Thread grid (it answers while the sheet is closed too).
-          const nav=[...document.querySelectorAll('#twr-sidebar .sidebar-action')].find(e=>e.textContent.includes('Thread grid'))
-            ||[...document.querySelectorAll('.primary-nav button')].find(e=>visible(e)&&e.textContent.includes('Thread grid'));nav.click();return true;
-          """)
+        try await headerAction("Thread grid")
         try await until("return !![...document.querySelectorAll('.thread-grid .thread-card')].find(e=>e.textContent.includes('ios-worker'))")
         _ = try await js("[...document.querySelectorAll('.thread-grid .thread-card')].find(e=>e.textContent.includes('ios-worker')).click();return true")
         try await until("return !![...document.querySelectorAll('button')].find(e=>e.textContent.includes('Talk to this thread'))")
@@ -489,13 +498,24 @@ final class RemoteHubTests: XCTestCase {
           await window.twr.rpc('thread.send',{thread:'ios-worker',prompt:'!ask Continue iOS QA?|Proceed|Wait\\nIOS_ANSWERED'});return true;
           """)
         try await until("return JSON.stringify(window.__qaEvents).includes('Continue iOS QA?')")
-        _ = try await js("""
-          ([...document.querySelectorAll('#twr-sidebar .sidebar-action')].find(e=>e.textContent.includes('Needs you'))
-           ||[...document.querySelectorAll('.primary-nav button')].find(e=>e.getClientRects().length&&e.textContent.includes('Needs you'))).click();return true;
-          """)
+        try await headerAction("Needs you")
         // A request's options answer only once they have been on screen for 600 ms (armed).
-        try await until("return !![...document.querySelectorAll('.attention-card button')].find(e=>e.textContent.includes('Proceed')&&e.closest('.attention-options')?.getAttribute('data-armed')==='true')")
-        _ = try await js("[...document.querySelectorAll('.attention-card button')].find(e=>e.textContent.includes('Proceed')).click();return true")
+        // Needs you is the attention dock's expanded view, a scroller holding part of the
+        // column: on a short screen (a closed fold with the message box shown) the first
+        // card's options start below its fold, and opening Needs you scrolls them into view
+        // (shared/scrollCue.ts revealFirstAnswers). Nothing here scrolls: they arm on their own.
+        let armedProceed = "return !![...document.querySelectorAll('.attention-dock-all .attention-card button')].find(e=>e.textContent.includes('Proceed')&&e.closest('.attention-options')?.getAttribute('data-armed')==='true')"
+        do {
+            try await until(armedProceed, reportFailure: false)
+        } catch {
+            print("ARMING failure " + String(describing: try? await js("""
+              const box=e=>e?.getBoundingClientRect().toJSON();
+              return JSON.stringify({viewport:{width:innerWidth,height:innerHeight,visualHeight:visualViewport?.height},cards:[...document.querySelectorAll('.attention-card')].map(card=>{const button=[...card.querySelectorAll('button')].find(e=>e.textContent.includes('Proceed')),rect=button?.getBoundingClientRect(),hit=rect?document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2):null;return {dock:!!card.closest('.attention-dock'),armed:card.querySelector('.attention-options')?.getAttribute('data-armed'),button:rect?.toJSON(),hit:hit?hit.tagName+'.'+hit.className:null}}),all:box(document.querySelector('.attention-dock-all')),scroll:(e=>e&&{top:e.scrollTop,height:e.scrollHeight,client:e.clientHeight})(document.querySelector('.attention-dock-all')),dock:box(document.querySelector('.attention-dock')),voice:box(document.querySelector('.phone-voice')),dialog:!!document.querySelector('[role=dialog],[aria-modal=true]'),sidebar:box(document.getElementById('twr-sidebar')),sidebarOpen:document.querySelector('.topbar-more')?.getAttribute('aria-expanded'),inspector:box(document.getElementById('twr-inspector')),visibility:document.visibilityState});
+              """)))
+            XCTFail("Proceed must arm (on screen 600 ms, nothing over it) in Needs you")
+            throw error
+        }
+        _ = try await js("[...document.querySelectorAll('.attention-dock-all .attention-card button')].find(e=>e.textContent.includes('Proceed')).click();return true")
         try await until("return window.__qaEvents.some(e=>e.type==='thread' && e.event?.kind==='agent.text' && e.event?.data?.text?.includes('IOS_ANSWERED'))")
         let commandIds = try await js("return (await window.twr.catalog()).map(command => command.id).sort()") as? [String]
         XCTAssertEqual(commandIds, expectedCatalogIds.sorted(), "The mobile catalog must match the generated CLI commands")
@@ -543,10 +563,7 @@ final class RemoteHubTests: XCTestCase {
         // Drive actual simulator hinge events, then inspect the app's native region bridge.
         if fixture["foldable"] as? Bool == true {
             try await dismissKeyboard()
-            _ = try await js("""
-              ([...document.querySelectorAll('#twr-sidebar .sidebar-action')].find(e=>e.textContent.includes('Thread grid'))
-               ||[...document.querySelectorAll('.primary-nav button')].find(e=>e.getClientRects().length&&e.textContent.includes('Thread grid'))).click();return true;
-              """)
+            try await headerAction("Thread grid")
             try await until("return !![...document.querySelectorAll('.thread-grid .thread-card')].find(e=>e.textContent.includes('ios-worker'))")
             _ = try await js("[...document.querySelectorAll('.thread-grid .thread-card')].find(e=>e.textContent.includes('ios-worker')).click();return true")
             try await until("return !![...document.querySelectorAll('button')].find(e=>e.textContent.includes('Talk to this thread'))")

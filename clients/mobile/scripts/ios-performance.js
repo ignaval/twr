@@ -374,9 +374,12 @@ const report = {
 };
 if (report.renderedBlocks >= 80)
   throw new Error("Unbounded transcript rendering");
-// Show tool calls, in the ⋯ menu (clicked without opening the menu).
+// Show tool calls, one of the header's ⋯ actions (clicked without opening them): the ⋯
+// sheet's where the layout is a phone's (an iPad mini in portrait too), else the ⋯ menu's.
 const toolToggle = [
-  ...document.querySelectorAll(".actions-menu-items > button"),
+  ...document.querySelectorAll(
+    "#twr-sidebar .sidebar-action, .actions-menu-items > button",
+  ),
 ].find((button) => button.textContent.trim() === "Show tool calls");
 toolToggle.click();
 await wait(() => document.querySelectorAll(".block-tool").length > 0, 15000);

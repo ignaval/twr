@@ -75,6 +75,50 @@ describe("stacked modals", () => {
     expect(page.inert).toBe(false);
     expect(modalOpen()).toBe(false);
   });
+
+  it("puts a layer that comes back at its old place, under what was opened over it", async () => {
+    const document = installFakeDOM();
+    const { openModalLayer, topModal } = await import("../shared/a11y");
+    const root = document.createElement("div") as Inertable;
+    document.body.appendChild(root);
+    const page = document.createElement("main") as Inertable;
+    root.appendChild(page);
+    // The worker drawer, a sheet on an upright phone, and the report opened from it.
+    const drawer = document.createElement("aside") as Inertable;
+    root.appendChild(drawer);
+    const scrim = document.createElement("div") as Inertable;
+    root.appendChild(scrim);
+    const report = document.createElement("div") as Inertable;
+    scrim.appendChild(report);
+    const closeDrawer = openModalLayer(drawer as any, drawer as any);
+    const closeReport = openModalLayer(report as any, scrim as any);
+    expect(topModal(report as any)).toBe(true);
+    expect(drawer.inert).toBe(true);
+    // Sideways the drawer is a panel (no modal); upright again, a sheet in its old place.
+    closeDrawer();
+    expect(topModal(report as any)).toBe(true);
+    const closeAgain = openModalLayer(
+      drawer as any,
+      drawer as any,
+      closeDrawer.order,
+    );
+    expect(topModal(report as any)).toBe(true);
+    expect(scrim.inert).toBeFalsy();
+    expect(drawer.inert).toBe(true);
+    // The report closed, the drawer is on top and its background inert.
+    closeReport();
+    expect(topModal(drawer as any)).toBe(true);
+    expect(drawer.inert).toBe(false);
+    expect(page.inert).toBe(true);
+    // A layer opened without a place still goes on top.
+    const dialog = document.createElement("div") as Inertable;
+    document.body.appendChild(dialog);
+    const closeDialog = openModalLayer(dialog as any, dialog as any);
+    expect(topModal(dialog as any)).toBe(true);
+    closeDialog();
+    closeAgain();
+    expect(root.inert).toBe(false);
+  });
 });
 
 describe("the phone's back button", () => {
