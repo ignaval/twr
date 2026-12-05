@@ -20,6 +20,26 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
 
+// The sidebar is a drawer, closed until the header's ≡ (or Ctrl/⌘ B) opens it; going
+// somewhere from it closes it.
+async function drawer(page) {
+  if (!(await page.locator("#twr-sidebar").isVisible()))
+    await page
+      .getByRole("button", { name: "Show sidebar", exact: true })
+      .click();
+}
+// An item of the header's ⋯ menu.
+async function more(page, name) {
+  const menu = page.locator(".topbar .conversation-menu");
+  if ((await menu.getAttribute("open")) === null)
+    await menu.locator("summary").first().click();
+  await menu
+    .locator(".actions-menu-items button")
+    .filter({ hasText: name })
+    .first()
+    .click();
+}
+
 if (process.platform !== "darwin" || process.arch !== "arm64")
   throw new Error(
     "This packaged launcher smoke test runs on Apple Silicon macOS.",
@@ -456,8 +476,9 @@ try {
   console.log(
     "PASS: packaged local File upload reached the pinned worktree through production authentication",
   );
+  await drawer(page);
   await page
-    .locator(".thread-card")
+    .locator(".thread-list .thread-card")
     .filter({ hasText: "packaged" })
     .first()
     .click();
@@ -618,9 +639,10 @@ try {
       !diagnostics.includes(fixture),
       "Diagnostics must hide the home path",
     );
+    await drawer(page);
     await page
+      .locator(".sidebar-footer")
       .getByRole("button", { name: "Settings", exact: true })
-      .first()
       .click();
     await page.getByRole("tab", { name: "General", exact: true }).click();
     await page.getByRole("heading", { name: "Application" }).waitFor();
@@ -636,7 +658,8 @@ try {
     await runMacQA(page, { fixture, hubPids });
   }
   // Exercise native menu shortcuts while xterm owns keyboard focus.
-  await page.getByRole("button", { name: "Open shell", exact: true }).click();
+  // Open shell is in the header's ⋯ menu (one header: it has no button of its own).
+  await more(page, "Open shell");
   const uiTerminal = page.locator(".terminal-session:visible");
   const uiTerminalId = await uiTerminal.getAttribute("data-session-id");
   const uiKeyboard = uiTerminal.locator(".xterm-helper-textarea");
