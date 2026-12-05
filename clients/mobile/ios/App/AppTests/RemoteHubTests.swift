@@ -360,8 +360,12 @@ final class RemoteHubTests: XCTestCase {
         _ = try await js("""
           const visible=e=>e.getClientRects().length>0;
           const settings=()=>[...document.querySelectorAll('button')].find(e=>visible(e)&&e.textContent.trim()==='Settings');
+          // A phone layout has Settings in the header's ⋯ sheet; a wider one (a full-size iPad)
+          // in the sidebar drawer's footer.
           if(!settings())document.querySelector('.topbar-more')?.click();
-          await new Promise(r=>setTimeout(r,300));settings().click();
+          await new Promise(r=>setTimeout(r,300));
+          if(!settings()){document.querySelector('.topbar-more')?.click();document.querySelector('button[aria-label="Show sidebar"]')?.click();await new Promise(r=>setTimeout(r,300));}
+          settings().click();
           await new Promise(r=>setTimeout(r,300));[...document.querySelectorAll('[role=tab]')].find(e=>e.textContent==='Agents')?.click();return true;
           """)
         let group = "document.querySelector('.orchestrator-access [role=group]')"
