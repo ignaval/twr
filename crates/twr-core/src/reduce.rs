@@ -114,6 +114,9 @@ pub struct LastTurn {
     /// crash after it makes it a failed turn either (its message is not run again).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
+    /// When it ended (its `turn.ended`'s time; `None` in snapshots from before it was kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
 }
 
 /// One task still owned by the current runtime process.
@@ -936,6 +939,7 @@ impl ThreadView {
                     retry_of: retry,
                     withdrawn: self.current_turn == Some(n) && self.current_turn_withdrawn,
                     interrupted: self.current_turn == Some(n) && self.current_turn_interrupted,
+                    ended_at: Some(ev.ts),
                 });
                 self.last_turn_retry_of = retry;
                 if self.current_turn == Some(n) || ev.turn.is_none() {
@@ -1871,6 +1875,17 @@ pub struct AttentionItem {
     /// with the whole summary behind it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete: Option<DeleteBrief>,
+    /// Why it is answered on screen only, never by a spoken confirmation
+    /// ([`crate::spoken::classify`]): the hub's short reason ("it deletes or overwrites
+    /// something"). Clients show a lock on it. None for an item that may be confirmed by voice
+    /// ([`AttentionItem::spoken`]) and for one that is not the user's to answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_only: Option<String>,
+    /// What may be said of it in a spoken confirmation's read-back (its tool and target, from
+    /// the request's structured input, as its adapter recorded them), when it may be confirmed
+    /// by voice ([`crate::spoken::classify`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoken: Option<crate::spoken::SpokenRequest>,
 }
 
 /// The context a worker's permission or question was raised in, for the user to judge it
@@ -1939,6 +1954,36 @@ impl RequestContext {
                 .map(str::to_string),
         };
         (c != Self::default()).then_some(c)
+    }
+}
+
+/// An item's [`AttentionItem::screen_only`] and [`AttentionItem::spoken`], from its raise
+/// ([`crate::spoken::classify`]; `source`: who raised it, `ext`: its `ext`).
+fn voice_of(
+    item: &AttentionItem,
+    source: &Source,
+    ext: &Option<crate::event::JsonMap>,
+) -> (Option<String>, Option<crate::spoken::SpokenRequest>) {
+    use crate::spoken::{classify, Raise, Voice};
+    let delete = item.delete.is_some()
+        || ext
+            .as_ref()
+            .and_then(|e| e.get("twr"))
+            .and_then(|t| t.get(DELETE_KEY))
+            .is_some_and(|v| !v.is_null());
+    match classify(Raise {
+        reason: item.reason,
+        options: &item.options,
+        by_runtime: matches!(source, Source::Adapter(_)),
+        hub_card: item.thread == HUB_THREAD,
+        delete,
+        proposal: item.proposal && !delete,
+        loop_card: item.loop_setup || item.loop_stuck,
+        ext,
+    }) {
+        Voice::NotApplicable => (None, None),
+        Voice::ScreenOnly(why) => (Some(why.to_string()), None),
+        Voice::Speakable(s) => (None, Some(s)),
     }
 }
 
@@ -2030,30 +2075,32 @@ impl AttentionStack {
                     item.offline_since = offline_since(&ev.source, &p.ext);
                     item.context = RequestContext::of(p.reason, &p.ext);
                     item.delete = delete_brief(&ev.thread, &p.ext);
+                    (item.screen_only, item.spoken) = voice_of(item, &ev.source, &p.ext);
                     return;
                 }
-                self.items.insert(
-                    p.attn_id.clone(),
-                    AttentionItem {
-                        attn_id: p.attn_id.clone(),
-                        thread: ev.thread.clone(),
-                        reason: p.reason,
-                        summary: p.summary.clone(),
-                        options: p.options.clone(),
-                        call_id: p.call_id.clone(),
-                        note: None,
-                        raised_at: ev.ts,
-                        event_id: ev.id.clone(),
-                        revision,
-                        first_revision: revision,
-                        proposal: is_confirm_card(&ev.thread, &p.ext),
-                        loop_setup: ev.source == Source::Hub && is_loop_setup_card(&p.ext),
-                        loop_stuck: ev.source == Source::Hub && is_loop_stuck_item(&p.ext),
-                        offline_since: offline_since(&ev.source, &p.ext),
-                        context: RequestContext::of(p.reason, &p.ext),
-                        delete: delete_brief(&ev.thread, &p.ext),
-                    },
-                );
+                let mut item = AttentionItem {
+                    attn_id: p.attn_id.clone(),
+                    thread: ev.thread.clone(),
+                    reason: p.reason,
+                    summary: p.summary.clone(),
+                    options: p.options.clone(),
+                    call_id: p.call_id.clone(),
+                    note: None,
+                    raised_at: ev.ts,
+                    event_id: ev.id.clone(),
+                    revision,
+                    first_revision: revision,
+                    proposal: is_confirm_card(&ev.thread, &p.ext),
+                    loop_setup: ev.source == Source::Hub && is_loop_setup_card(&p.ext),
+                    loop_stuck: ev.source == Source::Hub && is_loop_stuck_item(&p.ext),
+                    offline_since: offline_since(&ev.source, &p.ext),
+                    context: RequestContext::of(p.reason, &p.ext),
+                    delete: delete_brief(&ev.thread, &p.ext),
+                    screen_only: None,
+                    spoken: None,
+                };
+                (item.screen_only, item.spoken) = voice_of(&item, &ev.source, &p.ext);
+                self.items.insert(p.attn_id.clone(), item);
             }
             EventBody::AttentionAnnotated(p) => {
                 if let Some(item) = self.items.get_mut(&p.attn_id) {

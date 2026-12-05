@@ -201,9 +201,9 @@ function pairs(properties: Record<string, string>): Pair[] {
     TEXT_CONTRAST,
   );
   check(
-    "accent-fg on .voice-button.recording",
-    token("accent-fg"),
-    fill(".voice-button.recording"),
+    "danger-fg on .voice-orb.recording",
+    token("danger-fg"),
+    fill(".voice-orb.recording"),
     TEXT_CONTRAST,
   );
   check(
@@ -479,7 +479,7 @@ describe("broken Omarchy themes", () => {
     );
     const main = readFileSync(join(root, "desktop/main.ts"), "utf8");
     expect(main).toMatch(/readOmarchyTheme\(homedir\(\)\)/);
-    const app = readFileSync(join(root, "shared/App.tsx"), "utf8");
+    const app = readFileSync(join(root, "shared/appHelpers.ts"), "utf8");
     expect(app).toMatch(/const properties = omarchyProperties\(theme\);/);
   });
 });

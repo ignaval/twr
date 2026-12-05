@@ -1059,6 +1059,67 @@ pub fn is_command(message: &str, threads: &[ThreadInfo]) -> bool {
     p.parses(0, MAX_CLAUSES).0 > 0
 }
 
+// ---------------------------------------------------------------------------------------------
+// Spoken answers
+// ---------------------------------------------------------------------------------------------
+
+/// The one courtesy word a spoken answer may end with ([`read_spoken`]): "allow web please",
+/// "yes, please".
+pub const SPOKEN_PLEASE: &str = "please";
+
+/// `message` without one trailing [`SPOKEN_PLEASE`] (any case, after spaces or a `,`, before
+/// an optional end `.` or `!`), or as it is. Only spaces count: after a line break it stays,
+/// and the message is no command.
+fn without_please(message: &str) -> &str {
+    let t = message.trim_matches(' ');
+    let core = t
+        .strip_suffix(['.', '!'])
+        .unwrap_or(t)
+        .trim_end_matches(' ');
+    let n = SPOKEN_PLEASE.len();
+    if core.len() <= n
+        || !core.is_char_boundary(core.len() - n)
+        || !core[core.len() - n..].eq_ignore_ascii_case(SPOKEN_PLEASE)
+    {
+        return message;
+    }
+    let head = &core[..core.len() - n];
+    if !head.ends_with([' ', ',']) {
+        return message;
+    }
+    let head = head.trim_end_matches(' ');
+    let head = head.strip_suffix(',').unwrap_or(head).trim_end_matches(' ');
+    if head.is_empty() {
+        message
+    } else {
+        head
+    }
+}
+
+/// Reads a transcript of the user's speech as one answer to one item, for a spoken
+/// confirmation (`code::voice`): the WHOLE message, but for one trailing "please"
+/// ([`SPOKEN_PLEASE`]), must be a command of the grammar ([`read`]) that is a single answer
+/// covering exactly one item: `AW [PREP] TARGET` naming one thread ("allow web", "deny the api
+/// one", "yes @web"), or a lone `AW` / `AW it` with exactly one item open. Nothing else: a word
+/// more ("allow web after tests pass", "allow web to run tests", "deny the api migration") is
+/// no answer, and the hub hands the message back without a proposal, so no condition or
+/// operation the user said is ever dropped from what they confirm. A message sent with files
+/// is never read so.
+pub fn read_spoken(scene: &Scene) -> Option<Action> {
+    if typed(scene.message).1 {
+        return None;
+    }
+    let message = without_please(scene.message);
+    let actions = read(&Scene {
+        message,
+        threads: scene.threads,
+        waiting: scene.waiting,
+    })?;
+    let mut it = actions.into_iter();
+    let a = it.next()?;
+    (it.next().is_none() && matches!(a.act, Act::Answer(_)) && a.targets.len() == 1).then_some(a)
+}
+
 #[cfg(test)]
 mod is_command_tests {
     use super::*;

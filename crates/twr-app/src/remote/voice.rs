@@ -793,6 +793,22 @@ pub struct Status {
     pub workspace: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The message being said (or paused in), as `twr speak --control stdio`'s `reading`:
+    /// its thread and seq, the utterance (from 1) of how many, and its words (absent while
+    /// an open message waits for more). The phone highlights it in the conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading: Option<Reading>,
+}
+
+/// What [`Status::reading`] names.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Reading {
+    pub thread: String,
+    pub seq: u64,
+    pub chunk: u32,
+    pub of: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 impl Status {
@@ -1018,6 +1034,13 @@ impl DeviceVoice {
                         s.queued = state.queued;
                         s.live = state.live;
                         s.error = state.error.clone();
+                        s.reading = state.playing.as_ref().map(|p| Reading {
+                            thread: p.thread.clone(),
+                            seq: p.seq,
+                            chunk: p.chunk,
+                            of: p.of,
+                            text: p.text.clone(),
+                        });
                     })
                 },
             )
@@ -1657,8 +1680,13 @@ mod tests {
         let speak = next_event(&mut rig.events, "voice-speak").await;
         assert_eq!(speak["text"], "The tests pass.");
         let id = speak["id"].as_u64().unwrap();
-        // The state the phone hears: playing (told before or after the utterance).
-        assert!(rig.voice.status().playing);
+        // The state the phone hears: playing (told before or after the utterance), and what:
+        // the message and the utterance's words, which the phone highlights.
+        let status = rig.voice.status();
+        assert!(status.playing);
+        let reading = status.reading.expect("the message being said");
+        assert_eq!((reading.seq, reading.chunk, reading.of), (2, 1, 1));
+        assert_eq!(reading.text.as_deref(), Some("The tests pass."));
         // Pause: a key, no hub round trip; the utterance stops on the phone.
         rig.voice
             .control(Op::Pause, || unreachable!())

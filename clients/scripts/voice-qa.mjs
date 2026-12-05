@@ -6,8 +6,10 @@
 //   TWR_VOICE_QA_MODEL=/path/ggml-base.en.bin node scripts/voice-qa.mjs
 //
 // Checks: push to talk fills an editable draft; explicit Send marks it spoken; the reply is
-// read aloud by the app's own speaker (a command engine that logs what it is given); a
-// transcript that reads as a mode change is held for confirmation, nothing sent.
+// read aloud by the app's own speaker (a command engine that logs what it is given), its
+// sentence highlighted in the reply as it is read; a transcript that reads as a mode change is held for confirmation, nothing sent; "Catch me
+// up" said alone in hands-free, and the dock's What needs me, show a briefing in the
+// conversation and send nothing to the orchestrator.
 import { floatTestWindow } from "./hyprland-window.mjs";
 import { _electron as electron } from "@playwright/test";
 import { stopFixture } from "./fixture-cleanup.mjs";
@@ -49,7 +51,8 @@ const home = realpathSync(mkdtempSync(join(tmpdir(), "twr-voice-qa-")));
 const bin = resolve("../target/debug");
 const spoken = join(home, "spoken.log");
 const engine = join(home, "say-to-log");
-writeFileSync(engine, `#!/bin/sh\ncat >> "${spoken}"\n`);
+// A second per utterance, as a voice would take, so the highlight can be seen while it reads.
+writeFileSync(engine, `#!/bin/sh\ncat >> "${spoken}"\nsleep 1\n`);
 chmodSync(engine, 0o755);
 writeFileSync(
   join(home, "config.toml"),
@@ -201,7 +204,7 @@ async function launch(wav) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor({ timeout: 30000 });
+    .waitFor({ state: "attached", timeout: 30000 });
   // The app opens the microphone only when voice is turned on, after this.
   await page.evaluate(microphone, readFileSync(wav).toString("base64"));
   return { app, page };
@@ -248,28 +251,27 @@ try {
   await page
     .getByRole("button", { name: "Transcribe what you said" })
     .waitFor({ timeout: 10000 });
-  const placement = await page.locator(".voice-bar").evaluate((bar) => {
-    const composer = bar.closest(".composer");
-    const field = composer.querySelector("textarea");
-    const bounds = bar.getBoundingClientRect();
-    const box = composer.getBoundingClientRect();
-    return {
-      inline: bar.parentElement.classList.contains("composer-voice-status"),
-      position: getComputedStyle(bar).position,
-      belowEditor: bounds.top >= field.getBoundingClientRect().bottom,
-      withinComposer:
-        bounds.left >= box.left &&
-        bounds.right <= box.right &&
-        bounds.bottom <= box.bottom,
-    };
-  });
+  // The voice dock, between the requests and the message box, says it is listening; it
+  // takes its own row and covers nothing.
+  const placement = await page
+    .locator('.voice-dock[data-state="listening"]')
+    .evaluate((dock) => {
+      const composer = document.querySelector(".composer");
+      const bounds = dock.getBoundingClientRect();
+      return {
+        words: dock.querySelector(".voice-dock-text")?.textContent || "",
+        position: getComputedStyle(dock).position,
+        aboveComposer:
+          bounds.bottom <= composer.getBoundingClientRect().top + 1,
+      };
+    });
   assert(
-    placement.inline && placement.belowEditor && placement.withinComposer,
+    /Listening/.test(placement.words) && placement.aboveComposer,
     JSON.stringify(placement),
   );
   assert(
     !["absolute", "fixed"].includes(placement.position),
-    "voice status must not cover the UI",
+    "the voice dock must not cover the UI",
   );
   // The recording plays from its start once capture opens; leave it time to be heard.
   await wait(5000);
@@ -289,6 +291,7 @@ try {
     0,
     "dictation opens no ready dialog",
   );
+  await page.locator('.voice-dock[data-state="idle"]').waitFor();
   const heard = await page
     .getByRole("textbox", { name: "Message orchestrator" })
     .inputValue();
@@ -327,6 +330,11 @@ try {
 
   // 2. Hands-free: the app's own speaker starts and reads the orchestrator's replies.
   await page.getByRole("button", { name: "Hands-free voice" }).click();
+  await page
+    .locator(
+      '.voice-dock[data-state="listening"], .voice-dock[data-state="thinking"]',
+    )
+    .waitFor({ timeout: 10000 });
   const speakers = await until(
     async () => {
       const s = await page.evaluate(() => window.twr.rpc("speech.status"));
@@ -338,6 +346,23 @@ try {
   );
   assert(speakers);
   console.log("PASS: hands-free started the app's speaker, live reading on");
+  // The sentence being read is highlighted in the reply (docs/read-aloud.md#highlighting).
+  const highlighted = page.waitForFunction(
+    () => {
+      const ranges = globalThis.CSS?.highlights?.get("twr-reading");
+      const range = ranges && [...ranges][0];
+      const node = range
+        ? range.commonAncestorContainer
+        : document.querySelector(".message-body [data-reading-sentence]");
+      const text = range ? range.toString() : node?.textContent;
+      const element = node?.nodeType === 1 ? node : node?.parentElement;
+      return text?.trim() && element?.closest(".message-body")
+        ? text.trim()
+        : undefined;
+    },
+    undefined,
+    { timeout: 60000, polling: 100 },
+  );
   await until(
     () =>
       existsSync(spoken) && /docs worker/i.test(readFileSync(spoken, "utf8")),
@@ -347,7 +372,13 @@ try {
   console.log(
     "PASS: the reply to a spoken message was read aloud on this computer",
   );
-  await page.getByRole("button", { name: "Stop hands-free voice" }).click();
+  const marked = await (await highlighted).jsonValue();
+  console.log(`PASS: the sentence being read was highlighted: "${marked}"`);
+  await page
+    .getByRole("button", { name: "Stop hands-free voice" })
+    .first()
+    .click();
+  await page.locator('.voice-dock[data-state="idle"]').waitFor();
   await app.close();
   app = undefined;
 
@@ -392,12 +423,58 @@ try {
   );
   await app.close();
   app = undefined;
+
+  // 4. Briefings: "Catch me up" said alone in hands-free is a briefing, never a message;
+  // the dock's What needs me is one too. Each shows as a block in the conversation.
+  const quietBefore = twr("events", orchestrator.id).split("\n").length;
+  ({ app } = await launch(recording("catch-up", "Catch me up.")));
+  page = await app.firstWindow();
+  await page.getByRole("button", { name: "Hands-free voice" }).click();
+  await page
+    .locator(".briefing-block")
+    .filter({ hasText: "Catch me up" })
+    .waitFor({ timeout: 60000 });
+  await page
+    .locator(".briefing-block .briefing-summary")
+    .filter({ hasNotText: "Asking the hub" })
+    .first()
+    .waitFor({ timeout: 20000 });
+  await page
+    .getByRole("button", { name: "Stop hands-free voice" })
+    .first()
+    .click();
+  await page.locator('.voice-dock[data-state="idle"]').waitFor();
+  await page.getByRole("button", { name: "What needs me" }).click();
+  await page
+    .locator(".briefing-block")
+    .filter({ hasText: "What needs me?" })
+    .waitFor({ timeout: 20000 });
+  const briefingRows = await page.locator(".briefing-block").count();
+  assert.equal(briefingRows, 2, "two briefings in the conversation");
+  await wait(1000);
+  assert.equal(
+    twr("events", orchestrator.id).split("\n").length,
+    quietBefore,
+    "a briefing sends nothing to the orchestrator",
+  );
+  console.log(
+    "PASS: spoken and tapped briefings showed in the conversation; nothing was sent",
+  );
+  await app.close();
+  app = undefined;
   console.log("Voice QA passed");
 } catch (error) {
   if (current) {
     const text = await current
       .evaluate(() =>
-        [".voice-bar", ".voice-confirm", ".error-banner", "[role=alert]"]
+        [
+          ".voice-dock",
+          ".voice-bar",
+          ".voice-confirm",
+          ".briefing-block",
+          ".error-banner",
+          "[role=alert]",
+        ]
           .map((q) =>
             [...document.querySelectorAll(q)]
               .map((e) => q + ": " + e.textContent)

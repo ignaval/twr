@@ -1057,11 +1057,14 @@ fn stdio_observer(request_only: bool) -> twr_speech::StateObserver {
 /// One line of [`stdio_observer`]: `speaking`, the speaker says something now (of any
 /// workspace; a message of this one shows as `playing` either way).
 ///
-/// `reading`: `{"thread": "<thread id>", "seq": <n>}`, the message of this workspace being
-/// said (or paused in): a follow's message by the seq its latest part came with (as
-/// `speech.state`'s `playing` gives it). Absent when no message of this
-/// workspace is current (idle, between two, an announcement being said). Ids only, never
-/// text. `request_only`: `true` with `--request-only`, absent otherwise.
+/// `reading`: `{"thread": "<thread id>", "seq": <n>, "chunk": <n>, "of": <n>, "text":
+/// "<utterance>"}`, the message of this workspace being said (or paused in): a follow's
+/// message by the seq its latest part came with (as `speech.state`'s `playing` gives it),
+/// the utterance being said (from 1) of how many, and that utterance's words (absent while an
+/// open message waits for more) so that the driver can show what is said (the desktop app
+/// highlights it in the conversation). Absent when no message of this workspace is current
+/// (idle, between two, an announcement being said). `request_only`: `true` with
+/// `--request-only`, absent otherwise.
 fn stdio_state_line(
     ws: &str,
     state: &twr_core::speech::SpeechStateParams,
@@ -1079,7 +1082,10 @@ fn stdio_state_line(
         "error": state.error,
     });
     if let Some(p) = &state.playing {
-        line["reading"] = json!({"thread": p.thread, "seq": p.seq});
+        line["reading"] = json!({"thread": p.thread, "seq": p.seq, "chunk": p.chunk, "of": p.of});
+        if let Some(text) = &p.text {
+            line["reading"]["text"] = json!(text);
+        }
     }
     if request_only {
         line["request_only"] = json!(true);
@@ -1580,7 +1586,8 @@ mod tests {
     }
 
     /// What a speaker plays reaches its driver as one JSON object a line: no text of the
-    /// conversation, only whether it plays, is paused and how much waits.
+    /// conversation but the utterance being said (`reading`, below), only whether it plays,
+    /// is paused and how much waits.
     #[test]
     fn stdio_state_lines_carry_no_text() {
         let state = twr_core::speech::SpeechStateParams {
@@ -1628,7 +1635,8 @@ mod tests {
     }
 
     /// The message being said is named by its thread and seq (for a driver that shows it),
-    /// also while paused in it; never its text. A request-only speaker says so on each line.
+    /// also while paused in it, with the utterance being said and its words. A request-only
+    /// speaker says so on each line.
     #[test]
     fn stdio_state_lines_name_the_message_being_read() {
         use twr_core::speech::{Playing, SpeechStateParams};
@@ -1638,6 +1646,7 @@ mod tests {
                 seq: 42,
                 chunk: 2,
                 of: 3,
+                text: Some("The api tests pass.".into()),
             }),
             following: true,
             ..Default::default()
@@ -1648,7 +1657,9 @@ mod tests {
             v,
             json!({"type": "state", "workspace": "work", "playing": true, "paused": false,
                    "queued": 0, "live": false, "following": true, "error": null,
-                   "reading": {"thread": "c-3f9a", "seq": 42}, "request_only": true})
+                   "reading": {"thread": "c-3f9a", "seq": 42, "chunk": 2, "of": 3,
+                               "text": "The api tests pass."},
+                   "request_only": true})
         );
         let paused = SpeechStateParams {
             paused: true,
@@ -1656,7 +1667,25 @@ mod tests {
         };
         let v: Value =
             serde_json::from_str(&stdio_state_line("work", &paused, false, false)).unwrap();
-        assert_eq!(v["reading"], json!({"thread": "c-3f9a", "seq": 42}));
+        assert_eq!(v["reading"]["seq"], json!(42));
+        assert_eq!(v["reading"]["text"], json!("The api tests pass."));
+        // Between two utterances of an open message (all of it said so far): no words.
+        let waiting = SpeechStateParams {
+            playing: Some(Playing {
+                text: None,
+                ..reading.playing.clone().unwrap()
+            }),
+            ..reading.clone()
+        };
+        let v: Value =
+            serde_json::from_str(&stdio_state_line("work", &waiting, true, false)).unwrap();
+        assert_eq!(
+            v["reading"],
+            json!({"thread": "c-3f9a", "seq": 42, "chunk": 2, "of": 3})
+        );
+        // The words are this machine's: never sent to a hub (`speech.state`).
+        let sent = serde_json::to_value(&reading).unwrap();
+        assert!(sent["playing"].get("text").is_none(), "{sent}");
         assert!(v.get("request_only").is_none(), "{v}");
         // An announcement being said: something plays, no message is read.
         let v: Value = serde_json::from_str(&stdio_state_line(

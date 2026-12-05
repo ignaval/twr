@@ -1879,6 +1879,10 @@ pub struct Playing {
     pub chunk: u32,
     /// Of how many.
     pub of: u32,
+    /// The utterance's words, for this machine's own observers (`twr speak --control
+    /// stdio`, a phone's speaker): never sent to a hub, nor read from one.
+    #[serde(skip)]
+    pub text: Option<String>,
 }
 
 /// `speech.state` params: what a speaker reports about itself, on the connection it attached

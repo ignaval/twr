@@ -2,6 +2,7 @@
 // a disposable host whose older transcript requests resolve only on demand.
 import { createRoot } from "react-dom/client";
 import App from "../../shared/App";
+import { EditorSessionsProvider } from "../../shared/editors";
 import type {
   Attention,
   DesktopAPI,
@@ -333,4 +334,9 @@ window.twr = {
   secureWrite: async () => {},
   secureDelete: async () => {},
 } as unknown as DesktopAPI;
-createRoot(document.getElementById("root")!).render(<App />);
+// As the apps render it, so Settings opens too.
+createRoot(document.getElementById("root")!).render(
+  <EditorSessionsProvider>
+    <App />
+  </EditorSessionsProvider>,
+);

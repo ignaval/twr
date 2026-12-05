@@ -46,3 +46,25 @@ export function mayAnswer({
 }): boolean {
   return !readOnly && !busy && !sent && armed(arming, now);
 }
+
+/** A press (pointerdown) on one of a card's decision buttons: the button, the request and
+ * revision the card showed, and whether its answers counted at that moment. */
+export interface Press<T = unknown> {
+  button: T;
+  identity: string;
+  armed: boolean;
+}
+
+/** Whether a click on `button` may answer, given the press it came from. A tap counts only
+ * when its press began on that button, for the request and revision shown now, once the
+ * buttons were armed: a finger that came down 550 ms in and lifted at 650 ms answers nothing.
+ * A click with no press of its own (a key, a screen reader's activation) goes by the arming
+ * alone. */
+export function pressAllows<T>(
+  press: Press<T> | undefined,
+  button: T,
+  identity: string,
+): boolean {
+  if (!press || press.button !== button) return true;
+  return press.armed && press.identity === identity;
+}

@@ -34,6 +34,12 @@ pub const HUB_THREAD: &str = "hub";
 /// actions (`twr-hub` `hub::proposal`). Only the user answers a confirm card.
 pub const PROPOSAL_KEY: &str = "proposal";
 
+/// `attention.resolved` `ext.twr` key of an answer the user gave by a spoken confirmation
+/// (`twr-hub` `hub::voice`, `docs/voice.md`): `{heard, phrase, confirm_phrase, readback,
+/// verb}`, what the hub proposed and what the device heard. The answer is the user's
+/// (`by: user`, the device's source) as a tap on the option would be.
+pub const VOICE_KEY: &str = "voice";
+
 /// `ext.twr` key of a delete card: the hub's own question on [`HUB_THREAD`] asking the user to
 /// confirm deleting one or more threads (`thread.delete`): for each, its runtime, its worktree
 /// (even with uncommitted, hidden or ignored files), its `twr/<name>` branch and the thread

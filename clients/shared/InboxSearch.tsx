@@ -31,6 +31,7 @@ export function NeedsYouInbox({
   onOpenSource,
   refreshing,
   onRefresh,
+  embedded = false,
 }: {
   source: InboxSource;
   sources?: InboxSource[];
@@ -38,7 +39,12 @@ export function NeedsYouInbox({
   onOpenSource: (source: InboxSource) => void;
   refreshing?: boolean;
   onRefresh?: () => void;
+  /** Inside the conversation (the attention dock's expanded view), under its own heading:
+   * its headings step down a level. */
+  embedded?: boolean;
 }) {
+  const Title = embedded ? "h2" : "h1";
+  const GroupTitle = embedded ? "h3" : "h2";
   const [filter, setFilter] = useState<InboxFilter>("all");
   const [active, setActive] = useState("");
   const root = useRef<HTMLDivElement>(null);
@@ -117,17 +123,20 @@ export function NeedsYouInbox({
   });
   const count = groups.reduce((sum, group) => sum + group.attention.length, 0);
   return (
-    <div className="manager needs-inbox" ref={root}>
+    <div
+      className={`manager needs-inbox ${embedded ? "embedded" : ""}`}
+      ref={root}
+    >
       <header className="section-heading">
         <div>
-          <span className="eyebrow">Your attention</span>
-          <h1>
+          {!embedded && <span className="eyebrow">Your attention</span>}
+          <Title>
             Needs you <span className="heading-count">{count}</span>
             <span className="visually-hidden">
               {" "}
               {count === 1 ? "request" : "requests"}
             </span>
-          </h1>
+          </Title>
           <p>
             Review requests by hub and workspace. J / K moves between current
             requests.
@@ -198,10 +207,10 @@ export function NeedsYouInbox({
             aria-labelledby={`inbox-${group.hubId}-${group.workspace}`}
           >
             <header>
-              <h2 id={`inbox-${group.hubId}-${group.workspace}`}>
+              <GroupTitle id={`inbox-${group.hubId}-${group.workspace}`}>
                 {group.hubName}{" "}
                 <span> / {group.workspaceName || group.workspace}</span>
-              </h2>
+              </GroupTitle>
               <span>
                 {group.running === false
                   ? "Not running"

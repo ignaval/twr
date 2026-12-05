@@ -1,3 +1,6 @@
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -101,6 +104,50 @@ describe("what the desktop's voice calls take", () => {
     expect(saved[0][0]).toContain(
       'voices = { en = "Ava (Premium)", es = "kokoro/ef_dora" }',
     );
+  });
+
+  it("says twr's own words to their end, and never starts one stopped while its voice was chosen", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "twr-say-"));
+    const log = join(dir, "log");
+    const twr = join(dir, "twr");
+    writeFileSync(
+      twr,
+      `#!/bin/sh\necho "$4" >> "${log}"\nif [ "$4" = "slow" ]; then exec sleep 5; fi\nexit 0\n`,
+    );
+    chmodSync(twr, 0o755);
+    const voices = new DesktopVoices(
+      () => twr,
+      () => ({ ...process.env }),
+      () => ({ read: async () => ({ content: config, hash: "h" }) }) as never,
+      () => {},
+      "darwin",
+    );
+    let choose!: (voice: string) => void;
+    const chosen = vi
+      .spyOn(voices, "sayVoice")
+      .mockImplementationOnce(
+        () => new Promise<string>((resolve) => (choose = resolve)),
+      )
+      .mockResolvedValue("Ava (Premium)");
+    // Stopped while its voice is chosen: it never plays, and says it was stopped.
+    const first = voices.say("first");
+    await new Promise((r) => setTimeout(r, 0));
+    voices.stopSaying();
+    choose("Ava (Premium)");
+    expect(await first).toBe("stopped");
+    // Said to its end.
+    expect(await voices.say("second")).toBe("completed");
+    // Cut short.
+    const slow = voices.say("slow");
+    await new Promise((r) => setTimeout(r, 100));
+    voices.stopSaying();
+    expect(await slow).toBe("stopped");
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+      "second",
+      "slow",
+    ]);
+    expect(chosen).toHaveBeenCalledTimes(3);
+    voices.dispose();
   });
 });
 

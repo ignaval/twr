@@ -4,6 +4,8 @@
 //! - short commands for the orchestrator's relayed answers and mode changes: [`command`]
 //!   (the relay guard and the `set_mode` gate in `twr-hub` `hub::orch`), and the text of the
 //!   confirm card for everything else: [`card`] (`twr-hub` `hub::proposal`)
+//! - spoken approvals: the one answer a transcript reads as, and the read-back and confirm
+//!   phrase the hub proposes for it: [`voice`] (`twr-hub` `hub::voice`)
 //! - grade: [`grade`] (error → gave_up; interrupted → partial; give-up phrase → gave_up;
 //!   every tool call failed or denied → partial)
 //! - block_kind: [`block_kind`] (adapter transient flag → transient)
@@ -15,6 +17,7 @@ pub mod card;
 pub mod command;
 pub mod reply;
 pub mod route;
+pub mod voice;
 
 use twr_core::event::{Grade, TurnResult};
 

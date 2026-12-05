@@ -23,11 +23,13 @@
   gap: 12px;
   margin-bottom: 12px;
 }
-.inbox-group h2 {
+.inbox-group h2,
+.inbox-group h3 {
   font-size: 1.153846rem;
   margin: 0;
 }
 .inbox-group h2 span,
+.inbox-group h3 span,
 .inbox-group > header > span {
   color: var(--muted);
   font-size: 0.923077rem;

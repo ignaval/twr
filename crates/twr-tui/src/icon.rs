@@ -148,6 +148,7 @@ mod tests {
             retry_of: None,
             withdrawn: false,
             interrupted: false,
+            ended_at: None,
         });
         assert!(!is_working(&t), "failed");
         t.last_turn = Some(LastTurn {
@@ -156,6 +157,7 @@ mod tests {
             retry_of: None,
             withdrawn: false,
             interrupted: false,
+            ended_at: None,
         });
         t.reported = true;
         assert!(!is_working(&t), "done");

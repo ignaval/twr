@@ -26,6 +26,7 @@ describe("layout preferences", () => {
         textSize: 99,
         codeSize: 99,
         density: "compact",
+        crew: "rail",
       }),
     ).toEqual({
       sidebar: 200,
@@ -33,7 +34,16 @@ describe("layout preferences", () => {
       textSize: 22,
       codeSize: 24,
       density: "compact",
+      crew: "rail",
     });
+  });
+
+  it("keeps the crew a strip unless the rail was chosen", () => {
+    expect(defaultLayout.crew).toBe("strip");
+    expect(validateLayout({ crew: "sidebar" }).crew).toBe("strip");
+    expect(validateLayout({ crew: "rail" }).crew).toBe("rail");
+    // No layout setting brings back a sidebar open by default: the drawer starts closed.
+    expect(Object.keys(defaultLayout)).not.toContain("sidebarOpen");
   });
 
   it("reads Ctrl/⌘ with +, =, - and 0 as text size steps", () => {

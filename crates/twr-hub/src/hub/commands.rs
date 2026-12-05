@@ -66,7 +66,7 @@ impl Core {
                         Answer::new(&label),
                         false,
                         caller,
-                        None,
+                        super::attention::Provenance::Direct,
                     ) {
                         Ok(s) => s,
                         Err(_) => return Ok(None),

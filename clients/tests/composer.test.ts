@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import type {
   DesktopEvent,
   EngineHub,
@@ -15,7 +23,7 @@ import {
   press,
   replaceValue,
   typeInto,
-  type FakeDocument,
+  FakeDocument,
   type FakeElement,
   type FakeTextArea,
 } from "./fake-dom";
@@ -101,6 +109,12 @@ type HostOptions = {
   engineHubs?: EngineHub[];
   /** The CLI's commands (`catalog`). */
   catalog?: Json[];
+  /** A phone: the mobile app at 390 points (its speaker, too, says what it reads). */
+  phone?: boolean;
+  /** The phone's background voice, headset buttons, haptics and Live Activity. */
+  nativePhone?: Json;
+  /** The phone's own words (`NativeVoice.say`): a read-back, a briefing. */
+  nativeSay?: (text: string) => Promise<"completed" | "stopped">;
 };
 
 function fakeHost(options: HostOptions = {}) {
@@ -129,6 +143,19 @@ function fakeHost(options: HostOptions = {}) {
         voiceListeners.delete(callback);
       };
     },
+    // The phone's speaker (the gateway's, said on the phone): its controls are recorded.
+    ...(options.phone
+      ? {
+          speaker: async (op: string) => {
+            voiceOps.push("speaker:" + op);
+            return { running: true, playing: false, paused: false, queued: 0 };
+          },
+        }
+      : {}),
+    ...(options.nativePhone ? { phone: options.nativePhone } : {}),
+    ...(options.nativeSay
+      ? { say: options.nativeSay, stopSaying: async () => {} }
+      : {}),
   };
   const host = {
     sent,
@@ -176,7 +203,12 @@ function fakeHost(options: HostOptions = {}) {
     engineHubs: options.engineHubs
       ? async () => options.engineHubs || []
       : undefined,
-    inboxSources: async () => options.inboxSources || [],
+    /** How many times the app read every workspace's requests. */
+    inboxReads: 0,
+    inboxSources: async () => {
+      host.inboxReads++;
+      return options.inboxSources || [];
+    },
     rpc: async (method: string, params: Json = {}) => {
       const answer = options.rpc?.(method, params);
       if (answer !== undefined) return answer;
@@ -256,6 +288,8 @@ async function mount(
     /** The paired hub's id, as the mobile app marks it on the page. */
     hub?: string;
     mobile?: boolean;
+    /** A foldable's posture, as the phone's layout marks it on the page. */
+    fold?: string;
   } = {},
 ) {
   const document = installFakeDOM() as FakeDocument;
@@ -263,7 +297,19 @@ async function mount(
   for (const [key, value] of Object.entries(options.local || {}))
     localStorage.setItem(key, value);
   if (options.hub) document.documentElement.dataset.hub = options.hub;
-  if (options.mobile) document.documentElement.dataset.mobile = "true";
+  if (options.mobile || options.phone)
+    document.documentElement.dataset.mobile = "true";
+  // A phone's width: every `max-width` of 390 points or more matches.
+  if (options.phone)
+    (globalThis as any).window.matchMedia = (query: string) => ({
+      matches: Number(/max-width:\s*(\d+)px/.exec(query)?.[1] || 0) >= 390,
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+      addListener() {},
+      removeListener() {},
+    });
+  if (options.fold) document.documentElement.dataset.fold = options.fold;
   const host = fakeHost(options);
   (window as any).twr = host;
   // react-dom looks for a DOM as it loads: import it once the stand-in is in place.
@@ -283,14 +329,18 @@ async function mount(
     await settle();
   };
   /** Delivers a workspace's live view, as the hub does once it is connected. */
-  const live = async (workspace: string, threads = views[workspace]) => {
+  const live = async (
+    workspace: string,
+    threads = views[workspace],
+    attention: Json[] = [],
+  ) => {
     await act(async () => {
       host.emit({ type: "connection", connected: true } as DesktopEvent);
       host.emit({
         type: "state",
         state: {
           threads,
-          attention: [],
+          attention,
           decisions: [],
           decisions_seen: 0,
           head: 1,
@@ -351,12 +401,18 @@ async function mount(
       await settle();
     },
     unmount: () => act(async () => root.unmount()),
-    /** Opens a worker's conversation with one click on its sidebar card. */
+    /** Opens the sidebar drawer from the header (it starts closed). */
+    drawer: async () => {
+      await click(find('.topbar [aria-label="Show sidebar"]'));
+    },
+    /** Opens a worker's conversation with one click on its card in the sidebar drawer. */
     talkTo: async (name: string) => {
+      await click(find('.topbar [aria-label="Show sidebar"]'));
       await click(find(".sidebar .thread-card", name));
     },
-    /** Switches to another workspace's orchestrator from the sidebar. */
+    /** Switches to another workspace's orchestrator from the sidebar drawer. */
     switchTo: async (workspace: string) => {
+      await click(find('.topbar [aria-label="Show sidebar"]'));
       await click(
         find(`[data-workspace=${workspace}] .workspace-orchestrator`),
       );
@@ -379,6 +435,10 @@ describe("a workspace that cannot be opened at start", () => {
       listing: [{ id: "a", name: "acme", default: false, hub: "stopped" }],
     });
     expect(app.host.cliCalls).toContain("ws list --json");
+    // In the header's workspace menu, and in the sidebar drawer.
+    expect(
+      app.find(".workspace-menu .actions-menu-items button", "acme"),
+    ).toBeTruthy();
     expect(app.find("[data-workspace=a]").textContent).toContain("acme");
     await app.unmount();
     // (The file's first mount loads the whole app: more than the default 5 s under load.)
@@ -398,7 +458,10 @@ describe("a workspace the app holds the id of", () => {
         { id: "b", name: "acme", default: false, hub: "stopped" },
       ],
     });
-    await app.click(app.find("[data-workspace=b] .workspace-orchestrator"));
+    // Picked in the header's workspace menu.
+    await app.click(
+      app.find(".workspace-menu .actions-menu-items button", "acme"),
+    );
     expect(calls).toEqual([
       ["default", { byId: true }],
       ["b", { byId: true }],
@@ -857,26 +920,30 @@ describe("dictation in the shared desktop and mobile composer", () => {
     async (mobile) => {
       await start({ mobile });
       expect(app().all(".voice-bar")).toHaveLength(0);
+      // The voice dock sits between the attention dock and the message box, idle.
+      expect(app().find(".voice-dock").getAttribute("data-state")).toBe("idle");
       await app().click(mic(), { detail: 0 });
-      expect(
-        app().find(".composer-voice-status .voice-bar").textContent,
-      ).toContain("Hearing you");
-      expect(app().all(".composer-actions .voice-bar")).toHaveLength(0);
+      expect(app().find(".voice-dock").getAttribute("data-state")).toBe(
+        "listening",
+      );
+      expect(app().find(".voice-dock-text").textContent).toContain("Listening");
+      expect(app().all(".voice-bar")).toHaveLength(0);
       expect(app().all("[role=dialog], [role=alertdialog]")).toHaveLength(0);
       await app().click(mic(), { detail: 0 });
-      expect(
-        app().find(".composer-voice-status .voice-bar").textContent,
-      ).toContain("Transcribing");
+      expect(app().find(".voice-dock-text").textContent).toContain(
+        "Transcribing",
+      );
       await voiceEvent({ type: "final", text: "Editable words" });
       expect(app().all(".voice-bar")).toHaveLength(0);
+      expect(app().find(".voice-dock").getAttribute("data-state")).toBe("idle");
       expect(app().find("form.composer").textContent).not.toMatch(
         /voice (?:is )?ready/i,
       );
       await app().click(mic(), { detail: 0 });
       await voiceEvent({ type: "error", message: "Microphone unavailable" });
-      expect(
-        app().find(".composer-voice-status .voice-bar").textContent,
-      ).toContain("Microphone unavailable");
+      expect(app().find(".voice-dock .voice-bar").textContent).toContain(
+        "Microphone unavailable",
+      );
       expect(app().box().value).toBe("Editable words");
       await app().click(app().find(".voice-bar button", "Dismiss"));
       expect(app().all(".voice-bar")).toHaveLength(0);
@@ -898,9 +965,9 @@ describe("dictation in the shared desktop and mobile composer", () => {
         }),
     });
     await app().click(mic(), { detail: 0 });
-    expect(
-      app().find(".composer-voice-status .voice-bar").textContent,
-    ).toContain("Voice needs a speech model");
+    expect(app().find(".voice-dock .voice-bar").textContent).toContain(
+      "Voice needs a speech model",
+    );
     await app().click(app().find(".voice-bar button", "Download model"));
     expect(app().find(".voice-bar").textContent).toContain(
       "Downloading the speech model",
@@ -928,9 +995,9 @@ describe("dictation in the shared desktop and mobile composer", () => {
     });
     await app().click(mic(), { detail: 0 });
     await app().click(app().find(".voice-bar button", "Download model"));
-    expect(
-      app().find(".composer-voice-status .voice-bar").textContent,
-    ).toContain("Download failed");
+    expect(app().find(".voice-dock .voice-bar").textContent).toContain(
+      "Download failed",
+    );
     expect(app().all("[role=dialog], [role=alertdialog]")).toHaveLength(0);
     expect(app().find(".voice-bar button", "Download model")).toBeDefined();
     await app().click(app().find(".voice-bar button", "Dismiss"));
@@ -1029,9 +1096,13 @@ describe("dictation in the shared desktop and mobile composer", () => {
       },
     });
     expect(app().box().value).toBe("Keep this worker draft");
-    expect(
-      app().find(".composer-voice-status .voice-bar").textContent,
-    ).toContain("Listening");
+    // The message was sent: the dock says so until the reply starts.
+    expect(app().find(".voice-dock").getAttribute("data-state")).toBe(
+      "thinking",
+    );
+    expect(app().find(".voice-dock-text").textContent).toContain(
+      "Sent “How is the workspace?”",
+    );
   });
   it("retains spoken provenance through edits and encrypted draft reload, then requires explicit review of approvals", async () => {
     const calls: Json[] = [];
@@ -1129,6 +1200,888 @@ describe("dictation in the shared desktop and mobile composer", () => {
   });
 });
 
+describe("the orchestrator-first shell", () => {
+  beforeEach(async () => {
+    vi.resetModules();
+    mounted = await mount();
+  });
+  afterEach(async () => {
+    await mounted.unmount();
+  });
+  const request = (fields: Partial<Json>): Json => ({
+    revision: 1,
+    reason: "permission",
+    summary: "Run npm test",
+    options: ["allow", "deny"],
+    ...fields,
+  });
+  const keydown = (key: string, init: Record<string, unknown> = {}) =>
+    app().act(async () => {
+      press(app().document.body as unknown as FakeElement, key, init);
+    });
+
+  it("starts with the sidebar closed and opens it as a drawer: ≡, Ctrl B and Esc", async () => {
+    const shell = app().find(".app");
+    const toggle = app().find('.topbar [aria-label="Show sidebar"]');
+    expect(shell.className).toContain("sidebar-hidden");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.getAttribute("aria-controls")).toBe("twr-sidebar");
+    // (A click focuses the button in a browser; the stand-in DOM is told to.)
+    await app().act(async () => toggle.focus());
+    await app().click(toggle);
+    expect(app().find(".app").className).not.toContain("sidebar-hidden");
+    const drawer = app().find("#twr-sidebar");
+    expect(drawer.getAttribute("role")).toBe("dialog");
+    expect(drawer.getAttribute("aria-modal")).toBe("true");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    // Focus goes into it (the orchestrator it shows), and back to ≡ as Esc closes it.
+    expect(
+      drawer.contains(app().document.activeElement as any),
+      "focus in the drawer",
+    ).toBe(true);
+    await keydown("Escape");
+    await app().settle();
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+    expect(app().document.activeElement === toggle, "focus back on ≡").toBe(
+      true,
+    );
+    // Ctrl B opens it, and closes it again from inside it.
+    await keydown("b", { ctrlKey: true });
+    await app().settle();
+    expect(app().find("#twr-sidebar").getAttribute("role")).toBe("dialog");
+    await keydown("b", { ctrlKey: true });
+    await app().settle();
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+    // Neither Needs you nor the grid nor a per-workspace New thread is in it any more.
+    const sidebar = app().find("#twr-sidebar").textContent;
+    expect(sidebar).not.toContain("Needs you");
+    expect(sidebar).not.toContain("Thread grid");
+    expect(app().all('.sidebar [aria-label="New thread"]')).toHaveLength(0);
+  });
+
+  it("has one header: workspace, orchestrator, ⌘K and ⋯ with New thread", async () => {
+    expect(app().all(".topbar")).toHaveLength(1);
+    expect(app().all(".conversation-heading")).toHaveLength(0);
+    expect(app().find(".topbar h1").textContent).toBe("Orchestrator");
+    expect(
+      app().find(".workspace-menu summary").getAttribute("aria-label"),
+    ).toBe("Workspace default: switch workspace");
+    // New thread is no button of the bar's: the ⋯ menu (and ⌘K) has it.
+    expect(
+      app()
+        .all(".topbar button")
+        .filter((b) => b.textContent.includes("New thread"))
+        .every((b) => b.closest(".actions-menu-items")),
+    ).toBe(true);
+    const menu = app().find(
+      ".conversation-menu .actions-menu-items",
+    ).textContent;
+    for (const item of [
+      "New thread",
+      "Search conversations",
+      "Thread grid",
+      "Open shell",
+      "Show tool calls",
+    ])
+      expect(menu).toContain(item);
+    await app().click(app().find('.topbar [aria-label="Commands"]'));
+    expect(app().find("[role=dialog]").textContent).toContain("Thread grid");
+  });
+
+  it("counts every workspace's requests on the workspace menu", async () => {
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+      request({ attn_id: "a2", thread: "hub", reason: "question" }),
+    ]);
+    const summary = app().find(".workspace-menu summary");
+    expect(summary.getAttribute("aria-label")).toBe(
+      "Workspace default, 2 waiting on you: switch workspace",
+    );
+    expect(summary.textContent).toContain("2");
+    expect(
+      app().find(".workspace-menu .actions-menu-items button", "default")
+        .textContent,
+    ).toContain("2 waiting on you");
+  });
+
+  it("shows the crew: a chip per worker, waiting first, that opens its details", async () => {
+    await app().live(
+      "default",
+      [
+        ...views.default,
+        thread({ id: "w3", name: "runner", status: "running" }),
+      ],
+      [request({ attn_id: "a1", thread: "w2" })],
+    );
+    const chips = app()
+      .all(".crew .crew-chip")
+      .filter((chip) => !chip.className.includes("crew-more"));
+    expect(chips.map((chip) => chip.getAttribute("aria-label"))).toEqual([
+      "tester, needs you: permission",
+      "runner, working",
+      "builder, idle",
+    ]);
+    expect(app().find(".crew").textContent).not.toContain("orchestrator");
+    await app().click(chips[0]);
+    expect(app().find("#twr-inspector").getAttribute("aria-label")).toBe(
+      "Thread details: tester",
+    );
+    expect(
+      app().find(".crew .crew-chip", "tester").getAttribute("aria-expanded"),
+    ).toBe("true");
+    // The conversation stays the orchestrator's.
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+    await app().click(app().find(".crew .crew-chip", "tester"));
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+  });
+
+  it("docks every request in the workspace, not only the open conversation's", async () => {
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1", summary: "Run npm test" }),
+      request({
+        attn_id: "a2",
+        thread: "hub",
+        reason: "question",
+        summary: "Which branch?",
+        options: [],
+      }),
+    ]);
+    await app().talkTo("tester");
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message tester directly",
+    );
+    const dock = () => app().find(".attention-dock");
+    expect(dock().textContent).toContain("1 of 2");
+    expect(dock().textContent).toContain("builder");
+    expect(dock().textContent).toContain("Run npm test");
+    await app().click(
+      app().find('.attention-dock [aria-label="Next request"]'),
+    );
+    expect(dock().textContent).toContain("2 of 2");
+    expect(dock().textContent).toContain("Which branch?");
+    // Expanded, it is Needs you: every request as a card; Esc folds it back.
+    await app().click(app().find(".attention-dock-expand"));
+    expect(app().all(".attention-dock.expanded .needs-inbox")).toHaveLength(1);
+    expect(app().all(".attention-dock.expanded .attention-card")).toHaveLength(
+      2,
+    );
+    await keydown("Escape");
+    await app().settle();
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    // Nothing waiting: no dock.
+    await app().live("default", views.default, []);
+    expect(app().all(".attention-dock")).toHaveLength(0);
+  });
+
+  it("tints a worker's header with the way back, and drops the reports list", async () => {
+    await app().live(
+      "default",
+      views.default.map((t) =>
+        t.id === "w1"
+          ? { ...t, status: "done", last_report: { summary: "Built it" } }
+          : t,
+      ),
+    );
+    expect(app().all(".reports")).toHaveLength(0);
+    expect(app().document.body.textContent).not.toContain(
+      "Latest thread reports",
+    );
+    await app().talkTo("builder");
+    const header = app().find(".topbar");
+    expect(header.className).toContain("diving");
+    expect(app().find(".topbar h1").textContent).toBe("builder");
+    expect(
+      app()
+        .find('.topbar [aria-label="Back to orchestrator"]')
+        .getAttribute("aria-keyshortcuts"),
+    ).toBe("Escape");
+    await keydown("Escape");
+    await app().settle();
+    expect(app().find(".topbar").className).not.toContain("diving");
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+  });
+
+  it("keeps the page behind the open drawer inert, all but its scrim", async () => {
+    const main = app().find(".main-shell") as any;
+    expect(main.inert).toBeFalsy();
+    await app().drawer();
+    expect(main.inert).toBe(true);
+    expect((app().find(".sidebar-backdrop") as any).inert).toBeFalsy();
+    expect((app().find("#twr-sidebar") as any).inert).toBeFalsy();
+    await app().click(app().find(".sidebar-backdrop"));
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+    expect(main.inert).toBe(false);
+  });
+
+  it("closes the drawer as you go somewhere from it, at any width", async () => {
+    // A wide window: the thread whose details are open, its card selected in the drawer.
+    expect(window.innerWidth).toBeGreaterThan(800);
+    await app().click(app().find(".crew .crew-chip", "builder"));
+    await app().drawer();
+    const card = app().find(".sidebar .thread-card", "builder");
+    expect(card.className).toContain("selected");
+    // Enter on it opens its conversation (no click reaches the drawer) and closes it.
+    await app().act(async () => {
+      press(card, "Enter");
+    });
+    await app().settle();
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message builder directly",
+    );
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+    // The orchestrator from it, too.
+    await app().drawer();
+    await app().click(
+      app().find("[data-workspace=default] .workspace-orchestrator"),
+    );
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+  });
+
+  it("opens Needs you from the ⋯ menu with nothing waiting here, and folds it as you go elsewhere", async () => {
+    const needsYou = () =>
+      app().find(".conversation-menu .actions-menu-items button", "Needs you");
+    // No request here: no dock to expand, but the menu opens Needs you all the same.
+    expect(app().all(".attention-dock")).toHaveLength(0);
+    await app().click(needsYou());
+    expect(app().all(".attention-dock.expanded .needs-inbox")).toHaveLength(1);
+    expect(needsYou().getAttribute("aria-pressed")).toBe("true");
+    await app().click(needsYou());
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    // Open over a worker's conversation: back to the orchestrator folds it.
+    await app().talkTo("builder");
+    await app().click(needsYou());
+    expect(app().all(".attention-dock.expanded")).toHaveLength(1);
+    await app().click(
+      app().find('.topbar [aria-label="Back to orchestrator"]'),
+    );
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    // Opening again the worker already open folds it.
+    await app().talkTo("builder");
+    await app().click(needsYou());
+    await app().talkTo("builder");
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    // So does the sidebar's Orchestrator, and a switch to another workspace.
+    await app().click(needsYou());
+    await app().drawer();
+    await app().click(
+      app().find("[data-workspace=default] .workspace-orchestrator"),
+    );
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    await app().click(needsYou());
+    await app().switchTo("other");
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+  });
+
+  it("names the page a worker's way back goes to", async () => {
+    await app().talkTo("builder");
+    expect(
+      app().all('.topbar [aria-label="Back to orchestrator"]'),
+    ).toHaveLength(1);
+    // The grid, opened over the worker's conversation, goes back to it.
+    await app().click(
+      app().find(
+        ".conversation-menu .actions-menu-items button",
+        "Thread grid",
+      ),
+    );
+    const back = app().find('.topbar [aria-label="Back to builder"]');
+    expect(back.textContent).toContain("builder");
+    await app().click(back);
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message builder directly",
+    );
+  });
+
+  it("keeps one header menu open at a time, and closes them as the drawer opens", async () => {
+    const workspaceMenu = app().find(".workspace-menu");
+    const moreMenu = app().find(".conversation-menu");
+    workspaceMenu.setAttribute("open", "");
+    // A press in the other menu closes the first.
+    await app().act(async () => {
+      moreMenu
+        .querySelector("summary")!
+        .dispatchEvent(new FakeEvent("pointerdown", { bubbles: true }));
+    });
+    expect(workspaceMenu.hasAttribute("open")).toBe(false);
+    // Esc closes every one open.
+    workspaceMenu.setAttribute("open", "");
+    moreMenu.setAttribute("open", "");
+    await keydown("Escape");
+    expect(workspaceMenu.hasAttribute("open")).toBe(false);
+    expect(moreMenu.hasAttribute("open")).toBe(false);
+    // Ctrl B opens the drawer over the page: a menu open on it closes.
+    moreMenu.setAttribute("open", "");
+    await keydown("b", { ctrlKey: true });
+    await app().settle();
+    expect(app().find("#twr-sidebar").getAttribute("role")).toBe("dialog");
+    expect(moreMenu.hasAttribute("open")).toBe(false);
+  });
+
+  it("points to requests waiting in other workspaces and hubs from the header", async () => {
+    await mounted.unmount();
+    mounted = await mount({
+      inboxSources: [
+        {
+          hubId: "composer-test",
+          hubName: "Test hub",
+          workspace: "other",
+          threads: views.other,
+          attention: [request({ attn_id: "x1", thread: "hub" })] as any,
+        },
+        {
+          hubId: "laptop",
+          hubName: "Laptop",
+          workspace: "default",
+          threads: [],
+          attention: [
+            request({ attn_id: "y1", thread: "hub" }),
+            request({ attn_id: "y2", thread: "hub" }),
+          ] as any,
+        },
+      ],
+    });
+    expect(app().all(".topbar-needs-you")).toHaveLength(0);
+    // The desktop's beat reads every workspace's requests.
+    await app().act(async () =>
+      app().host.emit({ type: "inbox-poll" } as DesktopEvent),
+    );
+    await app().settle();
+    const button = app().find(".topbar-needs-you");
+    expect(button.getAttribute("aria-label")).toBe(
+      "Needs you: 3 waiting in other workspaces and hubs",
+    );
+    await app().click(button);
+    expect(app().all(".attention-dock.expanded .needs-inbox")).toHaveLength(1);
+    expect(app().all(".topbar-needs-you")).toHaveLength(0);
+  });
+
+  it("reads the other workspaces while a foldable's left pane shows the sidebar", async () => {
+    await mounted.unmount();
+    mounted = await mount({ mobile: true, fold: "vertical" });
+    // Never opened as a drawer, yet on screen: it keeps every workspace current.
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+    expect(app().host.inboxReads).toBeGreaterThan(0);
+    expect(app().find("#twr-sidebar").getAttribute("role")).toBeNull();
+  });
+
+  it("opens a phone's Needs you from the header's badge, as the dock's expanded view", async () => {
+    await mounted.unmount();
+    mounted = await mount({ phone: true });
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    const badge = () => app().find(".topbar-badge");
+    expect(badge().getAttribute("aria-label")).toBe("Needs you: 1 waiting");
+    expect(badge().getAttribute("aria-pressed")).toBe("false");
+    await app().click(badge());
+    expect(badge().getAttribute("aria-pressed")).toBe("true");
+    expect(app().all(".attention-dock.expanded .needs-inbox")).toHaveLength(1);
+    await app().click(badge());
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    expect(app().all(".attention-dock")).toHaveLength(1);
+  });
+});
+
+describe("the worker drawer", () => {
+  const at = "2026-11-17T12:00:00Z";
+  const transcripts: Record<string, Json[]> = {
+    // The orchestrator's conversation: a hub update about tester, in tester's box.
+    orch: [
+      {
+        id: "o1",
+        thread: "orch",
+        seq: 3,
+        turn: 1,
+        ts: at,
+        kind: "conversation.update",
+        data: { about_thread: "w2", text: "tester finished the suite" },
+      },
+    ],
+    w2: [
+      {
+        id: "t1",
+        thread: "w2",
+        seq: 5,
+        turn: 1,
+        ts: at,
+        kind: "turn.started",
+        data: { from: "orchestrator", prompt: "Run the suite" },
+      },
+      {
+        id: "t2",
+        thread: "w2",
+        seq: 6,
+        turn: 1,
+        ts: at,
+        kind: "agent.text",
+        data: { text: "All 12 tests pass." },
+      },
+    ],
+  };
+  beforeEach(async () => {
+    vi.resetModules();
+    mounted = await mount({
+      rpc: (method, params) =>
+        method === "thread.transcript"
+          ? Promise.resolve({
+              events: (transcripts[params.thread] || []).filter(
+                (event) => event.seq > (params.since_seq ?? -1),
+              ),
+              turn: 1,
+              more: false,
+              next: 10,
+            })
+          : undefined,
+    });
+  });
+  afterEach(async () => {
+    await mounted.unmount();
+  });
+  const drawer = () => app().find("#twr-inspector");
+  const escape = (from: FakeElement) =>
+    app().act(async () => void press(from, "Escape"));
+
+  it("opens from a crew chip on what the worker says, and gives focus back to the chip", async () => {
+    const chip = app().find(".crew .crew-chip", "tester");
+    await app().click(chip);
+    expect(drawer().getAttribute("aria-label")).toBe("Thread details: tester");
+    // Its header: name, state, ⤢ and ✕.
+    expect(app().find("#twr-inspector h2").textContent).toBe("tester");
+    expect(app().find("#twr-inspector .worker-status").textContent).toMatch(
+      /idle/,
+    );
+    app().find(
+      '#twr-inspector [aria-label="Open tester\'s whole conversation"]',
+    );
+    // On the transcript, its live tail, focused.
+    const tabs = app().all('#twr-inspector [role="tab"]');
+    expect(tabs.map((tab) => tab.textContent)).toEqual([
+      "Transcript",
+      "Details & loops",
+    ]);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(app().document.activeElement === tabs[0], "focus on the tab").toBe(
+      true,
+    );
+    const tail = app().find("#twr-inspector .worker-tail").textContent;
+    expect(tail).toContain("Run the suite");
+    expect(tail).toContain("All 12 tests pass.");
+    // Esc closes it, and focus is back on the chip.
+    await escape(tabs[0]);
+    await app().settle();
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(
+      app().document.activeElement === app().find(".crew .crew-chip", "tester"),
+      "focus back on the chip",
+    ).toBe(true);
+    // ✕ does the same.
+    await app().click(app().find(".crew .crew-chip", "tester"));
+    await app().click(
+      app().find('#twr-inspector [aria-label="Close thread details"]'),
+    );
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(
+      app().document.activeElement === app().find(".crew .crew-chip", "tester"),
+      "focus back on the chip after ✕",
+    ).toBe(true);
+  });
+
+  it("switches to Details & loops, and sends a direct message as the composer does", async () => {
+    await app().click(app().find(".crew .crew-chip", "tester"));
+    await app().click(app().find('#twr-inspector [role="tab"]', "Details"));
+    expect(
+      app()
+        .find('#twr-inspector [role="tab"]', "Details")
+        .getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(app().all("#twr-inspector .worker-tail")).toHaveLength(0);
+    await app().click(app().find('#twr-inspector [role="tab"]', "Transcript"));
+    const reply = app().find(
+      '#twr-inspector textarea[aria-label="Message tester directly"]',
+    ) as FakeTextArea;
+    await app().act(async () => typeInto(reply, "Run it again"));
+    await app().act(async () => void press(reply, "Enter"));
+    await app().settle();
+    expect(app().host.sent).toContainEqual({
+      method: "thread.send",
+      params: expect.objectContaining({ thread: "w2", prompt: "Run it again" }),
+    });
+    expect(reply.value).toBe("");
+    // The orchestrator's message box is untouched.
+    expect(app().box().value).toBe("");
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+  });
+});
+
+describe("reading aloud away from the conversation", () => {
+  afterEach(async () => {
+    await mounted.unmount();
+  });
+
+  it("offers Quiet in the header while this computer reads, on a page without the dock", async () => {
+    vi.resetModules();
+    mounted = await mount({ speaker: true });
+    const ops: string[] = [];
+    const host = app().host as any;
+    const real = host.voiceSpeaker;
+    host.voiceSpeaker = async (op: string) => {
+      ops.push(op);
+      return real(op);
+    };
+    const speaking = (playing: boolean) =>
+      app().act(async () =>
+        app().host.emit({
+          type: "voice-speaker",
+          speaker: {
+            running: true,
+            active: true,
+            device: "computer",
+            name: "desktop",
+            playing,
+            paused: false,
+            queued: 0,
+          },
+        } as DesktopEvent),
+      );
+    // In the conversation, the dock is Quiet: nothing in the header.
+    await speaking(true);
+    await app().settle();
+    expect(app().all(".voice-dock button.voice-quiet")).toHaveLength(1);
+    expect(app().all(".topbar .speaking-indicator")).toHaveLength(0);
+    // The grid: no dock, and the reading goes on: Quiet is in the header.
+    const grid = () =>
+      app().click(
+        app().find(
+          ".conversation-menu .actions-menu-items button",
+          "Thread grid",
+        ),
+      );
+    await grid();
+    await app().settle();
+    expect(app().all(".thread-grid")).toHaveLength(1);
+    expect(app().all(".voice-dock")).toHaveLength(0);
+    await app().click(app().find(".topbar .speaking-indicator"));
+    expect(ops).toContain("silence");
+    await speaking(false);
+    await app().settle();
+    expect(app().all(".topbar .speaking-indicator")).toHaveLength(0);
+    // Back in the conversation, the dock knows it stopped (and knew it read before).
+    await grid();
+    await app().settle();
+    expect(app().find(".voice-dock").getAttribute("data-state")).not.toBe(
+      "speaking",
+    );
+  });
+});
+
+describe("the worker drawer, at its edges", () => {
+  const at = "2026-11-17T12:00:00Z";
+  const turn = [
+    {
+      id: "t1",
+      thread: "w2",
+      seq: 5,
+      turn: 1,
+      ts: at,
+      kind: "turn.started",
+      data: { from: "orchestrator", prompt: "Run the suite" },
+    },
+    {
+      id: "t2",
+      thread: "w2",
+      seq: 6,
+      turn: 1,
+      ts: at,
+      kind: "agent.text",
+      data: { text: "All 12 tests pass.", final: true },
+    },
+  ];
+  /** What a test answers before the drawer's defaults: `undefined` falls through. */
+  let answer: ((method: string, params: Json) => unknown) | undefined;
+  /** Every call the app made, in order. */
+  let calls: { method: string; params: Json }[] = [];
+  const start = async (options: Parameters<typeof mount>[0] = {}) => {
+    vi.resetModules();
+    calls = [];
+    mounted = await mount({
+      ...options,
+      rpc: (method, params) => {
+        calls.push({ method, params });
+        const own = answer?.(method, params);
+        if (own !== undefined) return Promise.resolve(own as Json);
+        if (method === "thread.transcript")
+          return Promise.resolve({
+            events: params.thread === "w2" ? turn : [],
+            turn: 1,
+            more: false,
+            next: params.thread === "w2" ? 6 : 0,
+          });
+        if (method === "thread.events")
+          return Promise.resolve({
+            events: [],
+            more: false,
+            next: params.since_seq,
+          });
+        return undefined;
+      },
+    });
+  };
+  afterEach(async () => {
+    answer = undefined;
+    await mounted.unmount();
+  });
+  const drawer = () => app().find("#twr-inspector");
+  const open = (name = "tester") =>
+    app().click(app().find(".crew .crew-chip", name));
+  const reply = () =>
+    app().find(
+      '#twr-inspector textarea[aria-label="Message tester directly"]',
+    ) as FakeTextArea;
+  const write = async (text: string) => {
+    await app().act(async () => typeInto(reply(), text));
+  };
+  const enter = async (init: Record<string, unknown> = {}) => {
+    await app().act(async () => void press(reply(), "Enter", init));
+    await app().settle();
+  };
+  const sends = () => calls.filter((c) => c.method === "thread.send");
+  const of = (method: string) => calls.filter((c) => c.method === method);
+
+  it("sends the reply's text alone, leaving files staged in the worker's message box", async () => {
+    await start({ uploads: true });
+    await app().talkTo("tester");
+    const input = app().find(".attachment-button input") as FakeElement & {
+      files: unknown[];
+    };
+    input.files = [
+      {
+        name: "notes.txt",
+        size: 5,
+        type: "text/plain",
+        slice: () => ({ text: async () => "hello" }),
+      },
+    ];
+    await app().act(async () => {
+      input.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+    });
+    await app().wait(50);
+    // Back to the orchestrator, then tester's drawer.
+    await app().press("Escape");
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+    await open();
+    await write("Run it again");
+    await enter();
+    expect(app().host.sent).toEqual([
+      {
+        method: "thread.send",
+        params: expect.objectContaining({
+          thread: "w2",
+          prompt: "Run it again",
+        }),
+      },
+    ]);
+    // The file is still in tester's message box, for a message from there.
+    await app().talkTo("tester");
+    expect(
+      app()
+        .all(".composer-attachments li")
+        .map((li) => li.textContent)
+        .join(),
+    ).toContain("notes.txt");
+  });
+
+  it("refuses / and ! lines in so many words, and never runs them there", async () => {
+    await start();
+    await open();
+    await write("!rm -rf build");
+    await enter();
+    expect(of("shell.run")).toEqual([]);
+    expect(sends()).toEqual([]);
+    expect(app().document.body.textContent).toContain(
+      "Commands and shell lines go in the message box",
+    );
+    // Still in the reply, to move or change.
+    expect(reply().value).toBe("!rm -rf build");
+  });
+
+  it("sends on Enter as the message box does: not while an input method composes", async () => {
+    await start();
+    await open();
+    await write("Run it again");
+    await enter({ keyCode: 229 });
+    expect(sends()).toEqual([]);
+    await enter({ shiftKey: true });
+    expect(sends()).toEqual([]);
+    await enter();
+    expect(sends()).toHaveLength(1);
+  });
+
+  it("makes a new line of Enter on a phone, as the message box does", async () => {
+    await start({ mobile: true });
+    await open();
+    await write("Run it again");
+    await enter();
+    expect(sends()).toEqual([]);
+    expect(reply().value).toBe("Run it again");
+  });
+
+  it("says a reply to a busy worker is queued, and takes it back from the drawer", async () => {
+    await start();
+    answer = (method, params) => {
+      if (method !== "thread.send") return undefined;
+      app().host.queues.w2 = [{ ref: 7, prompt: params.prompt, mine: true }];
+      return { thread: "w2", queued: 7, ref: 7, turn: null, pending: 1 };
+    };
+    await open();
+    await write("Run it again");
+    await enter();
+    expect(reply().value).toBe("");
+    expect(app().find("#twr-inspector .worker-reply-outcome").textContent).toBe(
+      "Queued: tester gets it after its current turn.",
+    );
+    // Its queue, with Take back: the words go back into the reply.
+    const queue = app().find("#twr-inspector .queue");
+    expect(queue.textContent).toContain("Run it again");
+    await app().click(app().find("#twr-inspector .queue button", "Take back"));
+    expect(of("message.withdraw").at(-1)!.params).toEqual({
+      thread: "w2",
+      ref: 7,
+    });
+    expect(reply().value).toBe("Run it again");
+    // The orchestrator's message box is untouched.
+    expect(app().box().value).toBe("");
+  });
+
+  it("reads on past what it read, the text as it is written, and at once when the worker starts", async () => {
+    await start();
+    const pages: Json[] = [
+      {
+        events: [
+          {
+            id: "d1",
+            thread: "w2",
+            seq: 9,
+            turn: 2,
+            ts: at,
+            kind: "agent.text",
+            data: { text: "Rerunning ", delta: true },
+          },
+        ],
+        more: true,
+        next: 9,
+      },
+      {
+        events: [
+          {
+            id: "d2",
+            thread: "w2",
+            seq: 11,
+            turn: 2,
+            ts: at,
+            kind: "agent.text",
+            data: { text: "the suite", delta: true },
+          },
+        ],
+        more: false,
+        next: 11,
+      },
+    ];
+    answer = (method) =>
+      method === "thread.events" ? pages.shift() : undefined;
+    await open();
+    expect(drawer().textContent).toContain("All 12 tests pass.");
+    expect(of("thread.events")).toEqual([]);
+    // It starts working: read now, not ten seconds later; a page with more after it is
+    // followed at once.
+    await app().live(
+      "default",
+      views.default.map((t) =>
+        t.id === "w2" ? { ...t, status: "running" } : { ...t },
+      ),
+    );
+    expect(of("thread.events").map((c) => c.params.since_seq)).toEqual([6, 9]);
+    expect(app().find("#twr-inspector .worker-tail").textContent).toContain(
+      "Rerunning the suite",
+    );
+    // A direct reply reads again at once, from past every row read.
+    await write("And the docs");
+    await enter();
+    expect(of("thread.events").map((c) => c.params.since_seq)).toEqual([
+      6, 9, 11,
+    ]);
+  });
+
+  it("tries a failed first read again, never from the thread's first turn", async () => {
+    await start();
+    let failures = 1;
+    answer = (method) => {
+      if (method === "thread.transcript" && failures > 0) {
+        failures--;
+        return Promise.reject(new Error("hub busy"));
+      }
+      return undefined;
+    };
+    await open();
+    expect(app().find("#twr-inspector .worker-tail").textContent).toContain(
+      "hub busy",
+    );
+    await app().wait(1600);
+    expect(app().find("#twr-inspector .worker-tail").textContent).toContain(
+      "All 12 tests pass.",
+    );
+    expect(of("thread.events")).toEqual([]);
+    expect(
+      of("thread.transcript").filter((c) => c.params.since_seq === 0),
+    ).toEqual([]);
+  });
+
+  it("reads nothing while the page is hidden, and reads at once as it shows", async () => {
+    await start();
+    await open();
+    app().document.hidden = true;
+    await app().live(
+      "default",
+      views.default.map((t) =>
+        t.id === "w2" ? { ...t, status: "running" } : { ...t },
+      ),
+    );
+    expect(of("thread.events")).toEqual([]);
+    app().document.hidden = false;
+    await app().act(async () => {
+      app().document.dispatchEvent(new FakeEvent("visibilitychange"));
+    });
+    await app().settle();
+    expect(of("thread.events")).toHaveLength(1);
+  });
+
+  it("gives focus back to what opened it on Esc from outside the drawer too", async () => {
+    await start();
+    await open();
+    // Focus in the orchestrator's message box, beside the open drawer.
+    app().box().focus();
+    await app().press("Escape");
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(
+      app().document.activeElement === app().find(".crew .crew-chip", "tester"),
+      "focus back on the chip",
+    ).toBe(true);
+  });
+
+  it("lands focus on its close button when it has no tabs (the worker's own conversation)", async () => {
+    await start();
+    await app().talkTo("tester");
+    await app().click(app().find('[aria-label="Show thread details"]'));
+    expect(app().all('#twr-inspector [role="tab"]')).toHaveLength(0);
+    expect(
+      app().document.activeElement ===
+        app().find('#twr-inspector [aria-label="Close thread details"]'),
+      "focus on ✕",
+    ).toBe(true);
+  });
+});
+
 describe("thread navigation", () => {
   beforeEach(async () => {
     vi.resetModules();
@@ -1179,7 +2132,13 @@ describe("thread navigation", () => {
   });
 
   it("opens a conversation from the Threads grid on one click", async () => {
-    await app().click(app().find(".primary-nav button", "Thread grid"));
+    // The grid is the ⋯ menu's (and ⌘G's and the palette's), not the sidebar's any more.
+    await app().click(
+      app().find(
+        ".conversation-menu .actions-menu-items button",
+        "Thread grid",
+      ),
+    );
     await app().click(app().find(".thread-grid .thread-card", "builder"));
     expect(app().box().getAttribute("aria-label")).toBe(
       "Message builder directly",
@@ -1195,12 +2154,14 @@ describe("thread navigation", () => {
         t.id === "w1" ? { ...t, loop_line: "Round 1" } : t,
       ),
     );
+    await app().drawer();
     await app().click(app().find(".sidebar .loop-chip"));
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
     expect(app().find("#twr-inspector").getAttribute("aria-label")).toBe(
       "Thread details: builder",
     );
     await app().talkTo("tester");
+    await app().drawer();
     await app().click(app().find(".sidebar .loop-chip"));
     expect(app().box().getAttribute("aria-label")).toBe(
       "Message tester directly",
@@ -1225,6 +2186,8 @@ describe("thread navigation", () => {
         },
       ],
     });
+    // The drawer reads the other workspaces as it opens.
+    await app().drawer();
     await app().click(
       app().find("[data-workspace=other] .workspace-thread", "remote-builder"),
     );
@@ -1238,6 +2201,7 @@ describe("thread navigation", () => {
   it("preserves mobile's details-first navigation and Enter to talk", async () => {
     await mounted.unmount();
     mounted = await mount({ mobile: true });
+    await app().drawer();
     await app().click(app().find(".sidebar .thread-card", "builder"));
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
     expect(app().find("#twr-inspector").getAttribute("aria-label")).toBe(
@@ -1290,6 +2254,26 @@ describe("the message box", () => {
     expect(renders.app - app0).toBe(0);
   });
 
+  it("redraws only the worker boxes, not the conversation, as a worker's status changes", async () => {
+    await app().settle();
+    const before = renders.conversation;
+    const worked = (status: string, at: string) =>
+      views.default.map((t) =>
+        t.id === "w1" ? { ...t, status, worked_at: at } : { ...t },
+      );
+    await app().live("default", worked("running", "2026-11-17T12:00:00Z"));
+    await app().live("default", worked("idle", "2026-11-17T12:01:00Z"));
+    expect(renders.conversation - before).toBe(0);
+    // A rename is drawn: the conversation takes it.
+    await app().live(
+      "default",
+      views.default.map((t) =>
+        t.id === "w1" ? { ...t, name: "maker" } : { ...t },
+      ),
+    );
+    expect(renders.conversation - before).toBeGreaterThan(0);
+  });
+
   it("keeps a draft for each thread when you switch between them", async () => {
     await app().type("for the orchestrator");
     await app().talkTo("builder");
@@ -1300,7 +2284,7 @@ describe("the message box", () => {
     await app().type("for the builder");
     await app().talkTo("tester");
     expect(app().box().value).toBe("");
-    await app().click(app().find('[aria-label="Return to orchestrator"]'));
+    await app().click(app().find('[aria-label="Back to orchestrator"]'));
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
     expect(app().box().value).toBe("for the orchestrator");
     await app().talkTo("builder");
@@ -1318,11 +2302,14 @@ describe("the message box", () => {
     expect(app().box().value).toBe("in the other workspace");
   });
 
-  it("keeps one of each header control across workspace switches", async () => {
+  it("keeps one of each header and voice dock control across workspace switches", async () => {
     await mounted.unmount();
     mounted = await mount({ speaker: true });
+    // Live reading's switch is in the voice dock now, Usage limits in the header.
     const count = (label: string) =>
-      app().all(`.conversation-actions [aria-label="${label}"]`).length;
+      app().all(
+        `.topbar-actions [aria-label="${label}"], .voice-dock [aria-label="${label}"]`,
+      ).length;
     const readAloud =
       "Automatically read orchestrator replies aloud on this computer";
     const before = [count(readAloud), count("Usage limits")];
@@ -1344,7 +2331,7 @@ describe("the message box", () => {
   it("clears only the sent destination's draft", async () => {
     await app().talkTo("builder");
     await app().type("kept for the builder");
-    await app().click(app().find('[aria-label="Return to orchestrator"]'));
+    await app().click(app().find('[aria-label="Back to orchestrator"]'));
     await app().type("Build the login page");
     await app().press("Enter");
     expect(app().host.sent).toEqual([
@@ -1510,7 +2497,12 @@ describe("the message box, at its edges", () => {
     expect(app().all("#twr-slash-suggestions")).toHaveLength(1);
     await app().press("Escape");
     expect(app().all("#twr-slash-suggestions")).toHaveLength(0);
-    await app().click(app().find(".primary-nav button", "Thread grid"));
+    await app().click(
+      app().find(
+        ".conversation-menu .actions-menu-items button",
+        "Thread grid",
+      ),
+    );
     expect(app().all(".composer textarea")).toHaveLength(0);
     await app().switchTo("default");
     expect(app().box().value).toBe("/");
@@ -1591,11 +2583,13 @@ describe("the message box, at its edges", () => {
     });
     await app().type("held words");
     await app().press("Enter");
+    // Needs you opens: the attention dock's expanded view, above the message box, which
+    // keeps the words.
+    expect(app().all(".attention-dock.expanded")).toHaveLength(1);
     expect(
-      app()
-        .find(".primary-nav button", "Needs you")
-        .getAttribute("aria-current"),
-    ).toBe("page");
+      app().find(".attention-dock-expand").getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(app().box().value).toBe("held words");
     await app().switchTo("default");
     expect(app().box().value).toBe("held words");
   });
@@ -2428,7 +3422,7 @@ describe("usage limits", () => {
 
   it("opens from the header's gauge as a popover, with the way to the Activity page's usage", async () => {
     const gauge = app().find(
-      '.conversation-actions button[aria-label="Usage limits"]',
+      '.topbar-actions button[aria-label="Usage limits"]',
     );
     expect(gauge.getAttribute("aria-expanded")).toBe("false");
     await app().click(gauge);
@@ -2444,7 +3438,7 @@ describe("usage limits", () => {
 
   it("closes the popover with Esc from the gauge too", async () => {
     const gauge = app().find(
-      '.conversation-actions button[aria-label="Usage limits"]',
+      '.topbar-actions button[aria-label="Usage limits"]',
     );
     await app().click(gauge);
     expect(app().all(".usage-popover")).toHaveLength(1);
@@ -2456,7 +3450,7 @@ describe("usage limits", () => {
 
   it("closes the popover when the focus moves outside it", async () => {
     const gauge = app().find(
-      '.conversation-actions button[aria-label="Usage limits"]',
+      '.topbar-actions button[aria-label="Usage limits"]',
     );
     await app().click(gauge);
     expect(app().all(".usage-popover")).toHaveLength(1);
@@ -2905,7 +3899,7 @@ describe("a thread action's form", () => {
     (select.querySelectorAll("option").find((o) => (o as any).selected) as any)
       ?.value;
   const fromPalette = async (title: string) => {
-    await app().click(app().find(".sidebar-footer button", "Commands"));
+    await app().click(app().find('.topbar [aria-label="Commands"]'));
     await app().click(app().find(".palette-options [role=option]", title));
   };
 
@@ -3042,7 +4036,8 @@ describe("messages put back in the box stay messages", () => {
     await app().type("/open orchestrator");
     await app().press("Enter");
     // Its main conversation, not a thread's: no way back to it, sent with `say`.
-    expect(app().all(".destination-symbol.worker").length).toBe(0);
+    expect(app().all(".topbar.diving").length).toBe(0);
+    expect(app().all('[aria-label="Back to orchestrator"]').length).toBe(0);
     await app().type("hello");
     await app().press("Enter");
     expect(app().host.sent.map((s) => s.method)).toEqual(["say"]);
@@ -3076,7 +4071,7 @@ describe("messages put back in the box stay messages", () => {
       },
     });
     const menuItem = (label: string) =>
-      app().find(".conversation-actions .actions-menu-items button", label);
+      app().find(".conversation-menu .actions-menu-items button", label);
     // The one place for a model: the message box's picker, not a form.
     await app().click(menuItem("Model & runtime…"));
     expect(app().all(".model-picker-popup").length).toBe(1);
@@ -3422,5 +4417,1279 @@ describe("the notice for a hub on another engine", () => {
       engineHubs: [],
     });
     expect(notice()).toHaveLength(0);
+  });
+});
+
+/* A phone (docs/mobile.md): one screen with no tab bar. The Talk button in the thumb zone
+ * (tap: hands-free and its sheet; hold: dictation into the message box), ⌨ Type for the
+ * box (kept per device), the header's badge and ⋯ for what the tabs held. */
+describe("the phone's single screen", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+  afterEach(async () => {
+    await mounted.unmount();
+  });
+  const request = (fields: Partial<Json>): Json => ({
+    revision: 1,
+    reason: "permission",
+    summary: "Run npm test",
+    options: ["allow", "deny"],
+    ...fields,
+  });
+  const voiceEvent = async (event: NativeVoiceEvent) => {
+    await app().act(async () => app().host.voiceEvent(event));
+    await app().settle();
+  };
+  const talk = () => app().find("[data-voice-talk]");
+  const sheet = () => app().all(".hands-free-sheet");
+  /** A pointer event on `node`; the fake DOM's boxes are all at 0,0, so (0, 0) is over
+   * the button and anything else is off it. */
+  const pointer = async (
+    node: FakeElement,
+    type: string,
+    init: Record<string, unknown> = {},
+  ) => {
+    await app().act(async () => {
+      node.dispatchEvent(
+        new FakeEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          button: 0,
+          clientX: 0,
+          clientY: 0,
+          ...init,
+        }),
+      );
+    });
+    await app().settle();
+  };
+  /** The decision buttons count as on screen as soon as they are drawn (the fake DOM has no
+   * layout to observe): the 600 ms guard counts from there. */
+  const visibleButtons = () => {
+    class Visible {
+      constructor(
+        private callback: (
+          entries: { isIntersecting: boolean; target: unknown }[],
+        ) => void,
+      ) {}
+      observe(target: unknown) {
+        this.callback([{ isIntersecting: true, target }]);
+      }
+      disconnect() {}
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+    }
+    const before = (window as any).IntersectionObserver;
+    (window as any).IntersectionObserver = Visible;
+    (globalThis as any).IntersectionObserver = Visible;
+    onTestFinished(() => {
+      (window as any).IntersectionObserver = before;
+      (globalThis as any).IntersectionObserver = before;
+    });
+  };
+  const speaking = (playing: boolean) =>
+    voiceEvent({
+      type: "speaker",
+      speaker: {
+        running: true,
+        playing,
+        paused: false,
+        queued: playing ? 1 : 0,
+      },
+    } as NativeVoiceEvent);
+
+  it("has no tab bar: the Talk row takes the message box's place", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    expect(app().all(".mobile-tabs")).toHaveLength(0);
+    expect(
+      app()
+        .all("nav")
+        .map((nav) => nav.getAttribute("aria-label")),
+    ).not.toContain("Main navigation");
+    const shell = app().find(".app");
+    expect(shell.className).toContain("phone");
+    expect(shell.getAttribute("data-input")).toBe("voice");
+    // The box stays in the page (its draft, its focus) but hidden until ⌨ Type.
+    expect(shell.getAttribute("data-composer")).toBe("hidden");
+    expect(app().all("form.composer")).toHaveLength(1);
+    expect(talk().getAttribute("aria-label")).toBe(
+      "Talk: tap for hands-free, hold to dictate",
+    );
+    expect(app().find(".phone-voice-hint").textContent).toBe(
+      "Hold to talk · tap for hands-free",
+    );
+    // Catch me up takes the row's left place; Dictate, dictation by a plain tap for whoever
+    // can't hold Talk, stays for a keyboard or a screen reader (shown once focused).
+    expect(
+      app()
+        .all(".phone-voice button")
+        .map((button) => button.textContent),
+    ).toEqual(["Catch me up", "", "Type", "Dictate"]);
+    expect(app().find(".phone-voice-dictate").className).toContain(
+      "sr-only-focusable",
+    );
+    expect(app().find(".phone-voice-dictate").getAttribute("aria-label")).toBe(
+      "Dictate a draft",
+    );
+    expect(app().find(".phone-voice", "Type")).toBeTruthy();
+    // The header: ⋯ opens the sheet (the phone's stylesheet hides the ≡).
+    expect(app().all(".topbar .conversation-menu")).toHaveLength(0);
+    expect(app().find(".topbar-more").getAttribute("aria-controls")).toBe(
+      "twr-sidebar",
+    );
+  });
+
+  it("starts hands-free at a tap of Talk, in a full-screen sheet that ✕ leaves", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().click(talk());
+    expect(app().host.voiceOps).toContain("start:hands-free");
+    const [dialog] = sheet();
+    expect(dialog.getAttribute("role")).toBe("dialog");
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    const title = app().document.getElementById(
+      dialog.getAttribute("aria-labelledby")!,
+    );
+    expect(title?.textContent).toBe("Hands-free · default");
+    // The app behind is inert; focus is in the sheet, on ✕.
+    expect((app().find(".app").parentElement as any)?.inert).toBe(true);
+    expect(app().document.activeElement?.getAttribute("aria-label")).toBe(
+      "Stop hands-free voice",
+    );
+    // Listening: what you say so far, in large type.
+    await voiceEvent({ type: "speechStart" });
+    await voiceEvent({ type: "partial", text: "how is the build" });
+    expect(dialog.getAttribute("data-state")).toBe("listening");
+    expect(app().find(".hands-free-say").textContent).toBe("how is the build");
+    await app().click(app().find(".hands-free-close"));
+    expect(sheet()).toHaveLength(0);
+    expect(app().find(".phone-voice").getAttribute("data-state")).toBe("idle");
+  });
+
+  it("makes the whole sheet Quiet while it speaks, but not its buttons", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    await app().click(talk());
+    await speaking(true);
+    expect(sheet()[0].getAttribute("data-state")).toBe("speaking");
+    expect(app().find(".hands-free-quiet").textContent).toBe(
+      "Tap anywhere: Quiet",
+    );
+    const quiets = () =>
+      app().host.voiceOps.filter((op) => op === "speaker:silence").length;
+    // The request, one large card with its buttons (no note: it walks).
+    const card = app().find(".hands-free-card .attention-card");
+    expect(card.textContent).toContain("Run npm test");
+    // A tap on its Allow is the card's (its 600 ms guard holds it), never Quiet.
+    await app().click(
+      app().find(".hands-free-card .attention-options button", "Allow"),
+    );
+    expect(quiets()).toBe(0);
+    expect(app().host.sent).toEqual([]);
+    // A tap anywhere else is.
+    await app().click(app().find(".hands-free-orb"));
+    expect(quiets()).toBe(1);
+    await app().click(app().find(".hands-free-quiet"));
+    expect(quiets()).toBe(2);
+    // Not while it listens: a stray tap does nothing.
+    await speaking(false);
+    await app().click(app().find(".hands-free-orb"));
+    expect(quiets()).toBe(2);
+  });
+
+  it("keeps the dock's card from answering while the sheet covers it", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    // The decision buttons are on screen as soon as they are drawn (the fake DOM has no
+    // layout to observe): the guard counts from there.
+    class Visible {
+      constructor(
+        private callback: (
+          entries: { isIntersecting: boolean; target: unknown }[],
+        ) => void,
+      ) {}
+      observe(target: unknown) {
+        this.callback([{ isIntersecting: true, target }]);
+      }
+      disconnect() {}
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+    }
+    const before = (window as any).IntersectionObserver;
+    (window as any).IntersectionObserver = Visible;
+    (globalThis as any).IntersectionObserver = Visible;
+    onTestFinished(() => {
+      (window as any).IntersectionObserver = before;
+      (globalThis as any).IntersectionObserver = before;
+    });
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    const armed = () =>
+      app()
+        .find(".attention-dock .attention-options")
+        .getAttribute("data-armed");
+    await app().wait(700);
+    expect(armed()).toBe("true");
+    // Behind the sheet it answers nothing, and its 600 ms start again once it goes.
+    await app().click(talk());
+    expect(armed()).toBe("false");
+    await app().click(app().find(".hands-free-close"));
+    expect(armed()).toBe("false");
+    await app().wait(700);
+    expect(armed()).toBe("true");
+  });
+
+  it("dictates at a hold of Talk: what was heard waits in the message box", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await pointer(talk(), "pointerdown");
+    await app().wait(380);
+    expect(app().host.voiceOps).toContain("start:push");
+    expect(app().find(".phone-voice").getAttribute("data-state")).toBe(
+      "listening",
+    );
+    await pointer(talk(), "pointerup");
+    expect(app().host.voiceOps).toContain("stop");
+    await voiceEvent({ type: "final", text: "Run the tests" });
+    expect(sheet()).toHaveLength(0);
+    // The box shows with the draft to edit and Send; the Talk row stays under it.
+    expect(app().find(".app").getAttribute("data-composer")).toBeNull();
+    expect(app().box().value).toBe("Run the tests");
+    expect(app().host.sent).toEqual([]);
+  });
+
+  it("shows the message box at ⌨ Type, and keeps that choice on this device", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().click(app().find(".phone-voice button", "Type"));
+    const shell = app().find(".app");
+    expect(shell.getAttribute("data-input")).toBe("type");
+    expect(shell.getAttribute("data-composer")).toBeNull();
+    expect(app().document.activeElement).toBe(app().box());
+    expect(localStorage.getItem("twr.phone.input")).toBe("type");
+    // The full dock is back above the box, with the way back to Talk.
+    expect(app().all("[data-voice-talk]")).toHaveLength(0);
+    expect(app().all("[data-voice-push]")).toHaveLength(1);
+    await mounted.unmount();
+    vi.resetModules();
+    mounted = await mount({
+      phone: true,
+      voice: true,
+      local: { "twr.phone.input": "type" },
+    });
+    expect(app().find(".app").getAttribute("data-input")).toBe("type");
+    await app().click(app().find('[aria-label="Back to the Talk button"]'));
+    expect(app().find(".app").getAttribute("data-input")).toBe("voice");
+    expect(app().find(".app").getAttribute("data-composer")).toBe("hidden");
+    expect(localStorage.getItem("twr.phone.input")).toBe("voice");
+    expect(app().all("[data-voice-talk]")).toHaveLength(1);
+  });
+
+  it("reaches every place the tab bar did", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    // Chat: the conversation is the one screen.
+    expect(app().all(".conversation-scroll")).toHaveLength(1);
+    // Needs you: the attention dock's card, its expanded view and the header's badge.
+    expect(app().all(".attention-dock .attention-card")).toHaveLength(1);
+    await app().click(app().find(".topbar-badge"));
+    expect(app().all(".attention-dock.expanded")).toHaveLength(1);
+    await app().click(app().find(".topbar-badge"));
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    // Threads: the crew strip opens a worker's peek…
+    await app().click(app().find(".crew .crew-chip", "builder"));
+    expect(app().find("#twr-inspector").getAttribute("aria-label")).toBe(
+      "Thread details: builder",
+    );
+    // …and its scrim closes it.
+    await app().click(app().find(".worker-drawer-scrim"));
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    // More: ⋯ opens the sidebar as a sheet, the header menu's actions first, then the
+    // threads, Manage and Settings.
+    const more = app().find(".topbar-more");
+    await app().click(more);
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+    const drawer = app().find("#twr-sidebar");
+    expect(drawer.getAttribute("role")).toBe("dialog");
+    const actions = app()
+      .all("#twr-sidebar .sidebar-action")
+      .map((node) => node.textContent);
+    expect(actions).toEqual(
+      expect.arrayContaining([
+        "Show tool calls",
+        "Usage limits",
+        "New thread",
+        "Needs you",
+        "Search conversations",
+        "Thread grid",
+      ]),
+    );
+    expect(app().all("#twr-sidebar .thread-card")).toHaveLength(2);
+    // Its Thread grid (the old Threads tab) closes the sheet and opens the grid.
+    await app().click(
+      app().find("#twr-sidebar .sidebar-action", "Thread grid"),
+    );
+    expect(app().find(".app").className).toContain("sidebar-hidden");
+    expect(app().all(".thread-grid, .grid")).not.toHaveLength(0);
+    await app().click(app().find(".topbar-more"));
+    await app().click(app().find("#twr-sidebar .sidebar-action", "Needs you"));
+    expect(app().all(".attention-dock.expanded")).toHaveLength(1);
+    // Settings and Manage are the sheet's, as they were More's.
+    await app().click(app().find(".topbar-more"));
+    expect(
+      app().find("#twr-sidebar .sidebar-footer button", "Settings"),
+    ).toBeTruthy();
+    expect(app().find("#twr-sidebar .manage-nav summary").textContent).toBe(
+      "Manage",
+    );
+  });
+
+  it("opens the conversation for a notification's Brief me, Needs you for a tap", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    const open = (detail: Json) =>
+      app().act(async () => {
+        window.dispatchEvent(
+          new FakeEvent("twr:open-attention", { detail }) as unknown as Event,
+        );
+      });
+    await open({ workspace: "default" });
+    await app().settle();
+    expect(app().all(".attention-dock.expanded")).toHaveLength(1);
+    // Brief me: the orchestrator's conversation (its briefing comes with step 4).
+    await open({ workspace: "default", action: "brief" });
+    await app().settle();
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+  });
+
+  it("starts hands-free only at a tap that stays on Talk", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    const ops = () =>
+      app().host.voiceOps.filter((op) => op.startsWith("start"));
+    // Dragged off before the hold: no tap, no hold, and its click does nothing.
+    await pointer(talk(), "pointerdown");
+    await pointer(talk(), "pointermove", { clientX: 40, clientY: 0 });
+    await pointer(talk(), "pointerup", { clientX: 40, clientY: 0 });
+    await app().click(talk());
+    await app().wait(400);
+    expect(ops()).toEqual([]);
+    expect(sheet()).toHaveLength(0);
+    // A slow drag that wanders a few points at a time never becomes dictation either.
+    await pointer(talk(), "pointerdown");
+    await pointer(talk(), "pointermove", { clientX: 8, clientY: 0 });
+    await pointer(talk(), "pointermove", { clientX: 16, clientY: 0 });
+    await app().wait(400);
+    await pointer(talk(), "pointerup", { clientX: 16, clientY: 0 });
+    await app().click(talk());
+    expect(ops()).toEqual([]);
+    // Lifted where it came down: hands-free, once (its click is the same tap).
+    await pointer(talk(), "pointerdown");
+    await pointer(talk(), "pointerup");
+    await app().click(talk());
+    expect(ops()).toEqual(["start:hands-free"]);
+    expect(sheet()).toHaveLength(1);
+  });
+
+  it("never starts hands-free from a touch that began while it spoke", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await speaking(true);
+    await pointer(talk(), "pointerdown");
+    // The reply ends before the finger lifts: the touch was a Quiet, now with nothing to quiet.
+    await speaking(false);
+    await pointer(talk(), "pointerup");
+    await app().click(talk());
+    await app().wait(400);
+    expect(app().host.voiceOps.filter((op) => op.startsWith("start"))).toEqual(
+      [],
+    );
+    expect(sheet()).toHaveLength(0);
+    // While it speaks, a tap is Quiet.
+    await speaking(true);
+    await pointer(talk(), "pointerdown");
+    await pointer(talk(), "pointerup");
+    await app().click(talk());
+    expect(app().host.voiceOps).toContain("speaker:silence");
+    expect(sheet()).toHaveLength(0);
+  });
+
+  it("cancels a hold dragged off Talk, lost by the system, or outlived by the button", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    /** What the microphone was told since the last push to talk started. */
+    const sinceStart = () => {
+      const ops = app().host.voiceOps;
+      return ops.slice(ops.lastIndexOf("start:push") + 1);
+    };
+    const idle = () =>
+      app().find(".phone-voice").getAttribute("data-state") === "idle";
+    // Slid off before letting go: cancelled, nothing transcribed.
+    await pointer(talk(), "pointerdown");
+    await app().wait(380);
+    expect(app().host.voiceOps).toContain("start:push");
+    await pointer(talk(), "pointermove", { clientX: 60, clientY: -60 });
+    await pointer(talk(), "pointerup", { clientX: 60, clientY: -60 });
+    expect(sinceStart()).toEqual(["cancel"]);
+    expect(idle()).toBe(true);
+    // The system takes the touch (a scroll, a call): cancelled.
+    await pointer(talk(), "pointerdown");
+    await app().wait(380);
+    expect(sinceStart()).toEqual([]);
+    await pointer(talk(), "lostpointercapture");
+    expect(sinceStart()).toEqual(["cancel"]);
+    expect(idle()).toBe(true);
+    // A second finger's lift is not the first's.
+    await pointer(talk(), "pointerdown");
+    await app().wait(380);
+    await pointer(talk(), "pointerdown", { pointerId: 2 });
+    await pointer(talk(), "pointerup", { pointerId: 2 });
+    expect(sinceStart()).toEqual([]);
+    await pointer(talk(), "pointerup");
+    expect(sinceStart()).toEqual(["stop"]);
+    // A press whose button goes (⌨ Type, a turn past 800 points) leaves no timer behind:
+    // nothing starts after it.
+    const starts = app().host.voiceOps.length;
+    await pointer(talk(), "pointerdown");
+    await app().click(app().find(".phone-voice button", "Type"));
+    await app().wait(400);
+    expect(app().host.voiceOps.slice(starts)).not.toContain("start:push");
+  });
+
+  it("dictates by Dictate's plain taps, for a keyboard or a screen reader", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    const dictate = () => app().find(".phone-voice-dictate");
+    await app().click(dictate(), { detail: 0 });
+    expect(app().host.voiceOps).toContain("start:push");
+    expect(dictate().getAttribute("aria-pressed")).toBe("true");
+    expect(dictate().getAttribute("aria-label")).toBe(
+      "Stop dictating: add it to the message box",
+    );
+    await app().click(dictate(), { detail: 0 });
+    expect(app().host.voiceOps).toContain("stop");
+    await voiceEvent({ type: "final", text: "Check the logs" });
+    expect(app().box().value).toBe("Check the logs");
+    expect(sheet()).toHaveLength(0);
+  });
+
+  it("answers a sheet's request only from a press that began once it was armed", async () => {
+    const answers: Json[] = [];
+    mounted = await mount({
+      phone: true,
+      voice: true,
+      rpc: (method, params) => {
+        if (method === "attention.respond") {
+          answers.push(params);
+          return Promise.resolve({});
+        }
+      },
+    });
+    visibleButtons();
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    await app().click(talk());
+    const allow = () =>
+      app().find(".hands-free-card .attention-options button", "Allow");
+    // No number keys on the sheet's card.
+    expect(allow().getAttribute("aria-keyshortcuts")).toBeNull();
+    expect(
+      app()
+        .find(".hands-free-card .attention-card")
+        .getAttribute("aria-keyshortcuts"),
+    ).toBeNull();
+    await app().wait(700);
+    await app().act(
+      async () =>
+        void press(app().find(".hands-free-card .attention-card"), "1"),
+    );
+    expect(answers).toEqual([]);
+    // The card arms afresh: a new revision of the request.
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1", revision: 2 }),
+    ]);
+    await app().wait(350);
+    // Down before 600 ms, up after: the finger came down before the guard let go.
+    await pointer(allow(), "pointerdown");
+    expect(
+      app()
+        .find(".hands-free-card .attention-options")
+        .getAttribute("data-armed"),
+    ).toBe("false");
+    await app().wait(400);
+    expect(
+      app()
+        .find(".hands-free-card .attention-options")
+        .getAttribute("data-armed"),
+    ).toBe("true");
+    await app().click(allow());
+    expect(answers).toEqual([]);
+    // A press that begins armed answers.
+    await pointer(allow(), "pointerdown");
+    await app().click(allow());
+    expect(answers).toMatchObject([
+      { attn_id: "a1", revision: 2, answer: "allow" },
+    ]);
+  });
+
+  it("lets a keyboard or a screen reader answer the sheet's armed request", async () => {
+    const answers: Json[] = [];
+    mounted = await mount({
+      phone: true,
+      voice: true,
+      rpc: (method, params) => {
+        if (method === "attention.respond") {
+          answers.push(params);
+          return Promise.resolve({});
+        }
+      },
+    });
+    visibleButtons();
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    await app().click(talk());
+    const allow = () =>
+      app().find(".hands-free-card .attention-options button", "Allow");
+    // An earlier unarmed tap that never lifted on it holds no later key.
+    await pointer(allow(), "pointerdown");
+    await app().wait(700);
+    await app().act(async () => void press(allow(), "Enter"));
+    await app().click(allow(), { detail: 0 });
+    expect(answers).toMatchObject([{ attn_id: "a1", answer: "allow" }]);
+  });
+
+  it("ends hands-free before Review in message box, which then shows the words", async () => {
+    const calls: Json[] = [];
+    mounted = await mount({
+      phone: true,
+      voice: true,
+      rpc: (method, params) => {
+        if (method === "say") {
+          calls.push(params);
+          return Promise.resolve({ action: "confirm" });
+        }
+      },
+    });
+    await app().click(talk());
+    expect(sheet()).toHaveLength(1);
+    await voiceEvent({ type: "speechStart" });
+    await voiceEvent({ type: "final", text: "allow it" });
+    expect(calls).toHaveLength(1);
+    const review = app().find(
+      ".hands-free-sheet button",
+      "Review in message box",
+    );
+    await app().click(review);
+    // Hands-free is over: no sheet, the page no longer inert, the microphone let go.
+    expect(sheet()).toHaveLength(0);
+    expect(app().find(".phone-voice").getAttribute("data-state")).toBe("idle");
+    expect((app().find(".app").parentElement as any)?.inert).toBeFalsy();
+    // The words wait in the message box, which shows and has the focus.
+    expect(app().find(".app").getAttribute("data-composer")).toBeNull();
+    expect(app().box().value).toBe("allow it");
+    expect(app().document.activeElement).toBe(app().box());
+    expect(calls).toHaveLength(1);
+  });
+
+  it("stacks a dialog over the sheet: the dialog answers, then the sheet again", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().click(talk());
+    const [hands] = sheet();
+    // A dialog opened from the sheet (here a form from the ⋯ actions' code path): one
+    // rendered inside the app, which the sheet made inert.
+    const { openModalLayer } = await import("../shared/a11y");
+    const scrim = app().document.createElement("div");
+    const dialog = app().document.createElement("div");
+    scrim.appendChild(dialog);
+    app().find(".work-area").appendChild(scrim);
+    const appRoot = app().find(".app").parentElement as any;
+    expect(appRoot.inert).toBe(true);
+    let close!: () => void;
+    await app().act(async () => {
+      close = openModalLayer(dialog as any, scrim as any);
+    });
+    // The dialog's ancestors are reachable; the sheet, now under it, is not.
+    expect(appRoot.inert).toBe(false);
+    expect((scrim as any).inert).toBeFalsy();
+    expect((hands as any).inert).toBe(true);
+    await app().act(async () => close());
+    expect((hands as any).inert).toBe(false);
+    expect(appRoot.inert).toBe(true);
+    scrim.remove();
+  });
+
+  it("makes the worker peek modal, and Esc or back steps back through it", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().live("default", views.default, [
+      request({ attn_id: "a1", thread: "w1" }),
+    ]);
+    const escape = async () => {
+      let event!: FakeEvent;
+      await app().act(async () => {
+        event = new FakeEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+          isTrusted: false,
+        });
+        app().document.dispatchEvent(event);
+      });
+      await app().settle();
+      return event.defaultPrevented;
+    };
+    const chip = () => app().find(".crew .crew-chip", "builder");
+    await app().click(chip());
+    const peek = app().find("#twr-inspector");
+    expect(peek.getAttribute("role")).toBe("dialog");
+    expect(peek.getAttribute("aria-modal")).toBe("true");
+    expect(peek.getAttribute("data-sheet")).toBe("true");
+    // The page behind is inert; the scrim, which closes it, is not.
+    expect((app().find(".content-column") as any).inert).toBe(true);
+    expect((app().find(".worker-drawer-scrim") as any).inert).toBeFalsy();
+    // Back (a cancelable Esc at the document): the peek closes, and back goes no further.
+    expect(await escape()).toBe(true);
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect((app().find(".content-column") as any).inert).toBeFalsy();
+    // Needs you expanded: closed by it too.
+    await app().click(app().find(".topbar-badge"));
+    expect(app().all(".attention-dock.expanded")).toHaveLength(1);
+    expect(await escape()).toBe(true);
+    expect(app().all(".attention-dock.expanded")).toHaveLength(0);
+    // Another page: back to the conversation.
+    await app().click(app().find(".topbar-more"));
+    await app().click(
+      app().find("#twr-sidebar .sidebar-action", "Thread grid"),
+    );
+    expect(await escape()).toBe(true);
+    expect(app().all(".thread-grid, .grid")).toHaveLength(0);
+    // Nothing left to step back from: back leaves the app.
+    expect(await escape()).toBe(false);
+  });
+
+  it("closes a worker's peek for a notification's tap or Brief me", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().click(app().find(".crew .crew-chip", "builder"));
+    expect(app().all("#twr-inspector")).toHaveLength(1);
+    await app().act(async () => {
+      window.dispatchEvent(
+        new FakeEvent("twr:open-attention", {
+          detail: { workspace: "default", action: "brief" },
+        }) as unknown as Event,
+      );
+    });
+    await app().settle();
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect((app().find(".content-column") as any).inert).toBeFalsy();
+  });
+
+  it("keeps the message box while it has focus, and skips to Talk while it is hidden", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    const shell = () => app().find(".app");
+    expect(app().find(".skip-link").textContent).toBe("Skip to Talk button");
+    await app().click(app().find(".skip-link"));
+    expect(app().document.activeElement).toBe(talk());
+    // A dictated draft shows the box; backspaced away while editing, it stays.
+    await app().click(app().find(".phone-voice-dictate"), { detail: 0 });
+    await app().click(app().find(".phone-voice-dictate"), { detail: 0 });
+    await voiceEvent({ type: "final", text: "x" });
+    expect(shell().getAttribute("data-composer")).toBeNull();
+    expect(app().document.activeElement).toBe(app().box());
+    await app().act(async () => {
+      app()
+        .box()
+        .dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+    });
+    await app().replace("");
+    await app().settle();
+    expect(shell().getAttribute("data-composer")).toBeNull();
+    expect(app().find(".skip-link").textContent).toBe(
+      "Skip to message composer",
+    );
+    // Focus elsewhere, empty: the Talk row has the thumb zone again.
+    await app().act(async () => {
+      app()
+        .box()
+        .dispatchEvent(
+          new FakeEvent("focusout", { bubbles: true, relatedTarget: talk() }),
+        );
+    });
+    await app().settle();
+    expect(shell().getAttribute("data-composer")).toBe("hidden");
+  });
+
+  it("puts the message box before the Talk row, as they are seen", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    const zone = () =>
+      app()
+        .all("form.composer, .voice-dock")
+        .map((node) => (node.className.includes("composer") ? "box" : "voice"));
+    expect(zone()).toEqual(["box", "voice"]);
+    await app().click(app().find(".phone-voice button", "Type"));
+    expect(zone()).toEqual(["voice", "box"]);
+  });
+
+  it("lays a half-open foldable's panes out as a tablet", async () => {
+    mounted = await mount({ phone: true, voice: true, fold: "vertical" });
+    expect(app().find(".app").className).not.toContain("phone");
+    expect(app().all("[data-voice-talk]")).toHaveLength(0);
+  });
+
+  it("keeps the desktop's layout on a tablet", async () => {
+    mounted = await mount({ mobile: true, voice: true });
+    const shell = app().find(".app");
+    expect(shell.className).not.toContain("phone");
+    expect(shell.getAttribute("data-composer")).toBeNull();
+    expect(app().all("[data-voice-talk]")).toHaveLength(0);
+    expect(app().all("[data-voice-push]")).toHaveLength(1);
+    expect(app().all(".topbar-drawer")).toHaveLength(1);
+    expect(app().all(".topbar .conversation-menu")).toHaveLength(1);
+  });
+});
+
+describe("the sentence read aloud, in the conversation", () => {
+  afterEach(async () => {
+    await mounted.unmount();
+  });
+  const reply = (seq: number, text: string): Json => ({
+    id: `orch:${seq}`,
+    thread: "orch",
+    seq,
+    turn: 1,
+    ts: "2026-12-01T10:00:00Z",
+    kind: "agent.text",
+    data: { text },
+  });
+  const transcript = [
+    {
+      id: "orch:1",
+      thread: "orch",
+      seq: 1,
+      turn: 1,
+      ts: "2026-12-01T10:00:00Z",
+      kind: "turn.started",
+      data: { from: "user", prompt: "How is it going?" },
+    },
+    reply(
+      2,
+      "The api tests pass. **Web** is ready to push.\n\nShall I push it now?",
+    ),
+    reply(3, "Also: the docs build is green."),
+  ];
+  /** The builder's conversation, in its deep dive. */
+  const workerTranscript = [
+    {
+      ...reply(11, "Tests pass on the builder. Shall I push the branch?"),
+      id: "w1:11",
+      thread: "w1",
+    },
+  ];
+  /** The Highlight API (Chromium, Safari 17.2), on the page the app runs in. */
+  const highlights = () => {
+    const registry = new Map<string, any>();
+    const g = globalThis as any;
+    g.CSS = { highlights: registry };
+    g.Highlight = class {
+      ranges: any[];
+      constructor(...ranges: any[]) {
+        this.ranges = ranges;
+      }
+    };
+    (app().document as any).createRange = (): any => ({
+      setStart(node: any, offset: number) {
+        this.start = { node, offset };
+      },
+      setEnd(node: any, offset: number) {
+        this.end = { node, offset };
+      },
+      getBoundingClientRect: () => ({ top: 0, bottom: 0, height: 0 }),
+    });
+    onTestFinished(() => {
+      delete g.CSS;
+      delete g.Highlight;
+    });
+    /** The words highlighted now, and the message they are in. */
+    return () => {
+      const range = registry.get("twr-reading")?.ranges[0];
+      if (!range) return undefined;
+      let words = "";
+      let on = false;
+      const walk = (node: any) => {
+        for (const child of node.childNodes) {
+          if (child.nodeType === 3) {
+            const from = child === range.start.node ? range.start.offset : 0;
+            if (child === range.start.node) on = true;
+            const to =
+              child === range.end.node ? range.end.offset : child.data.length;
+            if (on) words += child.data.slice(from, to);
+            if (child === range.end.node) on = false;
+          } else walk(child);
+        }
+      };
+      const article = range.start.node.parentElement.closest("article");
+      walk(article);
+      return words;
+    };
+  };
+  const desktop = async () => {
+    vi.resetModules();
+    // The conversation's rows are drawn only in a scroller with a height: the fake DOM's
+    // has one here.
+    const create = FakeDocument.prototype.createElement;
+    FakeDocument.prototype.createElement = function (
+      this: FakeDocument,
+      ...args: Parameters<typeof create>
+    ) {
+      const element = create.apply(this, args);
+      let own = 0;
+      Object.defineProperty(element, "clientHeight", {
+        configurable: true,
+        get: () =>
+          String(element.className).includes("conversation-scroll") ? 800 : own,
+        set: (value: number) => {
+          own = value;
+        },
+      });
+      return element;
+    };
+    onTestFinished(() => {
+      FakeDocument.prototype.createElement = create;
+    });
+    mounted = await mount({
+      speaker: true,
+      voice: true,
+      rpc: (method, params) =>
+        method === "thread.transcript"
+          ? Promise.resolve({
+              events: params.thread === "w1" ? workerTranscript : transcript,
+              turn: 1,
+              more: false,
+            })
+          : undefined,
+    });
+  };
+  /** This computer's speaker, as desktop/voice.ts reports it. */
+  const reads = (reading?: Json, playing = !!reading) =>
+    app().act(async () =>
+      app().host.emit({
+        type: "voice-speaker",
+        speaker: {
+          running: true,
+          active: true,
+          device: "computer",
+          name: "desktop",
+          playing,
+          paused: false,
+          queued: 0,
+          ...(reading ? { reading: { workspace: "default", ...reading } } : {}),
+        },
+      } as DesktopEvent),
+    );
+
+  it("highlights the utterance the speaker says, one after another, without redrawing the conversation", async () => {
+    await desktop();
+    const highlighted = highlights();
+    await app().settle();
+    const at = (chunk: number, text: string) =>
+      reads({ thread: "orch", seq: 2, chunk, of: 2, text });
+    await at(1, "The api tests pass. Web is ready to push.");
+    await app().settle();
+    expect(highlighted()).toBe("The api tests pass. Web is ready to push.");
+    // The dock says the sentence, not the start of the message.
+    expect(app().find(".voice-dock-detail").textContent).toBe(
+      "“The api tests pass. Web is ready to push.”",
+    );
+    const before = renders.conversation;
+    const app0 = renders.app;
+    await at(2, "Shall I push it now?");
+    await app().settle();
+    expect(highlighted()).toBe("Shall I push it now?");
+    expect(app().find(".voice-dock-detail").textContent).toBe(
+      "“Shall I push it now?”",
+    );
+    // Neither the conversation nor App drew again for it: the message marks it alone.
+    expect(renders.conversation - before).toBe(0);
+    expect(renders.app - app0).toBe(0);
+    // Words that are not in it (the speaker's own, an older message's): nothing.
+    await at(2, "Something this message never says at all.");
+    await app().settle();
+    expect(highlighted()).toBeUndefined();
+    // The reading over: nothing stays highlighted.
+    await at(1, "Also: the docs build is green.");
+    await reads({
+      thread: "orch",
+      seq: 3,
+      chunk: 1,
+      of: 1,
+      text: "Also: the docs build is green.",
+    });
+    await app().settle();
+    expect(highlighted()).toBe("Also: the docs build is green.");
+    await reads(undefined);
+    await app().settle();
+    expect(highlighted()).toBeUndefined();
+    expect(app().find(".voice-dock").getAttribute("data-state")).not.toBe(
+      "speaking",
+    );
+  });
+
+  it("highlights a worker's message read in its deep dive (/read N there)", async () => {
+    await desktop();
+    const highlighted = highlights();
+    await app().talkTo("builder");
+    await app().settle();
+    await reads({
+      thread: "w1",
+      seq: 11,
+      chunk: 2,
+      of: 2,
+      text: "Shall I push the branch?",
+    });
+    await app().settle();
+    expect(highlighted()).toBe("Shall I push the branch?");
+    // The orchestrator's message, read meanwhile, isn't on screen: nothing.
+    await reads({
+      thread: "orch",
+      seq: 2,
+      chunk: 2,
+      of: 2,
+      text: "Shall I push it now?",
+    });
+    await app().settle();
+    expect(highlighted()).toBeUndefined();
+  });
+
+  it("marks the sentence's block where the browser has no Highlight API", async () => {
+    await desktop();
+    await reads({
+      thread: "orch",
+      seq: 2,
+      chunk: 2,
+      of: 2,
+      text: "Shall I push it now?",
+    });
+    await app().settle();
+    expect(
+      app()
+        .all("[data-reading-sentence]")
+        .map((node) => node.textContent),
+    ).toEqual(["Shall I push it now?"]);
+    await reads(undefined);
+    await app().settle();
+    expect(app().all("[data-reading-sentence]")).toHaveLength(0);
+  });
+});
+
+describe("a phone's voice controls", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+  afterEach(async () => {
+    await mounted.unmount();
+  });
+  /** The adapter's `phone` (mobile/src/voice.ts), recording what it is told. */
+  const fakePhone = (caps: Json = {}) => {
+    const calls: string[] = [];
+    let remote: ((command: string, source: string) => void) | undefined;
+    let background:
+      ((state: { background: boolean; kept: boolean }) => void) | undefined;
+    let capabilities = {
+      background: true,
+      backgroundEnabled: false,
+      backgroundActive: false,
+      headsetControls: true,
+      headsetLongPress: false,
+      haptics: true,
+      liveActivity: true,
+      ...caps,
+    };
+    const phone = {
+      calls,
+      capabilities: async () => capabilities,
+      setBackground: async (enabled: boolean) => {
+        calls.push(`background:${enabled}`);
+        capabilities = { ...capabilities, backgroundEnabled: enabled };
+        return capabilities;
+      },
+      show: (status: Json) =>
+        calls.push(`show:${status.state}:${status.waiting}`),
+      haptic: (kind: string) => calls.push(`haptic:${kind}`),
+      liveActivity: {
+        start: async (status: Json) => {
+          calls.push(`activity:start:${status.state}`);
+          return true;
+        },
+        update: (status: Json) =>
+          calls.push(`activity:update:${status.state}:${status.waiting}`),
+        end: () => calls.push("activity:end"),
+      },
+      onRemote: (callback: typeof remote) => {
+        remote = callback;
+        return () => (remote = undefined);
+      },
+      onBackground: (callback: typeof background) => {
+        background = callback;
+        return () => (background = undefined);
+      },
+      keepsInBackground: () => false,
+      press: (command: string) =>
+        app().act(async () => remote?.(command, "media")),
+      leave: (state: { background: boolean; kept: boolean }) =>
+        app().act(async () => background?.(state)),
+    };
+    return phone;
+  };
+  const voiceEvent = async (event: NativeVoiceEvent) => {
+    await app().act(async () => app().host.voiceEvent(event));
+    await app().settle();
+  };
+  const speaker = (running: boolean, playing = false) =>
+    voiceEvent({
+      type: "speaker",
+      speaker: { running, playing, paused: false, queued: 0 },
+    } as NativeVoiceEvent);
+  const talk = () => app().find("[data-voice-talk]");
+  const sheet = () => app().all(".hands-free-sheet");
+  const handsFreeStarts = () =>
+    app().host.voiceOps.filter((op) => op === "start:hands-free").length;
+
+  it("tells the phone the dock's state and what waits, with a haptic as it changes", async () => {
+    const phone = fakePhone();
+    mounted = await mount({ phone: true, voice: true, nativePhone: phone });
+    expect(phone.calls).toContain("show:idle:0");
+    await app().live("default", views.default, [
+      {
+        attn_id: "a1",
+        thread: "w1",
+        revision: 1,
+        reason: "permission",
+        summary: "Run npm test",
+        options: ["allow", "deny"],
+      },
+    ]);
+    expect(phone.calls).toContain("show:idle:1");
+    // Hands-free: listening, its haptic once, the Live Activity started for it.
+    phone.calls.length = 0;
+    await app().click(talk());
+    await app().settle();
+    expect(phone.calls).toContain("show:listening:1");
+    expect(phone.calls.filter((c) => c === "haptic:listening")).toHaveLength(1);
+    expect(phone.calls).toContain("activity:start:listening");
+    // Speaking: told, and a tap is Quiet with a tick.
+    await speaker(true, true);
+    expect(phone.calls).toContain("show:speaking:1");
+    expect(phone.calls).toContain("activity:update:speaking:1");
+    phone.calls.length = 0;
+    await app().click(app().find(".hands-free-quiet"));
+    expect(phone.calls).toContain("haptic:tick");
+    // No haptic for a render that changes nothing.
+    phone.calls.length = 0;
+    await app().settle();
+    expect(phone.calls.filter((c) => c.startsWith("haptic"))).toEqual([]);
+    // ✕ ends hands-free, and the Live Activity with it.
+    await speaker(true, false);
+    await app().click(app().find(".hands-free-close"));
+    expect(sheet()).toHaveLength(0);
+    expect(phone.calls).toContain("activity:end");
+  });
+
+  it("hands the headset's buttons to the dock, only while voice is on and twr is on screen", async () => {
+    const phone = fakePhone();
+    mounted = await mount({ phone: true, voice: true, nativePhone: phone });
+    // No voice session: a press does nothing.
+    await phone.press("togglePlayPause");
+    await app().settle();
+    expect(handsFreeStarts()).toBe(0);
+    // Reading aloud is on (the speaker runs): play/pause starts hands-free…
+    await speaker(true);
+    await phone.press("togglePlayPause");
+    await app().settle();
+    expect(handsFreeStarts()).toBe(1);
+    expect(sheet()).toHaveLength(1);
+    // …and ends it, the Live Activity with it.
+    await phone.press("togglePlayPause");
+    await app().settle();
+    expect(sheet()).toHaveLength(0);
+    expect(phone.calls).toContain("activity:end");
+    // A bare play never starts it.
+    await phone.press("play");
+    await app().settle();
+    expect(handsFreeStarts()).toBe(1);
+    // While twr speaks, play/pause is Quiet.
+    await speaker(true, true);
+    await phone.press("togglePlayPause");
+    await app().settle();
+    expect(app().host.voiceOps).toContain("speaker:silence");
+    expect(handsFreeStarts()).toBe(1);
+    // Off the screen nothing starts listening, even a moment after it fell silent.
+    await speaker(true, false);
+    await phone.leave({ background: true, kept: true });
+    await phone.press("togglePlayPause");
+    await app().settle();
+    expect(handsFreeStarts()).toBe(1);
+  });
+
+  it("says once twr is back that voice stopped as it left the screen", async () => {
+    const phone = fakePhone();
+    mounted = await mount({ phone: true, voice: true, nativePhone: phone });
+    await app().click(talk());
+    await app().settle();
+    await phone.leave({ background: true, kept: false });
+    // The adapter ended the session there.
+    await voiceEvent({
+      type: "error",
+      message: "Voice mode stops while twr is in the background",
+    });
+    // Nothing is shown off the screen: only once it is back.
+    expect(
+      app()
+        .all(".voice-problem")
+        .map((n) => n.textContent),
+    ).not.toContain(
+      "Voice stopped when twr left the screen · Settings › Voice can keep it on",
+    );
+    await phone.leave({ background: false, kept: false });
+    await app().settle();
+    expect(
+      app()
+        .all(".voice-problem")
+        .map((n) => n.textContent),
+    ).toContain(
+      "Voice stopped when twr left the screen · Settings › Voice can keep it on",
+    );
+    await app().click(app().find(".voice-bar button", "Dismiss"));
+    expect(
+      app()
+        .all(".voice-problem")
+        .map((n) => n.textContent),
+    ).not.toContain(
+      "Voice stopped when twr left the screen · Settings › Voice can keep it on",
+    );
+  });
+
+  it("cancels a spoken approval and ends the Live Activity once hands-free fails (voice ended on the phone)", async () => {
+    const phone = fakePhone();
+    const calls: { method: string; params: Json }[] = [];
+    const proposal = {
+      token: "tok-1",
+      attn_id: "a1",
+      revision: 1,
+      thread: "w1",
+      thread_name: "web",
+      reason: "permission",
+      option: "allow",
+      verb: "allow",
+      readback: "web wants to run npm test. Say confirm allow, or never mind.",
+      confirm_phrase: "confirm allow",
+      expires_at: "2026-12-04T10:00:20Z",
+      window_ms: 20_000,
+    };
+    mounted = await mount({
+      phone: true,
+      voice: true,
+      nativePhone: phone,
+      // A phone whose voice support names its utterances: spoken approvals can be on.
+      voiceStatus: async () => ({
+        available: true,
+        local: true,
+        utterances: true,
+      }),
+      // The read-back is still being said when voice ends.
+      nativeSay: () => new Promise(() => {}),
+      local: { "twr.voice.spokenApprovals": "1" },
+      rpc: (method, params) => {
+        if (!method.startsWith("voice.") && method !== "say") return undefined;
+        calls.push({ method, params });
+        if (method === "voice.session")
+          return Promise.resolve({ session: "s-1" });
+        if (method === "say")
+          return Promise.resolve({ action: "confirm", proposal });
+        return Promise.resolve({});
+      },
+    });
+    await app().live("default", views.default, [
+      {
+        attn_id: "a1",
+        thread: "w1",
+        revision: 1,
+        reason: "permission",
+        summary: "Run npm test",
+        options: ["allow", "deny"],
+      },
+    ]);
+    await app().click(talk());
+    await app().settle();
+    expect(phone.calls).toContain("activity:start:listening");
+    await voiceEvent({ type: "speechStart", utterance: 1 });
+    await voiceEvent({ type: "final", text: "allow it", utterance: 1 });
+    expect(calls.find((c) => c.method === "say")?.params.voice_confirm).toEqual(
+      { session: "s-1" },
+    );
+    expect(app().find(".phone-voice").getAttribute("data-state")).toBe(
+      "confirming",
+    );
+    // The adapter ends voice natively (the background setting turned off, a call): the
+    // session fails, but the sheet stays to say so.
+    phone.calls.length = 0;
+    await voiceEvent({ type: "error", message: "Voice ended" });
+    // Cancelled at the hub, and the session let go.
+    expect(calls.slice(-2)).toEqual([
+      { method: "voice.cancel", params: { token: "tok-1", session: "s-1" } },
+      { method: "voice.session_end", params: { session: "s-1" } },
+    ]);
+    expect(app().find(".phone-voice").getAttribute("data-state")).not.toBe(
+      "confirming",
+    );
+    expect(phone.calls).toContain("activity:end");
+    // The headset starts hands-free again (it doesn't end the failed one), with a new
+    // spoken-approvals session.
+    await speaker(true);
+    const starts = handsFreeStarts();
+    await phone.press("togglePlayPause");
+    await app().settle();
+    expect(handsFreeStarts()).toBe(starts + 1);
+    expect(calls.filter((c) => c.method === "voice.session")).toHaveLength(2);
+  });
+
+  it("shows the sentence being read in the hands-free sheet", async () => {
+    const phone = fakePhone();
+    mounted = await mount({ phone: true, voice: true, nativePhone: phone });
+    await app().click(talk());
+    await voiceEvent({ type: "speechStart" });
+    await voiceEvent({ type: "partial", text: "is web ready" });
+    expect(app().find(".hands-free-say").textContent).toBe("is web ready");
+    // The gateway's speaker says what it reads, sentence by sentence.
+    const reading = (text: string) =>
+      app().act(async () =>
+        app().host.emit({
+          type: "voice-device-speaker",
+          speaker: {
+            running: true,
+            playing: true,
+            paused: false,
+            queued: 0,
+            reading: { thread: "orch", seq: 9, chunk: 1, of: 2, text },
+          },
+        } as unknown as DesktopEvent),
+      );
+    await voiceEvent({ type: "final", text: "is web ready" });
+    await speaker(true, true);
+    await reading("Web is ready to push, and its checks are green.");
+    await app().settle();
+    expect(app().find(".hands-free-say").textContent).toBe(
+      "“Web is ready to push, and its checks are green.”",
+    );
+    await reading("Shall I push it?");
+    await app().settle();
+    expect(app().find(".hands-free-say").textContent).toBe(
+      "“Shall I push it?”",
+    );
   });
 });

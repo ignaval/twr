@@ -6,6 +6,9 @@ export interface LayoutPreferences {
   density: "compact" | "comfortable";
   textSize: number;
   codeSize: number;
+  /** Where the crew shows (CrewStrip.tsx): a row of chips under the header, or pinned as a
+   * narrow rail at the left of the conversation (wide windows only). */
+  crew: "strip" | "rail";
 }
 export const defaultLayout: LayoutPreferences = {
   sidebar: 260,
@@ -13,6 +16,7 @@ export const defaultLayout: LayoutPreferences = {
   density: "comfortable",
   textSize: 13,
   codeSize: 13,
+  crew: "strip",
 };
 const storageKey = "twr.layout.v1";
 const clamp = (value: unknown, fallback: number, min: number, max: number) =>
@@ -30,6 +34,7 @@ export function validateLayout(value: unknown): LayoutPreferences {
     density: v.density === "compact" ? "compact" : "comfortable",
     textSize: clamp(v.textSize, 13, 12, 22),
     codeSize: clamp(v.codeSize, 13, 11, 24),
+    crew: v.crew === "rail" ? "rail" : "strip",
   };
 }
 function load() {

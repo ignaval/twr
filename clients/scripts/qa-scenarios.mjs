@@ -12,7 +12,16 @@ export async function runMacQA(page, { fixture, hubPids }) {
       method,
       params,
     });
+  // The sidebar is a drawer, closed until the header's ≡ opens it; going somewhere from it
+  // closes it.
+  const drawer = async () => {
+    if (!(await page.locator("#twr-sidebar").isVisible()))
+      await page
+        .getByRole("button", { name: "Show sidebar", exact: true })
+        .click();
+  };
   const nav = async (name) => {
+    await drawer();
     if (name === "Settings")
       return page
         .locator(".sidebar-footer")
@@ -25,7 +34,7 @@ export async function runMacQA(page, { fixture, hubPids }) {
   };
   const open = async (title, values = {}) => {
     await page
-      .locator(".sidebar-footer")
+      .locator(".topbar")
       .getByRole("button", { name: "Commands", exact: true })
       .click();
     await page.getByRole("textbox", { name: "Search commands" }).fill(title);
@@ -105,6 +114,7 @@ export async function runMacQA(page, { fixture, hubPids }) {
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
   };
   const talk = async (name = "packaged") => {
+    await drawer();
     await page
       .locator(".thread-list .thread-card")
       .filter({ hasText: name })
@@ -175,12 +185,12 @@ export async function runMacQA(page, { fixture, hubPids }) {
     thread: "qa-agent",
     prompt: "!ask Continue with the QA test?|Proceed|Wait\nQUESTION_FINISHED",
   });
+  // Needs you: the attention dock, expanded.
   await page
-    .locator(".primary-nav")
-    .getByRole("button", { name: /Needs you/ })
+    .getByRole("button", { name: "Show all requests", exact: true })
     .click();
   const question = page
-    .locator(".manager .attention-card")
+    .locator(".attention-dock.expanded .attention-card")
     .filter({ hasText: "Continue with the QA test?" });
   // Answers count once the options have been on screen for 600 ms (shared/arming.ts).
   await question.locator(".attention-options").scrollIntoViewIfNeeded();
@@ -370,7 +380,8 @@ export async function runMacQA(page, { fixture, hubPids }) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
+  await drawer();
   await page
     .locator(
       '.workspace-entry[data-workspace="qa-space"] .workspace-orchestrator',
@@ -385,8 +396,9 @@ export async function runMacQA(page, { fixture, hubPids }) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   hubPids.add((await rpc("hub.info")).pid);
+  await drawer();
   await page
     .locator(
       '.workspace-entry[data-workspace="default"] .workspace-orchestrator',
@@ -401,10 +413,11 @@ export async function runMacQA(page, { fixture, hubPids }) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   await talk("qa-agent");
   // Renderer reload intentionally starts fresh chat drafts; switching workspaces must not.
   await composer.fill("PRESERVE_DURING_SWITCH");
+  await drawer();
   await page
     .locator(
       '.workspace-entry[data-workspace="qa-space"] .workspace-orchestrator',
@@ -413,7 +426,8 @@ export async function runMacQA(page, { fixture, hubPids }) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
+  await drawer();
   await page
     .locator(
       '.workspace-entry[data-workspace="default"] .workspace-orchestrator',
@@ -422,7 +436,7 @@ export async function runMacQA(page, { fixture, hubPids }) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   await talk("qa-agent");
   assert.equal(await composer.inputValue(), "PRESERVE_DURING_SWITCH");
   await composer.fill("");
@@ -431,8 +445,9 @@ export async function runMacQA(page, { fixture, hubPids }) {
   const deletion = await open("Move thread to trash", { threads: "qa-agent" });
   await deletion.locator('button[type="submit"]').click();
   const deleteCard = page
-    .locator(".manager .attention-card")
-    .filter({ hasText: "qa-agent" });
+    .locator(".attention-dock .attention-card")
+    .filter({ hasText: "qa-agent" })
+    .first();
   await deleteCard.locator(".attention-options").scrollIntoViewIfNeeded();
   await deleteCard.locator('.attention-options[data-armed="true"]').waitFor();
   await deleteCard
@@ -452,6 +467,7 @@ export async function runMacQA(page, { fixture, hubPids }) {
   console.log("QA: hub-confirmed deletion and trash restoration");
 
   await rpc("say", { message: "QA_ORCHESTRATOR_SEED", to: "orchestrator" });
+  await drawer();
   await page
     .locator(".workspace-entry.current .workspace-orchestrator")
     .click();
@@ -478,10 +494,7 @@ export async function runMacQA(page, { fixture, hubPids }) {
   }));
   for (const width of [1000, 1360]) {
     await page.setViewportSize({ width, height: 800 });
-    await page
-      .locator(".thread-list .thread-card")
-      .filter({ hasText: "qa-agent" })
-      .click();
+    await talk("qa-agent");
     assert(
       await page
         .getByRole("textbox", {
@@ -595,7 +608,7 @@ export async function runMacQA(page, { fixture, hubPids }) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   hubPids.add((await rpc("hub.info")).pid);
   assert(
     await page.locator(".composer textarea").isEnabled(),
@@ -617,13 +630,13 @@ export async function runMacQA(page, { fixture, hubPids }) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   console.log(
     "QA: slash workspace creation and switching from an empty workspace",
   );
   await page
     .locator('.workspace-entry.current[data-workspace="default"]')
-    .waitFor();
+    .waitFor({ state: "attached" });
 
   // Reserve terminal slots before asynchronous CLI planning/validation.
   const capacity = await page.evaluate(async () => {

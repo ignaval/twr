@@ -172,8 +172,7 @@ export function LoopChip({ thread }: { thread: Thread }) {
 
 /**
  * How a thread's last loop ended, while its last turn is the loop's: `IMPLEMENT LOOP clean
- * after 3 rounds · committed abc1234`, or `not committed: …`. On the thread's card and in
- * Latest thread reports.
+ * after 3 rounds · committed abc1234`, or `not committed: …`. On the thread's card.
  */
 export function LoopEndedLine({ thread }: { thread: Thread }) {
   const last = endedLately(thread);
@@ -1211,14 +1210,16 @@ const openSheets = new Map<string, { place?: string; revision?: number }>();
 function placeOf(node: Element | null | undefined): string | undefined {
   if (!node) return undefined;
   if (node.closest("#twr-inspector")) return "inspector";
-  if (node.closest(".conversation-attention")) return "conversation";
+  if (node.closest(".attention-dock-item")) return "conversation";
   return "list";
 }
 
-/** Whether the app is laid out for a phone: the mobile app in a window narrower than 800. */
+/** Whether the app is laid out for a phone: the mobile app in a window narrower than 800,
+ * but for a half-open foldable's pane layout (as usePhone). */
 export const isPhone = () =>
   typeof document !== "undefined" &&
   document.documentElement.dataset.mobile === "true" &&
+  document.documentElement.dataset.fold !== "vertical" &&
   typeof window.matchMedia === "function" &&
   window.matchMedia("(max-width: 799px)").matches;
 

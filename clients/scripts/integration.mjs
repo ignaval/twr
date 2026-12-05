@@ -33,6 +33,51 @@ async function within(promise, ms, message) {
     clearTimeout(timer);
   }
 }
+
+// The sidebar is a drawer, closed until the header's ≡ (or Ctrl/⌘ B) opens it; going
+// somewhere from it closes it.
+async function drawer(page) {
+  if (!(await page.locator("#twr-sidebar").isVisible()))
+    await page
+      .getByRole("button", { name: "Show sidebar", exact: true })
+      .click();
+}
+// A thread's conversation, from its card in the drawer.
+async function openThread(page, name) {
+  await drawer(page);
+  await page
+    .locator(".thread-list .thread-card")
+    .filter({ hasText: name })
+    .click();
+}
+// Settings, from the drawer's footer.
+async function settings(page) {
+  await drawer(page);
+  await page
+    .locator(".sidebar-footer")
+    .getByRole("button", { name: "Settings", exact: true })
+    .click();
+}
+// Needs you: the attention dock expanded, from the command palette.
+async function needsYou(page) {
+  await page.keyboard.press("ControlOrMeta+k");
+  await page
+    .getByRole("textbox", { name: "Search commands", exact: true })
+    .fill("Needs you");
+  await page.getByRole("option", { name: /^Needs you/ }).click();
+  await page.locator(".attention-dock.expanded").waitFor();
+}
+// An item of the header's ⋯ menu.
+async function more(page, name) {
+  const menu = page.locator(".topbar .conversation-menu");
+  if ((await menu.getAttribute("open")) === null)
+    await menu.locator("summary").first().click();
+  await menu
+    .locator(".actions-menu-items button")
+    .filter({ hasText: name })
+    .first()
+    .click();
+}
 const home = realpathSync(mkdtempSync(join(tmpdir(), "twr-desktop-")));
 const repo = join(home, "repo");
 mkdirSync(repo);
@@ -236,7 +281,7 @@ try {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor({ timeout: 30000 });
+    .waitFor({ state: "attached", timeout: 30000 });
   console.log("Connected to real hub");
   if (process.env.TWR_HYPRLAND_QA === "1") {
     const clients = JSON.parse(
@@ -320,16 +365,21 @@ try {
   console.log(
     "Local attachment reached its worktree through the actual companion",
   );
+  // The crew strip names what waits on you; its chip says so in words.
   await page
-    .getByRole("button", { name: /api.*waiting/ })
-    .first()
+    .locator(".crew")
+    .getByRole("button", { name: /^api, needs you/ })
     .waitFor({ timeout: 30000 });
   // An answer counts only once the options have been on screen for 600 ms, as in the
   // TUI (shared/arming.ts): a click the moment the card appears answers nothing.
   await page.evaluate(() => {
     window.__earlyClick = new Promise((resolve) => {
       const tryClick = () => {
-        const card = [...document.querySelectorAll(".manager .attention-card")]
+        const card = [
+          ...document.querySelectorAll(
+            ".attention-dock.expanded .attention-card",
+          ),
+        ]
           .filter((node) => /Permission requested/.test(node.textContent || ""))
           .at(0);
         const options = card?.querySelector(".attention-options");
@@ -348,8 +398,11 @@ try {
       tryClick();
     });
   });
-  await page.getByRole("button", { name: /Needs you/ }).click();
-  await page.getByText("Permission requested", { exact: true }).waitFor();
+  await needsYou(page);
+  await page
+    .locator(".attention-dock.expanded")
+    .getByText("Permission requested", { exact: true })
+    .waitFor();
   const earlyClick = await within(
     page.evaluate(() => window.__earlyClick),
     10000,
@@ -375,7 +428,7 @@ try {
     ),
   );
   const permissionCard = page
-    .locator(".manager .attention-card")
+    .locator(".attention-dock.expanded .attention-card")
     .filter({ hasText: "Permission requested" })
     .first();
   await new Promise((resolve) => setTimeout(resolve, 300));
@@ -398,12 +451,15 @@ try {
     .first()
     .click();
   await page
-    .locator(".manager .attention-kind")
+    .locator(".attention-dock .attention-kind")
     .filter({ hasText: "Permission requested" })
     .waitFor({ state: "hidden", timeout: 15000 });
   console.log("Revision-bound permission answered");
-  // Conversation and message routing: one card click opens the thread directly.
+  // Conversation and message routing: one card click opens the thread directly (and folds
+  // Needs you back into the dock).
+  await drawer(page);
   await page
+    .locator("#twr-sidebar")
     .getByRole("button", { name: /api.*done/ })
     .first()
     .click();
@@ -431,11 +487,11 @@ try {
     }),
   );
   const longRequest = page
-    .locator(".conversation-attention .attention-card")
+    .locator(".attention-dock .attention-card")
     .filter({ hasText: "UI_LAYOUT_BOUNDARY" });
   await longRequest.waitFor({ timeout: 15000 });
   const layout = await page.evaluate(() => {
-    const requests = document.querySelector(".conversation-attention");
+    const requests = document.querySelector(".attention-dock-item");
     return {
       bottom: document
         .querySelector('button[aria-label="Send message"]')
@@ -467,11 +523,14 @@ try {
   await deny.click();
   await longRequest.waitFor({ state: "hidden" });
   await page.setViewportSize(fullViewport);
-  // Widening the window brings back the sidebar the wide layout had (a tiling window
-  // manager narrows and widens a window as others open and close beside it).
-  await page
-    .getByRole("button", { name: "Hide sidebar", exact: true })
-    .waitFor({ timeout: 5000 });
+  // Narrowing and widening the window (a tiling window manager does as others open and close
+  // beside it) leaves the sidebar a closed drawer: the conversation stays in front.
+  assert.equal(
+    await page
+      .getByRole("button", { name: "Show sidebar", exact: true })
+      .getAttribute("aria-expanded"),
+    "false",
+  );
   console.log(
     "PASS: long inline requests preserve a visible composer in narrow windows",
   );
@@ -481,10 +540,7 @@ try {
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   await page.getByText("Second desktop turn", { exact: true }).last().waitFor();
   // A freshly created thread has no turn yet: subscribe at zero and stream its first reply.
-  await page
-    .getByRole("button", { name: "New thread", exact: true })
-    .first()
-    .click();
+  await more(page, "New thread");
   const create = page.getByRole("dialog", { name: "New thread", exact: true });
   await create.getByLabel(/Project or repository/).fill("demo");
   await create.getByLabel("Name", { exact: true }).fill("ui-first");
@@ -501,10 +557,7 @@ try {
     .locator(".conversation-scroll .block-assistant")
     .getByText("First turn from the graphical client", { exact: true })
     .waitFor();
-  await page
-    .locator(".thread-list .thread-card")
-    .filter({ hasText: "api" })
-    .click();
+  await openThread(page, "api");
   // Structured forms really run in a PTY, and interactive attach reaches the same session.
   const session = await page.evaluate(() =>
     window.twr.terminalOpen({ args: ["attach", "api"], title: "Attach test" }),
@@ -573,7 +626,7 @@ try {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   await page
     .locator(`.terminal-session[data-session-id="${shellId}"]`)
     .waitFor();
@@ -603,7 +656,7 @@ try {
     { env, stdio: "pipe" },
   );
   await page
-    .locator(".sidebar-footer")
+    .locator(".topbar")
     .getByRole("button", { name: "Commands", exact: true })
     .click();
   await page
@@ -657,11 +710,8 @@ try {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
-  await page
-    .locator(".thread-list .thread-card")
-    .filter({ hasText: "api" })
-    .click();
+    .waitFor({ state: "attached" });
+  await openThread(page, "api");
   // The hub on another engine than the app's (docs/desktop.md): a packaged app runs its own
   // engine, a release build, and this hub runs ../target/debug's, of the same version, so its
   // notice shows, ahead of the disclosure, which is then under +1. A development run stages
@@ -772,10 +822,7 @@ try {
     "Accepting never sends a suggestion",
   );
   await suggestedComposer.fill("");
-  await page
-    .getByRole("button", { name: "Settings", exact: true })
-    .first()
-    .click();
+  await settings(page);
   // Settings › Agents › New thread defaults: a switch saves as it changes.
   await page.getByRole("tab", { name: "Agents", exact: true }).click();
   const suggestionSetting = page.getByRole("switch", {
@@ -789,10 +836,7 @@ try {
     .getByRole("status")
     .filter({ hasText: "Saved" })
     .waitFor();
-  await page
-    .locator(".thread-list .thread-card")
-    .filter({ hasText: "api" })
-    .click();
+  await openThread(page, "api");
   await suggestedComposer.waitFor();
   await page.waitForTimeout(1000);
   assert.notEqual(
@@ -806,12 +850,9 @@ try {
   // The message field grows with its text, wrapped lines included, at the largest text
   // size, in a full window and a phone-width one: up to its cap (or the room the window
   // has), then it scrolls inside;
-  // it shrinks again when the text goes, and Send, the microphone and Upload stay on
-  // screen.
-  await page
-    .getByRole("button", { name: "Settings", exact: true })
-    .first()
-    .click();
+  // it shrinks again when the text goes, and Send, Upload and the voice dock's microphone
+  // (above the message box) stay on screen.
+  await settings(page);
   await page.getByRole("tab", { name: "General", exact: true }).click();
   const interfaceText = page.getByRole("combobox", { name: "Interface text" });
   await interfaceText.selectOption({ label: "Extra large" });
@@ -821,10 +862,7 @@ try {
         .getPropertyValue("--text-size")
         .trim() === "22px",
   );
-  await page
-    .locator(".thread-list .thread-card")
-    .filter({ hasText: "api" })
-    .click();
+  await openThread(page, "api");
   await suggestedComposer.waitFor();
   const composerBox = () =>
     page.evaluate(() => {
@@ -832,7 +870,7 @@ try {
       const style = getComputedStyle(field);
       const controls = [
         ...document.querySelectorAll(
-          ".composer-bottom button, .composer-bottom label",
+          ".composer-bottom button, .composer-bottom label, .voice-dock [data-voice-push]",
         ),
       ].map((e) => e.getBoundingClientRect());
       const composer = field.parentElement;
@@ -849,6 +887,7 @@ try {
         lineHeight: parseFloat(style.lineHeight),
         hidden: field.scrollHeight - field.clientHeight,
         controls: controls.length,
+        controlsTop: Math.min(...controls.map((r) => r.top)),
         controlsBottom: Math.max(...controls.map((r) => r.bottom)),
         controlsRight: Math.max(...controls.map((r) => r.right)),
         width: innerWidth,
@@ -897,24 +936,16 @@ try {
     for (const box of [some, long])
       assert(
         box.controls >= 3 &&
+          box.controlsTop >= -1 &&
           box.controlsBottom <= box.viewport + 1 &&
           box.controlsRight <= box.width + 1,
-        `${where}: Send, the microphone and Upload stay on screen: ${JSON.stringify(box)}`,
+        `${where}: Send, Upload and the microphone stay on screen: ${JSON.stringify(box)}`,
       );
   }
   await page.setViewportSize(fullViewport);
-  await page
-    .getByRole("button", { name: "Hide sidebar", exact: true })
-    .waitFor({ timeout: 5000 });
-  await page
-    .getByRole("button", { name: "Settings", exact: true })
-    .first()
-    .click();
+  await settings(page);
   await interfaceText.selectOption({ label: "Default" });
-  await page
-    .locator(".thread-list .thread-card")
-    .filter({ hasText: "api" })
-    .click();
+  await openThread(page, "api");
   await suggestedComposer.waitFor();
   console.log(
     "PASS: the message field grows with wrapped text at 22 px, to its cap, and shrinks back, in full and phone-width windows",
@@ -1109,10 +1140,7 @@ try {
     ),
   );
   // Narrow tiled window: navigation, composer and dialogs remain reachable.
-  await page
-    .locator(".thread-list .thread-card")
-    .filter({ hasText: "api" })
-    .click();
+  await openThread(page, "api");
   await page.setViewportSize({ width: 520, height: 850 });
   assert(
     await page
@@ -1123,10 +1151,7 @@ try {
     () => document.documentElement.scrollWidth > window.innerWidth,
   );
   assert.equal(overflow, false);
-  await page
-    .locator(".compact-nav")
-    .getByRole("button", { name: "More" })
-    .click();
+  await drawer(page);
   await page
     .locator(".manage-nav")
     .evaluate((element) => (element.open = true));
@@ -1139,9 +1164,9 @@ try {
     .first()
     .waitFor();
   await page
-    .locator(".compact-nav")
-    .getByRole("button", { name: "Chat", exact: true })
+    .getByRole("button", { name: "Back to orchestrator", exact: true })
     .click();
+  await openThread(page, "api");
   await page.setViewportSize({ width: 420, height: 480 });
   assert(
     await page
@@ -1209,7 +1234,7 @@ try {
       );
     const showing = async (name) => {
       await page
-        .locator(".workspace-breadcrumb")
+        .locator(".workspace-menu-name")
         .filter({ hasText: new RegExp(`^${name}$`) })
         .waitFor({ state: "attached", timeout: 30000 });
       await page
@@ -1306,8 +1331,9 @@ try {
         BrowserWindow.getAllWindows()[0].isVisible(),
       ),
     );
+    // The notification opens Needs you (the attention dock, expanded) in its workspace.
     await page
-      .locator(".manager .attention-card")
+      .locator(".attention-dock.expanded .attention-card")
       .filter({ hasText: "Permission requested" })
       .filter({ hasText: "side-api" })
       .first()

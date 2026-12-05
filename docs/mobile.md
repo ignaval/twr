@@ -1,8 +1,23 @@
 # Mobile clients
 
-The iOS and Android apps reuse the desktop React interface, Rust presentation state and CLI command catalog. Capacitor provides the platform shell. The app is a client of a separately running hub; it never runs agents or the hub on the phone. Narrow windows use Chat, Needs you, Threads and More; wider windows retain the desktop sidebar and inspector. Native fold events preserve the current conversation, destination and drafts through display changes. Request buttons behave as on the desktop: a tap answers only once the request's options have been on screen for 600 ms, including after the app returns to the foreground ([desktop workflows](desktop.md#workflows-and-cli-coverage)).
+The iOS and Android apps reuse the desktop React interface, Rust presentation state and CLI command catalog. Capacitor provides the platform shell. The app is a client of a separately running hub; it never runs agents or the hub on the phone. A phone has [one screen](#one-screen), the conversation, with what needs you and a Talk button under the thumb; tablets, a phone on its side and unfolded foldables (800 points and wider) keep the desktop's sidebar and inspector. Native fold events preserve the current conversation, destination and drafts through display changes. Request buttons behave as on the desktop: a tap answers only once the request's options have been on screen for 600 ms, including after the app returns to the foreground ([desktop workflows](desktop.md#workflows-and-cli-coverage)).
 
 Opening a terminal gives it the available work area on phones, tablets and unfolded foldables. Collapse it to return to the conversation without stopping the shell. A separating horizontal hinge keeps the terminal within its usable pane; controls and output also adapt when the keyboard reduces that space.
+
+## One screen
+
+A phone has no tab bar: the conversation is its only screen, and everything else opens over it.
+
+- **The header** is the place, `<hub> · <workspace> ▾` as one pill (the hub's button, then the workspace menu), what waits on you as a badge (**Needs you**, its count, every workspace's and hub's), and **⋯**. The crew strip under it scrolls sideways: the orchestrator and each worker as a chip, `+N` for the rest. Every control is a 44-point target.
+- **Needs you** is the [attention dock](desktop.md#crew-and-attention-dock) at the bottom, one request at a time with its buttons full width; its expanded view (every request as cards) opens from the badge, from **Show all requests** on the dock, from the ⋯ sheet's **Needs you** and from a notification.
+- **Threads** are the crew strip (a chip opens the worker's peek, `+N` the ⋯ sheet), and the ⋯ sheet's **Thread grid** and thread cards.
+- **⋯** opens the sidebar as a sheet from the bottom: the header menu's actions at its top (the conversation's actions, Thread details, New thread, Needs you, Search conversations, Thread grid, Open shell), then the workspaces and their threads, **Manage** and **Settings**. A tap outside it, a swipe of the page behind it or Android's back closes it.
+- **A worker's peek** (the [worker drawer](desktop.md#the-worker-drawer)) is a modal sheet from the bottom, three quarters of the screen, over everything else (the page behind it answers nothing, and focus goes back to what opened it): its grab handle and header pull it down to close it, as do a tap on the dimmed conversation above it, ✕, Esc and Android's back. A notification's tap or Brief me closes it.
+- **The thumb zone** at the bottom: the attention card, then the Talk row, `[Catch me up] (Talk) [⌨ Type]`, with what voice is doing under it ([Voice](#voice)). **⌨ Type** shows the message box, the keyboard and the full voice dock instead; the dock's ⌨̸ goes back to the Talk row. The choice is the device's and is remembered; a draft, attached files or focus in it keep the message box on screen either way (above the Talk row, as it is read). A phone without voice shows the message box only.
+
+**Android's back** steps back as Esc does: it closes the top dialog or sheet (hands-free's, the ⋯ sheet, the peek, a form), an open menu or Needs you, leaves a worker's conversation or another page for the orchestrator's conversation, and only then leaves the app.
+
+A tablet (800 points and wider, as an iPad or an unfolded foldable), and a half-open foldable whose left pane holds the sidebar, keep the desktop's layout: the sidebar, the header's own Needs you and ⋯ menu, the inspector beside the conversation, and the voice dock above the message box.
 
 ## Local development
 
@@ -87,14 +102,42 @@ Uploads are explicit and never sent as messages automatically. Attached files sh
 
 Thirty seconds after the app leaves the foreground it closes its hub connection, so the gateway's heartbeats stop waking the radio; returning to the app reconnects. Remote terminals survive temporary connection loss. Mobile controls include Escape, Tab, Control and arrows. A reconnect restores the transcript and terminal history. While the app remains alive, reconnect reuses each pending mutation's original ID and payload. The gateway returns its durable receipt or waits for the original operation, without executing a second copy. Receipts live in the root twr data directory under `mobile/requests`, are bounded and expire after 24 hours. Plain messages also persist in the encrypted outbox across app termination and retain their original IDs for safe retries within 23 hours. Expired or uncertain outcomes require review before a new message is submitted. Other pending operations still require checking hub state after app termination. Gateway restarts end its PTYs; socket reconnects preserve them.
 
-The message field grows with what you write, wrapped lines included, at every text size up to the system's largest: to four lines (three on a very short screen) and never past 40% of the height the keyboard leaves, then the text scrolls inside it. It shrinks again when the text is deleted or sent. Upload, the microphone, hands-free and Send stay above the keyboard, on their own row under the message below 520 points of width.
+The message field grows with what you write, wrapped lines included, at every text size up to the system's largest: to four lines (three on a very short screen) and never past 40% of the height the keyboard leaves, then the text scrolls inside it. It shrinks again when the text is deleted or sent. Upload and Send stay above the keyboard, on their own row under the message below 520 points of width, and the voice dock stays right above the message box.
 
 ## Voice
 
-The composer's microphone dictates into the current conversation's message box: tap to talk
-and tap again to transcribe, or hold and let go. It appends to existing text, focuses the
+On a phone voice is the default input: the **Talk** button, 72 points, in the middle of the
+thumb zone ([One screen](#one-screen)), "Hold to talk · tap for hands-free" under it.
+**Hold** it to dictate (push to talk, into the message box, which then shows what you said
+for you to edit and send; slide off the button before letting go to cancel); **tap** it for
+hands-free (only a tap that starts and ends on the button, without wandering; a touch that
+began while the phone was reading aloud is Quiet and never starts hands-free). **Dictate**,
+beside Talk, dictates with a plain tap (a tap to start, another to add it to the message
+box), for a keyboard, a switch or a screen reader that can't hold. Hands-free opens the
+**hands-free sheet**,
+full screen, for walking: a large orb and the state in words (Listening, Thinking,
+Speaking), what you say or what is read aloud in large type, the request that waits as one
+large card with its buttons (a spoken answer is never an answer; with **Spoken approvals**
+on, a [voice approval](voice.md#confirming-a-spoken-answer) asks in the same card: the
+read-back in large type, its countdown, and large **Confirm allow** and **Never mind**
+buttons), and ✕ to leave hands-free (as Esc and Android's back
+do). While the phone reads aloud the Talk button is **Quiet**, and on the sheet a tap
+anywhere but a button is Quiet. The sheet asks the screen to stay awake where the web view
+offers it (the Screen Wake Lock API; Android's web view may not, and the screen then sleeps
+as usual); the phone can't tell headphones, so the sheet says nothing about them. **Catch me
+up** beside Talk asks for a [briefing](voice.md#briefings) of the workspace: it shows in the
+conversation, a row per worker that opens its peek, and is read aloud while the Talk row is a
+small voice bar (the line said, **Quiet** and **Skip ›**). **Dictate** keeps its place in the
+row for a keyboard or a screen reader. **⌨ Type** shows the message box and the voice dock
+below.
+
+Voice is in the **voice dock**, the row right above the message box, as on the desktop
+([voice.md](voice.md)): it says what voice is doing (Hold to talk, Listening, Thinking,
+Speaking) and its controls are 44-point targets; on a narrow phone its buttons show their
+icons only, each still named. Its microphone dictates into the current conversation's
+message box: tap to talk and tap again to transcribe, or hold and let go. It appends to existing text, focuses the
 editor, and waits for you to edit and press **Send**. **Cancel dictation** drops pending
-recognition; switching conversations or workspaces drops late results. The waveform button
+recognition; switching conversations or workspaces drops late results. **Hands-free**
 starts a **hands-free conversation** that automatically sends one message per utterance to
 the orchestrator and reads its replies aloud, preserving the current draft. The phone's own
 recognizer turns speech into text; no audio leaves the phone except to the platform's
@@ -113,8 +156,19 @@ words are literal text. See [voice.md](voice.md) for routing and review details.
 | Echo | `.playAndRecord` in `.voiceChat` mode with voice processing: the system's echo cancellation | the recognizer's own audio path; no app-level echo cancellation |
 | Voice | `AVSpeechSynthesizer`, or twr's natural voices as audio (`AVAudioEngine`) | `TextToSpeech`, or twr's natural voices as audio (`AudioTrack`) |
 
-Active voice status and errors appear inline in the composer, without an idle ready popup.
-The voice bar says whether recognition stays on the device; a denied permission shows how to allow it in Settings. Hands-free ends an utterance after about 2 s of silence, so a pause mid-sentence doesn't send half of it. It doesn't listen while the phone reads a reply aloud, nor for 0.8 s after, so the reply heard back is never sent; tap **Quiet** to cut a reply short. If you are already talking when a reply starts, it waits until what you said is sent. Push to talk works while a reply is read: the phone's voice pauses at once. Android has no continuous recognition: hands-free restarts the recognizer after each result, no-match or timeout, with a short pause in which a word can be missed, and some phones play a sound at each restart. Voice is foreground only on both platforms: leaving the app stops listening and the voice, and ends a hands-free session. On iOS, voice mode gives the audio session back once it stops listening and speaking, so music or a podcast it paused resumes. A call, Siri or another app's audio stops listening and the voice, and the voice bar says so; a hands-free session listens again when the interruption ends, if iOS says it may resume. Plugging in or removing headphones restarts the microphone in hands-free, and ends a push-to-talk recording with what it heard.
+Each utterance the phone recognizes has an id, on its `speechStart`, its partial results, its
+`final` and a recognition error, and every `final` that has one comes after its `speechStart`;
+`status()` says so (`utterances: true`), which [spoken
+approvals](voice.md#in-the-apps) need to tell when a confirmation began. A pass that heard
+nothing (silence, iOS's "no speech detected", its time running out) gives no `final`; words a
+recognizer gives with no start (some Android services skip `onBeginningOfSpeech`) come as a
+`final` without an id, a message that never confirms. While twr's own voice plays, hands-free
+is deaf (`setDeaf`): the plugin drops the recognition under way, iOS's passes still waiting
+for their final result included, so nothing begun before comes back after, and starts a new
+pass once it hears again (on Android, the recognizer is cancelled until then).
+
+Active voice status and errors appear in the voice dock, without an idle ready popup.
+The dock says whether recognition stays on the device; a denied permission shows how to allow it in Settings. Hands-free ends an utterance after about 2 s of silence, so a pause mid-sentence doesn't send half of it. It doesn't listen while the phone reads a reply aloud, nor for 0.8 s after, so the reply heard back is never sent; while a reply is read the whole dock is a **Quiet** button: tap it to cut the reply short. Hands-free on a phone always stops listening while it speaks: the phone doesn't say what audio route it plays to, so the dock never offers talking over replies (`[voice] listen_while_speaking` is the desktop's). Nor can the app tell whether VoiceOver or TalkBack runs (the web view tells the page nothing), so hands-free turns live reading on as usual; turn it off with `/read off`. If you are already talking when a reply starts, it waits until what you said is sent. Push to talk works while a reply is read: the phone's voice pauses at once. Android has no continuous recognition: hands-free restarts the recognizer after each result, no-match or timeout, with a short pause in which a word can be missed, and some phones play a sound at each restart. By default voice is foreground only: leaving the app stops listening and the voice, and ends a hands-free session; **Keep voice on in the background** can keep it on ([Voice in the background](#voice-in-the-background)). On iOS, voice mode gives the audio session back once it stops listening and speaking, so music or a podcast it paused resumes. A call, Siri or another app's audio ends voice (listening, the voice, the session), and the dock says so; nothing comes back by itself when the interruption ends: start voice again on screen. Plugging in or removing headphones restarts the microphone in hands-free on screen, and ends a push-to-talk recording with what it heard; with twr in the background it ends voice instead (iOS).
 
 ### The phone's speaker
 
@@ -150,13 +204,154 @@ a phone's too, and beats the phone's voice for messages in neither language.
 
 Listening needs only the `read` scope: the speaker carries what the hub's speech feed sends a speaker (the orchestrator's finished messages, and those `/read N` asks for), which a read device can already open. Sending what you say needs `operate`, as typing does; asking the hub to repeat a message (`speech.request`) does too. The phone can only start, stop and control its speaker, acknowledge sentences, and choose and preview its voices: no call takes text, so it can never make the hub or another speaker say anything. The hub refuses `speech.attach` on a device's own connection, so the gateway attaches its speaker as your user, and checks the device's grant and revocation itself.
 
-Not verified on hardware: real microphone input, recognition, on-device availability, echo cancellation, the platform voices and the playback of natural voices' audio have only been built (iOS Simulator and Android debug builds), not exercised; Simulators and emulators have no usable microphone path in this repository's QA.
+### Voice in the background
+
+By default voice is foreground only: locking the screen or switching apps ends listening and the
+voice, and the phone's speaker stops. **Keep voice on in the background** (off by default, kept
+on the phone) lets a hands-free session, or a reply being read aloud, go on with the screen
+locked or another app open. The switch is in **Settings › Voice › In the background**, shown
+only where the phone can do it; turning it on asks for notifications on Android 13 and later,
+and Settings says when they are off ("voice goes on, without its notification"). With it off,
+voice that was on as twr left the screen stops there, and once twr is back the dock says so in
+one line, "Voice stopped when twr left the screen · Settings › Voice can keep it on", until you
+dismiss it or start hands-free again. The same line, without the hint, tells of voice that
+went on in the background and then ended there (a call, the system).
+
+- **What goes on.** Only what was on when twr left the screen, and only while it stays on: a
+  hands-free session keeps listening and sending, and the reply being read (or a briefing) is
+  read to its end. The microphone stays on only for a hands-free session you started on screen; a
+  push-to-talk recording ends there with what it heard, and nothing starts recording in the
+  background (starting voice still needs twr open). Reading aloud merely turned on is not a
+  session: reading counts from a reply's first sentence until 15 seconds after its last, so
+  when a reply ends with nothing else on, voice in the background ends and the phone may
+  suspend twr.
+- **What ends it.** ✕ or "stop listening", a recognition error, Stop (the notification's, or
+  a media control's: the lock screen, a watch, a headset), a call or another app taking the
+  audio: the microphone and the audio stop at once, natively, whether or not the page runs
+  then; the phone's speaker stops (later replies are not read until voice is started again on
+  screen), twr's own words being said stop, and the phone may suspend twr. Nothing comes back
+  by itself after a call. Turning the setting off while voice is on, on screen, ends nothing
+  there (voice on screen needs no setting): voice then stops as twr leaves the screen. Whatever ends the page that owns the session ends voice natively too: a reload,
+  the web view's process ending (iOS's WebContent process, Android's renderer), the app's
+  activity going, or (Android) swiping twr away from Recents.
+- **The hub connection** stays open while voice goes on, and closes 30 seconds after it ends,
+  as it does when twr leaves the screen. The app follows the plugin's own decision, whichever
+  of the plugin's event and the system's app-state change comes first. The hub hears that
+  nobody is looking, so notifications are sent as usual.
+- **iOS:** `UIBackgroundModes` `audio`. While the microphone is used the audio session is
+  `.playAndRecord` in `.voiceChat` mode (Bluetooth HFP, the speaker when nothing is
+  connected), and the orange microphone indicator shows; reading aloud alone is `.playback`
+  (`.spokenAudio`), so AirPods and other headsets stay on A2DP. Between a reply's sentences
+  the playback engine keeps running, silent, so iOS keeps twr running until the next sentence
+  comes, for 20 seconds at most; then voice in the background ends. It starts as soon as the
+  phone's own voice finishes a sentence, so iOS has no moment without audio to suspend twr in.
+  A call or Siri ends voice, and so does an audio route change in the background (a headset
+  disconnected with the screen locked): the microphone never opens again there.
+- **Android:** a foreground service (`TwrVoiceService`), of type `microphone` while a
+  hands-free session listens (Android 11 and later; before, any foreground service may record)
+  and `mediaPlayback` otherwise (it drops the microphone type when
+  listening ends), started while twr is on screen (Android 14 allows a microphone service only
+  then). Its ongoing notification says what voice does and how many requests wait, never
+  what they say: "twr is listening · 2 waiting". Its **Stop** ends voice at once, before the
+  page hears of it. Voice holds audio focus while it listens or speaks (other apps' audio
+  ducks); a call (the phone's audio mode), or another app taking the audio, for good or for a
+  while (a navigation prompt, a voice message), ends it, and starting again is yours once the
+  audio is back. The one brief loss that goes on is the speech recognizer's own, as each
+  recognition pass starts (within 3 seconds).
+  Turning the setting on asks for notifications on Android 13 and later, without ending a
+  session that is on. Without notifications voice still goes on, but its notification and
+  Stop don't show: stop it with the headset's button, by coming back to twr, or from the
+  quick settings' list of active apps, which still lists twr. If Android refuses or ends the
+  service, voice stops with the app as before.
+
+**Headset controls.** While a hands-free session listens, a reply is being read or twr says
+its own words (a briefing, a read-back), and only then, twr takes the media buttons (iOS `MPRemoteCommandCenter`, Android a `MediaSession`,
+playing while voice does something and paused while it is idle), so it never takes them from
+a music app otherwise. The plugin only reports each press, and only while the session is on;
+the page decides (`remoteAction`):
+
+| Press | Does |
+|---|---|
+| Play/pause | **Quiet** while twr speaks or reads a reply; otherwise hands-free off, or on |
+| Pause (the lock screen's, a watch's) | Quiet, or hands-free off |
+| Play | nothing (headsets send it as they connect) |
+| Held (Android) | push to talk while held, when hands-free is off |
+| Stop, the notification's Stop | voice off, natively at once (the page need not run) |
+
+Nothing turns the microphone on from the headset with twr in the background, or within two
+seconds of twr falling silent (a Quiet pressed late). A press while no voice session is on
+(hands-free, a recording, a reply being read) is ignored. Quiet by a button plays a tick, as
+Quiet and Skip on screen do. iOS gives apps no long press of a
+headset's button, so there is no push to talk from it there. On Android a wired headset's
+hook held is the system's voice assistant, and many Bluetooth headsets keep a long press for
+themselves; Android sends the buttons to the app that played audio last, so before twr has
+spoken another app's player may still get them. Now Playing (the lock screen, Control Center,
+a watch) says "twr" and the state ("Listening"), nothing else.
+
+**Haptics.** The dock plays a tick for Quiet and a briefing's Skip, a firmer one when listening
+starts, a success as a spoken answer waits for its confirmation and again when it is taken,
+and a warning when it is refused or kept for the screen. `haptic` plays them with `UIImpactFeedbackGenerator` and
+`UINotificationFeedbackGenerator` on iOS (allowed while the microphone records), the web view's
+`performHapticFeedback` on Android (it follows the phone's touch feedback setting) while twr is
+on screen and focused, the vibrator's own short effects otherwise (locked, another app, a prompt
+over it).
+
+**Live Activity (iOS).** The app's widget extension (`TwrWidgets`, ActivityKit, iOS 17.4 and
+later) shows a hands-free session on the lock screen and in the Dynamic Island: "twr" and
+"3 waiting · Listening", with a shape per state, never content. It starts only while
+hands-free listens and twr is on screen (iOS requires it): one asked for while hands-free is
+still starting (the permission prompts, the microphone opening) starts once it listens, if twr
+is still on screen. It follows the dock's state and the
+count of requests waiting, and ends with hands-free however that ends, natively too, and when
+the page goes away; one an earlier run left is ended at launch. twr renews it every two
+minutes while the session lasts: if twr is killed or suspended it goes stale within five and
+says "Voice off". Where Live Activities are off it is not shown, and `liveActivity` is false.
+Android's equivalent is the background notification. The extension is signed without the
+app's entitlements: push signing sets `TWR_PUSH_ENTITLEMENTS`, which only the App target uses
+(see [Notifications](#notifications)).
+
+The bridge (`clients/mobile/src/voice.ts`, the adapter's `phone`): `capabilities()`
+(`background`, `backgroundEnabled`, `backgroundActive`, `headsetControls`, `headsetLongPress`,
+`haptics`, `liveActivity`, and on Android `notifications`); `setBackground(enabled)`;
+`show({state, waiting})`, the dock's state (`idle`, `listening`, `thinking`, `speaking`,
+`confirming`) and count for the notification and Now Playing, while the adapter tells the
+plugin itself whether a session is on (hands-free it started, a reply being read, or twr's
+own words being said: a briefing, a spoken approval's read-back);
+`haptic(kind)` (`tick`, `listening`, `confirm`, `warning`); `liveActivity.start/update/end`
+(`start` is false unless hands-free listens or is starting, and then waits for it;
+hands-free ending ends it); `onRemote(command,
+source)` (`togglePlayPause`, `play`, `pause`, `stop`, `talkStart`, `talkEnd`);
+`remoteState()`, what the adapter knows for `remoteAction(command, now)` (`speaking`,
+`handsFree`, `reading`, `recentlySpoke`, `background`; the dock adds `talking`), which maps a
+press to what voice does; `onBackground({background, kept})`, where `kept: false` after
+`kept: true` means voice ended in the background and the adapter has ended its session and
+the phone's speaker; `keepsInBackground()`, the plugin's own word once it has said. When the
+plugin ends voice (an `error` with `background` or `interrupted`, a `remote` Stop from the
+notification or a media control, voice ending in the background), the adapter ends
+hands-free and reading at once, tells the plugin once, and stops the phone's speaker once;
+twr's own words still waiting (`say`) reject with `VOICE_ENDED` (`isVoiceEnded`), never
+resolve, so a read-back cut off by a call can't open the confirmation window. Otherwise `say`
+resolves `completed` once said to its end, and `stopped` when cut short: `stopSaying`, or the
+phone's speaker paused, skipped, silenced or stopped; only `completed` lets a read-back open
+the window. An utterance the gateway sends while the phone says its own words waits for them
+(`voice-speak`, `voice-audio`, in order; one the gateway stops meanwhile goes), and so does
+everything it sends while `holdSpeech(true)` holds it, which the page does for a spoken
+approval, from its read-back to its end; a hold nothing lets go ends by itself after two
+minutes, and the speaker stopping drops what waits. The `error` the page hears keeps
+its `background` and `interrupted` flags, so the session ends for good. A `start` that resolves after `stop` or
+`cancel` is dropped. The page's side is `clients/shared/phoneControls.ts`: it shows the
+dock's state, plays the haptics, keeps the Live Activity and hands each press to the dock's
+own actions, following the table above when an adapter has no `remoteAction`. The plugin's own events are `background` and `remote` on its `voice`
+listener; recognition's are `speechStart`, `partial`, `final`, `level` and `error`, each but
+`level` with its `utterance`, and `setDeaf({deaf})` is its method for going deaf.
+
+Not verified on hardware: real microphone input, recognition, on-device availability, echo cancellation, the platform voices and the playback of natural voices' audio have only been built (iOS Simulator and Android debug builds), not exercised; Simulators and emulators have no usable microphone path in this repository's QA. Neither has a phone's naming of utterances and going deaf, which spoken approvals rely on: that a recognizer's `final` always follows its `speechStart`, that iOS's passes and Android's recognizer give nothing late once deaf, and how often an Android service gives results without `onBeginningOfSpeech` (those can't confirm). Voice in the background has been built and unit tested (`AppTests` `VoiceBackgroundTests`, Android's `VoiceBackgroundTest`, `tests/mobile-voice.test.ts`) and not exercised on a phone, in particular: whether iOS keeps the web view's scripts running in the background while twr's audio runs (the page receives each sentence and sends each utterance; if WebKit suspends it, voice stalls until twr is back on screen, and the fix is to move that loop into the plugin), recognition with the screen locked on both platforms, the switch between the call and media audio routes, calls and other apps' audio interrupting voice (iOS interruptions, Android's audio focus and audio mode, including whether the speech recognizer's own brief focus loss comes within 3 seconds of each pass starting, as assumed: later, hands-free would end as for another app), a reload or a renderer crash ending voice, swiping twr from Recents, the Bluetooth and AirPods routes and their buttons, Android's routing of media buttons, battery use, and the Live Activity on a real lock screen, including going stale (the extension builds and embeds for the Simulator; a store build needs its App ID, `tools.twr.mobile.widgets`, which Xcode's automatic signing creates).
 
 ## Notifications
 
 **Test notification** in Remote hub settings exercises the native system notification and tap routing without paid credentials. Remote background push requires Apple or Firebase configuration; a local notification test does not prove APNs/FCM delivery.
 
-For Android, add the ignored `clients/mobile/android/app/google-services.json` from a Firebase Android app matching `tools.twr.mobile.dev`. For iOS, use a push-capable Apple team and a local copy of `clients/mobile/ios/push.local.example.xcconfig`; add `DEVELOPMENT_TEAM = YOUR_TEAM_ID` there, then run `npm --prefix clients run mobile:ios:push`. Debug Xcode builds include the local file when present. This opt-in adds `CODE_SIGN_ENTITLEMENTS` and the sandbox `aps-environment`; the default simulator build intentionally omits them. For distribution, set `TWR_APNS_ENVIRONMENT = production` and the gateway APNs `sandbox` value to false, then sign with the corresponding distribution profile. Do not commit signing keys or provisioning files.
+For Android, add the ignored `clients/mobile/android/app/google-services.json` from a Firebase Android app matching `tools.twr.mobile.dev`. For iOS, use a push-capable Apple team and a local copy of `clients/mobile/ios/push.local.example.xcconfig`; add `DEVELOPMENT_TEAM = YOUR_TEAM_ID` there, then run `npm --prefix clients run mobile:ios:push`. Debug Xcode builds include the local file when present. This opt-in sets `TWR_PUSH_ENTITLEMENTS`, which only the App target signs with (the `TwrWidgets` extension never gets the app's entitlements; `ios-build.mjs` refuses a local file that still sets `CODE_SIGN_ENTITLEMENTS`), and the sandbox `aps-environment`; the default simulator build intentionally omits them. For distribution, set `TWR_APNS_ENVIRONMENT = production` and the gateway APNs `sandbox` value to false, then sign with the corresponding distribution profile. Do not commit signing keys or provisioning files.
 
 The gateway accepts `--push-config /absolute/push.json`. That file and any private keys must be owned by you with mode 0600. Example structure:
 
@@ -173,9 +368,9 @@ The gateway accepts `--push-config /absolute/push.json`. That file and any priva
 }
 ```
 
-Omit either provider if unused. Enable remote push in the app after configuring it. Registration is scoped to a device and workspace. After opt-in, the active hub refreshes its registration, without prompting again, each time a workspace connects (the first connection, switching workspace in the app, and every reconnect) and on foreground resume, so every workspace you open on the phone can notify it. Token-change events also update the active opted-in hub; a closed hub client cannot submit late requests through another hub’s connection. Device grants hide admin sections and disable terminals when those capabilities were not granted. Notifications use the shared attention policy, hold delays and rate gap; resolved requests are suppressed and active foreground viewers are excluded. Payloads contain routing metadata, not prompts, tool commands or request summaries. Tapping opens Needs you; notification buttons never approve a request. Opening the app or tapping a notification removes twr's delivered notifications, and a new push for a hub's workspace replaces the one still shown: APNs `apns-collapse-id` and `thread-id` and the FCM `tag` are a hash of the gateway id and workspace, which carries no content.
+Omit either provider if unused. Enable remote push in the app after configuring it. Registration is scoped to a device and workspace. After opt-in, the active hub refreshes its registration, without prompting again, each time a workspace connects (the first connection, switching workspace in the app, and every reconnect) and on foreground resume, so every workspace you open on the phone can notify it. Token-change events also update the active opted-in hub; a closed hub client cannot submit late requests through another hub’s connection. Device grants hide admin sections and disable terminals when those capabilities were not granted. Notifications use the shared attention policy, hold delays and rate gap; resolved requests are suppressed and active foreground viewers are excluded. Payloads contain routing metadata, not prompts, tool commands or request summaries. Tapping opens Needs you; notification buttons never approve a request. A notification's **Brief me** button opens the conversation instead and asks for a briefing there, read aloud ([briefings](voice.md#briefings)). It is on the app's local notifications, on iOS remote pushes (their APNs payload names the app's category, `aps.category` `twr-attention`) and on Android's relay of a push that arrives while the app is open. A push that arrives while the Android app is in the background or not running is shown by the system from its FCM `notification` block, without Brief me: a data-only message, which the app would post with the button, would not be shown at all once the app is not running. Opening the app or tapping a notification removes twr's delivered notifications, and a new push for a hub's workspace replaces the one still shown: APNs `apns-collapse-id` and `thread-id` and the FCM `tag` are a hash of the gateway id and workspace, which carries no content.
 
-Dark is the first-launch default. Appearance controls in the hub sheet and pairing screen are local preferences available to every device scope; they do not require hub admin access. Native system bars and backgrounds follow Dark, Light and System. The phone app shares the desktop app's stylesheet, and its [contrast](desktop.md#workflows-and-cli-coverage): in Dark and Light every control's edge and state reads at 3:1 against what is beside it (fields, the message field, checkboxes and switches, the current tab in the tab bar, the selected segment, the pressed Ctrl key above the terminal, the focus ring). Keyboard-visible layouts hide the bottom navigation and retain a reachable dismiss-keyboard control.
+Dark is the first-launch default. Appearance controls in the hub sheet and pairing screen are local preferences available to every device scope; they do not require hub admin access. Native system bars and backgrounds follow Dark, Light and System. The phone app shares the desktop app's stylesheet, and its [contrast](desktop.md#workflows-and-cli-coverage): in Dark and Light every control's edge and state reads at 3:1 against what is beside it (fields, the message field, checkboxes and switches, the Talk button and the ⌨ Type pill, the Needs you badge, the selected segment, the pressed Ctrl key above the terminal, the focus ring). Keyboard-visible layouts hide the Talk row and retain a reachable dismiss-keyboard control.
 
 ## Publishing
 
@@ -242,12 +437,12 @@ Android API 36 ARM64 phone and Pixel Fold emulator QA passes real native pairing
 
 Native iPhone, iPhone Duo and iPad integration passes in the Xcode 27.1 Simulator runner (phone/tablet runtime 27.0, Duo runtime 27.1): Keychain pairing, streaming, revision-bound approvals, uploads, ordered terminal input, a real TCP disconnect/reconnect and a socket surviving beyond 40 seconds. Dark, Light and System native appearance cases pass. Separate Upload/Send hit targets and actual compact-layout sending are verified in native WKWebView. The Duo test dispatches real Simulator hinge events and requires two stable CoreMotion readings before checking viewport changes, UIKit reserved regions, dialogs and preserved drafts.
 
-Review loops run on the phone in both suites (`clients/mobile/scripts/loop-qa.mjs`), against the fixture hub with a fake thread and a fake Codex reviewer: the Review loop button on the card and the report, the setup card as a sheet (a tap in its first 600 ms answers nothing; it traps focus and gives it back), the editor, a running loop's chip and inspector with Pause, Resume and Stop, its end, a second run without a card, Settings › Loops, no start or answer while offline, and a `read` device that sees all of it and changes nothing. Then `remoteLoopQA` restarts the fixture hub with a runner listener, box `lab`'s token and three ACP presets on the scripted ACP agent of the hub's tests, and drives loops on box `lab`, a dial-in `twr runner` on the same machine with its own fake Codex and Claude Code: the setup card naming the box when its reviewer is not installed there, a saved reviewer account the box does not use coming back on the card, the runner stopped during a review run (the chip and the inspector say the loop waits on box `lab`, a screen reader hears it once, the controls still work, and the wait shows again after the app's own reconnect and a reload), the runner started again (the loop goes on from the same round and ends), an implementation loop on the box sent with the `↻` switch (Run as loop) on, and no start while the box is away (the `↻` switch is off and says why); then an ACP preset as the reviewer: the pickers of the setup card, Settings › Loops and a project's editor (the preset that reviews with its mode, models and efforts, the others disabled and named with why), the card's warning, a loop on it to its end, and the preset removed from the config. Each step saves full-screen PNGs in light and dark (the sheet and editor also sideways and at the largest text) to `TWR_LOOP_QA_SHOTS` (default `clients/test-results/loops`), and fails on what an audit of the screen finds: an unnamed control, a target under 44 points, low contrast, clipped text, a control under a system area or under the tab bar. On iOS the host drives XCTest's `testReviewLoops` and its taps are the page's own events (an app-hosted XCTest cannot touch the screen); on Android they are `adb` taps. `TWR_IOS_LOOP_ONLY=1` runs only the loop test. After the loops, the same audit covers the surfaces every screen shares (`surfacesQA`): the thread cards in several colours, a thread's details, the conversation's header and the whole composer with a draft and the keyboard open, in portrait, sideways, at the largest text and, on Android, at 390 and 360 points (`wm size`), saved as `<platform>-surfaces-*.png`. At each of those the composer also gets a message that wraps and a long one: the field must grow with the wrapped lines, stop at its cap and scroll inside, shrink back when the text goes, and keep every control above the keyboard; the iOS Simulator shows no software keyboard, so there the composer gets the height a keyboard leaves. `TWR_SURFACES_QA_ONLY=1` runs only that audit (on iOS with `TWR_IOS_LOOP_ONLY=1`). A loop's end shows on its card, in the inspector and in Latest thread reports (an implementation loop's commits, then `not committed: …` for any repository that was not); it sends no phone notification, since mobile push covers requests only. The phone suites do not drive an implementation loop yet: its surfaces are covered by the unit tests and the desktop's `scripts/loops-integration.mjs`, which share the phone's code.
+Review loops run on the phone in both suites (`clients/mobile/scripts/loop-qa.mjs`), against the fixture hub with a fake thread and a fake Codex reviewer: the Review loop button on the card and the report, the setup card as a sheet (a tap in its first 600 ms answers nothing; it traps focus and gives it back), the editor, a running loop's chip and inspector with Pause, Resume and Stop, its end, a second run without a card, Settings › Loops, no start or answer while offline, and a `read` device that sees all of it and changes nothing. Then `remoteLoopQA` restarts the fixture hub with a runner listener, box `lab`'s token and three ACP presets on the scripted ACP agent of the hub's tests, and drives loops on box `lab`, a dial-in `twr runner` on the same machine with its own fake Codex and Claude Code: the setup card naming the box when its reviewer is not installed there, a saved reviewer account the box does not use coming back on the card, the runner stopped during a review run (the chip and the inspector say the loop waits on box `lab`, a screen reader hears it once, the controls still work, and the wait shows again after the app's own reconnect and a reload), the runner started again (the loop goes on from the same round and ends), an implementation loop on the box sent with the `↻` switch (Run as loop) on, and no start while the box is away (the `↻` switch is off and says why); then an ACP preset as the reviewer: the pickers of the setup card, Settings › Loops and a project's editor (the preset that reviews with its mode, models and efforts, the others disabled and named with why), the card's warning, a loop on it to its end, and the preset removed from the config. Each step saves full-screen PNGs in light and dark (the sheet and editor also sideways and at the largest text) to `TWR_LOOP_QA_SHOTS` (default `clients/test-results/loops`), and fails on what an audit of the screen finds: an unnamed control, a target under 44 points, low contrast, clipped text, a control under a system area or a sheet under the Talk row. On iOS the host drives XCTest's `testReviewLoops` and its taps are the page's own events (an app-hosted XCTest cannot touch the screen); on Android they are `adb` taps. `TWR_IOS_LOOP_ONLY=1` runs only the loop test. After the loops, the same audit covers the surfaces every screen shares (`surfacesQA`): the thread cards in several colours, a thread's details, the conversation's header and the whole composer with a draft and the keyboard open, in portrait, sideways, at the largest text and, on Android, at 390 and 360 points (`wm size`), saved as `<platform>-surfaces-*.png`. At each of those the composer also gets a message that wraps and a long one: the field must grow with the wrapped lines, stop at its cap and scroll inside, shrink back when the text goes, and keep every control above the keyboard; the iOS Simulator shows no software keyboard, so there the composer gets the height a keyboard leaves. `TWR_SURFACES_QA_ONLY=1` runs only that audit (on iOS with `TWR_IOS_LOOP_ONLY=1`). A loop's end shows on its card and in the inspector (an implementation loop's commits, then `not committed: …` for any repository that was not); it sends no phone notification, since mobile push covers requests only. The phone suites do not drive an implementation loop yet: its surfaces are covered by the unit tests and the desktop's `scripts/loops-integration.mjs`, which share the phone's code.
 
 Credential-free iOS notification QA uses provisional authorization and verifies the native plugin callback against the notification actually delivered to Notification Center. A real iOS Notification Center tap is not automated in this suite; Android system notification delivery and tap routing are tested. Production APNs/FCM delivery, store signing, physical-device behavior and battery/power remain unverified until the appropriate credentials and hardware are available. Local iOS development still requires a full Xcode installation; the repository's Simulator QA runs in CI.
 
 ## Shared desktop and mobile improvements
 
-The desktop [remote setup wizard](remote-clients.md) creates expiring QR invitations; mobile can scan them or use manual pairing. Both clients share grouped attention, conversation search, [layout and encrypted offline recovery](desktop.md#layout-and-offline-recovery), attached files in the message box, the model picker, the usage limits (`/usage`, the gauge in the conversation's header, and **Usage limits** in the **⋯** menu), and [loops](desktop.md#loops): the Review once and Review loop buttons, Run as loop (on a phone a `↻` switch beside Send), the loop chip, the inspector's Loops section with **Review loop**, **Review once** and **Implementation loop…**, the New thread form's **Run as an implementation loop** switch, the setup card (a sheet on a phone, with **Run without a loop** when it holds a task, whose text scrolls inside it, and a **Sweep** row when the hub audits the sweep), the sweep's audits listed in the inspector like rounds, **Open report** (the loop's `report.md`, read through the hub and shown in a sheet on a phone, since a phone cannot open the hub's files; a `read` device can open it too) and Settings › Loops. Starting or controlling a loop, answering its setup card and saving loop settings need `operate` and a live connection. On a phone the inspector covers the conversation, so a notice such as `api started a review loop` shows at the top of the inspector, in its flow, rather than as a toast over its controls. Settings for appearance, density and text are available to read-only devices without granting hub administration.
+The desktop [remote setup wizard](remote-clients.md) creates expiring QR invitations; mobile can scan them or use manual pairing. Both clients share grouped attention, conversation search, [layout and encrypted offline recovery](desktop.md#layout-and-offline-recovery), attached files in the message box, the model picker, the usage limits (`/usage`, the gauge in the header, and **Usage limits** in the **⋯** menu), and [loops](desktop.md#loops): the Review once and Review loop buttons, Run as loop (on a phone a `↻` switch beside Send), the loop chip, the inspector's Loops section with **Review loop**, **Review once** and **Implementation loop…**, the New thread form's **Run as an implementation loop** switch, the setup card (a sheet on a phone, with **Run without a loop** when it holds a task, whose text scrolls inside it, and a **Sweep** row when the hub audits the sweep), the sweep's audits listed in the inspector like rounds, **Open report** (the loop's `report.md`, read through the hub and shown in a sheet on a phone, since a phone cannot open the hub's files; a `read` device can open it too) and Settings › Loops. Starting or controlling a loop, answering its setup card and saving loop settings need `operate` and a live connection. On a phone the inspector (the [worker drawer](desktop.md#the-worker-drawer), a sheet from the bottom with its Transcript and Details & loops tabs) covers the conversation, so a notice such as `api started a review loop` shows at the top of the inspector, in its flow, rather than as a toast over its controls. Settings for appearance, density and text are available to read-only devices without granting hub administration.
 
-On a phone the conversation's header is hidden: the **⋯** at the top holds its actions (Show tool calls, Show reasoning, Export conversation, Model & runtime…, which opens the model picker's sheet, Usage limits and a thread's less common actions) with **New thread** and **Open shell**, whose own buttons the phone hides. **Commands** is in **More**, at the foot of the navigation.
+On a phone the app has one header, as on the desktop ([The header](desktop.md#the-header)): the place (the hub's name and the workspace menu as one pill; the workspace's `⚠` count is the badge's), who you talk to when it is a worker (its conversation in its colour, with the back arrow; the orchestrator's name is for screen readers only), the Needs you badge and the **⋯**, whose sheet holds the conversation's actions (Show tool calls, Show reasoning, Export conversation, Model & runtime…, which opens the model picker's sheet, Usage limits and a thread's less common actions) with **New thread**, **Needs you**, **Search conversations**, **Thread grid** and **Open shell**, then the sidebar ([One screen](#one-screen)). **Commands** is in the ⋯ sheet, at the foot of the navigation. The usage gauge is in **Usage limits**.

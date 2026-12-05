@@ -45,6 +45,7 @@ import {
   looksLikeInvitation,
 } from "../../shared/phone-pairing";
 import { HubKeyDetails } from "../../shared/HubKey";
+import { handleBack } from "./back";
 import {
   notificationListeners,
   clearDeliveredNotifications,
@@ -114,6 +115,8 @@ function Mobile() {
   const folderGeneration = useRef(0);
   const host = useRef<RemoteHost>(null);
   const voice = useRef<ReturnType<typeof mobileVoice>>(undefined);
+  /** The app is on screen (Capacitor's `appStateChange`). */
+  const appActive = useRef(true);
   const switchTail = useRef<Promise<unknown>>(Promise.resolve());
   function queueSwitch<T>(job: () => Promise<T>): Promise<T> {
     const pending = switchTail.current.catch(() => {}).then(job);
@@ -239,9 +242,16 @@ function Mobile() {
       // for their save's delay are saved now.
       if (!isActive) void saveNow();
       if (isActive) void clearDeliveredNotifications();
+      appActive.current = isActive;
       if (host.current) {
-        host.current.setForeground(isActive);
-        if (isActive) {
+        // Voice kept on in the background (docs/mobile.md) needs the hub: its connection
+        // stays as on screen until voice ends there (`onBackground` below, which also
+        // corrects this guess when the plugin decides otherwise), and the hub hears that
+        // nobody is looking.
+        const kept = !isActive && !!voice.current?.phone.keepsInBackground();
+        host.current.setForeground(isActive || kept);
+        if (kept) host.current.setLooking(false);
+        else if (isActive) {
           const remote = host.current;
           const hubId = activeHub.current?.id;
           void remote
@@ -263,6 +273,20 @@ function Mobile() {
             })
             .catch(() => {});
       }
+    });
+    return () => {
+      void listener.then((handle) => handle.remove());
+    };
+  }, []);
+  useEffect(() => {
+    // Android's back steps back as Esc does (back.ts): the top dialog or sheet, a peek, Needs
+    // you, a worker's conversation, another page; with nothing to step back from it leaves
+    // the app, as back does by default.
+    const listener = NativeApp.addListener("backButton", ({ canGoBack }) => {
+      handleBack(document, canGoBack, {
+        back: () => window.history.back(),
+        minimize: () => void NativeApp.minimizeApp().catch(() => {}),
+      });
     });
     return () => {
       void listener.then((handle) => handle.remove());
@@ -429,6 +453,16 @@ function Mobile() {
       if (voice.current) {
         api.nativeVoice = voice.current;
         api.readAloudVoices = voice.current.voices;
+        // The plugin's word on voice in the background, which may come before or after
+        // `appStateChange`: the connection follows it. Voice that ended there closes the
+        // connection after its grace, as when twr leaves the screen; voice that goes on
+        // keeps it, with the hub hearing nobody is looking.
+        voice.current.phone.onBackground(({ background, kept }) => {
+          if (!background || appActive.current || host.current !== started)
+            return;
+          started.setForeground(kept);
+          if (kept) started.setLooking(false);
+        });
       }
       window.twr = api;
       document.documentElement.dataset.mobile = "true";

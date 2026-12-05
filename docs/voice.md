@@ -5,7 +5,29 @@ device you talk to turns speech into text. Ordinary microphone input fills the m
 for you to edit and send; hands-free conversation sends each utterance automatically to the
 orchestrator and reads its replies aloud ([read-aloud.md](read-aloud.md)) on that same device.
 
-- **Dictation (push to talk):** click the microphone beside Send, talk, and click again to
+Voice lives in the **voice dock**, the row between the requests ([attention
+dock](desktop.md#crew-and-attention-dock)) and the message box, on the desktop and on a
+tablet. A phone shows it as the **Talk row** in place of the message box until you pick
+**⌨ Type** ([on a phone](#on-a-phone)). It is always there, and says in words what voice is doing, each state with a shape of its own
+so it reads without colour (and without motion, under reduced motion):
+
+| State | The dock shows |
+|---|---|
+| Idle | "Hold to talk · ⌘⇧L hands-free" (`Ctrl+Shift+L` on Linux; on a phone, what a tap does) |
+| Listening | a ring that follows your voice, and what it hears so far; a tap stops it |
+| Thinking | "Transcribing", "Sending to orchestrator", then "Thinking · Sent “…”" until a reply starts |
+| Speaking | the sentence being read; the whole dock is one **Quiet** button, and Space quiets too |
+| Confirming | an amber ring, "Waiting for confirmation", "Listening for “confirm allow” or “never mind”", a countdown and **Never mind** |
+
+Confirming is the one way a spoken answer can answer a request: the hub reads the request
+back and waits for a two-word confirmation ([below](#confirming-a-spoken-answer)). It only
+happens on a device where **Spoken approvals** is turned on (Settings › Voice, or the dock's
+Voice settings), which it is not by default. Beside the words are **Catch me up** and **What
+needs me** ([briefings](#briefings)), hands-free, on the local desktop app the
+[read-aloud](read-aloud.md) control (moved from the header), and **Voice settings** (Voice and
+speed…, and on a computer Listen while speaking). Every one is a button and has a key path.
+
+- **Dictation (push to talk):** click the dock's microphone, talk, and click again to
   transcribe. Or hold it down while you talk and let go. Text is appended to the current
   conversation's draft, preserving anything typed while recognition was running. The editor
   receives focus with the caret at the end; edit the text and explicitly press **Send** (or
@@ -13,14 +35,17 @@ orchestrator and reads its replies aloud ([read-aloud.md](read-aloud.md)) on tha
   **Cancel dictation** drops a recording or pending recognition. Silence and errors leave
   the draft intact. Switching conversations or workspaces, leaving the composer, losing the
   connection or losing permission cancels capture and drops late results. There is no idle
-  ready popup: recording, recognition and errors appear inline in the composer and disappear
-  when finished or dismissed. Downloading a missing model also needs no success dialog.
-- **Hands-free conversation:** the waveform button beside it (`Cmd-Shift-L`) listens until you stop it.
+  ready popup: recording, recognition and errors appear in the dock and disappear when
+  finished or dismissed. Downloading a missing model also needs no success dialog.
+- **Hands-free conversation:** **Hands-free** in the dock (`Cmd-Shift-L`, or **Start
+  Hands-Free** in the menu bar or tray menu, which brings the window forward) listens until
+  you stop it.
   Each thing you say is one message, sent once you pause for two seconds (`[voice] pause_ms`),
   so a pause to think mid-sentence doesn't send half of it. The orchestrator's replies are read
   aloud as they come, and it stops listening while they are (below). Each new hands-free
-  session turns live reading on. Turning it off in the read-aloud toolbar during a session
-  leaves listening and automatic sending active; the next session turns reading on again.
+  session turns live reading on, unless a screen reader is running (below). Turning it off
+  with the dock's read-aloud control during a session leaves listening and automatic sending
+  active; the next session turns reading on again.
 
 The audio stays on your device. The hub gets the text, never a recording.
 
@@ -28,15 +53,34 @@ The audio stays on your device. The hub gets the text, never a recording.
 
 **Hands-free doesn't listen while twr reads a reply aloud,** nor for 0.8 s after it stops:
 what the microphone hears then is twr's own voice, and it would come back as a message. The
-voice bar says "Speaking · listening again when it ends". To cut a reply short, click
-**Quiet** (it stops reading, and listening starts again a moment later), or **Stop listening**.
+dock shows Speaking, then "Listening again in a moment". To cut a reply short, click the dock
+(the whole of it is **Quiet** while it speaks) or press Space with the focus outside a field
+or a control (it stops reading, and listening starts again a moment later), or **Stop
+hands-free voice**. Away from the conversation (the grid, Settings), where there is no dock,
+the header shows a **Quiet** button while this computer reads.
 If you are already talking when a reply starts, the reply waits until what you said is sent,
 then is read in full.
 
 With headphones, where nothing comes back, you can talk over the voice instead:
 `listen_while_speaking = true` in `[voice]` keeps hands-free listening while it reads, as push
 to talk always does. Then start talking and the voice stops at once, without waiting for the
-hub. In hands-free conversation, what you said is recognized, and then:
+hub. The desktop dock turns it on for you: when the default output's name says headphones
+(AirPods, a headset, "Headphones" and the like, from the browser's list of audio devices) it
+offers **Let me talk over replies**, and once it is on it shows **Talk to interrupt**. That
+is a guess from a name: a wired jack on some Linux systems, or an output the browser doesn't
+name before the microphone is allowed, reads as speakers, and nothing is offered. **Listen
+while speaking** in the dock's Voice settings and in Settings › Voice › Hands-free sets it
+either way. On a phone, hands-free always stops listening while it speaks.
+
+**With a screen reader,** hands-free doesn't turn live reading on, so twr's voice doesn't
+talk over the screen reader's; replies still show, and the read-aloud control turns reading on
+if you want both. If an earlier hands-free session turned live reading on and a screen reader
+runs now, hands-free turns it off again (only what hands-free turned on: a choice made with
+the read-aloud control stays). The desktop app knows a screen reader is running from Electron
+(`app.isAccessibilitySupportEnabled()`, which VoiceOver, NVDA, JAWS and Orca turn on, and some
+other assistive tools too, such as a few window managers and automation tools). The phone
+apps can't tell: their web view exposes no such signal to the page, so on a phone live
+reading turns on with hands-free as before, and `/read off` turns it off. In hands-free conversation, what you said is recognized, and then:
 
 - **A message.** It goes to the orchestrator, marked as spoken. The message that was being read
   is skipped, and the queue goes on.
@@ -50,6 +94,8 @@ hub. In hands-free conversation, what you said is recognized, and then:
   | "repeat", "say that again" | read the last message again |
   | "never mind", "cancel" | drop what is waiting for confirmation |
   | "stop listening", "voice off" | end the hands-free session |
+  | "catch me up", "brief me" | a [briefing](#briefings): a line per worker |
+  | "what needs me" | a briefing of only what waits for you |
 
   "Stop the api worker" is a message: only the word alone is a control. They work whenever
   hands-free conversation is listening; while hands-free waits for a reply to end, use the **Quiet** button.
@@ -78,13 +124,262 @@ If it requires review, **Review in message box** explicitly makes that draft typ
 also require this explicit review before they can run. A direct worker message is a prompt,
 not an answer to the hub's waiting permission or question.
 
-To answer a request by voice, ask the orchestrator in your own words ("let the api worker run
-the migration"): the orchestrator relays it under the usual rules
-([orchestrator.md](orchestrator.md)), or use the request's buttons.
-
 Hands-free messages send at once; dictation waits for **Send**. Neither unreviewed spoken
 path uses the offline outbox or automatic retries. With the hub disconnected, capture is off
 and dictated drafts remain editable, saved with their spoken origin, until reconnected.
+
+### Confirming a spoken answer
+
+A spoken message still never answers by itself. With spoken approvals turned on for the
+device (off by default), one that is, as a whole, exactly one answer to exactly one open
+request gets one more step instead of only being handed back: the hub reads the request back,
+and only a second, exact phrase answers it.
+
+- **Only a whole, plain answer.** The message must be one answer of the
+  [short-command grammar](orchestrator.md#short-commands) to one request and nothing else:
+  "allow web", "deny the api one", "yes @web", "no" or "allow it" with one request open, with
+  one "please" at the end at most ("allow web, please"). Any other word, and there is no
+  read-back, only the usual hand-back: "allow web after tests pass" or "allow web to run
+  tests" says more than a yes, and the hub never confirms less than you said.
+- **The read-back is the hub's, never the agent's.** It is built from words twr trusts: the
+  answer, what the request does as twr reads it from the request's structured fields, and the
+  worker's name ("web wants to run git push origin twr/web"). A question is only "web asks a
+  question. To answer yes, say confirm yes, or never mind.": its text is never said. Nothing
+  the agent wrote is said: not a tool's description, not a comment, not a question's text. A
+  part an agent or the orchestrator could choose (an argument, a file name, a URL's host, the
+  worker's name) is said only when no word in it is an answer word or "confirm", "say",
+  "never", "mind" (a branch named `say-confirm-allow`, a worker renamed `confirm-allow`),
+  however its words are joined (`sayConfirmAllow`, `allow2`; "confirm" anywhere in a word,
+  `confirmallow`, `unconfirmed`), and no word is longer than 40 letters; otherwise the request
+  is answered on screen.
+- **What is read back is a short list.** A command is read back only when it is one plain
+  command twr knows, said whole (at most 80 characters, never cut):
+
+  | Program | Read back |
+  |---|---|
+  | `git` | `status`, `diff`, `log`, `show`, `fetch`, `push` (no option before the subcommand; for `push` and `fetch` no force, delete, mirror, prune or `--no-verify`, no `+ref` or `src:dst` refspec, not even inside combined flags like `-uf`) |
+  | `cargo` | `test`, `build`, `check`, `clippy`, `fmt` (no `--config`, `-Z`, `--manifest-path`, `--fix`) |
+  | `npm`, `pnpm`, `yarn` | `test`, `run` with a `test`, `build`, `lint`, `check`, `typecheck`, `tsc`, `format` or `fmt` script (`test:unit`, `build-web`) |
+  | `go` | `test`, `build`, `vet` |
+  | `ls`, `pwd` | |
+
+  Each flag must be one twr lists for that command, and each argument a plain word (letters,
+  digits and `._/:@=+~^-`, no `..` part, not absolute, no `~`). A flag that takes a value
+  (`-p api`, `-D warnings`, `-run TestX`, `git log -n 5`) takes the next word, a plain word
+  too, and never counts as an argument or the script: npm names a workspace only as
+  `--workspace=web` (`npm run -w test deploy` runs `deploy`, so it is answered on screen),
+  pnpm and yarn none. No flag twr lists names a place: `--manifest-path`, `--target-dir`, `-C`
+  or `-o` is answered on screen. A second command (`;`, `&&`,
+  `|`, a newline), a redirect, a quote, a variable, a subshell, a glob, a comment, a
+  `VAR=value` prefix or a wrapper (`env`, `command`, `nohup`, `sudo`, ...) never passes, so
+  `rm` behind any of them is answered on screen. A file is read back relative to the worker's
+  folder (its worktree): "web wants to edit src/app.rs". A file outside it (an absolute path
+  elsewhere, `..`, `~`), a search of a folder outside it, a command run elsewhere, or a request
+  the runtime itself flags as reaching outside what it may touch, is answered on screen. The
+  hub also follows symlinks for a worker on its own computer: the deepest part of the path
+  that exists, resolved, must be inside the folder, resolved too, so a link in the folder to
+  one elsewhere (`out` → `/etc`), a file not made yet under such a link, or a link that leads
+  nowhere is outside. A worker on another box, or a folder the hub can't find, has no file
+  read back. Where the hub can tell without knowing the folder (an absolute path's words and
+  characters), the request shows its 🔒 at once. A URL
+  is read back as its host and path (no user, query or fragment).
+- **The confirmation is two words,** "confirm" and the answer: "confirm allow", "confirm
+  deny", "confirm yes". Said exactly (any case, spaces between the words, and a `.` or `!` at
+  the end at most: "confirm, allow" is not it), it answers the request as a tap on that button
+  would, as you, and the log records that it was spoken (`ext.twr.voice` on the
+  `attention.resolved` event: what was heard, the phrase and the read-back). Anything else, and
+  "never mind", answers nothing.
+- **It is bound and short-lived.** The app asks the hub for a session when spoken approvals
+  start (`voice.session`). The hub ties it to the app: its identity and the process on your
+  machine that connected, so the app's own connections share it and no other program can use
+  it, even one that calls itself the same name. It ends when the app's last connection to the
+  hub closes, or when the app ends it (`voice.session_end`, as hands-free stops), with any
+  confirmation waiting in it. A phone's connection goes through the phone gateway, whose
+  connection to the hub stays up for a while after the phone goes: the gateway ends the
+  phone's sessions as soon as the phone's connection closes, and a confirmation that reaches
+  it after that answers nothing. A confirmation belongs to that session and to
+  the request as it was read back: if the request is answered on screen, withdrawn or raised
+  again meanwhile, or the worker was created or renamed after you last looked, nothing is
+  answered. It can be used once; any failure, or "never mind", uses it up. Its window starts
+  when the app has said the read-back, not before, so a long read-back doesn't eat the time to
+  answer: once the app finished saying it and the 0.8 s it doesn't listen after speaking (its
+  own voice) passed, it tells the hub it listens (`voice.listen`, once per confirmation), and
+  the hub takes the confirmation for 15 s from then. The app listens for 10 s of those, counted
+  from just before it told the hub, and stops a second before the hub's 15 s run out, so a
+  confirmation it sends in time reaches the hub in time. A confirmation sent before
+  `voice.listen` answers nothing, and one nobody listens for within 60 s of the read-back
+  being handed out is gone.
+- **Some requests are answered on screen only.** No read-back is offered for anything not
+  read back above, and in particular for: deleting or overwriting something (`rm`, `git push
+  --force`, `git reset --hard`, a thread's deletion), changing a permission mode or the sandbox
+  (plan mode, bypass), a request with settings beyond its command (extra sandbox or network
+  grants), one outside the worker's folder, one twr can't describe exactly (an MCP tool, a
+  patch, a request without its structured fields), one whose answers can't be said safely
+  (a question with several parts, any option that isn't an answer word, two options of the same
+  kind), the orchestrator's proposals and twr's own cards. The hub says why
+  (`screen_only_reason`, also on the request itself when it can tell without knowing the
+  worker's folder), and the app says "look at the screen".
+- **Only you confirm.** The orchestrator can neither open a session, confirm nor cancel a
+  spoken approval: its connection is refused those calls (`unauthorized`), and its MCP server
+  has no tool for them.
+
+**What a spoken approval vouches for.** A spoken approval is the same as tapping that answer
+on the same request card, and no more: the read-back carries exactly what the card shows of
+the request (the program, its listed flags and arguments, the file, the host), so "confirm
+allow" vouches that you heard that and agree to it, as a tap vouches that you read it. It does
+not vouch for what that command then does. A repository-defined command (`npm test`,
+`npm run build`, `cargo test`, `go test ./...`, a lint) runs whatever the repository's
+scripts, build files and tests say, which the worker may have just written; that is as true
+of a tap on Allow as of a spoken one, and twr reads such commands back on purpose (they are
+most of what a worker asks for). What spoken approvals add on top of a tap is only what
+hearing can get wrong: a request that can't be said exactly, or whose words could pass for
+the answer, stays on the screen.
+
+When the hub refuses a confirmation, it says why in a sentence the app can read out: "That
+took too long, so nothing was answered; look at the screen.", "I didn't hear confirm allow,
+so nothing was answered; look at the screen.", "That request changed; look at the screen."
+The protocol is in [SKILL.md](../SKILL.md) (`say`, `voice.session`, `voice.listen`,
+`voice.confirm`, `voice.cancel`, `voice.session_end`).
+
+#### In the apps
+
+**Spoken approvals** is a setting of each device, in Settings › Voice and in the dock's Voice
+settings, off until you turn it on. With it on, hands-free asks the hub for a session as it
+starts, again after a reconnect, on another hub or workspace and when the hub says it lost
+it, and ends it (`voice.session_end`) when hands-free stops; with it off, no session is asked
+for and no message asks for a read-back.
+
+The app fails closed: only something you said that it knows began inside the window, after a
+read-back it said to its end with nothing else playing, reaches the hub as a confirmation.
+Anything else answers nothing.
+
+- **The read-back is said on this device,** with its voice (the read-aloud voice chosen for
+  the language on a computer, the platform's on a phone), whether live reading is on or off.
+  Hands-free doesn't listen while it is said, nor for 0.8 s after, even with Listen while
+  speaking on (the read-back says the confirmation phrase itself). The 10 s start only then,
+  with a short two-note chime (no words) as the read-back ends.
+- **This device's speaker waits for the whole approval,** from the read-back to the answer
+  (or its cancelling), whether it was reading something or not: a reply being read pauses and
+  goes on after, and a reply or announcement that arrives meanwhile waits. On a computer
+  whose replies another speaker reads (the TUI's `twr speak`), that one is paused through the
+  hub; if it can't be, the confirmation is cancelled, since the app can't hear when that
+  speaker plays. A phone also keeps every utterance the gateway sends it waiting while it
+  says its own words and while a confirmation waits, and plays them after. A speaker you had
+  paused stays paused.
+- **The read-back must be said to its end, alone.** If it can't be said (no voice on this
+  device, the voice failed, voice ended on the phone under it), is quieted, is cut short
+  (another app takes the audio, the phone's speaker stops) or something else of twr's is said
+  over it, no window opens: the confirmation is cancelled at the hub, and the screen says "The
+  request wasn't read back in full, so nothing was answered; look at the screen." If this
+  device's speaker starts reading during the read-back anyway (a reply asked for elsewhere),
+  it is cancelled the same way ("Something else was read aloud over the request, …"). Nothing
+  more is said. Once the window is open, a speaker that starts keeps hands-free deaf while it
+  plays: the dock says "Not listening while something plays", and the window runs on.
+- **Only what began inside the window counts.** The recognizer names each utterance as it
+  begins and as it is recognized, and going deaf drops everything under way, recognized or
+  not: what you (or the speakers) said before or during the read-back never comes back after
+  it as a confirmation, however long it takes to recognize. A transcript whose start the app
+  can't tie to it counts for nothing. The phone apps' recognizers (iOS Speech, Android's
+  SpeechRecognizer) name their utterances too and drop what they were recognizing as the
+  read-back starts; words a phone's recognizer gives with no start (some Android services
+  skip it) are taken as a message, never as a confirmation. A recognizer that doesn't name its
+  utterances has spoken approvals off (Settings and the dock's Voice settings say why), and
+  its requests are answered on screen. A transcript said while this device's own voice spoke, that reads as
+  the read-back heard back, is dropped; one said while another speaker of this computer reads
+  replies is not (the read-back is not that speaker's, and that speaker is paused for the
+  approval).
+- **One word heard over a speaker starts nothing.** A spoken answer heard while this device's
+  speaker played, or while another speaker of this computer runs (the app can't hear whether
+  it plays), is checked against what was read aloud lately, which takes two words at least:
+  a lone "allow" could be that speaker's voice. Such a one-word answer gets no read-back (the
+  hub's confirmation is cancelled at once), and the screen asks for the worker's name with it
+  ("allow web") or the request's buttons.
+- **While it waits, only four things are heard:** the confirmation, "never mind" (or
+  "cancel"), "stop" (Quiet) and "stop listening". Anything else goes to the hub as heard, and
+  the hub answers only the exact phrase; nothing goes to the orchestrator. The 10 s are
+  checked as each transcript arrives, not only by a timer.
+- **The dock says Waiting for confirmation,** with "Listening for “confirm allow” or “never
+  mind”" (or "Not listening while something plays" while hands-free is deaf), the seconds
+  left as a bar and in words, and **Never mind**. The attention dock shows
+  the request as **Confirm by voice**: what was heard, the read-back, the countdown, **Confirm
+  allow** and **Never mind**, and "Answers request web·a7 @ rev 3 only"; for a question, its
+  text too (the read-back never says it). The next request is one line under it ("Next · 2 of
+  3"). On a phone the hands-free sheet shows the same card, with large buttons.
+- **Nothing announced says the phrase.** A screen reader's voice is heard like yours, so what
+  the dock and the sheet announce while a confirmation waits is "Waiting for your
+  confirmation" (or "Reading the request back"), never the read-back or "confirm allow"; the
+  phrase stays on screen, out of every live region, the Confirm button's name for a screen
+  reader is "Allow by tap", and the card gives a screen reader the read-back with "the
+  confirmation phrase on screen" in place of the phrase. On a computer, while a screen reader
+  runs, spoken approvals are off (requests are answered with their buttons; the setting says
+  why). A phone can't tell that one runs: there only the announcements keep the phrase out.
+- **Confirm is a tap, not a spoken answer.** It answers the request as its own button would,
+  under every request card's rules: once on screen for 600 ms, from a press begun then, with
+  nothing over it, and only at the revision read back (once the request changed it answers
+  nothing). The waiting confirmation is cancelled at the hub first, so no transcript can
+  answer it too, and the log records a tap, not a spoken answer. If the hub doesn't say it
+  cancelled it (an error, or it had already gone), or the confirmation ended meanwhile (you
+  left, the request changed), the tap answers nothing and says so; use the request's own card.
+  A failure to answer is shown as an error, even once the card is gone.
+- **Never mind** (said or tapped), the window running out, leaving hands-free, hands-free
+  failing (a recognition error, an interruption, twr leaving the screen, voice ended on the
+  phone), another page, workspace or hub, losing the connection, a briefing asked for, and the
+  request answered or changed elsewhere all cancel it at the hub (`voice.cancel`), with a
+  sentence on screen ("Nothing was answered.") and, for Never mind, the window running out and
+  the request changing, said. A read-back still being said stops with it. What the hub says
+  back, an answer or a refusal, is said as it is, once; nothing is tried again.
+- **Screen only.** A request the hub keeps to the screen shows a 🔒 **Screen only** badge
+  (the hub's reason as its tooltip) on its card, in the attention dock, the hands-free sheet
+  and the dock's "Next" line; saying an answer to it says "That one needs the screen: …".
+
+Without spoken approvals, answer a request by voice by asking the orchestrator in your own
+words ("let the api worker run the migration"): the orchestrator relays it under the usual
+rules ([orchestrator.md](orchestrator.md)), or use the request's buttons.
+
+## Briefings
+
+"Catch me up" and "what needs me" are answered by the hub itself, from the workers' state,
+without a model and without writing to the orchestrator (`briefing` in
+[SKILL.md](../SKILL.md)). Each worker gets one short line, in this order: waiting for you
+("web wants to run git push origin twr/web."), working (a loop counts while it runs, between
+its steps too), failed, finished (its latest turn completed, since a time the app gives, or
+whenever without one), then the idle ones folded into one "+4 idle" line. The summary is one
+sentence: "web needs you, 2 working, auth failed, 1 finished, 4 idle." "What needs me" says
+only the waiting ones: "Only auth needs you right now.", "Nothing needs you.", or "3 need you:
+api, auth and web." The read-back rules apply: a waiting worker's line names its request only
+as a read-back would ("web needs your permission." otherwise), and a worker's name only when
+it is plain ("a worker" otherwise); a finished worker's line adds the first sentence of its
+report of that turn, unless it could pass for an answer: it has two words or fewer ("Yes.",
+"Allow it."), a letter outside plain Latin, or a word of the answers twr hears, "confirm",
+"say", "never" or "mind", however it is written (`confírm`, `con-firm`, `c.o.n.f.i.r.m`,
+full-width letters, "con firm"). Each line also comes without the report's sentence, in the
+hub's words only (`spoken`): with spoken approvals on, that is what the app reads aloud, so
+what an agent wrote, in whatever words, is shown but never said.
+
+Ask for one with the voice dock's **Catch me up** and **What needs me**, the phone's **Catch me
+up**, **Catch Me Up** in the menu bar or tray menu (which brings the window forward), the
+notification's **Brief me**, the command palette (Voice › Catch me up, What needs me), or by
+saying "catch me up", "brief me" or "what needs me" alone in hands-free. The words are never
+sent to the orchestrator. A Catch me up says what finished since the last one in that
+workspace. One asked before twr is connected (the tray's Catch Me Up as twr starts, a
+notification's Brief me that opens another workspace) waits for the connection to that
+workspace, up to 20 s; one whose answer comes after you switched workspace or hub is not
+read. A spoken approval waiting is cancelled first: a briefing never talks over a read-back
+or through the time to confirm.
+
+The briefing shows in the orchestrator's conversation as a block of its own, kept for this
+session only (never written to the hub), newest at the bottom: the summary, then a row per
+worker with its state as an icon and a word (Needs you, Working, Failed, Finished, Idle).
+A row opens that worker's drawer. It is read aloud on this device even with live reading off:
+the summary, then each line, the row being read marked (and announced as current); **Skip**,
+**Repeat** and **Quiet**, as buttons on the block or said ("skip", "repeat", "stop"), act on
+it. A device that can't speak only shows it. On a phone, the Talk row becomes a small voice
+bar while it reads: the line said, **Quiet** and **Skip ›** (and "Say skip, repeat or stop"
+only while hands-free hears them, else "Tap Quiet or Skip").
+
+With spoken approvals on, a briefing (and its **Repeat**) says only the hub's own words: each
+line's `spoken`, never a worker's report, which stays on the block. Hands-free doesn't hear it
+then, even with Listen while speaking on, so "skip", "repeat" and "stop" are its buttons.
 
 ## Setting up recognition
 
@@ -383,10 +678,16 @@ way), so an app can wait for its own hub's workspace (`speech.status`'s `workspa
 it speaks through that hub, and aim its requests at its own speaker's `attachment` rather
 than at the device id the TUI's speaker shares ([read-aloud.md](read-aloud.md)).
 
-The local desktop conversation toolbar also attaches this speaker for its read-aloud
-button, restoring the saved live setting without enabling the microphone. Hands-free uses
-the same speaker and turns live reading on; the toolbar follows that change. Turning live
-reading off in the toolbar leaves hands-free listening under its usual rules.
+The voice dock's read-aloud control (on the local desktop app) also attaches this speaker,
+restoring the saved live setting without enabling the microphone. Hands-free uses the same
+speaker and turns live reading on (not with a screen reader running: [above](#what-you-hear-and-say));
+the control follows that change. Turning live reading off there leaves hands-free listening
+under its usual rules. While the speaker reads, the dock shows the sentence being said, and
+the conversation highlights it ([read-aloud.md](read-aloud.md#highlighting)): the speaker's
+`reading` names the message (workspace, thread and event), which of its utterances, and that
+utterance's words, which the app finds in the message it shows. A speaker without the words
+(an older `twr`) gets the start of that message from the conversation instead. Never text
+from a permission prompt.
 
 `twr speak --control stdio` is how any program can drive a speaker: controls on stdin, one per
 line (`pause`, `resume`, `stop`, `skip`, `quit`; anything else is ignored; `stop` also ends a
@@ -394,8 +695,9 @@ followed answer on the hub, which sends nothing more of it), and what it plays
 on stdout, one JSON object per line when it changes: `{"type": "state", "workspace", "playing",
 "paused", "queued", "live", "following", "error"}` (`playing` counts an announcement being said
 too; `following`, a followed answer under way, also between its messages:
-[read-aloud.md](read-aloud.md#speakers)). No text of the conversation is written there. The end of
-stdin quits it.
+[read-aloud.md](read-aloud.md#speakers)), with `reading` while a message is said: its ids,
+which utterance, and that utterance's words, the only text of the conversation written
+there. The end of stdin quits it.
 
 ## Microphone and privacy
 
@@ -410,16 +712,44 @@ stdin quits it.
   Nothing is written to the event log but the text you sent, as for a typed message.
 - **The echo filter only listens to this device.** It compares what it hears with what the app
   read aloud lately; it never sends audio or text anywhere to do so.
+- **On a phone, never without its page.** The phone's microphone opens only on screen, for
+  the page that asked; it stays on in the background only for a hands-free session begun on
+  screen with **Keep voice on in the background**, and the native side ends it at once when
+  that page goes (a reload, its process ending), on a call, on Stop, or when the session ends;
+  off screen it never opens again (an audio route change there ends voice). The
+  lock screen, the notification and the Live Activity show a state and a count, never what
+  was said or asked ([mobile.md](mobile.md#voice-in-the-background)).
 
 ## On a phone
 
-The iOS and Android apps have the same two buttons. Recognition is the platform's own (iOS's
+A phone's thumb zone has one row, `[Catch me up] (Talk) [⌨ Type]`, with "Hold to talk · tap
+for hands-free" under it ([mobile.md](mobile.md#one-screen)). The 72-point **Talk** button is
+the dock's states too: a ring that follows your voice while it listens, a dashed ring while
+it thinks, a filled disc while it speaks, an amber double ring while it confirms, each with
+its word under it. **Hold** it (350 ms) to dictate and let go to transcribe into the message
+box; **tap** it for hands-free. While the phone reads aloud a tap is **Quiet**. Hands-free
+opens a full-screen sheet: a large orb with the state in words, one sentence in large type
+(what you say, as it is heard, or the sentence being read, also highlighted in the
+conversation behind it), the request that waits as one large card with its buttons,
+or the confirming card with its countdown, **Confirm allow** and **Never mind**, and ✕ (or
+Esc, or Android's back) to leave hands-free; while it speaks a tap anywhere but a button is
+Quiet. **Catch me up** asks for a [briefing](#briefings); **Dictate** keeps its place for a
+keyboard or a screen reader. **⌨ Type** shows the message box and this dock above it, whose ⌨̸
+goes back to the Talk row; the phone remembers which.
+
+A tablet has the desktop's voice dock, as a phone has after ⌨ Type, its controls at least 44 points. Recognition is the platform's own (iOS's
 Speech framework, Android's `SpeechRecognizer`), on the device where the platform supports it,
 and the replies are said with the platform's voice. The phone can't run `twr speak`, so the
 mobile gateway runs a speaker for it on the hub's machine and sends it each sentence to say;
 pausing, skipping and stopping act on the phone at once. Voice works while the app is in the
-foreground. See [mobile.md](mobile.md#voice) for permissions, which platforms recognize on the
-device, and Android's limits on hands-free listening.
+foreground; with **Keep voice on in the background** (off by default) a hands-free session
+started on screen, or a reply being read aloud, goes on with the screen locked, and the
+headset's play/pause is Quiet while twr speaks or reads and hands-free off or on otherwise
+(never on from the background, from a bare play, or just after twr fell silent). A call or
+another app taking the audio, Stop (the notification's or a media control's) or the page that
+owns the session going ends it natively at once, and nothing comes back by itself ([mobile.md](mobile.md#voice-in-the-background)). See [mobile.md](mobile.md#voice)
+for permissions, which platforms recognize on the device, and Android's limits on hands-free
+listening.
 
 ## Limits
 
@@ -431,4 +761,11 @@ device, and Android's limits on hands-free listening.
   hands-free session may hear twr: its own voice is dropped when recognized as such, but
   headphones are the reliable way.
 - The TUI has no microphone: voice mode is in the desktop and mobile apps.
-- Phones listen only in the foreground; locking the screen or switching apps ends the session.
+- Phones listen only in the foreground unless **Keep voice on in the background** is on, and
+  then only for a hands-free session started on screen: locking the screen or switching apps
+  ends any other session, and nothing starts listening in the background. Reading aloud goes
+  on there only to the end of the reply being read; later replies wait until voice is
+  started again on screen. Whether iOS keeps the app's page running there has not been
+  checked on a phone ([mobile.md](mobile.md#voice-in-the-background)).
+- A headset's button held is push to talk only on Android, and only where the headset sends
+  the key's repeats; iOS gives apps no long press.

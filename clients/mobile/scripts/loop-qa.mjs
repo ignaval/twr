@@ -362,14 +362,14 @@ const HELPERS = String.raw`(() => {
         }
       }
     }
-    // A sheet ends above the tab bar, or its last rows sit under it.
-    const tabs = document.querySelector(".mobile-tabs");
+    // A sheet lies over the thumb zone (the Talk row): none of its last rows sit under it.
+    const thumb = document.querySelector(".phone-voice");
     const dialog = all("[role=dialog]").at(-1);
-    if (dialog && tabs && visible(tabs)) {
-      const d = dialog.getBoundingClientRect(), t = tabs.getBoundingClientRect();
+    if (dialog && thumb && visible(thumb)) {
+      const d = dialog.getBoundingClientRect(), t = thumb.getBoundingClientRect();
       const z = (e) => getComputedStyle(e).zIndex;
-      if (d.bottom > t.top + 0.5 && d.right > t.left && d.left < t.right && document.elementFromPoint(d.left + d.width / 2, Math.min(d.bottom, vh) - 2)?.closest(".mobile-tabs"))
-        problems.push({ kind: "sheet under the tab bar", dialog: d.toJSON(), tabs: t.toJSON(), scrim: dialog.parentElement.getBoundingClientRect().toJSON(), scrimParent: describe(dialog.parentElement.parentElement), scrimParentBox: dialog.parentElement.parentElement.getBoundingClientRect().toJSON(), maxHeight: getComputedStyle(dialog).maxHeight, z: [z(dialog.parentElement), z(tabs)], vh, inner: innerHeight, root: document.getElementById("root").getBoundingClientRect().toJSON(), bodyHeight: getComputedStyle(document.body).height, viewportVar: document.documentElement.style.getPropertyValue("--viewport-height") });
+      if (d.bottom > t.top + 0.5 && d.right > t.left && d.left < t.right && document.elementFromPoint(d.left + d.width / 2, Math.min(d.bottom, vh) - 2)?.closest(".phone-voice"))
+        problems.push({ kind: "sheet under the Talk row", dialog: d.toJSON(), thumb: t.toJSON(), maxHeight: getComputedStyle(dialog).maxHeight, z: [z(dialog.parentElement), z(thumb)], vh, inner: innerHeight });
     }
     if (document.scrollingElement.scrollWidth > vw + 1)
       problems.push({ kind: "page scrolls sideways", width: document.scrollingElement.scrollWidth, viewport: vw });
@@ -381,8 +381,7 @@ const HELPERS = String.raw`(() => {
     await new Promise(requestAnimationFrame);
   };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const tabs = (name) => find(".mobile-tabs button", name);
-  return { visible, text, nameOf, all, find, need, point, audit, settle, sleep, ratio, describe, insets, tabs };
+  return { visible, text, nameOf, all, find, need, point, audit, settle, sleep, ratio, describe, insets };
 })()`;
 
 /**
@@ -543,12 +542,49 @@ class Run {
       detail ? JSON.stringify(detail) : "",
     );
   }
-  /** Closes dialogs and drawers, and goes to tab `name`. */
+  /** A phone's ⌨ Type, where voice gives it the Talk row (its default input): the message
+   * box shows, as the device's choice from then on (these flows type into it). */
+  async typing() {
+    await this.ev(
+      "async (a, lq) => { const type = lq.find('.phone-voice button', 'Type a message'); if (type) { type.click(); await lq.sleep(300); } return true; }",
+    );
+  }
+  /** Closes dialogs and drawers, and goes to what the phone's tab `name` was (the phone
+   * has no tab bar any more, docs/mobile.md): "Chat" the orchestrator's conversation,
+   * "Needs you" the dock's expanded view, "Threads" the thread grid (both from the ⋯
+   * sheet), "More" the ⋯ sheet itself. */
   async tab(name) {
+    await this.typing();
     await this.ev(
       "async (a, lq) => { for (let i = 0; i < 4; i++) { const close = lq.find('[role=dialog] button', 'Close dialog') || lq.find('button', 'Hide sidebar') || lq.find('button', 'Close thread details'); if (!close) break; close.click(); await lq.sleep(250); } return true; }",
     );
-    await this.tap(".mobile-tabs button", { re: `^${name}` });
+    await this.tap(".topbar-more");
+    await delay(300);
+    if (name === "More") return;
+    if (name === "Chat") {
+      await this.tap(
+        "#twr-sidebar .workspace-entry.current .workspace-orchestrator",
+      );
+      await delay(300);
+      // Needs you open over it: the header's badge closes it.
+      if (
+        await this.ev(
+          "async (a, lq) => !!lq.all('.topbar-badge[aria-pressed=true]').find(lq.visible)",
+        )
+      )
+        await this.tap(".topbar-badge");
+    } else {
+      const label = name === "Threads" ? "Thread grid" : name;
+      // These toggle: one already shown only closes the sheet.
+      if (
+        await this.ev(
+          "async (a, lq) => lq.find('#twr-sidebar .sidebar-action', a.label)?.getAttribute('aria-pressed') === 'true'",
+          { label },
+        )
+      )
+        await this.tap("button", "Hide sidebar");
+      else await this.tap("#twr-sidebar .sidebar-action", label);
+    }
     await delay(300);
   }
 }
@@ -580,7 +616,7 @@ export async function loopQA(driver, fixture, options) {
     { timeout: 60000, what: "loop-worker's turn ends with changes" },
   );
 
-  // 1. The quiet Review loop button on the thread's card (the Threads tab).
+  // 1. The quiet Review loop button on the thread's card (the thread grid).
   await run.tab("Threads");
   const card = `.thread-card`;
   await run.until(
@@ -939,21 +975,12 @@ export async function loopQA(driver, fixture, options) {
   assert.equal(after.chip, false, "The chip goes away");
   assert.equal(after.offer, false, "The reviewed turn offers no second review");
   await run.shots("ended-card", { root: ".thread-grid" });
-  // How it ended, in the conversation's Latest thread reports (the phone gets no system
-  // notification for it: mobile push covers requests only, without content).
-  await run.tab("More");
-  await run.tap("button.workspace-orchestrator", { re: "Orchestrator" });
-  await run.tap("details.reports > summary", { re: "^Latest thread reports" });
-  const notice = await run.until(
-    "async (a, lq) => { const row = lq.all('details.reports .report-row').find((r) => lq.text(r).includes(a.thread)); if (!row || !/review loop \\w+ after/.test(lq.text(row))) return false; row.scrollIntoView({ block: 'center' }); await lq.settle(); return lq.text(row); }",
-    { thread: THREAD },
-    { what: "Latest thread reports say how the loop ended", timeout: 30000 },
-  );
-  await run.shots("ended-notice", { root: "details.reports" });
-  run.pass("the loop ends: the report, no chip, how it ended in the reports", {
+  // How it ended is the thread's report, in its inspector (above): the orchestrator's
+  // conversation lists no reports of its own (the phone gets no system notification for it
+  // either: mobile push covers requests only, without content).
+  run.pass("the loop ends: the report, no chip", {
     ...ended,
     after,
-    notice,
   });
 
   // 6. A second run starts on the saved settings, with no card.
@@ -1124,7 +1151,7 @@ async function typeTask(run, name, text) {
     { name, text },
   );
 }
-/** Opens `name`'s conversation from the Threads tab. */
+/** Opens `name`'s conversation from the thread grid. */
 async function openConversation(run, name) {
   await run.tab("Threads");
   await run.until(
@@ -1573,8 +1600,9 @@ async function implementQA(run, d, f) {
 
   // 7. The New thread form's switch, on the saved settings.
   await run.tab("Chat");
-  await run.tap(".conversation-menu > summary");
-  await run.tap(".conversation-menu button", "New thread");
+  // The header's actions are the ⋯ sheet's on a phone.
+  await run.tab("More");
+  await run.tap("#twr-sidebar .sidebar-action", "New thread");
   await run.until(
     "async (a, lq) => !!lq.find('[role=dialog] [role=switch]', 'Run as an implementation loop')",
     {},
@@ -1719,8 +1747,8 @@ const SURFACE_THREADS = [
  * clipping, safe areas) as the loop screens are: the thread cards in several colours, a
  * selected card and its details (the name in the thread's colour), the conversation's
  * header, and the whole composer, the keyboard open and a draft in it (the "To:" chip in
- * the thread's colour, the message, Upload, the microphone, hands-free, Send and Send as
- * implementation loop) in portrait, in landscape, at the largest text and, where the
+ * the thread's colour, the message, Upload, Send and Send as implementation loop, and the
+ * voice dock above it: the microphone, hands-free, read aloud and its settings) in portrait, in landscape, at the largest text and, where the
  * driver can narrow the screen (`driver.width`), at 360 and 390 points; each in the light
  * and the dark appearance. Each composer screen's control boxes go in the report.
  */
@@ -1757,6 +1785,7 @@ export async function surfacesQA(driver, fixture, options) {
   });
   await run.shots("details", { root: ".inspector" });
   await run.tap("button", "Talk to this thread");
+  await run.typing();
   await run.until(
     "async (a, lq) => !!lq.find('.composer textarea', 'Message ' + a.name + ' directly')",
     { name: thread },
@@ -1767,7 +1796,7 @@ export async function surfacesQA(driver, fixture, options) {
   );
   await delay(500);
   await run.shots("conversation", {
-    root: ".conversation-heading, .composer",
+    root: ".topbar, .composer",
   });
 
   /** The composer with a draft and the keyboard open: its screens and its controls' boxes. */
@@ -1806,7 +1835,8 @@ export async function surfacesQA(driver, fixture, options) {
     await run.shots(name, { root: ".composer", ...opts });
     const boxes = await run.ev(`async (a, lq) => {
       const composer = lq.need('.composer');
-      const controls = lq.all('button, label.attachment-button, textarea', composer);
+      const dock = document.querySelector('.voice-dock');
+      const controls = [...(dock ? lq.all('button, summary', dock) : []), ...lq.all('button, label.attachment-button, textarea', composer)];
       return {
         viewport: { width: innerWidth, height: Math.round(visualViewport?.height || innerHeight) },
         composer: composer.getBoundingClientRect().toJSON(),
@@ -2331,7 +2361,7 @@ const LISTEN = `async () => {
   }).observe(document.body, { subtree: true, childList: true, characterData: true });
   return true;
 }`;
-/** A thread's card in the Threads tab, and its loop chip's line. */
+/** A thread's card in the thread grid, and its loop chip's line. */
 const CARD = `async (a, lq) => {
   const item = lq.all('.thread-item').find((i) => lq.text(i.querySelector('.thread-card')).startsWith(a.name));
   if (!item) return false;
@@ -2539,12 +2569,12 @@ exit 1
       { stdio: "ignore" },
     );
   /** The keyboard put away (a composer just used takes the focus back, and while the
-   * keyboard is up the tab bar is hidden). */
+   * keyboard is up the Talk row is hidden). */
   const keyboardAway = () =>
     run.ev(
       "async (a, lq) => { document.activeElement?.blur(); await window.Capacitor?.Plugins?.Keyboard?.hide?.().catch?.(() => {}); await lq.sleep(400); return true; }",
     );
-  /** The thread's inspector, from its card on the Threads tab. */
+  /** The thread's inspector, from its card in the thread grid. */
   const inspect = async (name) => {
     await keyboardAway();
     await run.tab("Threads");

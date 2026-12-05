@@ -437,6 +437,70 @@ mod socket_tests {
         lifetime: Duration::from_secs(4),
         header_read: Duration::from_secs(1),
     };
+    /// A spoken confirmation answers nothing once its socket closed or another replaced it;
+    /// other calls, and a confirmation on the live socket, go on.
+    #[test]
+    fn confirmations_from_a_gone_socket_answer_nothing() {
+        let confirm = Call {
+            id: uuid::Uuid::new_v4().to_string(),
+            method: "rpc".into(),
+            params: json!({"method":"voice.confirm","params":{}}),
+            workspace: None,
+        };
+        let other = Call {
+            params: json!({"method":"attention.list","params":{}}),
+            ..confirm.clone()
+        };
+        let open = AtomicBool::new(true);
+        assert!(!answers_nothing_now(&confirm, &open, 3, 3));
+        assert!(answers_nothing_now(&confirm, &open, 4, 3));
+        assert!(!answers_nothing_now(&other, &open, 4, 3));
+        open.store(false, Ordering::SeqCst);
+        assert!(answers_nothing_now(&confirm, &open, 3, 3));
+        assert!(!answers_nothing_now(&other, &open, 3, 3));
+    }
+
+    /// When the phone goes, its companion (still connected to the hub) is told to end the
+    /// phone's spoken-approval sessions.
+    #[tokio::test]
+    async fn a_phone_that_leaves_ends_its_voice_sessions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let binary = dir.path().join("companion");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n  printf '{{\"id\":%s,\"result\":{{}}}}\\n' \"$id\"\ndone\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (events, _rx) = mpsc::channel(8);
+        let bridge = Companion::start(
+            &remote::companion::Command::program(binary),
+            "default",
+            "phone",
+            "",
+            events,
+        )
+        .await
+        .unwrap();
+        phone_left(&bridge).await;
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let methods: Vec<String> = calls
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["method"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(methods, ["notify.looking", "voice.session_end"], "{calls}");
+    }
+
     /// A gateway with no hub behind it: nothing here may reach `owner_call`, which would
     /// connect to this machine's own hub.
     fn test_server(dir: &Path) -> Shared {
@@ -1402,6 +1466,37 @@ fn paired_ids(auth: &Auth) -> Option<std::collections::HashSet<String>> {
         }
     }
 }
+/// What a spoken confirmation that arrives after its phone's connection closed answers with.
+const PHONE_LEFT: &str =
+    "The phone's connection closed, so nothing was answered; look at the screen.";
+
+/// Whether `call`, of the socket whose generation was `generation` (the device's now:
+/// `current`), is a spoken confirmation (`rpc` `voice.confirm`) that must answer nothing: its
+/// socket closed (`open` false) or another took its place before it reached the hub. The
+/// companion keeps its hub connection for a while after the phone goes, so the hub can't
+/// tell by itself (`docs/voice.md`, "Confirming a spoken answer").
+fn answers_nothing_now(call: &Call, open: &AtomicBool, current: u64, generation: u64) -> bool {
+    call.method == "rpc"
+        && call.params["method"] == "voice.confirm"
+        && (!open.load(Ordering::SeqCst) || current != generation)
+}
+
+/// The phone's socket closed, and no other took its place: it is no longer looking, and its
+/// spoken-approval sessions end at the hub with every confirmation waiting in them
+/// (`voice.session_end`), though the companion stays connected for a while in case the
+/// phone comes back.
+async fn phone_left(bridge: &Companion) {
+    let _ = bridge
+        .call("notify.looking", json!({"looking":false}))
+        .await;
+    if let Err(error) = bridge
+        .call_with_timeout("voice.session_end", json!({}), Duration::from_secs(10))
+        .await
+    {
+        crate::gateway_log!("Spoken-approval sessions could not be ended: {error:#}");
+    }
+}
+
 /// A device session (its PTYs and pending uploads) ends when its device is no longer paired
 /// or it has gone unseen for 30 minutes. A device list that cannot be read (`None`) proves no
 /// revocation, so it ends nothing early.
@@ -1635,7 +1730,7 @@ async fn upgrade(
             let _ = serve_socket(server, ws, device, token, fragmented).await;
         })
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Call {
     id: String,
     method: String,
@@ -2564,6 +2659,9 @@ async fn serve_socket(
     let (replies, mut response_rx) = mpsc::channel::<Value>(32);
     let alive = Arc::new(AtomicBool::new(true));
     let connected = alive.clone();
+    // Until this socket's read loop ends: a spoken confirmation it carried that has not reached
+    // the hub by then answers nothing ([`answers_nothing_now`]).
+    let socket_open = Arc::new(AtomicBool::new(true));
     let (heartbeat_tx, mut heartbeat_rx) = mpsc::channel::<Value>(16);
     let bridge_epoch = slot.session.bridge_generation.clone();
     let writer = tokio::spawn(async move {
@@ -2690,7 +2788,7 @@ async fn serve_socket(
             }
             let lane=operation_slots(&call.method,&slot.upload_slots,&calls);
             let Ok(permit)=lane.try_acquire_owned()else{let _=replies.try_send(json!({"id":call.id,"error":"Too many pending operations"}));continue};
-                    let task_server=server.clone();let task_slot=slot.clone();let task_device=device.clone();let task_replies=replies.clone();
+                    let task_server=server.clone();let task_slot=slot.clone();let task_device=device.clone();let task_replies=replies.clone();let task_open=socket_open.clone();
                     tokio::spawn(async move{
                       let _permit=permit;
                       if task_slot.generation.load(Ordering::SeqCst)!=generation{return}
@@ -2712,7 +2810,7 @@ async fn serve_socket(
                           return
                         },Ok(None)=>{let (sender,receiver)=tokio::sync::watch::channel(None);waiters.insert(receipt_key.clone(),receiver);completion=Some(sender);},Err(error)=>{drop(waiters);let _=task_replies.send(json!({"id":call.id,"error":error.to_string()})).await;return}}
                       }
-                      let result=task_slot.session.call(&task_server,&call).await;
+                      let result=if answers_nothing_now(&call,&task_open,task_slot.generation.load(Ordering::SeqCst),generation){Err(anyhow::anyhow!(PHONE_LEFT))}else{task_slot.session.call(&task_server,&call).await};
                       if result.is_ok()&&call.method=="connect"{let workspace=task_slot.session.connection.read().await.workspace.clone();task_slot.session.voice.workspace_changed(&workspace).await;start_observer(task_server.clone(),workspace).await;}
                       if result.is_ok()&&call.method=="rpc"&&call.params["method"]=="notify.looking"{task_slot.foreground.store(call.params["params"]["looking"].as_bool().unwrap_or(false),Ordering::SeqCst);}
                       let reply=match result{Ok(result)=>json!({"id":call.id,"result":result}),Err(error)=>json!({"id":call.id,"error":error.to_string()})};
@@ -2723,12 +2821,11 @@ async fn serve_socket(
                   }
                 }
     }
+    socket_open.store(false, Ordering::SeqCst);
     if slot.generation.load(Ordering::SeqCst) == generation {
         slot.foreground.store(false, Ordering::SeqCst);
         if let Some(bridge) = slot.session.connection.read().await.bridge.as_ref() {
-            let _ = bridge
-                .call("notify.looking", json!({"looking":false}))
-                .await;
+            phone_left(bridge).await;
         }
     }
     slot.last_seen.store(remote::auth::now(), Ordering::SeqCst);

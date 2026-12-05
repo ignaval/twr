@@ -1,8 +1,5 @@
 :root {
   -webkit-tap-highlight-color: transparent;
-  --mobile-bottom: calc(
-    max(56px, 1.384615rem + 34px) + env(safe-area-inset-bottom)
-  );
 }
 html,
 body,
@@ -29,9 +26,6 @@ select {
 [data-mobile="true"] .app {
   height: 100%;
   padding-bottom: env(safe-area-inset-bottom);
-}
-[data-mobile="true"] .mobile-back-button {
-  display: inline-flex;
 }
 [data-mobile="true"] .drag-region {
   -webkit-app-region: no-drag;
@@ -98,6 +92,26 @@ select {
 }
 [data-mobile="true"] .icon-button {
   min-width: 44px;
+}
+/* The workspace menu's button is a 44-point target too (its own rule sets it lower). */
+[data-mobile="true"] .workspace-menu > summary.actions-menu-labelled {
+  min-height: 44px;
+}
+/* The attention dock's bar over its card's header: 44-point stepper and expand control. */
+[data-mobile="true"] .attention-dock .attention-card > header,
+[data-mobile="true"]
+  .attention-dock:not(.expanded)
+  > .attention-dock-bar.floating {
+  min-height: 46px;
+}
+[data-mobile="true"] .attention-dock[data-bar="over"] .attention-card > header {
+  padding-inline-end: 56px;
+}
+[data-mobile="true"]
+  .attention-dock[data-bar="over"][data-stepper]
+  .attention-card
+  > header {
+  padding-inline-end: calc(132px + 4em + 24px);
 }
 [data-mobile="true"] .topbar {
   min-height: max(48px, 2.4rem);
@@ -206,14 +220,26 @@ select {
   display: none;
 }
 [data-mobile="true"] .send-button,
-[data-mobile="true"] .voice-button {
+[data-mobile="true"] .voice-orb {
   min-width: 44px;
   min-height: 44px;
   width: 44px;
   height: 44px;
 }
-/* Every control beside the message is a 44-point target: Upload, the microphone,
- * hands-free, Send and Send as implementation loop take 248 points. A phone in portrait
+/* The voice dock's buttons (shared/VoiceDock.tsx) are 44-point targets too; on a phone the
+ * dock sits right above the message box, in the thumb's reach. */
+[data-mobile="true"] .voice-dock-button,
+[data-mobile="true"] .voice-dock-menu > summary,
+[data-mobile="true"] .voice-dock .icon-button {
+  min-width: 44px;
+  min-height: 44px;
+}
+[data-mobile="true"] .voice-dock {
+  width: calc(100% - 16px);
+  margin-bottom: 6px;
+}
+/* Every control beside the message is a 44-point target: Upload, Send and Send as
+ * implementation loop. A phone in portrait
  * (and a fold's narrow pane) gives them their own row under the message, Upload at its
  * start and the rest at its end, and the message the composer's whole width; a wider
  * screen (landscape, a tablet) keeps them beside it. */
@@ -308,66 +334,6 @@ select {
     var(--terminal-bg)
   );
   color: var(--terminal-accent);
-}
-.mobile-tabs {
-  display: none;
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  z-index: 40;
-  height: var(--mobile-bottom);
-  padding: 4px 8px env(safe-area-inset-bottom);
-  justify-content: space-around;
-  gap: 4px;
-  border-top: 1px solid var(--border);
-  background: var(--panel);
-}
-.mobile-tabs button {
-  display: grid;
-  flex: 1;
-  position: relative;
-  justify-items: center;
-  align-content: center;
-  gap: 2px;
-  min-height: 48px;
-  padding: 2px 4px;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: 0.923077rem;
-  line-height: 1.5;
-  font-weight: 500;
-  min-width: 0;
-}
-.mobile-tabs button > span {
-  display: block;
-  max-width: 100%;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.mobile-tabs button[aria-current="page"] {
-  color: var(--accent);
-}
-.mobile-tabs button[aria-current="page"]::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  width: 56px;
-  height: 28px;
-  border-radius: 14px;
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px var(--accent);
-}
-.mobile-tabs button > svg {
-  position: relative;
-  z-index: 1;
-}
-
-[data-mobile="true"] .compact-nav {
-  display: none;
 }
 [data-mobile="true"] .scrim {
   position: absolute;
@@ -535,30 +501,23 @@ select {
   );
 }
 
-/* Compact phones use one header and a single bottom inset, inside the tab bar. */
+/* A phone: one screen, under one header (the thumb zone and the sheets below). */
 @media (max-width: 799px) {
-  [data-mobile="true"] .app {
-    padding-bottom: var(--mobile-bottom);
-  }
-  .mobile-tabs {
-    display: flex;
-  }
   [data-mobile="true"] .topbar {
     gap: 4px;
     padding-inline: 8px;
   }
-  [data-mobile="true"] .conversation-heading,
-  [data-mobile="true"] .workspace-breadcrumb,
-  [data-mobile="true"] .topbar-left > .workspace-breadcrumb + svg,
+  /* The ⋯ opens the sidebar as a sheet, and the badge Needs you (the dock's expanded view):
+   * the header keeps the place, who you talk to (in a worker's conversation) and the ⋯. */
   [data-mobile="true"] .live-indicator,
-  [data-mobile="true"] .topbar-actions > [aria-label="Open shell"],
-  [data-mobile="true"] .topbar-new-thread {
+  [data-mobile="true"] .topbar-drawer,
+  [data-mobile="true"] .topbar-model,
+  [data-mobile="true"] .topbar-palette,
+  [data-mobile="true"] .orchestrator-mark {
     display: none;
   }
-  [data-mobile="true"]
-    .topbar-left:has(.mobile-back-button)
-    > [aria-label="Show sidebar"] {
-    display: none;
+  [data-mobile="true"] .workspace-menu-name {
+    max-width: 88px;
   }
   [data-mobile="true"] .topbar-accessory {
     max-width: min(30%, 120px);
@@ -566,15 +525,15 @@ select {
   [data-mobile="true"] .topbar-actions {
     gap: 0;
   }
-  [data-mobile="true"] .conversation-menu {
-    display: block;
-  }
   [data-mobile="true"] .conversation-menu > summary {
     min-width: 44px;
     min-height: 44px;
   }
-  [data-mobile="true"] .conversation-actions {
-    display: none;
+  [data-mobile="true"] .attention-dock {
+    width: calc(100% - 24px);
+  }
+  [data-mobile="true"] .attention-dock.expanded {
+    max-height: 85%;
   }
   [data-mobile="true"] .conversation-scroll {
     padding: 8px 12px 12px;
@@ -599,12 +558,8 @@ select {
 
 /* A flat foldable retains the sidebar but still needs a compact main header. */
 @media (min-width: 800px) and (max-width: 1099px) {
-  [data-mobile="true"] .conversation-heading,
-  [data-mobile="true"] .workspace-breadcrumb,
-  [data-mobile="true"] .topbar-left > .workspace-breadcrumb + svg,
   [data-mobile="true"] .live-indicator,
-  [data-mobile="true"] .topbar-actions > [aria-label="Open shell"],
-  [data-mobile="true"] .topbar-new-thread {
+  [data-mobile="true"] .topbar-palette {
     display: none;
   }
   [data-mobile="true"] .topbar-accessory {
@@ -613,41 +568,11 @@ select {
   [data-mobile="true"] .topbar-actions {
     gap: 0;
   }
-  [data-mobile="true"] .conversation-menu {
-    display: block;
-  }
   [data-mobile="true"] .conversation-menu > summary {
     min-width: 44px;
     min-height: 44px;
   }
 }
-@media (max-width: 1099px) {
-  [data-mobile="true"] .mobile-runtime {
-    display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--muted);
-    font-family: var(--font-mono);
-    font-size: 0.846154rem;
-    font-weight: 400;
-    line-height: 1.5;
-  }
-}
-[data-fold="vertical"] .mobile-runtime,
-[data-fold="horizontal"] .mobile-runtime,
-:root[data-mobile="true"].short-content .mobile-runtime {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 0.846154rem;
-  font-weight: 400;
-  line-height: 1.5;
-}
-
 /* A separating hinge owns the gap: each pane retains independent controls. */
 [data-fold="vertical"] .app {
   padding-bottom: 0;
@@ -671,7 +596,7 @@ select {
 [data-fold="vertical"] .main-shell {
   min-height: 0;
   overflow: hidden;
-  padding-bottom: var(--mobile-bottom);
+  padding-bottom: env(safe-area-inset-bottom);
   grid-column: 3;
   margin: 0;
 }
@@ -685,17 +610,12 @@ select {
 [data-fold="vertical"] .topbar-accessory {
   max-width: min(28%, 100px);
 }
-[data-fold="vertical"] .conversation-heading,
-[data-fold="vertical"] .workspace-breadcrumb,
-[data-fold="vertical"] .topbar-left > .workspace-breadcrumb + svg,
+/* The left pane is the sidebar: the header needs no button for it. */
 [data-fold="vertical"] .topbar-left > .live-indicator,
-[data-fold="vertical"] .topbar-left > [aria-label="Show sidebar"],
-[data-fold="vertical"] .topbar-actions > [aria-label="Open shell"],
-[data-fold="vertical"] .topbar-new-thread {
+[data-fold="vertical"] .topbar-drawer,
+[data-fold="vertical"] .topbar-model,
+[data-fold="vertical"] .topbar-palette {
   display: none;
-}
-[data-fold="vertical"] .conversation-menu {
-  display: block;
 }
 [data-fold="vertical"] .conversation-menu > summary {
   min-width: 44px;
@@ -703,10 +623,6 @@ select {
 }
 [data-fold="vertical"] .topbar-actions {
   gap: 0;
-}
-[data-fold="vertical"] .mobile-tabs {
-  display: flex;
-  left: calc(var(--hinge-left) + var(--hinge-width));
 }
 [data-fold="vertical"] .toast,
 [data-fold="vertical"] .mobile-error {
@@ -716,9 +632,6 @@ select {
   );
 }
 /* Read above a horizontal hinge; compose and use the terminal below it. */
-[data-fold="horizontal"] .conversation-heading {
-  display: none;
-}
 [data-fold="horizontal"] .content-column:has(.composer) {
   display: flex;
   flex-direction: column;
@@ -761,16 +674,13 @@ select {
   .main-shell {
   padding-bottom: 0;
 }
-:root[data-mobile="true"][data-keyboard="true"] .mobile-tabs {
-  display: none;
-}
 :root[data-mobile="true"][data-keyboard="true"] .composer {
   margin-bottom: 8px;
 }
 :root[data-mobile="true"][data-keyboard="true"] .toast {
   bottom: auto;
 }
-:root[data-mobile="true"].short-content .conversation-heading,
+:root[data-mobile="true"].short-content .crew,
 :root[data-mobile="true"].short-content .utility-nav {
   display: none;
 }
@@ -779,7 +689,6 @@ select {
 }
 :root[data-mobile="true"].short-content .queue,
 :root[data-mobile="true"].short-content .shell-runs,
-:root[data-mobile="true"].short-content .reports,
 :root[data-mobile="true"].short-content .status-strip,
 :root[data-mobile="true"].short-content .suggested-message {
   min-height: 0;
@@ -847,13 +756,13 @@ select {
 }
 
 @media (max-width: 799px) {
-  [data-mobile="true"] .app:not(.sidebar-hidden) > .sidebar {
-    bottom: var(--mobile-bottom);
+  /* The open drawer's scrim covers the header and the thumb zone (inert under it while the
+   * drawer is modal): a tap there closes the drawer, as anywhere else outside it. */
+  [data-mobile="true"] .app:not(.sidebar-hidden) > .sidebar-backdrop {
+    z-index: 41;
   }
-  :root[data-mobile="true"][data-keyboard="true"]
-    .app:not(.sidebar-hidden)
-    > .sidebar {
-    bottom: 0;
+  [data-mobile="true"] .app:not(.sidebar-hidden) > .sidebar {
+    z-index: 42;
   }
 }
 [data-mobile="true"] .key-hint {
@@ -964,7 +873,7 @@ select {
   max-height: min(calc(var(--viewport-height, 100dvh) * 0.4), calc(3lh + 20px));
 }
 
-/* Disclosure rows (a loop round's findings, the loop folder, Latest thread reports, Full
+/* Disclosure rows (a loop round's findings, the loop folder, Full
  * thread state) are tap targets too: 44 points tall at any text size. */
 [data-mobile="true"] details > summary {
   min-height: 44px;
@@ -1007,11 +916,6 @@ select {
 [data-mobile="true"] .composer:has(> .composer-attachments) > textarea,
 [data-mobile="true"] .composer:has(> .composer-attachments) > .composer-bottom {
   grid-row: 3;
-}
-[data-mobile="true"]
-  .composer:has(> .composer-attachments)
-  > .composer-voice-status {
-  grid-row: 5;
 }
 @media (max-width: 519px) {
   [data-mobile="true"]
@@ -1057,4 +961,721 @@ select {
   right: 0;
   align-items: center;
   justify-content: center;
+}
+
+/* ── A phone: one screen (shared/App.tsx `phone`, the app under 800 points) ──────────────
+ * No tab bar: the header is the place ("<hub> · <workspace> ▾"), what waits on you as a
+ * badge (Needs you) and ⋯ (the sidebar as a sheet); the crew strip under it; then the
+ * conversation, and the thumb zone at the bottom: the attention card, and the Talk row
+ * (shared/PhoneVoice.tsx) in place of the message box until ⌨ Type is chosen. Every
+ * control is a 44-point target. A tablet, a phone sideways and an unfolded foldable keep
+ * the desktop's layout. */
+.app.phone .topbar {
+  gap: 6px;
+  padding-inline: 10px 6px;
+}
+.app.phone .topbar-left {
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 0;
+}
+/* The place: the hub's button and the workspace menu, drawn as one pill. */
+.app.phone .topbar-left > .topbar-hub {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 46%;
+}
+.app.phone .topbar-hub > .mobile-hub-switch {
+  width: auto;
+  padding: 0 6px 0 10px;
+  border: 1px solid var(--border);
+  border-right: 0;
+  border-radius: 10px 0 0 10px;
+  color: var(--text);
+  font-size: 1rem;
+  font-weight: 600;
+}
+.app.phone .workspace-menu > summary.actions-menu-labelled {
+  min-width: 0;
+  border-radius: 10px;
+}
+.app.phone .topbar-left > .workspace-menu {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-inline-end: 6px;
+}
+.app.phone .topbar-hub + .workspace-menu > summary.actions-menu-labelled {
+  padding-inline-start: 0;
+  border-left: 0;
+  border-radius: 0 10px 10px 0;
+}
+.app.phone
+  .topbar-hub
+  + .workspace-menu
+  > summary.actions-menu-labelled::before {
+  content: "·";
+  color: var(--muted);
+  font-weight: 400;
+}
+.app.phone .workspace-menu-name {
+  min-width: 0;
+  max-width: 120px;
+}
+/* Quiet off the chat sits with the actions; its label is the aria-label. */
+.app.phone .topbar-actions > .speaking-indicator {
+  flex: none;
+  padding-inline: 8px;
+}
+.app.phone .topbar-actions > .speaking-indicator > span {
+  display: none;
+}
+/* The badge says what waits; the title is for screen readers. */
+.app.phone .workspace-menu-count {
+  display: none;
+}
+.app.phone .topbar-orchestrator {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.app.phone .topbar-badge {
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+}
+.topbar-badge-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 11px;
+  background: var(--warning);
+  color: var(--bg);
+  font-size: 0.884615rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.app.phone .topbar-badge[aria-pressed="true"] > .topbar-badge-pill {
+  box-shadow:
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--warning);
+}
+.app.phone .topbar-more {
+  min-width: 44px;
+  min-height: 44px;
+  border: 0;
+  color: var(--text);
+}
+.app.phone .crew {
+  padding: 2px 10px;
+}
+.app.phone .crew-chips {
+  scrollbar-width: none;
+}
+
+/* The thumb zone. The message box shows once ⌨ Type is chosen, while it holds a draft or
+ * files, or while focus is in it; with the Talk row, the box comes first and the row last,
+ * under the thumb (App renders them in that order). */
+.app.phone[data-composer="hidden"] .composer {
+  display: none;
+}
+.app.phone .voice-dock.phone-voice {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 10px 16px 6px;
+  gap: 4px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+}
+.phone-voice-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+.phone-voice-side {
+  justify-self: start;
+  gap: 6px;
+  min-width: 88px;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--field-border);
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--text);
+  font-size: 0.961538rem;
+  white-space: nowrap;
+}
+.phone-voice-side:last-child {
+  justify-self: end;
+}
+.phone-voice-side.spacer {
+  visibility: hidden;
+}
+/* Dictate where Catch me up takes its place in the row: kept for a keyboard, a switch or a
+ * screen reader (which can't hold Talk), shown while it has focus. */
+.phone-voice-dictate.sr-only-focusable:not(:focus) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-width: 0;
+  min-height: 0;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+.phone-voice-dictate.sr-only-focusable:focus {
+  justify-self: center;
+}
+.phone-voice-dictate[aria-pressed="true"] {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+/* Talk: a 72-point disc, its state a shape of its own. Idle, a filled disc with the
+ * microphone; dictating, red with a ring that follows your voice; thinking, a dashed ring;
+ * speaking, the disc ringed twice (a tap is Quiet); confirming, an amber double ring. */
+.phone-talk {
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  min-width: 72px;
+  min-height: 72px;
+  padding: 0;
+  border: 2px solid var(--accent);
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-fg);
+  box-shadow: 0 0 0 6px var(--accent-soft);
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: none;
+  transition: box-shadow 90ms linear;
+}
+.phone-talk:disabled {
+  opacity: 1;
+}
+.phone-voice[data-state="listening"] .phone-talk {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: var(--danger-fg);
+  box-shadow: 0 0 0 calc(4px + var(--voice-level, 0) * 12px)
+    color-mix(in srgb, var(--danger) 22%, transparent);
+}
+.phone-voice[data-state="thinking"] .phone-talk {
+  border-style: dashed;
+  background: transparent;
+  color: var(--accent);
+  box-shadow: none;
+}
+.phone-voice[data-state="thinking"] .phone-talk > svg {
+  animation: spin 1.2s linear infinite;
+}
+.phone-voice[data-state="speaking"] .phone-talk {
+  box-shadow:
+    0 0 0 4px var(--panel),
+    0 0 0 7px var(--accent);
+}
+.phone-voice[data-state="confirming"] .phone-talk {
+  border: 5px double var(--warning);
+  background: var(--warning-soft);
+  color: var(--warning);
+  box-shadow: none;
+}
+.phone-voice-hint {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 1.5em;
+  margin: 2px 0 0;
+  color: var(--faint);
+  font-size: 0.846154rem;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.phone-voice-state {
+  flex: none;
+  color: var(--accent);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.phone-voice[data-state="confirming"] .phone-voice-state {
+  color: var(--warning);
+}
+.phone-voice-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.phone-voice-confirm {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--warning);
+  border-radius: 12px;
+  background: var(--raised);
+}
+.phone-voice-confirm .voice-dock-confirm {
+  flex-wrap: wrap;
+}
+/* A briefing being read: the Talk row is a mini voice bar (the orb speaking, the line said,
+ * Quiet and Skip), the words a briefing takes under it. */
+.phone-mini-voice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--raised);
+}
+.phone-mini-voice .voice-orb {
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+.phone-mini-words {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.phone-mini-state {
+  color: var(--accent);
+  font-size: 0.807692rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.phone-mini-line {
+  overflow: hidden;
+  font-size: 0.923077rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.phone-mini-voice .phone-voice-side {
+  min-width: 0;
+  padding: 0 12px;
+}
+.phone-mini-voice .phone-voice-side.ghost {
+  border-color: transparent;
+  background: transparent;
+}
+/* The hands-free sheet's spoken approval: large buttons, no hint (the sheet says it). */
+/* The sheet's card frames it (.hands-free-confirm): no second edge inside. */
+.hands-free-confirm .voice-confirm-card {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.hands-free-confirm .voice-confirm-buttons > button {
+  flex: 1 1 0;
+  justify-content: center;
+  min-height: 52px;
+  font-size: 1.076923rem;
+}
+/* ⌨ Type: the dock's ⌨̸ goes back to the Talk row. While the keyboard is up the Talk row
+ * steps aside for the message box. */
+:root[data-keyboard="true"] .app.phone .phone-voice {
+  display: none;
+}
+
+/* The attention card in the thumb zone: its answers full width, no number keys (a phone has
+ * none) and no note (Needs you, expanded, has it). */
+.app.phone .attention-dock:not(.expanded) .attention-response > input {
+  display: none;
+}
+/* No number keys answer a phone's cards (nor the hands-free sheet's, outside .app). */
+.app.phone .attention-options kbd,
+.hands-free-card .attention-options kbd {
+  display: none;
+}
+.app.phone .attention-dock .attention-options > button {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+/* The ⋯ sheet: the sidebar from the bottom, the header menu's actions first; it scrolls as
+ * a whole. */
+.app.phone:not(.sidebar-hidden) > .sidebar {
+  top: auto;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  max-height: calc(100% - 40px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-bottom: env(safe-area-inset-bottom);
+  border-top: 1px solid var(--border-strong);
+  border-right: 0;
+  border-radius: 18px 18px 0 0;
+}
+.app.phone > .sidebar > * {
+  flex-shrink: 0;
+}
+.app.phone > .sidebar > .brand {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
+  border-radius: 18px 18px 0 0;
+}
+.app.phone > .sidebar .workspace-tree {
+  flex: none;
+  overflow: visible;
+}
+.app.phone > .sidebar .sidebar-secondary {
+  max-height: none;
+  overflow: visible;
+}
+.sidebar-actions {
+  padding: 8px 12px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-actions-heading {
+  display: block;
+  padding: 4px 4px 8px;
+  color: var(--faint);
+  font-size: 0.807692rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.sidebar-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.sidebar-action {
+  justify-content: flex-start;
+  gap: 8px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--raised);
+  color: var(--text);
+  font-size: 0.961538rem;
+  text-align: start;
+}
+.sidebar-action > svg {
+  flex: none;
+  color: var(--muted);
+}
+.sidebar-action > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-action[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.sidebar-action[aria-pressed="true"] > svg {
+  color: var(--accent);
+}
+
+/* The worker peek (shared/Inspector.tsx): a modal sheet from the bottom wherever the phone
+ * is laid out as one (`data-sheet`, under 800 points), its grab handle on top, its answers
+ * full width. Above the ⋯ sheet (41–42) and below hands-free's (90) and a dialog's (100):
+ * each over what can open it. */
+[data-mobile="true"] .inspector.worker-drawer[data-sheet] {
+  z-index: 45;
+  height: min(74vh, 640px);
+  max-height: calc(100% - 40px);
+  border-radius: 20px 20px 0 0;
+}
+[data-mobile="true"] .worker-drawer-scrim {
+  z-index: 44;
+}
+[data-mobile="true"] .worker-drawer[data-sheet] > .worker-drawer-head {
+  min-height: 52px;
+  border-radius: 0;
+}
+[data-mobile="true"] .worker-drawer[data-sheet] .worker-drawer-actions {
+  padding: 0 16px 12px;
+  gap: 8px;
+}
+[data-mobile="true"] .worker-drawer[data-sheet] .worker-drawer-actions > * {
+  flex: 1 1 0;
+}
+/* The review offers (Review once, Review loop) take a row of their own, each half of it;
+   * Open full and Attach share the next. */
+[data-mobile="true"]
+  .worker-drawer[data-sheet]
+  .worker-drawer-actions
+  > .loop-offers {
+  display: flex;
+  flex: 1 1 100%;
+  gap: 8px;
+}
+[data-mobile="true"] .worker-drawer[data-sheet] .worker-drawer-action,
+[data-mobile="true"]
+  .worker-drawer[data-sheet]
+  .worker-drawer-actions
+  .loop-offer {
+  flex: 1 1 0;
+  justify-content: center;
+  min-height: 44px;
+  border-radius: 10px;
+  font-size: 0.961538rem;
+}
+[data-mobile="true"] .worker-drawer[data-sheet] .worker-reply {
+  margin-inline: 16px;
+}
+[data-mobile="true"] .worker-drawer[data-sheet] .worker-reply > .send-button {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+/* Hands-free on a phone (shared/HandsFreeSheet.tsx): the whole screen, large type, one
+ * thing to read and one request at a time. The orb has a shape per state, as the dock's:
+ * a ring that follows your voice while it listens, dashed while it thinks, a filled disc
+ * ringed twice while it speaks (and the whole sheet is Quiet), an amber double ring while
+ * it waits for a confirmation. */
+.hands-free-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  padding: max(env(safe-area-inset-top), var(--occlusion-top, 0px))
+    env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--bg);
+  color: var(--text);
+}
+.hands-free-sheet[data-state="speaking"] {
+  cursor: pointer;
+}
+.hands-free-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 56px;
+  padding: 4px 8px 4px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.hands-free-head > h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: 1.153846rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hands-free-place {
+  color: var(--muted);
+  font-size: 0.961538rem;
+  font-weight: 400;
+}
+.hands-free-close {
+  min-width: 44px;
+  min-height: 44px;
+  border: 1px solid var(--field-border);
+  border-radius: 10px;
+  color: var(--text);
+}
+.hands-free-body {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 20px 20px 16px;
+  text-align: center;
+}
+.hands-free-orb {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 150px;
+  height: 150px;
+  margin: 12px 0 8px;
+  border: 3px solid var(--accent);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--accent);
+  box-shadow: 0 0 0 12px var(--accent-soft);
+  transition: box-shadow 90ms linear;
+}
+.hands-free-sheet[data-state="listening"] .hands-free-orb {
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 calc(6px + var(--voice-level, 0) * 22px) var(--accent-soft);
+}
+.hands-free-sheet[data-state="thinking"] .hands-free-orb {
+  border-style: dashed;
+  box-shadow: none;
+}
+.hands-free-sheet[data-state="thinking"] .hands-free-orb > svg {
+  animation: spin 1.2s linear infinite;
+}
+.hands-free-sheet[data-state="speaking"] .hands-free-orb {
+  background: var(--accent);
+  color: var(--accent-fg);
+  box-shadow:
+    0 0 0 10px var(--bg),
+    0 0 0 14px var(--accent),
+    0 0 0 28px var(--accent-soft);
+}
+.hands-free-sheet[data-state="confirming"] .hands-free-orb {
+  border: 8px double var(--warning);
+  background: var(--warning-soft);
+  color: var(--warning);
+  box-shadow: 0 0 0 12px var(--warning-soft);
+}
+.hands-free-words {
+  display: grid;
+  gap: 6px;
+  max-width: 34ch;
+}
+.hands-free-state {
+  margin: 0;
+  color: var(--accent);
+  font-size: 0.884615rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.hands-free-sheet[data-state="confirming"] .hands-free-state {
+  color: var(--warning);
+}
+.hands-free-say {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  font-size: 1.384615rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 6;
+  line-clamp: 6;
+}
+/* The sentence being read aloud: whole (an utterance is at most 300 characters), a little
+   smaller so it fits. */
+.hands-free-sheet[data-state="speaking"] .hands-free-say {
+  font-size: 1.230769rem;
+  -webkit-line-clamp: 12;
+  line-clamp: 12;
+}
+.hands-free-card {
+  width: 100%;
+  max-width: 480px;
+  text-align: start;
+}
+.hands-free-card .attention-card {
+  margin: 0;
+  border: 1.5px solid var(--warning);
+  border-radius: 14px;
+}
+.hands-free-card .attention-response > input {
+  display: none;
+}
+.hands-free-card .attention-options > button {
+  flex: 1 1 0;
+  justify-content: center;
+  min-height: 52px;
+  font-size: 1.076923rem;
+}
+.hands-free-count {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 0.923077rem;
+  text-align: center;
+}
+.hands-free-confirm {
+  padding: 12px;
+  border: 1.5px solid var(--warning);
+  border-radius: 14px;
+  background: var(--raised);
+}
+.hands-free-confirm .voice-dock-confirm {
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.hands-free-confirm .voice-dock-countdown {
+  flex-basis: 100%;
+  align-items: center;
+}
+.hands-free-confirm .voice-dock-countdown-bar {
+  width: 100%;
+}
+.hands-free-confirm .voice-dock-button {
+  flex: 1 1 0;
+  justify-content: center;
+  min-height: 52px;
+  font-size: 1.076923rem;
+}
+.hands-free-headset {
+  margin: 0;
+  color: var(--faint);
+  font-size: 0.923077rem;
+}
+.hands-free-foot {
+  flex: none;
+  padding: 0 16px;
+  border-top: 1px solid var(--border);
+}
+.hands-free-quiet {
+  width: 100%;
+  min-height: 64px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1.076923rem;
+}
+.hands-free-quiet > b {
+  color: var(--text);
+}
+.hands-free-hint {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 64px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.961538rem;
+}
+@media (prefers-reduced-motion: reduce) {
+  .phone-talk,
+  .hands-free-orb {
+    transition: none;
+  }
+  .phone-voice[data-state="listening"] .phone-talk {
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--danger) 22%, transparent);
+  }
+  .hands-free-sheet[data-state="listening"] .hands-free-orb {
+    box-shadow: 0 0 0 12px var(--accent-soft);
+  }
 }

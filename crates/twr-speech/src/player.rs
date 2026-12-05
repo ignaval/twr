@@ -1264,6 +1264,8 @@ impl Machine {
                     // An open message waiting for more: at its last chunk.
                     chunk: (c.chunk as u32 + 1).min(c.utterances.len().max(1) as u32),
                     of: c.utterances.len() as u32,
+                    // None while an open message waits for more (all of it was said).
+                    text: c.utterances.get(c.chunk).cloned(),
                 }),
                 Entry::Notice { .. } => None,
             }),
@@ -1918,7 +1920,9 @@ mod tests {
                 thread: "T".into(),
                 seq: 1,
                 chunk: 1,
-                of: 3
+                of: 3,
+                // Its first utterance: the workspace's name, as several are read.
+                text: Some("a:".into()),
             })
         );
         assert_eq!(a.queued, 0);

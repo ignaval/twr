@@ -25,7 +25,7 @@
 //! | `thread.list`       | -                                                   | `[thread object]` |
 //! | `thread.get`        | `{thread}`                                          | thread object + `attention: [item]` |
 //! | `thread.send`       | `{thread, prompt}`                                  | `{thread, queued, ref, turn, pending, dispatch_error?}` |
-//! | `say`               | `{message, focused?, seen_gseq?}`                   | `{action, thread?, thread_name?, ref?, turn?, attn_id?, options?, answer?, decision_ids}` |
+//! | `say`               | `{message, focused?, seen_gseq?, to?, suggested?, voice?, voice_confirm?: {session}}` | `{action, thread?, thread_name?, ref?, turn?, attn_id?, options?, answer?, decision_ids}`; a spoken answer handed back (`action: "confirm"`) with `voice_confirm` (a session of `voice.session`) also carries `proposal` (one answer to one speakable item) or `screen_only: true, screen_only_reason, attn_id`, or `voice_session_lost: true` when the session is not (or no longer) the client's (`hub::voice`) |
 //! | `message.withdraw`  | `{thread, ref}` (users only)                        | `{withdrawn: true, state: "queued" \| "running", thread, thread_name, ref, prompt, turn?}` or `{withdrawn: false, reason: "acted" \| "ended" \| "uninterruptible" \| "withdrawn" \| "unknown", message, thread, thread_name, ref, turn?}` (`hub::withdraw`) |
 //! | `message.send_now`  | `{thread, ref}` (users only)                        | `{sent_now: true, state: "interrupting" \| "started" \| "waiting", thread, thread_name, ref, turn?, message?}` or `{sent_now: false, reason: "unknown" \| "not_next" \| "uninterruptible", message, ...}`: runs the next queued message now, interrupting the turn that runs (`hub::queue`) |
 //! | `thread.compact`    | `{thread, offers?}` (users only)                    | `{thread, thread_name, state: "started" \| "queued", turn?, already?}`: compacts the thread's context in a turn of its own, now or after its running turn and the messages queued before (`hub::compact`); refused for a runtime that cannot, a remote box, a thread with no session, parked or attached. With `offers: "on" \| "off"`, compacts nothing: turns the hub's offers to compact the thread's context once its prompt cache expired on or off (`hub::idle_compact`) and returns `{thread, thread_name, offers}` |
@@ -54,6 +54,12 @@
 //! | `attention.dismiss` | `{attn_id, revision?}` (users only; hub-raised items only) | the `attention.resolved` event (`by: user`, answer `cancel`) |
 //! | `attention.list`    | `{all?}`                                            | `[item + thread_name]` in stack order |
 //! | `attention.annotate`| `{attn_id, note}`                                   | the `attention.annotated` event |
+//! | `voice.listen`      | `{token, session}` (users only)                     | `{listening: true, window_ms}`: the read-back was said; the proposal's confirmation window (15 s) starts now, once per token; `voice_unknown`, `voice_expired` (none within 60 s of the proposal) (`hub::voice`) |
+//! | `voice.confirm`     | `{token, session, phrase}` (users only)             | `{applied: true, attn_id, revision, thread, option, verb, said, event}`: answers a spoken proposal's item as a tap would, recorded with `ext.twr.voice`, once its client listens (`voice.listen`); the token is used up either way; `voice_unknown`, `voice_expired`, `voice_mismatch`, `voice_changed` (`hub::voice`) |
+//! | `voice.cancel`      | `{token, session}` (users only)                     | `{cancelled}`: burns the caller's own proposal ("never mind") |
+//! | `voice.session`     | - (users only)                                      | `{session}`: a spoken-approval session for this client (its identity and the process that opened its connection), to name in `say` `voice_confirm`, `voice.listen`, `voice.confirm` and `voice.cancel`; it ends when the client's last connection closes (`hub::voice`) |
+//! | `voice.session_end` | `{session?}` (users only)                           | `{ended}`: ends the caller's own session `session`, or all of its sessions without one, with their proposals (hands-free stopping; the gateway for a phone whose connection closed) |
+//! | `briefing`          | `{workspace?, kind?: "catch_up" \| "needs_me", since?}` | `{workspace, kind, generated_at, since?, lines: [{thread, thread_name, state, text, spoken, attn_id?}], summary, counts}`, composed by the hub, nothing recorded (`hub::briefing`) |
 //! | `report.write`      | `{thread, turn?, summary, grade}`                   | `{thread, turn, report, decision, review, summary}` |
 //! | `attach.begin`      | `{thread, force?}`                                  | `{thread, lease, argv, cwd, env, session_id, runtime, box?, trust_prompt?}` |
 //! | `attach.child`      | `{thread, pid, start_time}` (on the connection that attached) | `{thread}` |
@@ -703,6 +709,24 @@ impl Conn {
         self.restricted().map(AgentPeer::detail)
     }
 
+    /// The client this connection is for spoken approvals (`hub::voice`, "Sessions"): the
+    /// caller's identity and the process that opened the connection; no owner for the
+    /// orchestrator, a thread's agent, or a peer whose process can't be told.
+    fn voice_client(&self, caller: &Caller) -> crate::VoiceClient {
+        let owner = match (caller, self.restricted(), self.opened_by) {
+            (Caller::User(_), None, Some(p)) => Some(crate::VoiceOwner {
+                source: caller.source().to_string(),
+                pid: p.pid,
+                start_time: p.start_time,
+            }),
+            _ => None,
+        };
+        crate::VoiceClient {
+            conn: self.id,
+            owner,
+        }
+    }
+
     fn caller(&self, hub: &Hub) -> Result<Caller, RpcError> {
         match &self.token {
             None => Ok(Caller::user(self.client.clone())),
@@ -805,6 +829,12 @@ pub const METHODS: &[&str] = &[
     "attention.respond",
     "attention.dismiss",
     "attention.annotate",
+    "voice.listen",
+    "voice.confirm",
+    "voice.cancel",
+    "voice.session",
+    "voice.session_end",
+    "briefing",
     "report.write",
     "attach.begin",
     "attach.child",
@@ -1071,6 +1101,11 @@ async fn connection(
         opened_by: process,
         id: NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     };
+    // The client it is for spoken approvals until a `hello` says otherwise (`hub::voice`).
+    hub.voice_connection(
+        conn.id,
+        conn.voice_client(&Caller::user(conn.client.clone())).owner,
+    );
     let mut subs = JoinSet::new();
     let mut state = hub.state();
     let mut leases: Leases = Vec::new();
@@ -1464,6 +1499,9 @@ async fn connection(
             }
             "hello" => {
                 let result = hello(&hub, &mut conn, req.params).await;
+                // The client it now is, for spoken approvals' sessions (`hub::voice`).
+                let now = conn.caller(&hub).ok();
+                hub.voice_connection(conn.id, now.and_then(|c| conn.voice_client(&c).owner));
                 let resp = match result {
                     Ok(v) => Response::ok(id, v),
                     Err(e) => Response::err(id, e),
@@ -1495,7 +1533,7 @@ async fn connection(
                 }
             }
             "say" => {
-                let result = say(&hub, &caller, req.params).await;
+                let result = say(&hub, &caller, &conn.voice_client(&caller), req.params).await;
                 let resp = match result {
                     Ok(v) => Response::ok(id, v),
                     Err(e) => Response::err(id, e),
@@ -1524,6 +1562,8 @@ async fn connection(
     subs.abort_all();
     // A TUI that said the user looks at it is gone: it says nothing any more.
     hub.set_looking(conn.id, false);
+    // Its client's spoken-approval sessions end with its last connection (`hub::voice`).
+    hub.voice_connection_closed(conn.id);
     // The lease connection is gone: whoever held the attach is no longer there. The attach ends
     // now, or once the interactive process it reported has exited.
     for (thread, lease) in leases {
@@ -2188,6 +2228,19 @@ struct SayParams {
     /// short command, and one that reads as one is handed back for the user to confirm.
     #[serde(default)]
     voice: bool,
+    /// With `voice`: the device opted in to spoken approvals (its own setting, off by
+    /// default), and the session a proposal is bound to (`hub::voice`). Absent: no proposal.
+    #[serde(default)]
+    voice_confirm: Option<VoiceConfirm>,
+}
+
+/// `say` `voice_confirm`.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceConfirm {
+    /// The client's spoken-approval session, as `voice.session` issued it (8-128 of
+    /// `[A-Za-z0-9_-]`); `voice.confirm` must name it too.
+    session: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -2631,7 +2684,12 @@ async fn call_async(
     }
 }
 
-async fn say(hub: &Hub, caller: &Caller, p: Value) -> Result<Value, RpcError> {
+async fn say(
+    hub: &Hub,
+    caller: &Caller,
+    client: &crate::VoiceClient,
+    p: Value,
+) -> Result<Value, RpcError> {
     let p: SayParams = params(p)?;
     // A suggestion goes to the orchestrator only, where `say` keeps it from acting as a
     // command; routed, an `@thread yes` in it would answer as the user.
@@ -2654,9 +2712,22 @@ async fn say(hub: &Hub, caller: &Caller, p: Value) -> Result<Value, RpcError> {
             "a message is either suggested or spoken, not both",
         ));
     }
-    let origin = if p.voice {
-        SayOrigin::Voice
-    } else if p.suggested {
+    if p.voice_confirm.is_some() && !p.voice {
+        return Err(RpcError::new(
+            codes::BAD_REQUEST,
+            "voice_confirm is for a spoken message (`voice: true`) only",
+        ));
+    }
+    if p.voice {
+        return hub.say_spoken(
+            &p.message,
+            p.seen_gseq,
+            caller,
+            p.voice_confirm.as_ref().map(|v| v.session.as_str()),
+            client,
+        );
+    }
+    let origin = if p.suggested {
         SayOrigin::Suggested
     } else {
         SayOrigin::Typed
@@ -3375,6 +3446,17 @@ fn call(
             let p: AttentionListParams = params(p)?;
             Ok(Value::Array(hub.attention_list(p.all)))
         }
+        // A spoken approval's session, listening, confirm phrase, or cancel: the user's only,
+        // bound to the client (`hub::voice`).
+        "voice.session" => hub.voice_session(caller, &conn.voice_client(caller)),
+        "voice.listen" => hub.voice_listen(params(p)?, caller, &conn.voice_client(caller)),
+        "voice.confirm" => hub.voice_confirm(params(p)?, caller, &conn.voice_client(caller)),
+        "voice.cancel" => hub.voice_cancel(params(p)?, caller, &conn.voice_client(caller)),
+        "voice.session_end" => {
+            hub.voice_session_end(params(p)?, caller, &conn.voice_client(caller))
+        }
+        // Composed by the hub from its state; nothing recorded (`hub::briefing`).
+        "briefing" => hub.briefing(params(p)?),
         "attention.respond" => {
             let p: RespondParams = params(p)?;
             let mut answer = match (p.answer, p.option_index) {

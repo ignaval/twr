@@ -7,6 +7,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { hostname } from "node:os";
 import { z } from "zod";
 import type { DesktopEvent } from "../shared/types";
+import { speakerReading, type SpeakerReading } from "../shared/speakerReading";
 
 /** `twr voice transcribe`'s limit: two minutes of 16 kHz 16-bit mono, and a header. */
 export const MAX_RECORDING = 16000 * 2 * 120 + 4096;
@@ -171,7 +172,7 @@ interface WorkspaceState {
   paused: boolean;
   queued: number;
   following: boolean;
-  reading?: { thread: string; seq: number };
+  reading?: SpeakerReading;
   error?: string;
 }
 
@@ -233,9 +234,10 @@ export interface SpeakerEvent {
    * The message being said, or paused in (`reading` of `twr speak`'s state lines): its
    * workspace, thread and seq (a followed answer's by the seq its latest part came with).
    * Absent when none is (idle, between two messages, an announcement), and from an older
-   * `twr`. Ids only, never text.
+   * `twr`. With the utterance being said of how many, and its words, from a `twr` that
+   * reports them (the conversation highlights it).
    */
-  reading?: { workspace: string; thread: string; seq: number };
+  reading?: { workspace: string } & SpeakerReading;
   /**
    * Set as it ends (`running: false`), once a hub had attached it at least once: whether its
    * engine is known to be silent, decided before `running: false` is published (wait for it
@@ -881,12 +883,7 @@ export class DesktopVoice {
               paused: Boolean(v.paused),
               queued: Number(v.queued) || 0,
               following: v.following === true,
-              reading:
-                v.reading &&
-                typeof v.reading.thread === "string" &&
-                Number.isSafeInteger(v.reading.seq)
-                  ? { thread: v.reading.thread, seq: v.reading.seq }
-                  : undefined,
+              reading: speakerReading(v.reading),
               error: typeof v.error === "string" ? v.error : undefined,
             };
             if (this.gone.has(v.workspace) && idle(state))

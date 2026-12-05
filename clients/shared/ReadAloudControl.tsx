@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Volume2, VolumeX } from "lucide-react";
 import { errorMessage } from "./errors";
 import type { DesktopAPI, Json } from "./types";
+import type { LocalSpeaker } from "./useLocalSpeaker";
+import { setAutoLive } from "./voiceDockState";
 
 interface Speaker {
   device: string;
@@ -16,12 +18,17 @@ export function ReadAloudControl({
   rpc,
   workspace,
   connected,
+  localSpeaker,
 }: {
   host: DesktopAPI;
   rpc(method: string, params?: Json): Promise<Json>;
   workspace: string;
   connected: boolean;
+  /** Told what the speaker does as it is started: one that ran already reports nothing. */
+  localSpeaker?: LocalSpeaker;
 }) {
+  const speakerRef = useRef(localSpeaker);
+  speakerRef.current = localSpeaker;
   const [speaker, setSpeaker] = useState<Speaker>();
   const [problem, setProblem] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -67,7 +74,9 @@ export function ReadAloudControl({
     const start = async () => {
       // Starting attaches the existing speaker with its persisted live setting. It does
       // not turn live reading on, arm the microphone, or require a recognition model.
+      const mark = speakerRef.current?.mark() ?? 0;
       const started = await host.voiceSpeaker!("start");
+      speakerRef.current?.seed(mark, started);
       if (!active) return;
       device = started.device || device;
       processError = started.error;
@@ -95,6 +104,8 @@ export function ReadAloudControl({
         if (!active) return;
         if (result.speakers !== 1)
           throw new Error("This computer's speaker did not accept the change");
+        // The user's own choice, which hands-free leaves as it is under a screen reader.
+        setAutoLive(workspace, false);
         // Delivery is not acknowledgement. Show only the speaker's reported setting.
         for (let tries = 0; active && tries < 20; tries++) {
           if ((await refresh())?.live === on) return;

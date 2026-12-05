@@ -34,7 +34,9 @@ ALLOWED = {
     "https://github.com/advisories/GHSA-6wwr-g865-f46r": TAR_7,
     "https://github.com/advisories/GHSA-72fp-85cc-g945": TAR_7,
     "https://github.com/advisories/GHSA-7c32-79xj-j3jp": TAR_7,
+    "https://github.com/advisories/GHSA-9239-v992-p74f": TAR_7,
     "https://github.com/advisories/GHSA-98v3-7xjr-fg83": TAR_7,
+    "https://github.com/advisories/GHSA-9hmx-4f52-v64x": TAR_7,
     "https://github.com/advisories/GHSA-ffhw-4r4q-5cwv": TAR_7,
     "https://github.com/advisories/GHSA-gvrf-jx37-rjv5": TAR_7,
     "https://github.com/advisories/GHSA-hqgx-p3r3-2cfg": TAR_7,
@@ -44,6 +46,7 @@ ALLOWED = {
     "https://github.com/advisories/GHSA-qv2w-fc3h-pm27": TAR_7,
     "https://github.com/advisories/GHSA-rgjp-p5j7-w36x": TAR_7,
     "https://github.com/advisories/GHSA-wpwg-r92p-fjjh": TAR_7,
+    "https://github.com/advisories/GHSA-xm6h-2993-3ch9": TAR_7,
 }
 
 FAILING = ("high", "critical")

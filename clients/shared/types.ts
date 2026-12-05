@@ -1,3 +1,4 @@
+import type { SpeakerReading } from "./speakerReading";
 import type { Appearance } from "./appearance";
 export type Json = any;
 /** How an action's form opens (App's `action`). `fixed`: opened from one thread (its
@@ -62,6 +63,132 @@ export interface Attention {
   offline_since?: string;
   /** A delete card in short (twr-core `DeleteBrief`): shown before its whole summary. */
   delete?: DeleteBrief;
+  /** Why it is answered on screen only, never by a spoken confirmation (twr-core
+   * `AttentionItem::screen_only`): "it deletes or overwrites something". */
+  screen_only?: string;
+  /** What a spoken read-back may say of it (twr-core `AttentionItem::spoken`); absent when
+   * it is screen only. */
+  spoken?: SpokenRequest;
+}
+/** What may be said of a request (twr-core `spoken::SpokenRequest`): from the runtime's
+ * structured fields, never the agent's prose. */
+export interface SpokenRequest {
+  tool: string;
+  kind: "command" | "path" | "pattern" | "url" | "question";
+  target?: string;
+  /** Where a command runs or a search looks (checked by the hub against the worker's
+   * folder). */
+  path?: string;
+  /** Settings beyond the command (extra sandbox or network grants). */
+  unusual?: boolean;
+  /** The runtime says it reaches outside what it may touch: screen only. */
+  blocked?: boolean;
+  /** A question with several parts. */
+  several?: boolean;
+}
+/** `voice.session {}`'s result: the client's spoken-approval session, bound to its identity
+ * and the process that connected; it ends when the client's last hub connection closes (ask
+ * again after a reconnect, or when `say` hands back `voice_session_lost`). */
+export interface VoiceSession {
+  /** 64 hex digits; name it in `say`'s `voice_confirm` and in `voice.listen`,
+   * `voice.confirm` and `voice.cancel`. */
+  session: string;
+}
+/** `say {voice: true, voice_confirm: {session}}`'s spoken-approval proposal (docs/voice.md):
+ * speak `readback`, call `voice.listen` once it was said, then send `voice.confirm` with what
+ * was heard. */
+export interface VoiceProposal {
+  /** One use; burned by `voice.confirm`, `voice.cancel`, a second `voice.listen` or any
+   * failure. */
+  token: string;
+  attn_id: string;
+  revision: number;
+  thread: string;
+  thread_name: string;
+  reason: string;
+  option: string;
+  option_index?: number | null;
+  /** "allow", "deny", or a question's answer word ("yes"). */
+  verb: string;
+  /** Composed by the hub: "web wants to run git push origin twr/web. To allow it, say
+   * confirm allow, or never mind." */
+  readback: string;
+  /** Exactly two words: "confirm allow". */
+  confirm_phrase: string;
+  /** RFC 3339: when the token dies unless `voice.listen` came first (60 s from issue). */
+  expires_at: string;
+  /** How long the hub waits for `voice.listen` (60 s), the read-back said meanwhile. */
+  window_ms: number;
+  /** How long the hub takes the confirmation once `voice.listen` came (15 s). */
+  listen_ms?: number;
+}
+/** Extra fields of `say`'s `{action: "confirm"}` hand-back of a spoken message. */
+export interface SayVoiceHandBack {
+  action: "confirm";
+  heard: string;
+  reason: string;
+  /** Present only with `voice_confirm` (the client's live session) and one whole answer to
+   * one speakable item. */
+  proposal?: VoiceProposal;
+  /** The item it answers is answered on screen only (only with `voice_confirm`). */
+  screen_only?: true;
+  screen_only_reason?: string;
+  attn_id?: string;
+  /** `voice_confirm.session` is not (or no longer) this client's: call `voice.session`
+   * again; nothing else of spoken approvals is in the hand-back. */
+  voice_session_lost?: true;
+}
+/** `voice.confirm {token, session, phrase}`'s result. Refusals are RPC errors whose message
+ * is a sentence to say: `voice_unknown`, `voice_expired`, `voice_mismatch`, `voice_changed`. */
+export interface VoiceConfirmResult {
+  applied: true;
+  attn_id: string;
+  revision: number;
+  thread: string;
+  option: string;
+  verb: string;
+  /** "Allowed web.", "Denied web.", "Answered yes for web." */
+  said: string;
+  /** The `attention.resolved` event. */
+  event: HubEvent;
+}
+/** `voice.listen {token, session}`'s result: the hub takes the confirmation for `window_ms`
+ * from now. Refusals are RPC errors whose message is a sentence to say. */
+export interface VoiceListenResult {
+  listening: true;
+  window_ms: number;
+}
+/** `voice.cancel {token, session}`'s result. */
+export interface VoiceCancelResult {
+  cancelled: boolean;
+}
+export type BriefingKind = "catch_up" | "needs_me";
+export type BriefingState =
+  "waiting" | "working" | "failed" | "finished" | "idle";
+/** One line of a briefing; the idle ones fold into one line with `thread: null` and
+ * `count`. */
+export interface BriefingLine {
+  thread: string | null;
+  thread_name: string | null;
+  state: BriefingState;
+  /** The line as shown: a finished worker's includes the first sentence of its report. */
+  text: string;
+  /** The line in the hub's own words only (no report sentence): what is said aloud while
+   * spoken approvals are on. Older hubs leave it out. */
+  spoken?: string;
+  attn_id?: string;
+  count?: number;
+}
+/** `briefing {workspace?, kind?, since?}`'s result (docs/voice.md#briefings). */
+export interface Briefing {
+  workspace: string;
+  kind: BriefingKind;
+  generated_at: string;
+  since?: string;
+  lines: BriefingLine[];
+  /** "Only auth needs you right now.", "Nothing needs you.", "web needs you, 4 idle." */
+  summary: string;
+  counts: Record<BriefingState, number>;
 }
 /** A delete card in short (twr-core `DeleteBrief`, `AttentionItem::delete`). */
 export interface DeleteBrief {
@@ -142,8 +269,9 @@ export interface DesktopEvent {
     queued: number;
     /** A followed answer is being read, also between its messages (desktop/voice.ts). */
     following?: boolean;
-    /** The message being said, by its ids (desktop/voice.ts). */
-    reading?: { workspace: string; thread: string; seq: number };
+    /** The message being said, by its ids, with the utterance being said and its words
+     * from a `twr` that reports them (desktop/voice.ts). */
+    reading?: { workspace: string } & SpeakerReading;
     /** Each registration says it is request-only (desktop/voice.ts). */
     requestOnly?: boolean;
     /**
@@ -158,6 +286,9 @@ export interface DesktopEvent {
     instance?: string;
     error?: string;
   };
+  /** `screen-reader`: assistive technology (VoiceOver, Narrator, Orca) started or stopped
+   * (desktop: Electron's `accessibility-support-changed`). */
+  screenReader?: boolean;
 }
 export interface TerminalSession {
   id: string;
@@ -237,6 +368,20 @@ export interface DesktopAPI {
   voiceSpeaker?(
     op: "start" | "stop" | "pause" | "resume" | "skip" | "silence",
   ): Promise<NonNullable<DesktopEvent["speaker"]>>;
+  /**
+   * Whether a screen reader seems to run (desktop: Electron's
+   * `app.isAccessibilitySupportEnabled()`, which other assistive tools can turn on too).
+   * Hands-free then leaves live reading as it was instead of turning it on (VoiceDock.tsx).
+   */
+  screenReader?(): Promise<boolean>;
+  /**
+   * Says `text` once on this computer (`twr voices try` with the read-aloud voice): a
+   * spoken approval's read-back, a briefing's lines. Resolves `completed` once it was said
+   * to its end, `stopped` when cut short (`voiceSayStop`, another text); rejects when it
+   * can't be said (shared/localSpeech.ts).
+   */
+  voiceSay?(text: string): Promise<"completed" | "stopped">;
+  voiceSayStop?(): Promise<void>;
   /** Voice mode with the platform's own recognizer and voice (mobile). */
   nativeVoice?: import("./voice").NativeVoice;
   /** Settings › Read-aloud voice: this device's voices and twr's natural ones. */
@@ -410,6 +555,9 @@ export interface DesktopAppAPI {
   checkForUpdates(): Promise<UpdateStatus>;
   downloadUpdate(): Promise<UpdateStatus>;
   installUpdate(): Promise<void>;
+  /** The page connected its workspace: the tray's Start Hands-Free, held for a window it
+   * opened, comes now (desktop/ready-gate.ts). */
+  pageReady(): void;
   setAttention(summary: AttentionSummary): void;
   reportError(report: {
     message: string;

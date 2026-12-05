@@ -356,6 +356,7 @@ pub(crate) mod tests {
             seq,
             chunk: 1,
             of: 3,
+            text: None,
         })
     }
 

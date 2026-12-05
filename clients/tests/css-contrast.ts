@@ -419,14 +419,9 @@ export function controlPairs(
     );
   });
   part("selected list item", () => {
-    // The selected item of a list or a navigation (the primary navigation, a workspace's
-    // Orchestrator, Manage, the palette's and the mention list's current option): a bar on
-    // its fill.
+    // The selected item of a list or a navigation (a workspace's Orchestrator, Manage, the
+    // palette's and the mention list's current option): a bar on its fill.
     for (const [selector, where] of [
-      [
-        ".primary-nav > button.active,\n.primary-nav > button.active:hover",
-        "panel",
-      ],
       [
         ".workspace-orchestrator.active,\n.workspace-orchestrator.active:hover",
         "panel",
@@ -462,6 +457,42 @@ export function controlPairs(
       );
     }
   });
+  part("crew chips", () => {
+    // The crew strip (shared/CrewStrip.tsx), on its panel: the chip whose details are open
+    // has an accent edge, the one whose conversation is open an edge on its thread's tint
+    // (the accent's here), each on the strip and on the chip's own fill. A waiting chip's
+    // words are the warning colour on its warning tint.
+    const panel = on("panel");
+    const threadScope = new Map([
+      ...scope,
+      ["--thread-color", "var(--accent)"],
+    ]);
+    const selected = paint(style(".crew-chip.selected", "border-color"), panel);
+    check("selected crew chip's edge on the strip", selected, panel);
+    check(
+      "selected crew chip's edge on the chip",
+      selected,
+      paint(style(".crew-chip", "background"), panel),
+    );
+    const currentFill = paint(
+      style(".crew-chip.current", "background"),
+      panel,
+      threadScope,
+    );
+    const current = paint(
+      style(".crew-chip.current", "border-color"),
+      currentFill,
+    );
+    check("current crew chip's edge on its tint", current, currentFill);
+    check("current crew chip's edge on the strip", current, panel);
+    const waitingFill = paint(style(".crew-waiting", "background"), panel);
+    check(
+      "waiting crew chip's words on its tint",
+      paint(style(".crew-waiting .crew-state", "color"), waitingFill),
+      waitingFill,
+      TEXT,
+    );
+  });
   part("pressed icon toggle", () => {
     // A pressed icon toggle (Focus, the thread details): its edge on its
     // fill, where it sits on the page or the panel.
@@ -478,7 +509,21 @@ export function controlPairs(
     }
   });
   part("menu toggle", () => {
-    // An actions menu (the conversation's ⋯): an on toggle's check, on the menu.
+    // An actions menu (the conversation's ⋯): an on toggle's check, on the menu; the
+    // workspace menu's current workspace has the same check.
+    check(
+      "workspace menu's current check on the menu",
+      paint(
+        colorOf(
+          style(
+            '.actions-menu > div > button[aria-current="true"]::after',
+            "border",
+          ),
+        ),
+        on("overlay"),
+      ),
+      on("overlay"),
+    );
     check(
       "actions menu's check on the menu",
       paint(
@@ -504,25 +549,201 @@ export function controlPairs(
       on("bg"),
     );
     check("pressed request filter on bg", filter, on("bg"));
+    // The voice dock (shared/VoiceDock.tsx) on its raised row: the recording orb's fill,
+    // and every state's ring.
     check(
-      "recording microphone on the composer",
-      paint(style(".voice-button.recording", "background"), on("panel")),
-      on("panel"),
+      "recording microphone on the voice dock",
+      paint(style(".voice-orb.recording", "background"), on("raised")),
+      on("raised"),
+    );
+    check(
+      "voice orb's ring on the voice dock",
+      paint(colorOf(style(".voice-orb", "border")), on("raised")),
+      on("raised"),
+    );
+    check(
+      "confirming orb's ring on the voice dock",
+      paint(
+        colorOf(
+          style('.voice-dock[data-state="confirming"] .voice-orb', "border"),
+        ),
+        on("raised"),
+      ),
+      on("raised"),
     );
   });
-  part("phone's tab bar", () => {
-    // The phone's tab bar: the current tab's pill, its edge on its fill and on the bar.
-    const pillRule = '.mobile-tabs button[aria-current="page"]::before';
-    const pill = paint(
-      decl(sheets.mobile, pillRule, "background"),
+  part("spoken approvals and briefings", () => {
+    // A spoken approval waiting (shared/VoiceConfirmCard.tsx): the card's amber edge on the
+    // dock's page and on its own fill, Confirm's edge and words, the time left, its tag; the
+    // 🔒 Screen only badge's edge; the briefing line being read (shared/BriefingBlock.tsx).
+    const card = paint(style(".voice-confirm-card", "background"), on("bg"));
+    const edge = paint(colorOf(style(".voice-confirm-card", "border")), card);
+    for (const name of ["bg", "panel"] as const)
+      check(`confirming card's edge on ${name}`, edge, on(name));
+    check("confirming card's edge on its fill", edge, card);
+    const yes = paint(style(".voice-confirm-yes", "background"), card);
+    check(
+      "Confirm button's edge on the card",
+      paint(style(".voice-confirm-yes", "border-color"), card),
+      card,
+    );
+    check(
+      "Confirm button's words on it",
+      paint(style(".voice-confirm-yes", "color"), yes),
+      yes,
+      TEXT,
+    );
+    check(
+      "time left to confirm on the card",
+      paint(style(".voice-confirm-bar > i", "background"), card),
+      card,
+    );
+    check(
+      "confirming card's tag on it",
+      paint(style(".voice-confirm-tag", "color"), card),
+      card,
+      TEXT,
+    );
+    for (const name of ["raised", "panel", "bg"] as const)
+      check(
+        `screen-only badge's edge on ${name}`,
+        paint(colorOf(style(".screen-only-badge", "border")), on(name)),
+        on(name),
+      );
+    const reading = paint(
+      style(".briefing-row.reading", "background"),
       on("panel"),
     );
-    const pillEdge = paint(
-      colorOf(decl(sheets.mobile, pillRule, "box-shadow")),
-      pill,
+    check(
+      "briefing line being read: its mark",
+      paint(colorOf(style(".briefing-row.reading", "box-shadow")), reading),
+      reading,
     );
-    check("phone's current tab edge on its pill", pillEdge, pill);
-    check("phone's current tab edge on the bar", pillEdge, on("panel"));
+    // The sentence read aloud in a message (shared/readingHighlight.ts): its words on the
+    // tint, and the underline that marks it besides the tint; the block's bar where the
+    // browser has no Highlight API; a briefing line's underline on its own tint.
+    for (const name of ["bg", "panel"] as const) {
+      const tint = paint(
+        style("::highlight(twr-reading)", "background-color"),
+        on(name),
+      );
+      check(
+        `sentence read aloud: its words on ${name}`,
+        token("text"),
+        tint,
+        TEXT,
+      );
+      check(
+        `sentence read aloud: its underline on ${name}`,
+        paint(
+          colorOf(style("::highlight(twr-reading)", "text-decoration")),
+          tint,
+        ),
+        tint,
+      );
+      const block = paint(
+        style(".message-body [data-reading-sentence]", "background"),
+        on(name),
+      );
+      check(
+        `sentence read aloud (no Highlight API): its bar on ${name}`,
+        paint(
+          colorOf(style(".message-body [data-reading-sentence]", "box-shadow")),
+          block,
+        ),
+        block,
+      );
+      check(
+        `sentence read aloud (no Highlight API): its words on ${name}`,
+        token("text"),
+        block,
+        TEXT,
+      );
+    }
+    check(
+      "briefing line being read: its underline",
+      paint(
+        colorOf(
+          style(
+            ".briefing-row.reading .briefing-text,\n.briefing-summary.reading",
+            "text-decoration",
+          ),
+        ),
+        reading,
+      ),
+      reading,
+    );
+    check(
+      "briefing tag on its block",
+      paint(style(".briefing-tag", "color"), on("panel")),
+      on("panel"),
+      TEXT,
+    );
+    const mini = paint(
+      decl(sheets.mobile, ".phone-mini-voice .voice-orb", "background"),
+      on("raised"),
+    );
+    check("phone's mini voice bar orb on it", mini, on("raised"));
+  });
+  part("phone's thumb zone and sheets", () => {
+    // A phone (mobile.css): the Talk button on the thumb zone's panel, its icon on its
+    // fill, red while dictating; the Catch me up and ⌨ Type pills' edges; the needs-you
+    // badge and its count; the ⋯ sheet's pressed action; hands-free's orb on its page.
+    const m = (selector: string, property: string) =>
+      decl(sheets.mobile, selector, property);
+    const panel = on("panel");
+    const talk = paint(m(".phone-talk", "background"), panel);
+    check("Talk button on the thumb zone", talk, panel);
+    check(
+      "Talk button's icon on it",
+      paint(m(".phone-talk", "color"), talk),
+      talk,
+    );
+    const dictating = '.phone-voice[data-state="listening"] .phone-talk';
+    const recording = paint(m(dictating, "background"), panel);
+    check("dictating Talk button on the thumb zone", recording, panel);
+    check(
+      "dictating Talk button's icon on it",
+      paint(m(dictating, "color"), recording),
+      recording,
+    );
+    const side = paint(colorOf(m(".phone-voice-side", "border")), panel);
+    check("Type button's edge on the thumb zone", side, panel);
+    check("Type button's edge on its fill", side, on("raised"));
+    const badge = paint(m(".topbar-badge-pill", "background"), on("bg"));
+    check("needs-you badge on the header", badge, on("bg"));
+    check(
+      "needs-you badge's count on it",
+      paint(m(".topbar-badge-pill", "color"), badge),
+      badge,
+      TEXT,
+    );
+    check(
+      "pressed ⋯ sheet action's edge on its fill",
+      paint(
+        m('.sidebar-action[aria-pressed="true"]', "border-color"),
+        on("raised"),
+      ),
+      on("raised"),
+    );
+    check(
+      "hands-free orb's ring on its page",
+      paint(colorOf(m(".hands-free-orb", "border")), on("bg")),
+      on("bg"),
+    );
+    check(
+      "hands-free confirming orb's ring on its page",
+      paint(
+        colorOf(
+          m(
+            '.hands-free-sheet[data-state="confirming"] .hands-free-orb',
+            "border",
+          ),
+        ),
+        on("bg"),
+      ),
+      on("bg"),
+    );
   });
   part("terminal", () => {
     // The terminal keeps its dark palette in every theme: its search field's edge, the

@@ -275,7 +275,7 @@ try {
     page
       .locator(".connection-status")
       .filter({ hasText: "Hub connected" })
-      .waitFor({ timeout: 30000 });
+      .waitFor({ state: "attached", timeout: 30000 });
   await connected();
   const defaultSize = await page.evaluate(() => ({
     width: innerWidth,
@@ -319,15 +319,6 @@ try {
       await page.setViewportSize(defaultSize);
       await page.waitForTimeout(200);
       if (restore) await restore();
-      const show = page.getByRole("button", {
-        name: "Show sidebar",
-        exact: true,
-      });
-      if (
-        (await show.isVisible()) &&
-        !(await show.evaluate((n) => !!n.closest("[inert]")))
-      )
-        await show.click();
     }
     await theme("dark");
   }
@@ -368,13 +359,13 @@ try {
     }, `No notification "${body}"`);
 
   // Locators and helpers ------------------------------------------------------------
-  /** Navigating at the narrow width may have closed the sidebar: open it again. */
+  /** The sidebar is a drawer, closed until the header's ≡ opens it and closed again by
+   * going somewhere from it: open it, unless it is. */
   const sidebar = async () => {
-    const show = page.getByRole("button", {
-      name: "Show sidebar",
-      exact: true,
-    });
-    if (await show.isVisible()) await show.click();
+    if (await page.locator("#twr-sidebar").isVisible()) return;
+    await page
+      .getByRole("button", { name: "Show sidebar", exact: true })
+      .click();
   };
   const sidebarCard = () =>
     page.locator(".thread-list .thread-item").filter({ hasText: "api" });
@@ -427,14 +418,20 @@ try {
       .first()
       .click();
   };
-  const nav = async (name) => {
-    await sidebar();
+  /** The thread grid (⌘/Ctrl G, its own toggle), unless it shows. */
+  const grid = async () => {
+    if (await page.locator(".thread-grid").isVisible()) return;
+    await page.keyboard.press("ControlOrMeta+g");
+    await page.locator(".thread-grid").waitFor();
+  };
+  /** Needs you: the attention dock expanded, from the command palette. */
+  const needsYou = async () => {
+    await page.keyboard.press("ControlOrMeta+k");
     await page
-      .locator(".sidebar nav")
-      .first()
-      .getByRole("button", { name })
-      .first()
-      .click();
+      .getByRole("textbox", { name: "Search commands", exact: true })
+      .fill("Needs you");
+    await page.getByRole("option", { name: /^Needs you/ }).click();
+    await page.locator(".attention-dock.expanded").waitFor();
   };
   /**
    * At the minimum width the selected thread's inspector shows over the conversation: the
@@ -457,12 +454,30 @@ try {
       .all())
       if (await button.isVisible()) await button.click();
   };
-  const compact = (name) =>
-    page
-      .locator(".compact-nav")
-      .getByRole("button", { name, exact: false })
-      .first()
+  /** Needs you's expanded dock at the narrow width (the dock's own control). There the
+   * inspector lies over the conversation and its dock: it is closed first. */
+  const expandDock = async () => {
+    for (const name of ["Hide thread details", "Close thread details"]) {
+      const hide = page.getByRole("button", { name, exact: true }).first();
+      if (await inspector.isHidden()) break;
+      if (await hide.isVisible()) await hide.click();
+    }
+    await inspector.waitFor({ state: "hidden" });
+    await page
+      .getByRole("button", { name: "Show all requests", exact: true })
       .click();
+    await page.locator(".attention-dock.expanded").waitFor();
+  };
+  /** Back from Needs you expanded at the narrow width: folded, and the inspector again. */
+  const collapseAndSelect = async () => {
+    const collapse = page.getByRole("button", {
+      name: "Collapse Needs you",
+      exact: true,
+    });
+    if (await collapse.isVisible()) await collapse.click();
+    await page.locator(".attention-dock.expanded").waitFor({ state: "hidden" });
+    await select();
+  };
   /** WCAG contrast of an element's text on its own (opaque) background. */
   // Buttons ease their colours over 120 ms: a theme switch is measured once those
   // transitions have ended, never part-way, where text and fill pass through the same grey.
@@ -531,7 +546,7 @@ try {
    * brings it into view. Leaves the area scrolled to its top, as it was found.
    */
   const inlineRequest = async (card, where) => {
-    const area = page.locator(".conversation-attention");
+    const area = page.locator(".attention-dock-item");
     const settled = () =>
       page.evaluate(
         () =>
@@ -589,9 +604,7 @@ try {
     assert(
       await first.evaluate((n) => {
         const box = n.getBoundingClientRect();
-        const area = n
-          .closest(".conversation-attention")
-          .getBoundingClientRect();
+        const area = n.closest(".attention-dock-item").getBoundingClientRect();
         return (
           box.top >= area.top - 1 &&
           box.bottom <= area.bottom + 1 &&
@@ -704,35 +717,24 @@ try {
   await ariaOf("01-offer-card", sidebarCard());
   await ariaOf("01-offer-conversation", conversationOffer);
   await capture("01-offer", null, {
-    narrow: () => compact("More"),
+    narrow: sidebar,
     restore: back,
   });
-  // In the orchestrator's Latest thread reports.
-  await toOrchestrator();
-  const reports = page.locator("details").filter({
-    hasText: "Latest thread reports",
-  });
-  await reports.locator("summary").click();
-  await reports
-    .locator(".report-row")
-    .getByRole("button", { name: "Review loop: api" })
-    .waitFor();
-  await capture("02-offer-reports", reports, { narrow: false });
-  await reports.locator("summary").click();
   // Not on the grid's tiles.
-  await nav(/Thread grid/);
-  const grid = page
+  await toOrchestrator();
+  await grid();
+  const tiles = page
     .locator(".manager")
     .filter({ has: page.getByRole("heading", { name: "Threads" }) });
-  await grid.locator(".thread-card").filter({ hasText: "api" }).waitFor();
+  await tiles.locator(".thread-card").filter({ hasText: "api" }).waitFor();
   assert.equal(
-    await grid.locator(".loop-offer, .loop-chip").count(),
+    await tiles.locator(".loop-offer, .loop-chip").count(),
     0,
     "The grid's tiles have no loop controls",
   );
-  await capture("03-grid-no-offer", grid, { narrow: () => compact("Threads") });
+  await capture("03-grid-no-offer", tiles);
   console.log(
-    "PASS: a turn with changes offers Review loop on its card, its conversation and the reports, not on grid tiles",
+    "PASS: a turn with changes offers Review loop on its card and its conversation, not on grid tiles",
   );
 
   // ---------------------------------------------------------------------------------
@@ -837,18 +839,18 @@ try {
   await announced("api asks you to choose a loop's settings");
   await ariaOf("04-setup-card", inspectorCard);
   await capture("04-setup-card", null, {
-    narrow: () => compact("Needs you"),
-    restore: select,
+    narrow: expandDock,
+    restore: collapseAndSelect,
   });
   // In Needs you.
-  await nav(/Needs you/);
-  const needsCard = setupIn(page.locator(".manager"));
+  await needsYou();
+  const needsCard = setupIn(page.locator(".attention-dock.expanded"));
   await needsCard.waitFor();
   await ariaOf("05-setup-needs-you", needsCard);
   await capture("05-setup-needs-you", null, { narrow: false });
   // Inline in the thread's conversation.
   await talk();
-  const inlineCard = setupIn(page.locator(".conversation-attention"));
+  const inlineCard = setupIn(page.locator(".attention-dock-item"));
   await inlineCard.waitFor();
   await inlineRequest(inlineCard, "The review loop's setup card");
   await capture("06-setup-inline", inlineCard, { narrow: false });
@@ -1266,8 +1268,8 @@ try {
   await ariaOf("16-stuck", stuck);
   await layoutInPlace("The stuck loop's inspector");
   await capture("16-stuck", null, {
-    narrow: () => compact("Needs you"),
-    restore: select,
+    narrow: expandDock,
+    restore: collapseAndSelect,
   });
   await stuck.scrollIntoViewIfNeeded();
   await stuck.locator('.attention-options[data-armed="true"]').waitFor();
@@ -1295,7 +1297,7 @@ try {
     await notified("Asks you to choose a loop's settings");
   });
   await talk();
-  const again = setupIn(page.locator(".conversation-attention"));
+  const again = setupIn(page.locator(".attention-dock-item"));
   await again.waitFor();
   assert.match(
     await again.locator(".loop-setup-title").innerText(),
@@ -1448,7 +1450,7 @@ try {
   await ariaOf("20-send-as-loop", page.locator(".composer"));
   await capture("20-send-as-loop", null);
   await startLoop.click();
-  const webSetup = setupIn(page.locator(".conversation-attention"));
+  const webSetup = setupIn(page.locator(".attention-dock-item"));
   await webSetup.waitFor({ timeout: 15000 });
   assert.equal(await webBox.inputValue(), "", "The task left the composer");
   assert.match(
@@ -1489,8 +1491,8 @@ try {
       webSetup.locator(".attention-options").scrollIntoViewIfNeeded(),
   });
   // In Needs you too, with the same three answers.
-  await nav(/Needs you/);
-  const needsTask = setupIn(page.locator(".manager"));
+  await needsYou();
+  const needsTask = setupIn(page.locator(".attention-dock.expanded"));
   await needsTask.waitFor();
   await needsTask.getByRole("button", { name: "Run without a loop" }).waitFor();
   await sidebar();
@@ -1770,10 +1772,11 @@ try {
 
   // The New thread form's switch: on saved settings the loop starts at once. Its report
   // commits nothing (the script does not commit this time): it ends `not committed`.
-  await sidebar();
+  // New thread is in the header's ⋯ menu.
+  await page.locator(".topbar .conversation-menu summary").first().click();
   await page
-    .getByRole("button", { name: "New thread", exact: true })
-    .first()
+    .locator(".topbar .conversation-menu .actions-menu-items button")
+    .filter({ hasText: "New thread" })
     .click();
   const form = page.getByRole("dialog", { name: "New thread" });
   await form.waitFor();
