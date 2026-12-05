@@ -118,6 +118,7 @@ mod bench;
 mod box_agents;
 mod box_switch;
 mod boxes;
+pub mod briefing;
 mod checkpoint;
 mod linked;
 pub use checkpoint::{build_key as checkpoint_build, prewarm as prewarm_checkpoint, Prewarm};
@@ -194,6 +195,7 @@ mod trash;
 mod updates;
 mod uploads;
 mod usage;
+pub mod voice;
 mod wake;
 mod watches;
 mod withdraw;
@@ -1798,6 +1800,9 @@ struct Core {
     /// What the user did with each resolved confirm card ("the user confirmed it. Applied:
     /// ..."), so that answering it again reports the original outcome (`hub::proposal`).
     card_outcomes: HashMap<String, String>,
+    /// Spoken approvals: the open proposals, the sessions they are bound to and the
+    /// connections that keep those sessions (`hub::voice`). Memory only.
+    voice: voice::VoiceState,
     /// Last `context.updated` hash per context file (`hub::context`).
     context_hashes: HashMap<String, String>,
     /// Last `context.updated` hash per project: remote threads' context.

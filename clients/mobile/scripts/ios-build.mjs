@@ -1,11 +1,21 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 try {
   const push = process.argv.includes("--push");
   const sdk = push ? "iphoneos" : "iphonesimulator";
-  if (push && !existsSync("mobile/ios/push.local.xcconfig"))
+  const local = "mobile/ios/push.local.xcconfig";
+  if (push && !existsSync(local))
     throw new Error(
       "Copy push.local.example.xcconfig to push.local.xcconfig and set your push-capable Apple team first.",
+    );
+  // `-xcconfig` applies to every target: an entitlements file set there would sign the
+  // TwrWidgets extension with the app's push entitlements too.
+  if (
+    existsSync(local) &&
+    /^\s*CODE_SIGN_ENTITLEMENTS\b/m.test(readFileSync(local, "utf8"))
+  )
+    throw new Error(
+      "push.local.xcconfig sets CODE_SIGN_ENTITLEMENTS: rename it to TWR_PUSH_ENTITLEMENTS (see push.local.example.xcconfig), which the App target alone uses.",
     );
   const version = execFileSync("xcrun", ["--sdk", sdk, "--show-sdk-version"], {
     encoding: "utf8",

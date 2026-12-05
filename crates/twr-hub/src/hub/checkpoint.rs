@@ -200,6 +200,8 @@ impl Core {
             after,
             idle_offers,
             card_outcomes,
+            // Memory only: spoken-approval proposals (`hub::voice`).
+            voice: _,
             context_hashes,
             project_contexts,
             // Memory only: what was read and resolved since the hub started (`hub::context`).

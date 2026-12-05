@@ -22,6 +22,9 @@ const api: DesktopAPI = {
   voiceTranscribe: (recording, hint, options) =>
     ipcRenderer.invoke("twr:voice-transcribe", recording, hint, options),
   voiceSpeaker: (op) => ipcRenderer.invoke("twr:voice-speaker", op),
+  voiceSay: (text) => ipcRenderer.invoke("twr:voice-say", text),
+  voiceSayStop: () => ipcRenderer.invoke("twr:voice-say-stop"),
+  screenReader: () => ipcRenderer.invoke("twr:screen-reader"),
   readAloudVoices: {
     list: () => ipcRenderer.invoke("twr:voices-list"),
     select: (lang, voice) =>
@@ -127,6 +130,7 @@ const application: DesktopAppAPI = {
   checkForUpdates: () => ipcRenderer.invoke("twr:app-update-check"),
   downloadUpdate: () => ipcRenderer.invoke("twr:app-update-download"),
   installUpdate: () => ipcRenderer.invoke("twr:app-update-install"),
+  pageReady: () => ipcRenderer.send("twr:app-ready"),
   setAttention: (summary) => ipcRenderer.send("twr:app-attention", summary),
   reportError: (report) => ipcRenderer.send("twr:app-error", report),
   diagnostics: () => ipcRenderer.invoke("twr:app-diagnostics"),

@@ -577,3 +577,90 @@ describe("a setting saved as it changes", () => {
     await m.unmount();
   });
 });
+
+describe("Settings › Voice › In the background, on a phone", () => {
+  const render = async (caps: Json) => {
+    const document = installFakeDOM();
+    (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+    const calls: string[] = [];
+    let current = {
+      background: true,
+      backgroundEnabled: false,
+      backgroundActive: false,
+      headsetControls: true,
+      headsetLongPress: false,
+      haptics: true,
+      liveActivity: true,
+      ...caps,
+    };
+    const phone = {
+      capabilities: async () => current,
+      setBackground: async (enabled: boolean) => {
+        calls.push(`background:${enabled}`);
+        current = {
+          ...current,
+          backgroundEnabled: enabled,
+          ...(enabled ? { notifications: "denied" } : {}),
+        };
+        return current;
+      },
+    } as any;
+    const { act, createElement } = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    const { BackgroundVoiceOptions } = await import("../shared/SettingsPage");
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = () =>
+      act(async () => {
+        for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+      });
+    await act(async () =>
+      root.render(
+        createElement(BackgroundVoiceOptions, { phone, fail: () => {} }),
+      ),
+    );
+    await settle();
+    return {
+      calls,
+      container,
+      settle,
+      act,
+      unmount: () => act(async () => root.unmount()),
+    };
+  };
+
+  it("says what it does, starts off, and turns voice in the background on", async () => {
+    const m = await render({});
+    const toggle = m.container.querySelector(
+      'input[role="switch"]',
+    ) as unknown as FakeElement & { checked: boolean };
+    expect(toggle.getAttribute("aria-label")).toBe(
+      "Keep voice on in the background",
+    );
+    expect(toggle.checked).toBe(false);
+    expect(m.container.textContent).toContain("Off by default");
+    toggle.checked = true;
+    await m.act(async () => {
+      toggle.dispatchEvent(
+        new FakeEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+      );
+    });
+    await m.settle();
+    expect(m.calls).toEqual(["background:true"]);
+    expect(toggle.checked).toBe(true);
+    // Android without notifications: voice goes on, unseen; it says so.
+    expect(m.container.querySelector("[role=status]")!.textContent).toContain(
+      "Notifications are off",
+    );
+    await m.unmount();
+  });
+
+  it("is not offered where the phone can't keep voice on", async () => {
+    const m = await render({ background: false });
+    expect(m.container.querySelectorAll('input[role="switch"]')).toHaveLength(
+      0,
+    );
+    await m.unmount();
+  });
+});

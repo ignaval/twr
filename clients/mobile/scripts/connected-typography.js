@@ -131,20 +131,30 @@ try {
       checkTabs();
       await settle();
     }
-    const nav = document.querySelector(".mobile-tabs");
-    if (nav?.getBoundingClientRect().height) {
-      const bar = nav.getBoundingClientRect();
-      for (const label of nav.querySelectorAll("button > span")) {
-        const box = label.getBoundingClientRect();
+    // A phone's thumb zone (its Talk row, docs/mobile.md): at the largest text its
+    // buttons and words stay inside it and on screen.
+    const thumb = document.querySelector(".phone-voice");
+    if (thumb?.getBoundingClientRect().height) {
+      const row = thumb.getBoundingClientRect();
+      for (const control of thumb.querySelectorAll(
+        ".phone-voice-row > *, .phone-voice-hint",
+      )) {
+        const box = control.getBoundingClientRect();
         if (
-          box.top < bar.top - 1 ||
-          box.bottom > bar.bottom + 1 ||
-          box.width > label.parentElement.clientWidth + 1
+          box.top < row.top - 1 ||
+          box.bottom > row.bottom + 1 ||
+          box.left < -1 ||
+          box.right > innerWidth + 1 ||
+          control.scrollWidth > control.clientWidth + 1
         )
           throw new Error(
-            "Large navigation label overflows: " + label.textContent,
+            "Large Talk row control overflows: " +
+              (control.getAttribute("aria-label") || control.textContent),
           );
       }
+      // The message box from here: ⌨ Type, this device's choice from then on.
+      thumb.querySelector('[aria-label="Type a message"]')?.click();
+      await settle();
     }
     document.querySelector('[aria-label="Collapse terminals"]')?.click();
     restoreExpanded = true;
@@ -160,7 +170,35 @@ try {
     const font = parseFloat(style.fontSize),
       line = parseFloat(style.lineHeight);
     if (box.height < 43.5 || box.bottom > dock.getBoundingClientRect().top + 1)
-      throw new Error("Large composer is clipped above collapsed terminals");
+      throw new Error(
+        "Large composer is clipped above collapsed terminals: " +
+          JSON.stringify({
+            size,
+            composer: box.toJSON(),
+            dock: dock.getBoundingClientRect().toJSON(),
+            voice: document
+              .querySelector(".phone-voice")
+              ?.getBoundingClientRect()
+              .toJSON(),
+            viewport: { inner: innerHeight, visual: visualViewport?.height },
+            // What fills the composer's column, from the page down to it.
+            column: (() => {
+              const rows = [];
+              for (
+                let node = input;
+                node && node !== document.body;
+                node = node.parentElement
+              )
+                rows.push(
+                  [...(node.parentElement?.children || [])].map((child) => {
+                    const r = child.getBoundingClientRect();
+                    return `${child.tagName.toLowerCase()}.${[...child.classList].join(".")}${child.contains(input) ? "*" : ""} ${Math.round(r.top)}+${Math.round(r.height)}`;
+                  }),
+                );
+              return rows.slice(-6);
+            })(),
+          }),
+      );
     if (line < font * 1.2) throw new Error("Large composer lines overlap");
     if (document.body.scrollWidth > innerWidth + 1)
       throw new Error("Connected large text overflows viewport");

@@ -157,10 +157,15 @@ const selected = requestedKinds.map((family) => {
     "IOS_SIMULATOR_RUNTIME_SELECTED",
     JSON.stringify({ kind: family, ...runtimeDescription(runtime) }),
   );
-  const template = available.find(
+  // TWR_IOS_DEVICE picks a device by name (e.g. "iPad (A16)", CI's tablet, which has the
+  // desktop layout); otherwise the first of this kind.
+  const ofKind = available.filter(
     (device) =>
       device.runtime === runtime.identifier && deviceKind(device) === family,
   );
+  const wanted = process.env.TWR_IOS_DEVICE;
+  const template =
+    (wanted && ofKind.find((device) => device.name === wanted)) || ofKind[0];
   assert(
     template,
     `No ${family} Simulator device template exists under requested runtime '${runtime.identifier}'. Install a compatible ${family} Simulator device in Xcode for this runtime. Inspect: xcrun simctl list devices available --json. A template from another runtime will not be substituted.`,

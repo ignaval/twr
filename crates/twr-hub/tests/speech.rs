@@ -1266,6 +1266,7 @@ async fn controls_state_and_status() {
             seq: 12,
             chunk: 2,
             of: 5,
+            text: None,
         }),
         queued: 3,
         paused: true,

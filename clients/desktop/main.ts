@@ -772,6 +772,13 @@ function register() {
     }),
   );
   handleWithEnvironment("voice-speaker", (op) => voice!.speakerControl(op));
+  // A screen reader (VoiceOver, Narrator, Orca) turns Chromium's accessibility support on:
+  // hands-free then leaves live reading as it was (shared/VoiceDock.tsx). Other assistive
+  // tools can turn it on too; the dock's switch still turns reading on.
+  handle("screen-reader", () => app.isAccessibilitySupportEnabled());
+  app.on("accessibility-support-changed", (_event, enabled) =>
+    emit({ type: "screen-reader", screenReader: enabled }),
+  );
   // Settings › Read-aloud voice (desktop/voices.ts): the config edit goes through the
   // companion's locked, hash-checked save, like Settings › Configuration.
   voices = new DesktopVoices(
@@ -794,6 +801,10 @@ function register() {
     voices!.preview(voice, lang),
   );
   handle("voices-preview-stop", () => voices?.stopPreview());
+  // twr's own words on this computer (a spoken approval's read-back, a briefing), with the
+  // read-aloud voice (shared/localSpeech.ts).
+  handleWithEnvironment("voice-say", (text) => voices!.say(text));
+  handle("voice-say-stop", () => voices?.stopSaying());
   handle("voices-system", () => {
     // macOS's Spoken Content settings, where its Premium and Enhanced voices download.
     if (process.platform !== "darwin") throw new Error("Only on macOS");
@@ -1313,10 +1324,14 @@ async function createWindow(hidden = false) {
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   rememberPlacement(window, placement, hidden);
+  services?.pageGone();
   window.webContents.on(
     "did-start-navigation",
     (_event, _url, _inPlace, mainFrame) => {
-      if (mainFrame) void remoteTransport?.disconnect();
+      if (mainFrame) {
+        services?.pageGone();
+        void remoteTransport?.disconnect();
+      }
     },
   );
   const current = window;
@@ -1336,6 +1351,7 @@ async function createWindow(hidden = false) {
       });
   });
   window.webContents.on("render-process-gone", (_event, details) => {
+    services?.pageGone();
     void remoteTransport?.disconnect();
     void recoverRenderer(current, details.reason);
   });

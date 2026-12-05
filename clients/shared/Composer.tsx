@@ -1,5 +1,5 @@
 // The message box under a conversation: the text, its `/` command and `@` thread
-// suggestions, the reply suggestion, uploads, voice and the send button. It owns the text
+// suggestions, the reply suggestion, uploads and the send button (voice is the dock above it, VoiceDock.tsx). It owns the text
 // as you type: the drafts live in a store outside React state (`Drafts`), and only this
 // component subscribes to the one on screen, so a keystroke re-renders the box, not the
 // whole app. App reads the drafts when it acts on them (sending, slash commands) and
@@ -8,7 +8,6 @@
 import {
   useEffect,
   useLayoutEffect,
-  useRef,
   useState,
   useSyncExternalStore,
   type FormEvent,
@@ -17,7 +16,6 @@ import {
 } from "react";
 import { ArrowUp, ChevronDown, Paperclip, RotateCw } from "lucide-react";
 import {
-  appendDraft,
   isCommandDraft,
   isShellDraft,
   isSlashDraft,
@@ -26,12 +24,11 @@ import {
 import { unfinished, type UploadController } from "./uploads";
 import { ComposerAttachments, attachmentWait } from "./ComposerAttachments";
 import { takesSuggestion, type useAssistance } from "./assistance";
-import { VoiceControl } from "./VoiceControl";
 import { Spinner } from "./ui";
 import { SendAsLoop, useLoops } from "./LoopViews";
 import { startAccess } from "./loops";
 import { announce } from "./a11y";
-import type { DesktopAPI, Json, Thread } from "./types";
+import type { DesktopAPI, Thread } from "./types";
 
 /**
  * Makes the message field as tall as its text, wrapped lines included: at least its CSS
@@ -138,6 +135,26 @@ export class Drafts {
   };
 }
 
+/**
+ * Whether Enter in a message field sends: alone, on a computer, never while an input method
+ * composes (its Enter ends the composition; Safari says so only by `keyCode` 229). On a phone
+ * Enter is a new line and the Send button sends.
+ */
+export function sendsOnEnter(event: {
+  key: string;
+  shiftKey: boolean;
+  keyCode?: number;
+  nativeEvent?: { isComposing?: boolean };
+}) {
+  return (
+    event.key === "Enter" &&
+    !event.shiftKey &&
+    !event.nativeEvent?.isComposing &&
+    event.keyCode !== 229 &&
+    document.documentElement.dataset.mobile !== "true"
+  );
+}
+
 /** One destination's draft, re-rendering the caller when it changes. */
 export function useDraft(drafts: Drafts, key: string) {
   const read = () => drafts.get(key);
@@ -171,7 +188,6 @@ export function Composer({
   memory,
   input,
   hostApi,
-  rpc,
   operate,
   connected,
   journal,
@@ -191,9 +207,6 @@ export function Composer({
   submitSlash,
   sendAsLoop,
   uploads,
-  submitVoice,
-  voiceHint,
-  spokenLately,
   onDismissKeyboard,
   fail,
   modelPicker,
@@ -204,7 +217,6 @@ export function Composer({
   memory: ComposerMemory;
   input: RefObject<HTMLTextAreaElement | null>;
   hostApi: DesktopAPI;
-  rpc: (method: string, params?: Json) => Promise<Json>;
   /** This device may send messages (its `operate` scope). */
   operate: boolean;
   connected: boolean;
@@ -230,9 +242,6 @@ export function Composer({
    * destination is a thread. `started` is called once the hub took the loop. */
   sendAsLoop?: (started: () => void) => void;
   uploads: UploadController;
-  submitVoice: (text: string) => Promise<Json>;
-  voiceHint: string[];
-  spokenLately: () => string[];
   onDismissKeyboard?: () => void;
   fail: (error: unknown) => void;
   /** The model and effort picker (`ModelPicker`), at the footer row's right. */
@@ -256,13 +265,9 @@ export function Composer({
   const filesWait = carriesFiles && attached.some(unfinished);
   const filesReady =
     carriesFiles && attached.some((item) => item.phase === "ready");
-  const [voiceStatusContainer, setVoiceStatusContainer] =
-    useState<HTMLDivElement | null>(null);
   const spokenDraft = useSyncExternalStore(drafts.subscribe, () =>
     drafts.isSpoken(draftKey),
   );
-  const voiceContext = useRef(draftKey);
-  voiceContext.current = draftKey;
   const [slashHidden, setSlashHidden] = useState(memory.slashHidden);
   const [mentionIndex, setMentionIndex] = useState(memory.mentionIndex);
   const [mentionHidden, setMentionHidden] = useState(memory.mentionHidden);
@@ -522,12 +527,7 @@ export function Composer({
               );
               return;
             }
-            if (
-              e.key === "Enter" &&
-              !e.shiftKey &&
-              document.documentElement.dataset.mobile !== "true" &&
-              !e.nativeEvent.isComposing
-            ) {
+            if (sendsOnEnter(e)) {
               e.preventDefault();
               submit();
             }
@@ -584,42 +584,6 @@ export function Composer({
           </span>
           {modelPicker}
           <div className="composer-actions">
-            <VoiceControl
-              context={draftKey + ":" + target?.id}
-              host={hostApi}
-              statusContainer={voiceStatusContainer}
-              rpc={rpc}
-              connected={connected}
-              allowed={operate && Boolean(target)}
-              conversationAllowed={Boolean(orchestrator)}
-              submit={submitVoice}
-              draft={(text) => {
-                if (voiceContext.current !== draftKey) return;
-                onEdit();
-                drafts.dictate(draftKey, text);
-                const field = input.current;
-                field?.focus();
-                // React applies the controlled value before placing the caret.
-                requestAnimationFrame(() => {
-                  if (voiceContext.current !== draftKey || !field?.isConnected)
-                    return;
-                  field.setSelectionRange(
-                    field.value.length,
-                    field.value.length,
-                  );
-                });
-              }}
-              hint={voiceHint}
-              spoken={spokenLately}
-              edit={(text) => {
-                setDestination(undefined);
-                drafts.set(workspace + ":orchestrator", (old) =>
-                  appendDraft(old, text),
-                );
-                input.current?.focus();
-              }}
-              onError={fail}
-            />
             {sendAsLoop && target && !target.is_orchestrator && (
               <SendAsLoop
                 thread={target}
@@ -675,7 +639,6 @@ export function Composer({
             </button>
           </div>
         </div>
-        <div className="composer-voice-status" ref={setVoiceStatusContainer} />
         {mentions.length > 0 && !mentionHidden && (
           <div
             className="mentions"

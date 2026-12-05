@@ -144,6 +144,111 @@ export function blocksOf(events: HubEvent[]): Block[] {
   }
   return output;
 }
+/** What was worked out of one list of events for reading aloud: its blocks (of all its
+ * threads under "", else of one thread), and the message found for each seq read. A list is
+ * never changed in place (`mergeEvents` makes a new one), so it is kept by the list itself
+ * and goes with it. */
+interface ReadingCache {
+  blocks: Map<string, Block[]>;
+  found: Map<string, Block | undefined>;
+}
+const readingCache = new WeakMap<HubEvent[], ReadingCache>();
+function cacheOf(events: HubEvent[]) {
+  let cache = readingCache.get(events);
+  if (!cache) {
+    cache = { blocks: new Map(), found: new Map() };
+    readingCache.set(events, cache);
+  }
+  return cache;
+}
+/**
+ * `blocksOf(events)`, or of one thread's events, worked out once per list: each utterance
+ * read aloud asks again, and only a new event makes a new list. The blocks are shared: read
+ * them, never change them.
+ */
+export function readingBlocks(events: HubEvent[], thread?: string): Block[] {
+  const cache = cacheOf(events);
+  const key = thread ?? "";
+  let blocks = cache.blocks.get(key);
+  if (!blocks) {
+    blocks = blocksOf(
+      thread === undefined || events.every((event) => event.thread === thread)
+        ? events
+        : events.filter((event) => event.thread === thread),
+    );
+    cache.blocks.set(key, blocks);
+  }
+  return blocks;
+}
+/**
+ * The message a speaker says (its `reading` ids: thread and seq), from that thread's events as
+ * they are on screen: the message whose final text has that seq, or the one being written
+ * that the seq falls in. Undefined when it is not there (another thread's, or older than what
+ * is loaded). Worked out once per list of events and seq (`readingBlocks`).
+ */
+export function readingBlock(
+  events: HubEvent[],
+  thread: string,
+  seq: number,
+): Block | undefined {
+  if (!events.length) return undefined;
+  const cache = cacheOf(events);
+  const key = `${seq}\u0000${thread}`;
+  if (cache.found.has(key)) return cache.found.get(key);
+  const found = findReadingBlock(events, thread, seq);
+  cache.found.set(key, found);
+  return found;
+}
+function findReadingBlock(
+  events: HubEvent[],
+  thread: string,
+  seq: number,
+): Block | undefined {
+  if (!events.some((event) => event.thread === thread)) return undefined;
+  const blocks = readingBlocks(events, thread);
+  let found = blocks.find(
+    (block) => block.kind === "assistant" && block.seq === seq,
+  );
+  // Else the message the seq is a part of: one being written (from its first part on), or a
+  // finished one whose parts came after the row before it. Never a message for a seq after
+  // it: that one is not on screen yet.
+  if (!found)
+    for (const [index, block] of blocks.entries()) {
+      if (block.kind !== "assistant") continue;
+      const before = blocks[index - 1];
+      const next = blocks[index + 1];
+      if (
+        block.pending
+          ? block.seq <= seq && (!next || next.seq > seq)
+          : !!before && before.seq < seq && seq < block.seq
+      )
+        found = block;
+    }
+  return found;
+}
+/**
+ * The words of the message a speaker says (`readingBlock`), as plain text for the voice dock
+ * when the speaker doesn't say its sentence.
+ */
+export function readingWords(
+  events: HubEvent[],
+  thread: string,
+  seq: number,
+): string | undefined {
+  const found = readingBlock(events, thread, seq);
+  if (!found) return undefined;
+  const text = found.text
+    .replace(/```[\s\S]*?(```|$)/g, " code ")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/<\/?thread[^>]*>/g, " ")
+    .replace(/[*_#>~|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text
+    ? `“${text.length > 160 ? text.slice(0, 159) + "…" : text}”`
+    : undefined;
+}
 /** A `config.changed` (a key of config.toml set through the hub) as the TUI's hub line says
  * it (`ConfigChanged::line`): `Set tui.suggest = false (was true) (by you); takes effect
  * now`. `orchestrator.access`'s effect may come as the hub's `restart` word. */

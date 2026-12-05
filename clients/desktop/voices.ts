@@ -141,6 +141,21 @@ export function desktopListing(
   };
 }
 
+/** The voice to say `text` with: the one chosen for its language (Settings › Read-aloud
+ * voice), else the English one, else a ready voice of the language, the best first. */
+export function chooseSayVoice(listing: VoiceListing, text: string): string {
+  const lang: VoiceLanguage = /[áéíóúñ¿¡]/i.test(text) ? "es" : "en";
+  const chosen = listing.byLanguage[lang] || listing.byLanguage.en;
+  if (chosen) return chosen;
+  const rank = { premium: 0, enhanced: 1, neural: 2, default: 3 } as const;
+  const ready = listing.voices
+    .filter((v) => v.ready && v.languages.includes(lang))
+    .sort((a, b) => rank[a.quality] - rank[b.quality]);
+  const best = ready.find((v) => v.engine === "system") || ready[0];
+  if (!best) throw new Error("No voice on this computer can say it.");
+  return best.id;
+}
+
 /** The companion's config calls (`desktop.config.read`, `desktop.config.save`). */
 export interface ConfigStore {
   read(): Promise<{ content: string; hash: string }>;
@@ -338,6 +353,83 @@ export class DesktopVoices {
 
   stopPreview() {
     this.previewing?.kill("SIGTERM");
+  }
+
+  private saying?: ChildProcess;
+  /** Bumped by each `say` and `stopSaying`: a say still choosing its voice when another
+   * began, or it was stopped, never starts. */
+  private sayGeneration = 0;
+  private sayVoices?: { at: number; listing: Promise<VoiceListing> };
+
+  /** The voice twr's own words are said with: the read-aloud voice chosen for their
+   * language, else the configured one, else this computer's best voice of the language. */
+  async sayVoice(text: string): Promise<string> {
+    const now = Date.now();
+    if (!this.sayVoices || now - this.sayVoices.at > 5 * 60_000)
+      this.sayVoices = { at: now, listing: this.list() };
+    let listing: VoiceListing;
+    try {
+      listing = await this.sayVoices.listing;
+    } catch (error) {
+      this.sayVoices = undefined;
+      throw error;
+    }
+    return chooseSayVoice(listing, text);
+  }
+
+  /**
+   * Says `text` once (`twr voices try <voice> <text>`), as a speaker of this computer would:
+   * a spoken approval's read-back, a briefing's line. Another one in progress is stopped
+   * first. Resolves `completed` once it was said to its end, `stopped` once stopped (or
+   * replaced, even before it began).
+   */
+  async say(text: unknown): Promise<"completed" | "stopped"> {
+    const words = z.string().min(1).max(2000).parse(text);
+    this.stopSaying();
+    const generation = this.sayGeneration;
+    const voice = await this.sayVoice(words);
+    // Stopped, or another say began, while the voice was chosen: it never plays.
+    if (generation !== this.sayGeneration) return "stopped";
+    return new Promise<"completed" | "stopped">((resolve, reject) => {
+      const child = spawn(this.twr(), ["voices", "try", voice, words], {
+        env: this.env(),
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      this.saying = child;
+      this.children.add(child);
+      let stderr = "";
+      child.stderr!.setEncoding("utf8");
+      child.stderr!.on("data", (c: string) => {
+        stderr = (stderr + c).slice(-2000);
+      });
+      const finish = (error?: Error, stopped = false) => {
+        this.children.delete(child);
+        if (this.saying === child) this.saying = undefined;
+        if (error) reject(error);
+        else resolve(stopped ? "stopped" : "completed");
+      };
+      child.on("error", (e) => finish(e));
+      child.on("close", (code, signal) => {
+        if (signal) finish(undefined, true);
+        else if (code === 0) finish();
+        else
+          finish(
+            new Error(
+              stderr
+                .trim()
+                .split("\n")
+                .pop()
+                ?.replace(/^twr: /, "") || "The voice could not play.",
+            ),
+          );
+      });
+    });
+  }
+
+  stopSaying() {
+    this.sayGeneration++;
+    this.saying?.kill("SIGTERM");
+    this.saying = undefined;
   }
 
   dispose() {

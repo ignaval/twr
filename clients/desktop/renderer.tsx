@@ -169,12 +169,18 @@ function Desktop() {
             const remoteApi = host.api();
             api = {
               ...remoteApi,
+              // This computer's screen reader, whichever hub is shown: spoken approvals stay
+              // off while one runs (docs/voice.md, "In the apps").
+              screenReader: local.screenReader,
               onEvent: (callback) => {
                 const offRemote = remoteApi.onEvent(callback);
                 const offLocal = local.onEvent((event) => {
                   if (
                     [
                       "menu-new",
+                      "menu-hands-free",
+                      "menu-catch-up",
+                      "screen-reader",
                       "menu-palette",
                       "menu-text-larger",
                       "menu-text-smaller",
@@ -301,6 +307,7 @@ function Desktop() {
             </button>
           }
           onReady={() => {
+            window.twrApp?.pageReady();
             const navigation = pendingNavigation.current;
             pendingNavigation.current = undefined;
             if (navigation?.workspace || navigation?.attention)

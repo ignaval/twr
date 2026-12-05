@@ -72,7 +72,7 @@ const launch = async () => {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor({ timeout: 60000 });
+    .waitFor({ state: "attached", timeout: 60000 });
   assert.equal(
     (await page.evaluate(() => window.twr.rpc("hub.info"))).pid,
     hub.pid,
@@ -140,6 +140,8 @@ try {
   }
   let page = await launch();
   await verify(page, "dark");
+  // Settings is in the sidebar drawer's footer.
+  await page.getByRole("button", { name: "Show sidebar", exact: true }).click();
   await page
     .locator(".sidebar-footer")
     .getByRole("button", { name: "Settings", exact: true })

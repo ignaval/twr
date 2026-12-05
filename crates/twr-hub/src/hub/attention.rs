@@ -219,7 +219,36 @@ impl Hub {
             ));
         }
         let mut core = self.inner.core();
-        core.respond_locked(&self.inner, attn_id, response, caller, basis, None)
+        core.respond_locked(
+            &self.inner,
+            attn_id,
+            response,
+            caller,
+            basis,
+            Provenance::Direct,
+        )
+    }
+}
+
+/// How the user gave an answer, as its `attention.resolved` records it in `ext.twr`.
+#[derive(Debug, Clone)]
+pub(super) enum Provenance<'a> {
+    /// Directly: a tap, a key, `attention.respond`, a short command (nothing recorded).
+    Direct,
+    /// By confirming the confirm card `card` (`ext.twr.proposal`, `hub::proposal`).
+    Card(&'a str),
+    /// By a spoken confirmation (`ext.twr.voice`, [`VOICE_KEY`], `hub::voice`): what was
+    /// proposed and heard.
+    Voice(Value),
+}
+
+impl Provenance<'_> {
+    fn ext(&self) -> Option<JsonMap> {
+        match self {
+            Provenance::Direct => None,
+            Provenance::Card(card) => twr_ext_map(json!({ PROPOSAL_KEY: card })),
+            Provenance::Voice(v) => twr_ext_map(json!({ VOICE_KEY: v })),
+        }
     }
 }
 
@@ -277,8 +306,8 @@ fn applied(r: Relay) -> Result<Event, RpcError> {
 }
 
 impl Core {
-    /// [`Hub::respond_full`] under the core lock. `proposal`: the confirm card whose Confirm
-    /// applies this answer as the user's (recorded as `ext.twr.proposal`).
+    /// [`Hub::respond_full`] under the core lock. `provenance`: what of how the user gave the
+    /// answer goes in its `ext.twr` ([`Provenance`]).
     pub(super) fn respond_locked(
         &mut self,
         hub: &Arc<Inner>,
@@ -286,7 +315,7 @@ impl Core {
         response: Response,
         caller: &Caller,
         basis: AnswerFor,
-        proposal: Option<&str>,
+        provenance: Provenance,
     ) -> Result<Relay, RpcError> {
         // The item at its current revision: everything below judges (and records) this one.
         let item = self.open_item(attn_id)?;
@@ -409,7 +438,7 @@ impl Core {
         }
         let mut batch = Batch::default();
         let staged =
-            self.stage_answer(hub, &mut batch, &item, answer, dismiss, caller, proposal)?;
+            self.stage_answer(hub, &mut batch, &item, answer, dismiss, caller, provenance)?;
         let done = self.append_batch(hub, batch).map_err(append_err)?;
         let ev = done
             .events
@@ -423,8 +452,8 @@ impl Core {
     /// Adds to `batch` the answer `answer` to `item` (validated by the caller as an answer to
     /// its current revision): checks what recording it needs (the hub question's routing, the
     /// runtime that waits for it, the revision still current), then pushes its
-    /// `attention.resolved` (`ext.twr.proposal` = the confirm card `proposal` that applies
-    /// it), and for a hub question the routing decision and the queued message, for a remote
+    /// `attention.resolved` (with `provenance` in its `ext.twr`: the confirm card that applies
+    /// it, or the spoken confirmation that gave it), and for a hub question the routing decision and the queued message, for a remote
     /// runtime the `respond` command. What happens once the batch commits is
     /// [`Core::finish_answer`]'s. On an error `batch` is left as it was.
     #[allow(clippy::too_many_arguments)]
@@ -436,7 +465,7 @@ impl Core {
         answer: Answer,
         dismiss: bool,
         caller: &Caller,
-        proposal: Option<&str>,
+        provenance: Provenance,
     ) -> Result<StagedAnswer, RpcError> {
         let attn_id = item.attn_id.as_str();
         let revision = item.revision;
@@ -467,7 +496,7 @@ impl Core {
             attn_id: attn_id.into(),
             by,
             answer: Some(answer.clone()),
-            ext: proposal.and_then(|card| twr_ext_map(json!({ PROPOSAL_KEY: card }))),
+            ext: provenance.ext(),
             ..Default::default()
         });
         let event = batch.events.len();

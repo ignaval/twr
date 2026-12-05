@@ -73,9 +73,9 @@ export const SURFACES: Record<Theme, Surfaces> = {
   },
 };
 
-/** How much of the thread's colour a tinted background holds: a dived card (8%,
- * `.thread-card.dived`), the composer's "To:" chip and the conversation's symbol (12%,
- * `.destination-chip`, `.destination-symbol.worker`). */
+/** How much of the thread's colour a tinted background holds: a dived card, a worker's
+ * header and its crew chip (8%, `.thread-card.dived`, `.topbar.diving`, `.crew-chip.current`
+ * and `:hover`), the composer's "To:" chip (12%, `.destination-chip`). */
 export const TINTS = [0.08, 0.12];
 
 export function parseHex(value: string): RGB | undefined {

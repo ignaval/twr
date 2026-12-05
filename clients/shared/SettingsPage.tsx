@@ -1,3 +1,11 @@
+import {
+  SPOKEN_APPROVALS_DETAIL,
+  onSpokenApprovals,
+  onSpokenApprovalsProblem,
+  readSpokenApprovals,
+  saveSpokenApprovals,
+  spokenApprovalsProblem,
+} from "./spokenApprovals";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { FolderOpen, Save } from "lucide-react";
 import {
@@ -27,6 +35,7 @@ import {
 import { ThreadDefaults, type SaveContext } from "./ThreadDefaults";
 import { Toggle } from "./Toggle";
 import type { Json } from "./types";
+import type { NativePhone, PhoneCapabilities } from "./voice";
 import { DataView, Spinner } from "./ui";
 import "./settings.css";
 
@@ -68,7 +77,11 @@ export function Settings({
   const hostApi = useHostAPI();
   const editors = useEditorSessions();
   const ids = useId();
-  const voicePrefs = !!hostApi.readAloudVoices;
+  // Voice: the phone's voices, or this computer's hands-free voice.
+  const voicePrefs =
+    !!hostApi.readAloudVoices ||
+    !!hostApi.voiceStatus ||
+    !!hostApi.nativeVoice?.phone;
   const tabs = settingsTabs(canAdmin, voicePrefs);
   const [tab, setTab] = useState<SettingsTab>(() =>
     initialSettingsTab(section, savedSettingsTab(), tabs),
@@ -190,6 +203,16 @@ export function Settings({
         {hostApi.readAloudVoices && (
           <ReadAloudVoiceOptions voices={hostApi.readAloudVoices} />
         )}
+        {hostApi.voiceStatus && <HandsFreeOptions fail={fail} />}
+        {hostApi.nativeVoice?.phone && (
+          <BackgroundVoiceOptions
+            phone={hostApi.nativeVoice.phone}
+            fail={fail}
+          />
+        )}
+        {(hostApi.voiceStatus || hostApi.nativeVoice) && (
+          <SpokenApprovalsOptions />
+        )}
         {canAdmin && (
           <SpeakersPanel
             rpc={rpc}
@@ -309,6 +332,133 @@ function AccessibilityOptions() {
           setTerminalScreenReader(on);
         }}
       />
+    </section>
+  );
+}
+
+/** Settings › Voice › Hands-free, on a computer: whether hands-free keeps listening while
+ * replies are read (`[voice] listen_while_speaking`). The dock offers it when it can tell
+ * headphones are on; here it is for when it cannot. Phones always stop listening while
+ * they speak. */
+function HandsFreeOptions({ fail }: { fail: (error: unknown) => void }) {
+  const host = useHostAPI();
+  const [on, setOn] = useState<boolean>();
+  useEffect(() => {
+    let live = true;
+    void host.voiceStatus?.().then(
+      (s) => live && setOn(Boolean(s.listenWhileSpeaking)),
+      () => live && setOn(false),
+    );
+    return () => {
+      live = false;
+    };
+  }, [host]);
+  return (
+    <section className="settings-section">
+      <h2>Hands-free</h2>
+      <Toggle
+        label="Listen while speaking"
+        detail="With headphones on, talking interrupts a reply as it is read. Leave it off with speakers: the microphone would hear the reply."
+        title="[voice] listen_while_speaking"
+        checked={!!on}
+        disabled={on === undefined}
+        onChange={(value) => {
+          setOn(value);
+          host
+            .configSet(["voice"], "listen_while_speaking", value)
+            .catch((error) => {
+              setOn(!value);
+              fail(error);
+            });
+        }}
+      />
+    </section>
+  );
+}
+
+/** What the background switch says it does (docs/mobile.md, "Voice in the background"). */
+export const BACKGROUND_VOICE_DETAIL =
+  "Hands-free and reading aloud go on with the screen locked or another app open, and the headset's buttons control them. Off by default: voice stops when twr leaves the screen.";
+
+/** Settings › Voice › In the background, on a phone that can (`capabilities().background`):
+ * whether voice goes on off the screen, kept on the phone. Android 13 and later ask for
+ * notifications as it is turned on; without them voice goes on unseen in the shade. */
+export function BackgroundVoiceOptions({
+  phone,
+  fail,
+}: {
+  phone: NativePhone;
+  fail: (error: unknown) => void;
+}) {
+  const [caps, setCaps] = useState<PhoneCapabilities>();
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    phone
+      .capabilities()
+      .then((c) => live && setCaps(c))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [phone]);
+  if (!caps?.background) return null;
+  return (
+    <section className="settings-section">
+      <h2>In the background</h2>
+      <Toggle
+        label="Keep voice on in the background"
+        detail={BACKGROUND_VOICE_DETAIL}
+        title="On this phone only"
+        checked={caps.backgroundEnabled}
+        disabled={busy}
+        onChange={(value) => {
+          setBusy(true);
+          setCaps({ ...caps, backgroundEnabled: value });
+          phone
+            .setBackground(value)
+            .then(setCaps)
+            .catch((error) => {
+              setCaps({ ...caps, backgroundEnabled: !value });
+              fail(error);
+            })
+            .finally(() => setBusy(false));
+        }}
+      >
+        {caps.backgroundEnabled && caps.notifications === "denied" && (
+          <small className="app-option-status" role="status">
+            Notifications are off for twr: voice goes on, without its
+            notification.
+          </small>
+        )}
+      </Toggle>
+    </section>
+  );
+}
+
+/** Settings › Voice › Spoken approvals: this device's choice (off unless turned on here) to
+ * answer a request by voice, with the hub's read-back and a two-word confirmation
+ * (docs/voice.md, "Confirming a spoken answer"). The dock's Voice settings has it too. */
+function SpokenApprovalsOptions() {
+  const [on, setOn] = useState(readSpokenApprovals);
+  useEffect(() => onSpokenApprovals(setOn), []);
+  // Why they can't be used now (a screen reader, the hub, this device's recognizer).
+  const [problem, setProblem] = useState(spokenApprovalsProblem);
+  useEffect(() => onSpokenApprovalsProblem(setProblem), []);
+  return (
+    <section className="settings-section">
+      <h2>Spoken approvals</h2>
+      <Toggle
+        label="Spoken approvals"
+        detail={SPOKEN_APPROVALS_DETAIL}
+        title="On this device only"
+        checked={on}
+        onChange={(value) => {
+          setOn(value);
+          saveSpokenApprovals(value);
+        }}
+      />
+      {on && problem && <p className="muted">{problem}</p>}
     </section>
   );
 }

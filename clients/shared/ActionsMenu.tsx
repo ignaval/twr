@@ -18,14 +18,29 @@ export interface MenuItem {
   dialog?: boolean;
   /** Starts a group: a rule above it. */
   group?: boolean;
+  /** The current one of a list of places (a workspace): a check shows, as for `pressed`. */
+  current?: boolean;
   className?: string;
+}
+
+/** The actions menus open now. */
+export function openMenus() {
+  return [
+    ...document.querySelectorAll<HTMLDetailsElement>(".actions-menu[open]"),
+  ];
+}
+
+/** Closes every open actions menu but `keep` (the one a press landed in, or just opened). */
+export function closeMenus(keep?: Element | null) {
+  for (const menu of openMenus())
+    if (menu !== keep) menu.removeAttribute("open");
 }
 
 /**
  * A "⋯" (or labelled) disclosure that holds less common actions. Keyboard: Enter, Space or
  * ↓ on the button opens it and focuses the first action; ↑/↓, Home and End move between
  * actions; Escape closes it and returns to the button (App's window handler), as does a
- * pointer press outside it. Choosing an action gives focus back to the button and closes
+ * pointer press outside it. Only one is open at a time. Choosing an action gives focus back to the button and closes
  * it before the action runs, so a dialog the action opens returns focus there. `inline`
  * lays the actions out in the flow under the button (the inspector) instead of over the
  * page.
@@ -36,6 +51,7 @@ export function ActionsMenu({
   className = "",
   text,
   icon,
+  summary,
   inline = false,
 }: {
   label: string;
@@ -44,6 +60,8 @@ export function ActionsMenu({
   /** Visible words beside the icon (otherwise the button shows the icon alone). */
   text?: string;
   icon?: ReactNode;
+  /** The button's whole content, in place of `icon` and `text`; `label` still names it. */
+  summary?: ReactNode;
   inline?: boolean;
 }) {
   if (!items.length) return null;
@@ -52,6 +70,8 @@ export function ActionsMenu({
       className={`actions-menu ${inline ? "inline" : ""} ${className}`}
       onToggle={(event) => {
         const menu = event.currentTarget;
+        // One menu open at a time: opening this one closes any other.
+        if (menu.open) closeMenus(menu);
         // Keyboard users land on the first action; pointer users keep focus.
         if (menu.open && menu.dataset.keyboard === "true")
           menu
@@ -63,7 +83,7 @@ export function ActionsMenu({
       }}
     >
       <summary
-        className={`no-drag ${text ? "actions-menu-labelled" : ""}`}
+        className={`no-drag ${text || summary ? "actions-menu-labelled" : ""}`}
         aria-label={text ? undefined : label}
         title={label}
         onKeyDown={(event) => {
@@ -83,8 +103,12 @@ export function ActionsMenu({
           }
         }}
       >
-        {icon ?? <MoreHorizontal size={18} aria-hidden="true" />}
-        {text}
+        {summary ?? (
+          <>
+            {icon ?? <MoreHorizontal size={18} aria-hidden="true" />}
+            {text}
+          </>
+        )}
       </summary>
       <div
         className="actions-menu-items no-drag"
@@ -104,6 +128,7 @@ export function ActionsMenu({
               .filter(Boolean)
               .join(" ")}
             aria-pressed={item.pressed}
+            aria-current={item.current ? "true" : undefined}
             aria-haspopup={item.dialog ? "dialog" : undefined}
             disabled={item.disabled}
             onClick={(event) => {

@@ -1,5 +1,8 @@
+import ActivityKit
 import AVFoundation
 import Capacitor
+import CoreHaptics
+import MediaPlayer
 import Speech
 import UIKit
 
@@ -11,27 +14,48 @@ import UIKit
 /// - Recognition is on the device when the recognizer supports it
 ///   (`requiresOnDeviceRecognition`); otherwise the audio goes to Apple's servers, and
 ///   `status` says so (`local: false`).
+/// - Each utterance has an id (`utterance`) on its `speechStart`, `partial`, `final` and
+///   recognition `error`, and every `final` that names one follows its `speechStart`
+///   (`status` says so: `utterances: true`). A `final` with no id is text recognized with no
+///   start to tie it to (JS never takes it as a spoken confirmation); a pass that heard nothing
+///   gives none. `setDeaf` drops every recognition under way, so no `final` comes for an
+///   utterance begun before it, and listens again (a new pass) once called with false.
 /// - Push mode records until `stop`; hands-free keeps listening, ends an utterance after
 ///   2 s of silence (shared/voice.ts `PAUSE_MS`), and starts a new recognition task for the next (a task lasts
 ///   about a minute at most, so a long silence restarts it too).
-/// - The audio session is `.playAndRecord` in `.voiceChat` mode with voice processing on
-///   the input: the system's echo cancellation keeps the phone's own voice out of what is
-///   heard.
-/// - Foreground only: leaving the app ends recognition and the voice (an `error` event with
-///   `background: true`).
+/// - While it listens the audio session is `.playAndRecord` in `.voiceChat` mode with voice
+///   processing on the input: the system's echo cancellation keeps the phone's own voice out
+///   of what is heard. Reading aloud alone is `.playback` (`.spokenAudio`): Bluetooth stays on
+///   A2DP and nothing records.
+/// - Foreground only by default: leaving the app ends recognition and the voice (an `error`
+///   event with `background: true`). With "Keep voice on in the background" (`setBackground`,
+///   off by default) and a session the JS side reported on (`setSession`), it goes on: a
+///   hands-free session begun on screen keeps listening, and the voice keeps reading
+///   (`UIBackgroundModes` `audio`), holding the app at most `TwrBackgroundPolicy.holdLimit`
+///   between sentences. See `TwrBackgroundPolicy`.
+/// - While a session is on, the headset's and the lock screen's play/pause reach JS as
+///   `remote` events (`MPRemoteCommandCenter`), and Now Playing says "twr" and the state only.
 /// - One utterance at a time, spoken or played: a new one replaces the one still going, with
 ///   no ack for it.
 /// - The session is given back (`.notifyOthersOnDeactivation`) once nothing listens or speaks,
-///   so other apps' audio resumes. A call or Siri ends listening and the voice (an `error`
-///   event with `interrupted: true`); hands-free listens again when the interruption ends with
-///   `.shouldResume`. An audio route change restarts the engine in hands-free and ends a push
-///   recording with what it heard.
+///   so other apps' audio resumes. A call or Siri ends voice altogether (an `error` event with
+///   `interrupted: true`), and nothing comes back by itself after it. An audio route change
+///   restarts the engine in hands-free on screen and ends a push recording with what it heard;
+///   off screen it ends voice (the microphone never opens again there).
+/// - Stop from a media control (the lock screen, a watch, a headset) ends voice here at once,
+///   whatever the page does next: it may be suspended with the screen locked.
+/// - Whatever ends the page that owns a session (a reload, WebKit's process ending) ends voice
+///   here too (`pageReset`): nothing listens or plays for a page that isn't there.
 /// Every event is one `voice` listener call with a `type`; all state lives on the main queue.
 @objc(TwrVoicePlugin)
 final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDelegate {
     let identifier = "TwrVoicePlugin"
     let jsName = "TwrVoice"
-    let pluginMethods: [CAPPluginMethod] = ["status", "start", "stop", "cancel", "voices", "speak", "playAudio", "stopSpeaking"].map {
+    let pluginMethods: [CAPPluginMethod] = [
+        "status", "start", "stop", "cancel", "setDeaf", "voices", "speak", "playAudio", "stopSpeaking",
+        "capabilities", "setBackground", "setSession", "haptic",
+        "liveActivityStart", "liveActivityUpdate", "liveActivityEnd",
+    ].map {
         CAPPluginMethod(name: $0, returnType: CAPPluginReturnPromise)
     }
 
@@ -51,13 +75,15 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     /// can't fill the phone's memory.
     private static let maxQueued: TimeInterval = 180
 
-    /// One recognition task: what it heard, and whether its `final` was sent.
+    /// One recognition task: what it heard, its utterance (once its `speechStart` was sent),
+    /// and whether its `final` was sent.
     private final class Pass {
         let generation: Int
         init(generation: Int) { self.generation = generation }
         let request = SFSpeechAudioBufferRecognitionRequest()
         var task: SFSpeechRecognitionTask?
         var text = ""
+        var utterance: Int?
         var delivered = false
         var ending = false
         let started = Date()
@@ -66,15 +92,26 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     private let audio = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
     private var pass: Pass?
+    /// Passes whose audio ended, waiting for their final result: kept here until it is sent
+    /// (their tasks' callbacks hold them weakly).
+    private var endingPasses: [Pass] = []
     /// Cancelling invalidates every unfinished pass, including earlier hands-free utterances.
     private var recognitionGeneration = 0
+    /// The last utterance id given (`speechStart`): ids only grow.
+    private var lastUtterance = 0
+    /// Hands-free hears nothing until `setDeaf(false)`: no pass runs (twr's own voice plays).
+    private var deaf = false
     /// Read by the audio thread: the request buffers go to.
     private let bufferLock = NSLock()
     private var bufferTarget: SFSpeechAudioBufferRecognitionRequest?
-    private var listening = false
+    private var listening = false {
+        didSet {
+            // The Live Activity shows a hands-free session: it ends with it, however it ends.
+            if oldValue && !listening && mode == "hands-free" { endLiveActivity() }
+        }
+    }
     private var mode = "push"
     private var hints: [String] = []
-    private var heardSpeech = false
     private var silenceTimer: Timer?
     private var limitTimer: Timer?
     private var lastLevel: TimeInterval = 0
@@ -85,9 +122,6 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     private var observers: [NSObjectProtocol] = []
     /// This plugin activated the shared audio session and has not given it back yet.
     private var sessionActive = false
-    /// A hands-free session a call, Siri or another app interrupted: its hints, to listen
-    /// again when the interruption ends with `.shouldResume`.
-    private var resumeHints: [String]?
     /// Recent engine restarts after configuration changes, to stop a restart loop.
     private var engineRestarts: [Date] = []
 
@@ -115,6 +149,28 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     private var playbackFormat: AVAudioFormat?
     private var clip: Clip?
 
+    /// Settings › Voice › Keep voice on in the background, kept on the phone (off by default).
+    static let backgroundKey = "twr.voice.background"
+    private var backgroundEnabled: Bool { UserDefaults.standard.bool(forKey: Self.backgroundKey) }
+    /// A hands-free session or reading aloud is on, as the JS session last said (`setSession`).
+    private var voiceOn = false
+    private var voiceState = "idle"
+    /// twr is in the background and voice went on there.
+    private var keptInBackground = false
+    /// The remote commands registered while voice is on, to remove when it ends.
+    private var commandTargets: [(MPRemoteCommand, Any)] = []
+    /// The silent engine holding twr in the background between sentences ends voice there
+    /// once it has held `TwrBackgroundPolicy.holdLimit` with nothing to say.
+    private var holdTimer: Timer?
+    /// The Live Activity this run started: its state, and the timer that keeps it from going
+    /// stale while the session lasts (it goes stale on its own if twr is killed or suspended).
+    private var activityState: TwrVoiceAttributes.ContentState?
+    private var activityTimer: Timer?
+    private static let activityStale: TimeInterval = 5 * 60
+    private static let activityRefresh: TimeInterval = 2 * 60
+    /// ActivityKit's calls, one after another (a start must not race the end before it).
+    private static var activityTail: Task<Void, Never>?
+
     override func load() {
         synthesizer.delegate = self
         playback.attach(player)
@@ -123,6 +179,12 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         observers = [
             center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.enteredBackground()
+            },
+            center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.enteredForeground()
+            },
+            center.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+                Self.endActivities()
             },
             center.addObserver(forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] note in
                 self?.interrupted(note)
@@ -134,10 +196,22 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
                 self?.playbackConfigurationChanged()
             },
         ]
+        // A Live Activity an earlier run of the app left (it was killed) has no session behind it.
+        Self.endActivities()
     }
 
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
+        // MPRemoteCommandCenter and Now Playing belong to the main queue.
+        let targets = commandTargets
+        DispatchQueue.main.async {
+            for (command, target) in targets {
+                command.removeTarget(target)
+                command.isEnabled = false
+            }
+            if !targets.isEmpty { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil }
+            TwrVoicePlugin.endActivities()
+        }
     }
 
     private func emit(_ data: [String: Any]) {
@@ -167,6 +241,9 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
                 "available": self.problem() == nil,
                 "local": local,
                 "engine": local ? "iOS Speech (on this device)" : "iOS Speech (Apple's servers)",
+                // Each final names the utterance its speechStart began, and setDeaf drops
+                // recognition under way (spoken approvals take a confirmation only so).
+                "utterances": true,
             ]
             if let problem = self.problem() { result["problem"] = problem }
             call.resolve(result)
@@ -192,11 +269,32 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         }
     }
 
-    private func configureSession() throws {
+    /// The audio session for what voice does now: `.playAndRecord` while the microphone is
+    /// used (`recording`), `.playback` for the voice alone, so Bluetooth headsets and AirPods
+    /// stay on A2DP and nothing else's audio is held in a call route. An utterance playing in
+    /// `.playAndRecord` finishes there: a category change would cut it.
+    private func configureSession(recording: Bool) throws {
         let session = AVAudioSession.sharedInstance()
-        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
-        if session.category != .playAndRecord || session.mode != .voiceChat || !session.categoryOptions.contains(.defaultToSpeaker) {
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+        let record = TwrBackgroundPolicy.recordCategory(
+            recording: recording,
+            playing: synthesizer.isSpeaking || clip != nil,
+            currentlyRecord: session.category == .playAndRecord)
+        if record {
+            // Bluetooth headsets and AirPods: HFP for the microphone, A2DP for output when no
+            // input is used; the speaker when nothing is plugged in.
+            let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
+            if session.category != .playAndRecord || session.mode != .voiceChat || !session.categoryOptions.contains(.defaultToSpeaker)
+                || !session.categoryOptions.contains(.allowBluetoothA2DP) {
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+            }
+            // Haptic ticks (`haptic`) still play while the microphone records.
+            if !session.allowHapticsAndSystemSoundsDuringRecording {
+                try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+            }
+        } else if session.category != .playback || session.mode != .spokenAudio {
+            // The change stops the playback engine; stop it first so nothing half-plays.
+            if playback.isRunning && clip == nil { playback.stop() }
+            try session.setCategory(.playback, mode: .spokenAudio, options: [])
         }
         try session.setActive(true)
         sessionActive = true
@@ -204,13 +302,43 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
 
     /// Gives the audio session back once nothing listens or speaks, so the music or podcast
     /// voice mode interrupted resumes (`.notifyOthersOnDeactivation`).
+    /// Nothing listens, records or speaks.
+    private var idle: Bool {
+        !listening && pass == nil && !audio.isRunning && !synthesizer.isSpeaking && utterances.isEmpty && clip == nil
+    }
+
     private func releaseSessionIfIdle() {
-        guard sessionActive, !listening, pass == nil, !audio.isRunning,
-              !synthesizer.isSpeaking, utterances.isEmpty, clip == nil else { return }
+        guard sessionActive, idle else { return }
+        if keptInBackground && voiceOn {
+            holdInBackground()
+            return
+        }
+        cancelHold()
         // A running engine would keep the session busy.
         if playback.isRunning { playback.stop() }
         sessionActive = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    /// In the background the app runs only while its audio does: an engine that runs (silent)
+    /// keeps it here for the reply's next sentence, which comes over the network. Only for so
+    /// long: then voice in the background ends.
+    private func holdInBackground() {
+        guard holdTimer == nil else { return }
+        do { try holdPlayback() } catch {
+            endVoice("The phone's audio stopped in the background: \(error.localizedDescription)")
+            return
+        }
+        holdTimer = Timer.scheduledTimer(withTimeInterval: TwrBackgroundPolicy.holdLimit, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.holdTimer = nil
+            if self.keptInBackground && self.idle { self.endVoice(nil) }
+        }
+    }
+
+    private func cancelHold() {
+        holdTimer?.invalidate()
+        holdTimer = nil
     }
 
     /// The synthesizer reports `isSpeaking` a moment after it was stopped, and a reply's next
@@ -221,50 +349,33 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
 
     // MARK: Interruptions and route changes
 
-    /// A call, Siri or another app's audio took the session: the engine has stopped, so the
-    /// recognition and the voice end, and the UI hears it as an `error` (`interrupted: true`).
-    /// A hands-free session listens again when the interruption ends with `.shouldResume`.
+    /// A call, Siri or another app's audio took the session: the engine has stopped, so voice
+    /// ends altogether (listening, the voice, the engine holding twr in the background, the
+    /// headset's buttons, the Live Activity), and the page hears it as an `error`
+    /// (`interrupted: true`). Nothing comes back when the interruption ends: starting voice
+    /// again is the user's, on screen.
     private func interrupted(_ note: Notification) {
         guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
-        switch type {
-        case .began:
-            // The system deactivated the session.
-            sessionActive = false
-            let wasListening = listening || pass != nil
-            guard wasListening || synthesizer.isSpeaking || !utterances.isEmpty || clip != nil else { return }
-            resumeHints = listening && mode == "hands-free" ? hints : nil
-            teardown(release: false)
-            stopVoice()
-            emit(["type": "error", "message": "Voice mode stopped for a call or another app's audio", "interrupted": true])
-        case .ended:
-            guard let hints = resumeHints else { return }
-            resumeHints = nil
-            let options = AVAudioSession.InterruptionOptions(rawValue: note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
-            guard options.contains(.shouldResume), UIApplication.shared.applicationState == .active else { return }
-            do {
-                teardown(release: false)
-                mode = "hands-free"
-                self.hints = hints
-                quickFailures = 0
-                try configureSession()
-                try startAudio()
-                listening = true
-                beginPass()
-            } catch {
-                teardown()
-                emit(["type": "error", "message": "The microphone could not start again: \(error.localizedDescription)"])
-            }
-        @unknown default:
-            break
-        }
+              let type = AVAudioSession.InterruptionType(rawValue: raw),
+              type == .began else { return }
+        // The system deactivated the session.
+        sessionActive = false
+        guard voiceOn || keptInBackground || !idle || playback.isRunning else { return }
+        endVoice("Voice mode stopped for a call or another app's audio", interrupted: true)
     }
 
     /// The input or output route changed (headphones, Bluetooth, a dock) and the engine stopped
     /// itself. What the current pass heard is delivered; hands-free starts the engine again with
-    /// the new input format, push mode ends its recording there.
+    /// the new input format, push mode ends its recording there. Off screen (a headset
+    /// disconnected with the phone locked) the microphone never opens again: voice ends there
+    /// (`error`, then `background` with `kept: false`), the gateway's speaker with it.
     private func engineConfigurationChanged() {
         guard listening, !audio.isRunning else { return }
+        guard TwrBackgroundPolicy.mayRestartMicrophone(inBackground: UIApplication.shared.applicationState == .background,
+                                                       kept: keptInBackground) else {
+            endVoice("The microphone stopped after the audio route changed")
+            return
+        }
         let now = Date()
         engineRestarts = engineRestarts.filter { now.timeIntervalSince($0) < 10 } + [now]
         guard mode == "hands-free", engineRestarts.count <= 3 else {
@@ -284,7 +395,7 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         audio.inputNode.removeTap(onBus: 0)
         if let pass { endPass(pass) } else { beginPass() }
         do {
-            try configureSession()
+            try configureSession(recording: true)
             try startAudio()
         } catch {
             teardown()
@@ -304,20 +415,31 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
             }
             let generation = self.recognitionGeneration
             self.authorize { problem in
-                guard generation == self.recognitionGeneration else { call.resolve(); return }
+                // The prompts take time: twr may have left the screen, or voice been stopped,
+                // meanwhile. The microphone opens only on screen, for the page that asked.
+                guard UIApplication.shared.applicationState == .active else {
+                    call.reject("Voice mode works while twr is open")
+                    return
+                }
+                guard generation == self.recognitionGeneration else {
+                    call.reject("Voice mode was stopped")
+                    return
+                }
                 if let problem { call.reject(problem); return }
                 if let problem = self.problem() { call.reject(problem); return }
                 do {
                     self.teardown(release: false)
+                    self.cancelHold()
                     self.engineRestarts = []
+                    self.deaf = false
                     self.mode = mode
                     self.hints = Array(hints)
                     self.quickFailures = 0
-                    try self.configureSession()
+                    try self.configureSession(recording: true)
                     try self.startAudio()
                     self.listening = true
                     self.beginPass()
-                    if mode == "push" { self.speechStarted() }
+                    if mode == "push", let pass = self.pass { self.speechStarted(pass) }
                     call.resolve()
                 } catch {
                     self.teardown()
@@ -363,15 +485,21 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
             emit(["type": "level", "level": Double(min(1, level * 4))])
         }
         let threshold: Float = synthesizer.isSpeaking || clip != nil ? 0.08 : 0.025
-        if !heardSpeech && level > threshold { speechStarted() }
+        // By loudness alone, a new utterance begins only once the last one's final is out (the
+        // end of the last one, still loud); words heard begin one at once (`recognized`).
+        if let pass, !pass.ending, pass.utterance == nil, endingPasses.isEmpty, level > threshold {
+            speechStarted(pass)
+        }
     }
 
-    private func speechStarted() {
-        guard !heardSpeech else { return }
-        heardSpeech = true
-        emit(["type": "speechStart"])
+    /// `pass` heard speech: its utterance begins (`speechStart` with its id), once.
+    private func speechStarted(_ pass: Pass) {
+        guard pass.utterance == nil, pass.generation == recognitionGeneration, !pass.delivered else { return }
+        lastUtterance += 1
+        pass.utterance = lastUtterance
+        emit(["type": "speechStart", "utterance": lastUtterance])
         // Words re-arm this with the shorter end-of-speech silence (`recognized`).
-        if mode == "hands-free", let pass, pass.text.isEmpty {
+        if mode == "hands-free", pass === self.pass, pass.text.isEmpty {
             silenceTimer?.invalidate()
             silenceTimer = Timer.scheduledTimer(withTimeInterval: Self.noWords, repeats: false) { [weak self, weak pass] _ in
                 guard let self, let pass, pass === self.pass, pass.text.isEmpty else { return }
@@ -381,7 +509,7 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     }
 
     private func beginPass() {
-        guard let recognizer, listening else { return }
+        guard let recognizer, listening, !deaf else { return }
         let pass = Pass(generation: recognitionGeneration)
         pass.request.shouldReportPartialResults = true
         pass.request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
@@ -413,8 +541,10 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
                 pass.text = text
                 if !text.isEmpty {
                     quickFailures = 0
-                    speechStarted()
-                    emit(["type": "partial", "text": text])
+                    speechStarted(pass)
+                    if let utterance = pass.utterance {
+                        emit(["type": "partial", "text": text, "utterance": utterance])
+                    }
                 }
                 if mode == "hands-free" && !text.isEmpty {
                     silenceTimer?.invalidate()
@@ -440,17 +570,23 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
                 // Tasks failing as they start would restart forever: three in a row end it.
                 quickFailures += 1
                 if quickFailures >= 3 {
+                    let utterance = pass.utterance
                     teardown()
-                    emit(["type": "error", "message": "Speech recognition stopped: \(error.localizedDescription)"])
+                    emit(recognitionError(error, utterance: utterance))
                     return
                 }
             }
             let report = pass.text.isEmpty && mode == "push" && pass === self.pass && code != 1110 && code != 216
+            let utterance = pass.utterance
             deliver(pass)
-            if report {
-                emit(["type": "error", "message": "Speech recognition stopped: \(error.localizedDescription)"])
-            }
+            if report { emit(recognitionError(error, utterance: utterance)) }
         }
+    }
+
+    private func recognitionError(_ error: Error, utterance: Int?) -> [String: Any] {
+        var event: [String: Any] = ["type": "error", "message": "Speech recognition stopped: \(error.localizedDescription)"]
+        if let utterance { event["utterance"] = utterance }
+        return event
     }
 
     /// Ends `pass`'s audio; its final result follows (or what it heard, after a moment).
@@ -459,6 +595,7 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         pass.ending = true
         silenceTimer?.invalidate()
         pass.request.endAudio()
+        if !endingPasses.contains(where: { $0 === pass }) { endingPasses.append(pass) }
         if self.pass === pass {
             bufferLock.lock()
             bufferTarget = nil
@@ -472,13 +609,20 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         }
     }
 
-    /// Sends `pass`'s `final` once.
+    /// Sends `pass`'s `final` once: named by its utterance, after its `speechStart`; unnamed
+    /// for words recognized with no start; none for a pass that heard nothing
+    /// (`TwrUtterancePolicy`).
     private func deliver(_ pass: Pass) {
         guard pass.generation == recognitionGeneration, !pass.delivered else { return }
         pass.delivered = true
         pass.task?.cancel()
-        heardSpeech = false
-        emit(["type": "final", "text": pass.text.trimmingCharacters(in: .whitespacesAndNewlines)])
+        endingPasses.removeAll { $0 === pass }
+        let text = pass.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch TwrUtterancePolicy.final(utterance: pass.utterance, text: text) {
+        case .named(let utterance): emit(["type": "final", "text": text, "utterance": utterance])
+        case .unnamed: emit(["type": "final", "text": text])
+        case .nothing: break
+        }
         if pass === self.pass {
             if mode == "hands-free" && listening {
                 beginPass()
@@ -495,7 +639,8 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     @objc func stop(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
             guard let pass = self.pass else {
-                // Nothing to recognize: the composer still hears the end of the utterance.
+                // Nothing to recognize: the composer still hears the end of the utterance (a
+                // final of no utterance, with nothing in it).
                 let wasListening = self.listening
                 self.teardown()
                 if wasListening { self.emit(["type": "final", "text": ""]) }
@@ -515,6 +660,40 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         }
     }
 
+    /// Hands-free stops hearing while twr's own voice plays (shared/voice.ts
+    /// `NativeVoice.setDeaf`): every recognition under way is dropped, the current pass and
+    /// those waiting for their final alike, so no `final` comes for an utterance begun before.
+    /// The engine stays on (levels go on); a new pass starts once it is called with false.
+    @objc func setDeaf(_ call: CAPPluginCall) {
+        let on = call.getBool("deaf") ?? false
+        DispatchQueue.main.async {
+            self.deafen(on)
+            call.resolve()
+        }
+    }
+
+    private func deafen(_ on: Bool) {
+        guard on != deaf else { return }
+        deaf = on
+        // A push recording is the user's, held: it is never cut (JS goes deaf in hands-free).
+        guard listening, mode == "hands-free" else { return }
+        if on {
+            silenceTimer?.invalidate()
+            limitTimer?.invalidate()
+            for dropped in endingPasses + [pass].compactMap({ $0 }) {
+                dropped.delivered = true
+                dropped.task?.cancel()
+            }
+            endingPasses = []
+            pass = nil
+            bufferLock.lock()
+            bufferTarget = nil
+            bufferLock.unlock()
+        } else if pass == nil {
+            beginPass()
+        }
+    }
+
     private func stopAudio() {
         bufferLock.lock()
         bufferTarget = nil
@@ -527,32 +706,371 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     /// session back unless the phone's voice is still speaking.
     private func teardown(release: Bool = true) {
         recognitionGeneration += 1
-        resumeHints = nil
         listening = false
         silenceTimer?.invalidate()
         limitTimer?.invalidate()
-        if let pass {
-            pass.delivered = true
-            pass.task?.cancel()
+        for dropped in endingPasses + [pass].compactMap({ $0 }) {
+            dropped.delivered = true
+            dropped.task?.cancel()
         }
+        endingPasses = []
         pass = nil
-        heardSpeech = false
+        deaf = false
         stopAudio()
         if release { releaseSessionIfIdle() }
     }
 
     private func enteredBackground() {
-        let wasActive = listening || pass != nil || synthesizer.isSpeaking || clip != nil
+        guard TwrBackgroundPolicy.keepVoice(enabled: backgroundEnabled, voiceOn: voiceOn) else {
+            endVoice("Voice mode stops while twr is in the background")
+            return
+        }
+        keptInBackground = true
+        // The microphone stays on only for a hands-free session begun on screen; a push
+        // recording ends here with what it heard, as if released, its input off at once.
+        if !TwrBackgroundPolicy.keepMicrophone(enabled: backgroundEnabled, voiceOn: voiceOn, mode: mode, listening: listening) {
+            if mode == "push", listening, let pass {
+                listening = false
+                endPass(pass)
+                stopAudio()
+            } else {
+                teardown(release: false)
+            }
+        }
+        do {
+            try configureSession(recording: listening)
+            releaseSessionIfIdle()
+        } catch {
+            endVoice("The phone's audio could not stay on in the background: \(error.localizedDescription)")
+            return
+        }
+        emit(["type": "background", "background": true, "kept": true])
+    }
+
+    private func enteredForeground() {
+        cancelHold()
+        keptInBackground = false
+        emit(["type": "background", "background": false, "kept": false])
+        // The engine that held the app in the background goes once nothing plays.
+        scheduleRelease()
+    }
+
+    /// Ends everything voice does here, at once: listening, the voice, the engine holding twr
+    /// in the background, the headset's buttons, Now Playing and the Live Activity; the audio
+    /// session goes back and the app may be suspended. JS hears it when it had a session:
+    /// `error` with `message` (first, with `background` off screen), then `background` with
+    /// `kept: false` off screen, so the page's session and its speaker end too.
+    private func endVoice(_ message: String?, interrupted: Bool = false, notify: Bool = true) {
+        let wasOn = voiceOn || !idle
+        let wasKept = keptInBackground
+        let away = UIApplication.shared.applicationState == .background
+        keptInBackground = false
+        voiceOn = false
+        cancelHold()
         teardown(release: false)
         stopVoice()
         if playback.isRunning { playback.stop() }
-        // Nothing listens or speaks any more: give the session back now, while the app still runs.
+        unregisterRemoteCommands()
+        endLiveActivity()
         if sessionActive {
             sessionActive = false
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
-        if wasActive {
-            emit(["type": "error", "message": "Voice mode stops while twr is in the background", "background": true])
+        guard notify else { return }
+        if let message, wasOn || wasKept {
+            var event: [String: Any] = ["type": "error", "message": message]
+            if away || wasKept { event["background"] = true }
+            if interrupted { event["interrupted"] = true }
+            emit(event)
+        }
+        if away || wasKept { emit(["type": "background", "background": true, "kept": false]) }
+    }
+
+    /// The page that owned the session is gone (a reload, or WebKit's process ended):
+    /// TwrViewController calls this before the next page starts. Nothing is told: the next
+    /// page starts with no session.
+    func pageReset() {
+        endVoice(nil, notify: false)
+    }
+
+    /// Keeps the playback engine running with nothing scheduled: what keeps an app with
+    /// `UIBackgroundModes` `audio` running between two sentences.
+    private func holdPlayback() throws {
+        if playbackFormat == nil,
+           let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false) {
+            playback.connect(player, to: playback.mainMixerNode, format: format)
+            playbackFormat = format
+        }
+        if !playback.isRunning {
+            playback.prepare()
+            try playback.start()
+        }
+    }
+
+    // MARK: Background, headset controls, haptics, Live Activity
+
+    @objc func capabilities(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+            call.resolve([
+                "background": modes.contains("audio"),
+                "backgroundEnabled": self.backgroundEnabled,
+                "backgroundActive": self.keptInBackground,
+                "headsetControls": true,
+                // iOS gives apps no long press of a headset's button.
+                "headsetLongPress": false,
+                "haptics": CHHapticEngine.capabilitiesForHardware().supportsHaptics,
+                "liveActivity": ActivityAuthorizationInfo().areActivitiesEnabled,
+            ])
+        }
+    }
+
+    /// Settings › Voice › Keep voice on in the background. It applies from the next time twr
+    /// leaves the screen: on screen, voice goes on without it (`enteredBackground` reads the
+    /// setting as twr leaves). Voice kept on off screen ends at once.
+    @objc func setBackground(_ call: CAPPluginCall) {
+        let enabled = call.getBool("enabled") ?? false
+        DispatchQueue.main.async {
+            UserDefaults.standard.set(enabled, forKey: Self.backgroundKey)
+            if !enabled && self.keptInBackground {
+                self.endVoice("Voice stopped: Keep voice on in the background was turned off")
+            }
+            call.resolve(["enabled": enabled])
+        }
+    }
+
+    /// What the JS session does: `active` while hands-free listens or a reply is being read
+    /// (what may go on in the background, and what the headset's buttons control), `state`
+    /// (`TwrVoiceStatus.states`) and `waiting`, the requests waiting on the user (unused here:
+    /// Now Playing says the state only). With twr in the background a session is taken only
+    /// if voice went on there: one that ended there doesn't come back from a late call.
+    @objc func setSession(_ call: CAPPluginCall) {
+        let active = call.getBool("active") ?? false
+        let state = TwrVoiceStatus.state(call.getString("state"))
+        DispatchQueue.main.async {
+            self.voiceState = state
+            let on = TwrBackgroundPolicy.sessionOn(
+                active: active,
+                inBackground: UIApplication.shared.applicationState == .background,
+                kept: self.keptInBackground)
+            if on {
+                self.voiceOn = true
+                self.registerRemoteCommands()
+                self.updateNowPlaying()
+            } else if self.keptInBackground {
+                // Voice ended while twr was away: nothing goes on listening or holding audio.
+                self.endVoice(nil)
+            } else {
+                self.voiceOn = false
+                self.unregisterRemoteCommands()
+            }
+            call.resolve()
+        }
+    }
+
+    /// The headset's button, the lock screen's and Control Center's play/pause: each is a
+    /// `remote` event, and JS decides (Quiet while speaking, else hands-free on or off).
+    /// Registered only while voice is on, so twr never takes the media keys otherwise.
+    private func registerRemoteCommands() {
+        guard commandTargets.isEmpty else { return }
+        let center = MPRemoteCommandCenter.shared()
+        let commands: [(MPRemoteCommand, String)] = [
+            (center.togglePlayPauseCommand, "togglePlayPause"),
+            (center.playCommand, "play"),
+            (center.pauseCommand, "pause"),
+            (center.stopCommand, "stop"),
+        ]
+        for (command, name) in commands {
+            command.isEnabled = true
+            let target = command.addTarget { [weak self] _ in
+                guard let self else { return .commandFailed }
+                // MediaPlayer calls this on the main queue; the session's state lives there.
+                if Thread.isMainThread { return self.remoteCommand(name) }
+                return DispatchQueue.main.sync { self.remoteCommand(name) }
+            }
+            commandTargets.append((command, target))
+        }
+    }
+
+    /// A press while a session is on goes to JS; one that comes after it ended is refused.
+    /// Stop ends voice here too (listening, the voice, the hold, the Live Activity), so it works
+    /// with the page suspended; JS stops the gateway's speaker on the event.
+    private func remoteCommand(_ name: String) -> MPRemoteCommandHandlerStatus {
+        guard voiceOn, !commandTargets.isEmpty else { return .commandFailed }
+        emit(["type": "remote", "command": name, "source": "media"])
+        if name == "stop" {
+            // After this handler returns: ending voice removes the command's own target.
+            DispatchQueue.main.async { [weak self] in self?.endVoice(nil) }
+        }
+        return .success
+    }
+
+    private func unregisterRemoteCommands() {
+        guard !commandTargets.isEmpty else { return }
+        for (command, target) in commandTargets {
+            command.removeTarget(target)
+            command.isEnabled = false
+        }
+        commandTargets = []
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    /// Now Playing (lock screen, Control Center, a watch): "twr" and the state, nothing else.
+    private func updateNowPlaying() {
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: "twr",
+            MPMediaItemPropertyArtist: TwrVoiceStatus.label(voiceState),
+            MPNowPlayingInfoPropertyIsLiveStream: true,
+            MPNowPlayingInfoPropertyPlaybackRate: voiceState == "idle" ? 0.0 : 1.0,
+        ]
+    }
+
+    @objc func haptic(_ call: CAPPluginCall) {
+        let kind = call.getString("kind") ?? ""
+        guard TwrVoiceStatus.haptics.contains(kind) else {
+            call.reject("A haptic is one of \(TwrVoiceStatus.haptics.joined(separator: ", "))")
+            return
+        }
+        DispatchQueue.main.async {
+            switch kind {
+            case "tick": UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            case "listening": UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            case "confirm": UINotificationFeedbackGenerator().notificationOccurred(.success)
+            default: UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            }
+            call.resolve()
+        }
+    }
+
+    /// The Live Activity of a hands-free session (TwrWidgets): started on screen, as iOS
+    /// requires, while hands-free listens, with a count and a state only. It ends with
+    /// hands-free however that ends (`listening`), and with voice (`endVoice`). `started:
+    /// false` when Live Activities are off or no hands-free session listens.
+    @objc func liveActivityStart(_ call: CAPPluginCall) {
+        let state = Self.activityState(call)
+        DispatchQueue.main.async {
+            guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+                call.resolve(["started": false])
+                return
+            }
+            guard UIApplication.shared.applicationState == .active else {
+                call.resolve(["started": false, "problem": "A Live Activity starts while twr is open"])
+                return
+            }
+            guard self.handsFreeListening else {
+                call.resolve(["started": false, "problem": "A Live Activity shows a hands-free session"])
+                return
+            }
+            Self.activityOp {
+                // One at a time: a new session's replaces what an earlier one left.
+                for activity in Activity<TwrVoiceAttributes>.activities {
+                    await activity.end(nil, dismissalPolicy: .immediate)
+                }
+                // Hands-free may have ended meanwhile.
+                guard self.handsFreeListening else {
+                    call.resolve(["started": false])
+                    return
+                }
+                do {
+                    _ = try Activity.request(attributes: TwrVoiceAttributes(), content: Self.activityContent(state), pushType: nil)
+                    self.activityState = state
+                    self.scheduleActivityRefresh()
+                    call.resolve(["started": true])
+                } catch {
+                    call.resolve(["started": false, "problem": error.localizedDescription])
+                }
+            }
+        }
+    }
+
+    @objc func liveActivityUpdate(_ call: CAPPluginCall) {
+        let state = Self.activityState(call)
+        DispatchQueue.main.async {
+            guard self.activityState != nil else { call.resolve(); return }
+            guard self.handsFreeListening else {
+                self.endLiveActivity()
+                call.resolve()
+                return
+            }
+            self.activityState = state
+            Self.updateActivities(state)
+            Self.activityOp { call.resolve() }
+        }
+    }
+
+    @objc func liveActivityEnd(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            self.endLiveActivity()
+            Self.activityOp { call.resolve() }
+        }
+    }
+
+    private var handsFreeListening: Bool { listening && mode == "hands-free" }
+
+    private func endLiveActivity() {
+        activityTimer?.invalidate()
+        activityTimer = nil
+        activityState = nil
+        Self.endActivities()
+    }
+
+    /// While the session lasts the Live Activity is renewed before it goes stale; if twr is
+    /// killed or suspended it shows as stale ("Voice off") rather than listening.
+    private func scheduleActivityRefresh() {
+        activityTimer?.invalidate()
+        activityTimer = Timer.scheduledTimer(withTimeInterval: Self.activityRefresh, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            guard let state = self.activityState, self.handsFreeListening else {
+                self.endLiveActivity()
+                return
+            }
+            Self.updateActivities(state)
+        }
+    }
+
+    private static func activityState(_ call: CAPPluginCall) -> TwrVoiceAttributes.ContentState {
+        TwrVoiceAttributes.ContentState(
+            state: TwrVoiceStatus.state(call.getString("state")),
+            waiting: TwrVoiceStatus.waiting(call.getInt("waiting")))
+    }
+
+    private static func activityContent(_ state: TwrVoiceAttributes.ContentState) -> ActivityContent<TwrVoiceAttributes.ContentState> {
+        ActivityContent(state: state, staleDate: Date().addingTimeInterval(activityStale))
+    }
+
+    /// Runs ActivityKit's calls one after another on the main actor. Called on the main queue.
+    private static func activityOp(_ op: @escaping () async -> Void) {
+        let previous = activityTail
+        activityTail = Task { @MainActor in
+            await previous?.value
+            await op()
+        }
+    }
+
+    private static func updateActivities(_ state: TwrVoiceAttributes.ContentState) {
+        activityOp {
+            for activity in Activity<TwrVoiceAttributes>.activities {
+                await activity.update(activityContent(state))
+            }
+        }
+    }
+
+    /// Ends every Live Activity of twr's (this run's, or one a killed run left). Main queue.
+    static func endActivities() {
+        activityOp {
+            for activity in Activity<TwrVoiceAttributes>.activities {
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
+        }
+    }
+
+    /// Whether the voice may start an utterance now: on screen, or kept on in the background
+    /// (and, as the screen locks, with the setting on and voice on).
+    private var mayPlay: Bool {
+        switch UIApplication.shared.applicationState {
+        case .active: return true
+        case .background: return keptInBackground
+        default: return backgroundEnabled && voiceOn
         }
     }
 
@@ -642,11 +1160,12 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         let lang = call.getString("lang")
         let rate = call.getInt("rate") ?? 0
         DispatchQueue.main.async {
-            guard UIApplication.shared.applicationState == .active else {
+            guard self.mayPlay else {
                 call.reject("Voice mode works while twr is open")
                 return
             }
-            do { try self.configureSession() } catch {
+            self.cancelHold()
+            do { try self.configureSession(recording: self.listening || self.pass != nil) } catch {
                 call.reject("The phone's audio could not start: \(error.localizedDescription)")
                 return
             }
@@ -689,8 +1208,15 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
             if let id = self.utterances.removeValue(forKey: ObjectIdentifier(utterance)) {
                 self.emit(["type": "spoken", "id": id])
             }
-            // The next sentence usually follows at once; the session goes back if none does.
-            if self.utterances.isEmpty { self.scheduleRelease(after: 2) }
+            guard self.utterances.isEmpty else { return }
+            if self.keptInBackground && self.voiceOn {
+                // Off screen nothing else plays now: the silent engine holds twr at once, or
+                // iOS may suspend it before the reply's next sentence arrives.
+                self.holdInBackground()
+            } else {
+                // The next sentence usually follows at once; the session goes back if none does.
+                self.scheduleRelease(after: 2)
+            }
         }
     }
 
@@ -775,7 +1301,7 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
         let limit = Int(format.sampleRate * Self.maxQueued)
         let clip: Clip
         if seq == 0 {
-            guard UIApplication.shared.applicationState == .active else {
+            guard mayPlay else {
                 call.reject("Voice mode works while twr is open")
                 return
             }
@@ -783,7 +1309,8 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
                 call.reject("An utterance may queue 3 minutes of audio at most")
                 return
             }
-            do { try configureSession() } catch {
+            cancelHold()
+            do { try configureSession(recording: listening || pass != nil) } catch {
                 call.reject("The phone's audio could not start: \(error.localizedDescription)")
                 return
             }
@@ -885,7 +1412,68 @@ final class TwrVoicePlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthesizerDele
     /// The audio route changed (headphones, Bluetooth) and the playback engine stopped itself,
     /// dropping what it had queued: the utterance can't go on.
     private func playbackConfigurationChanged() {
-        guard let clip, !playback.isRunning else { return }
-        fail(clip, "The phone's audio stopped when the audio route changed")
+        guard !playback.isRunning else { return }
+        if let clip {
+            fail(clip, "The phone's audio stopped when the audio route changed")
+        } else if holdTimer != nil {
+            // The engine that held the app in the background stopped: start it again.
+            do { try holdPlayback() } catch {
+                endVoice("The phone's audio stopped in the background: \(error.localizedDescription)")
+            }
+        }
+    }
+}
+
+/// When voice goes on as twr leaves the screen (docs/mobile.md, Voice in the background).
+/// What a recognition pass's `final` is (TwrVoicePlugin `deliver`).
+enum TwrUtterancePolicy {
+    enum Final: Equatable {
+        /// Named by the utterance its `speechStart` began.
+        case named(Int)
+        /// Words recognized with no `speechStart` to tie them to: sent without an id, so JS
+        /// takes them as a message but never as a spoken confirmation.
+        case unnamed
+        /// Nothing began and nothing was heard: no `final`.
+        case nothing
+    }
+
+    static func final(utterance: Int?, text: String) -> Final {
+        if let utterance { return .named(utterance) }
+        return text.isEmpty ? .nothing : .unnamed
+    }
+}
+
+enum TwrBackgroundPolicy {
+    /// The silent engine keeps twr running between sentences in the background this long at
+    /// most; then voice in the background ends (the page's reading grace is shorter).
+    static let holdLimit: TimeInterval = 20
+
+    /// The setting is on and the JS session said hands-free listens or a reply is being read.
+    static func keepVoice(enabled: Bool, voiceOn: Bool) -> Bool { enabled && voiceOn }
+
+    /// A session the page reports is taken on screen, and in the background only while voice
+    /// goes on there: one that ended there never comes back from a late call.
+    static func sessionOn(active: Bool, inBackground: Bool, kept: Bool) -> Bool {
+        active && (!inBackground || kept)
+    }
+
+    /// A capture engine the system stopped (an audio route change) starts again only on screen:
+    /// off screen the microphone never opens again, even for a session kept on there (it stayed
+    /// open as twr left; nothing reopens it).
+    static func mayRestartMicrophone(inBackground: Bool, kept: Bool) -> Bool {
+        !inBackground && !kept
+    }
+
+    /// `.playAndRecord` while the microphone is used; otherwise `.playback`, except that an
+    /// utterance playing in `.playAndRecord` finishes there (a category change would cut it).
+    static func recordCategory(recording: Bool, playing: Bool, currentlyRecord: Bool) -> Bool {
+        recording || (currentlyRecord && playing)
+    }
+
+    /// The microphone stays on only for a hands-free session that was listening as twr left the
+    /// screen (it can only begin on screen: `start` refuses otherwise), with the setting on.
+    /// A push recording ends there; nothing starts recording in the background.
+    static func keepMicrophone(enabled: Bool, voiceOn: Bool, mode: String, listening: Bool) -> Bool {
+        keepVoice(enabled: enabled, voiceOn: voiceOn) && mode == "hands-free" && listening
     }
 }

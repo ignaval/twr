@@ -49,6 +49,20 @@ final class RemoteHubTests: XCTestCase {
         try await Task.sleep(nanoseconds: 350_000_000)
     }
 
+    /// One of the header's ⋯ actions (the redesign took Thread grid and Needs you out of the
+    /// main navigation): a phone's ⋯ sheet (the sidebar's Actions, which answer while the sheet
+    /// is closed too), or the header's ⋯ menu wider.
+    private func headerAction(_ label: String) async throws {
+        _ = try await js("""
+          const sheet=[...document.querySelectorAll('#twr-sidebar .sidebar-action')].find(e=>e.textContent.trim()===label);
+          if(sheet){sheet.click();return true}
+          const menu=document.querySelector('.conversation-menu');
+          if(!menu.open)menu.querySelector(':scope>summary').click();
+          await new Promise(r=>setTimeout(r,300));
+          [...menu.querySelectorAll('.actions-menu-items>button')].find(e=>e.getClientRects().length&&e.textContent.trim()===label).click();return true;
+          """, ["label": label])
+    }
+
     private func assertViewportCoordinates(_ stage: String) async throws {
         let deadline = Date().addingTimeInterval(10)
         var latest: Any?
@@ -71,8 +85,8 @@ final class RemoteHubTests: XCTestCase {
         try await assertViewportCoordinates(stage)
         let check = """
           const button=document.querySelector('button[aria-label="Send message"]'),box=button?.getBoundingClientRect();
-          const viewport=window.visualViewport,tabs=document.querySelector('.mobile-tabs');
-          const limit=Math.min(innerHeight,viewport?.height||innerHeight,tabs?.getClientRects().length?tabs.getBoundingClientRect().top:Infinity);
+          const viewport=window.visualViewport,voice=document.querySelector('.phone-voice');
+          const limit=Math.min(innerHeight,viewport?.height||innerHeight,voice?.getClientRects().length?voice.getBoundingClientRect().top:Infinity);
           return !!box && box.width>=44 && box.height>=44 && box.left>=0 && box.top>=0 && box.right<=innerWidth+1 && box.bottom<=limit+1 && button.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
           """
         do {
@@ -81,7 +95,7 @@ final class RemoteHubTests: XCTestCase {
             print("POSE_COMPOSER failure stage=\(stage) " + String(describing: try? await js("""
               const button=document.querySelector('button[aria-label="Send message"]'),box=button?.getBoundingClientRect();
               const hit=box?document.elementFromPoint(box.x+box.width/2,box.y+box.height/2):null;
-              return JSON.stringify({viewport:{width:innerWidth,height:innerHeight,visualHeight:visualViewport?.height},root:document.getElementById('root').getBoundingClientRect().toJSON(),send:box?.toJSON(),tabs:document.querySelector('.mobile-tabs')?.getBoundingClientRect().toJSON(),hit:hit?{tag:hit.tagName,aria:hit.getAttribute('aria-label')}:null,layout:await window.Capacitor.Plugins.TwrLayout.current()});
+              return JSON.stringify({viewport:{width:innerWidth,height:innerHeight,visualHeight:visualViewport?.height},root:document.getElementById('root').getBoundingClientRect().toJSON(),send:box?.toJSON(),voice:document.querySelector('.phone-voice')?.getBoundingClientRect().toJSON(),hit:hit?{tag:hit.tagName,aria:hit.getAttribute('aria-label')}:null,layout:await window.Capacitor.Plugins.TwrLayout.current()});
               """)))
             XCTFail("Send must be a visible, unobstructed 44-point target after fold pose: " + stage)
             throw error
@@ -191,7 +205,7 @@ final class RemoteHubTests: XCTestCase {
           try {await Promise.race([Promise.all(finite.map(animation=>animation.finished.catch(()=>{}))),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Finite UI animation did not settle before capture')),5000)})])}finally{clearTimeout(timer)}
           await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);
           const box=selector=>document.querySelector(selector)?.getBoundingClientRect().toJSON();
-          return JSON.stringify({name,viewport:{width:innerWidth,height:innerHeight,visualHeight:visualViewport?.height,offsetTop:visualViewport?.offsetTop,offsetLeft:visualViewport?.offsetLeft,scale:visualViewport?.scale},root:box('#root'),send:box('button[aria-label="Send message"]'),tabs:box('.mobile-tabs'),bodyPadding:getComputedStyle(document.body).padding,keyboard:document.documentElement.dataset.keyboard,fold:document.documentElement.dataset.fold});
+          return JSON.stringify({name,viewport:{width:innerWidth,height:innerHeight,visualHeight:visualViewport?.height,offsetTop:visualViewport?.offsetTop,offsetLeft:visualViewport?.offsetLeft,scale:visualViewport?.scale},root:box('#root'),send:box('button[aria-label="Send message"]'),voice:box('.phone-voice'),bodyPadding:getComputedStyle(document.body).padding,keyboard:document.documentElement.dataset.keyboard,fold:document.documentElement.dataset.fold});
           """, ["name":name])
         let configuration = WKSnapshotConfiguration()
         configuration.afterScreenUpdates = true
@@ -346,8 +360,12 @@ final class RemoteHubTests: XCTestCase {
         _ = try await js("""
           const visible=e=>e.getClientRects().length>0;
           const settings=()=>[...document.querySelectorAll('button')].find(e=>visible(e)&&e.textContent.trim()==='Settings');
-          if(!settings())[...document.querySelectorAll('.mobile-tabs button')].find(e=>visible(e)&&e.textContent==='More')?.click();
-          await new Promise(r=>setTimeout(r,300));settings().click();
+          // A phone layout has Settings in the header's ⋯ sheet; a wider one (a full-size iPad)
+          // in the sidebar drawer's footer.
+          if(!settings())document.querySelector('.topbar-more')?.click();
+          await new Promise(r=>setTimeout(r,300));
+          if(!settings()){document.querySelector('.topbar-more')?.click();document.querySelector('button[aria-label="Show sidebar"]')?.click();await new Promise(r=>setTimeout(r,300));}
+          settings().click();
           await new Promise(r=>setTimeout(r,300));[...document.querySelectorAll('[role=tab]')].find(e=>e.textContent==='Agents')?.click();return true;
           """)
         let group = "document.querySelector('.orchestrator-access [role=group]')"
@@ -453,12 +471,19 @@ final class RemoteHubTests: XCTestCase {
           await window.twr.rpc('thread.new',{project:'demo',name:'ios-worker',runtime:'fake'});
           await window.twr.rpc('thread.send',{thread:'ios-worker',prompt:'IOS_REMOTE_STREAM_OK'});return true;
           """)
+        // A phone starts on its Talk row (voice is its default input, the message box hidden):
+        // ⌨ Type shows the box, and the device keeps that choice for the rest of the run.
+        let typing = try await js("""
+          const talk=document.querySelector('.phone-voice [data-voice-talk]');
+          if(!talk?.getClientRects().length)return 'tablet';
+          const hidden=!document.querySelector('.composer')?.getClientRects().length;
+          document.querySelector('.phone-voice [aria-label="Type a message"]').click();
+          await new Promise(r=>setTimeout(r,300));
+          return hidden&&!!document.querySelector('.composer textarea')?.getClientRects().length&&localStorage.getItem('twr.phone.input')==='type'?'typing':'failed';
+          """) as? String
+        XCTAssertNotEqual(typing, "failed", "A phone's ⌨ Type must show the message box and keep the choice")
         try await dismissKeyboard()
-        _ = try await js("""
-          const visible=e=>e.getClientRects().length>0;
-          const nav=[...document.querySelectorAll('.mobile-tabs button,.primary-nav button')]
-            .find(e=>visible(e)&&(e.textContent==='Threads'||e.textContent.includes('Thread grid')));nav.click();return true;
-          """)
+        try await headerAction("Thread grid")
         try await until("return !![...document.querySelectorAll('.thread-grid .thread-card')].find(e=>e.textContent.includes('ios-worker'))")
         _ = try await js("[...document.querySelectorAll('.thread-grid .thread-card')].find(e=>e.textContent.includes('ios-worker')).click();return true")
         try await until("return !![...document.querySelectorAll('button')].find(e=>e.textContent.includes('Talk to this thread'))")
@@ -477,13 +502,24 @@ final class RemoteHubTests: XCTestCase {
           await window.twr.rpc('thread.send',{thread:'ios-worker',prompt:'!ask Continue iOS QA?|Proceed|Wait\\nIOS_ANSWERED'});return true;
           """)
         try await until("return JSON.stringify(window.__qaEvents).includes('Continue iOS QA?')")
-        _ = try await js("""
-          [...document.querySelectorAll('.mobile-tabs button,.primary-nav button')]
-           .find(e=>e.getClientRects().length&&e.textContent.includes('Needs you')).click();return true;
-          """)
+        try await headerAction("Needs you")
         // A request's options answer only once they have been on screen for 600 ms (armed).
-        try await until("return !![...document.querySelectorAll('.attention-card button')].find(e=>e.textContent.includes('Proceed')&&e.closest('.attention-options')?.getAttribute('data-armed')==='true')")
-        _ = try await js("[...document.querySelectorAll('.attention-card button')].find(e=>e.textContent.includes('Proceed')).click();return true")
+        // Needs you is the attention dock's expanded view, a scroller holding part of the
+        // column: on a short screen (a closed fold with the message box shown) the first
+        // card's options start below its fold, and opening Needs you scrolls them into view
+        // (shared/scrollCue.ts revealFirstAnswers). Nothing here scrolls: they arm on their own.
+        let armedProceed = "return !![...document.querySelectorAll('.attention-dock-all .attention-card button')].find(e=>e.textContent.includes('Proceed')&&e.closest('.attention-options')?.getAttribute('data-armed')==='true')"
+        do {
+            try await until(armedProceed, reportFailure: false)
+        } catch {
+            print("ARMING failure " + String(describing: try? await js("""
+              const box=e=>e?.getBoundingClientRect().toJSON();
+              return JSON.stringify({viewport:{width:innerWidth,height:innerHeight,visualHeight:visualViewport?.height},cards:[...document.querySelectorAll('.attention-card')].map(card=>{const button=[...card.querySelectorAll('button')].find(e=>e.textContent.includes('Proceed')),rect=button?.getBoundingClientRect(),hit=rect?document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2):null;return {dock:!!card.closest('.attention-dock'),armed:card.querySelector('.attention-options')?.getAttribute('data-armed'),button:rect?.toJSON(),hit:hit?hit.tagName+'.'+hit.className:null}}),all:box(document.querySelector('.attention-dock-all')),scroll:(e=>e&&{top:e.scrollTop,height:e.scrollHeight,client:e.clientHeight})(document.querySelector('.attention-dock-all')),dock:box(document.querySelector('.attention-dock')),voice:box(document.querySelector('.phone-voice')),dialog:!!document.querySelector('[role=dialog],[aria-modal=true]'),sidebar:box(document.getElementById('twr-sidebar')),sidebarOpen:document.querySelector('.topbar-more')?.getAttribute('aria-expanded'),inspector:box(document.getElementById('twr-inspector')),visibility:document.visibilityState});
+              """)))
+            XCTFail("Proceed must arm (on screen 600 ms, nothing over it) in Needs you")
+            throw error
+        }
+        _ = try await js("[...document.querySelectorAll('.attention-dock-all .attention-card button')].find(e=>e.textContent.includes('Proceed')).click();return true")
         try await until("return window.__qaEvents.some(e=>e.type==='thread' && e.event?.kind==='agent.text' && e.event?.data?.text?.includes('IOS_ANSWERED'))")
         let commandIds = try await js("return (await window.twr.catalog()).map(command => command.id).sort()") as? [String]
         XCTAssertEqual(commandIds, expectedCatalogIds.sorted(), "The mobile catalog must match the generated CLI commands")
@@ -493,11 +529,13 @@ final class RemoteHubTests: XCTestCase {
           """) as? Bool
         XCTAssertEqual(sizeGuard, true, "Native requests must be bounded by UTF-8 bytes without closing the socket")
         try await orchestratorAccess()
-        // Back to the conversation: the Chat tab on a phone, the open workspace's Orchestrator
-        // entry in the sidebar's workspace list on a wide layout.
-        _ = try await js("[...document.querySelectorAll('.mobile-tabs button,.workspace-entry.current .workspace-orchestrator,.primary-nav button')].find(e=>e.getClientRects().length&&(e.textContent==='Chat'||e.textContent.includes('Orchestrator'))).click();return true")
+        // Back to the conversation: the open workspace's Orchestrator entry in the sidebar's
+        // workspace list (a phone's ⋯ sheet), and Needs you closed (a phone's header badge).
+        _ = try await js("document.querySelector('.workspace-entry.current .workspace-orchestrator').click();await new Promise(r=>setTimeout(r,300));document.querySelector('.topbar-badge[aria-pressed=\"true\"]')?.click();return true")
         try await until("return !!document.querySelector('.composer textarea')")
-        _ = try await js("const shell=[...document.querySelectorAll('button[aria-label=\"Open shell\"]')].find(e=>e.getClientRects().length);if(shell)shell.click();else{document.querySelector('.conversation-menu summary').click();[...document.querySelectorAll('.conversation-menu button')].find(e=>e.textContent.includes('Open shell')).click();}return true")
+        // Open shell is one of the header's actions: a phone's ⋯ sheet (.topbar-more), or the
+        // header's ⋯ menu wider.
+        _ = try await js("const more=document.querySelector('.topbar .topbar-more');(more?.getClientRects().length?more:document.querySelector('.conversation-menu>summary')).click();await new Promise(r=>setTimeout(r,300));[...document.querySelectorAll('#twr-sidebar .sidebar-action, .conversation-menu button')].find(e=>e.getClientRects().length&&e.textContent.includes('Open shell')).click();return true")
         try await until("return !!document.querySelector('.terminal-session .xterm-helper-textarea') && !!document.querySelector('.terminal-tab.active button[aria-label^=\"Close \"]')")
         let (fontScript, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:47423/typography-script")!)
         let typography = try await js(String(decoding: fontScript, as: UTF8.self)) as? [String: Any]
@@ -529,10 +567,7 @@ final class RemoteHubTests: XCTestCase {
         // Drive actual simulator hinge events, then inspect the app's native region bridge.
         if fixture["foldable"] as? Bool == true {
             try await dismissKeyboard()
-            _ = try await js("""
-              [...document.querySelectorAll('.mobile-tabs button,.primary-nav button')]
-               .find(e=>e.getClientRects().length&&(e.textContent==='Threads'||e.textContent.includes('Thread grid'))).click();return true;
-              """)
+            try await headerAction("Thread grid")
             try await until("return !![...document.querySelectorAll('.thread-grid .thread-card')].find(e=>e.textContent.includes('ios-worker'))")
             _ = try await js("[...document.querySelectorAll('.thread-grid .thread-card')].find(e=>e.textContent.includes('ios-worker')).click();return true")
             try await until("return !![...document.querySelectorAll('button')].find(e=>e.textContent.includes('Talk to this thread'))")
@@ -557,16 +592,18 @@ final class RemoteHubTests: XCTestCase {
             try await assertContentClearOfOcclusions("half-open")
             try await assertComposerReachable("half-open")
             try await capture("half-open")
+            // The header's ⋯: a sheet of actions where the layout is a phone's (.topbar-more),
+            // a menu where it is wider (.conversation-menu).
             try await until("""
-              const summary=document.querySelector('.conversation-menu>summary'),box=summary?.getBoundingClientRect();
+              const more=document.querySelector('.topbar .topbar-more'),summary=more?.getClientRects().length?more:document.querySelector('.conversation-menu>summary'),box=summary?.getBoundingClientRect();
               return !!box && box.width>=44 && box.height>=44 && summary.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
               """)
-            _ = try await js("document.querySelector('.conversation-menu>summary').click();return true")
+            _ = try await js("const more=document.querySelector('.topbar .topbar-more');(more?.getClientRects().length?more:document.querySelector('.conversation-menu>summary')).click();return true")
             try await until("""
-              const button=[...document.querySelectorAll('.conversation-menu button')].find(e=>e.textContent.trim()==='New thread'),box=button?.getBoundingClientRect();
+              const button=[...document.querySelectorAll('#twr-sidebar .sidebar-action, .conversation-menu button')].find(e=>e.getClientRects().length&&e.textContent.trim()==='New thread'),box=button?.getBoundingClientRect();
               return !!box && !button.disabled && box.width>=44 && box.height>=44 && button.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
               """)
-            _ = try await js("[...document.querySelectorAll('.conversation-menu button')].find(e=>e.textContent.trim()==='New thread').click();return true")
+            _ = try await js("[...document.querySelectorAll('#twr-sidebar .sidebar-action, .conversation-menu button')].find(e=>e.getClientRects().length&&e.textContent.trim()==='New thread').click();return true")
             try await until("return !!document.querySelector('[role=dialog]')")
             let safeDialog = try await js("""
               const box=document.querySelector('[role=dialog]').getBoundingClientRect();
@@ -668,13 +705,13 @@ final class RemoteHubTests: XCTestCase {
           window.__qaCompactProbe=(verbose=false)=>{
             const button=document.querySelector('button[aria-label="Send message"]'),box=button.getBoundingClientRect();
             const root=document.getElementById('root'),rootBox=root.getBoundingClientRect();
-            const tabs=document.querySelector('.mobile-tabs'),tabsVisible=!!tabs?.getClientRects().length;
-            const limit=tabsVisible?tabs.getBoundingClientRect().top:window.__qaCompactHeight;
+            const voice=document.querySelector('.phone-voice'),voiceVisible=!!voice?.getClientRects().length;
+            const limit=voiceVisible?voice.getBoundingClientRect().top:window.__qaCompactHeight;
             const point={x:box.x+box.width/2,y:box.y+box.height/2},hit=document.elementFromPoint(point.x,point.y);
             const upload=document.querySelector('.attachment-button'),uploadBox=upload.getBoundingClientRect(),uploadPoint={x:uploadBox.x+uploadBox.width/2,y:uploadBox.y+uploadBox.height/2};
             const checks={rootWithinAvailableHeight:rootBox.height<=window.__qaCompactHeight+1,enabled:!button.disabled,width44:box.width>=44,height44:box.height>=44,aboveNavigation:box.bottom<=limit+1,ownsHit:button.contains(hit),uploadWidth44:uploadBox.width>=44,uploadHeight44:uploadBox.height>=44,uploadOwnsHit:upload.contains(document.elementFromPoint(uploadPoint.x,uploadPoint.y))};
             const describe=element=>element?{tag:element.tagName,id:element.id,classes:typeof element.className==='string'?element.className:element.className?.baseVal,aria:element.getAttribute('aria-label'),role:element.getAttribute('role')}:null;
-            const result={pass:Object.values(checks).every(Boolean),checks,disabled:button.disabled,inputValue:document.querySelector('.composer textarea').value,classes:document.documentElement.className,height:window.__qaCompactHeight,root:rootBox.toJSON(),upload:uploadBox.toJSON(),send:box.toJSON(),tabs:tabs?.getBoundingClientRect().toJSON(),tabsVisible,limit,point,hit:describe(hit)};
+            const result={pass:Object.values(checks).every(Boolean),checks,disabled:button.disabled,inputValue:document.querySelector('.composer textarea').value,classes:document.documentElement.className,height:window.__qaCompactHeight,root:rootBox.toJSON(),upload:uploadBox.toJSON(),send:box.toJSON(),voice:voice?.getBoundingClientRect().toJSON(),voiceVisible,limit,point,hit:describe(hit)};
             if(!verbose)return result;
             const inspect=element=>{
               if(!element)return null;
