@@ -1762,6 +1762,11 @@ describe("reading aloud away from the conversation", () => {
     await app().settle();
     expect(app().all(".thread-grid")).toHaveLength(1);
     expect(app().all(".voice-dock")).toHaveLength(0);
+    expect(
+      app()
+        .find(".topbar .speaking-indicator")
+        .querySelector("svg.lucide-square"),
+    ).toBeTruthy();
     await app().click(app().find(".topbar .speaking-indicator"));
     expect(ops).toContain("silence");
     await speaking(false);

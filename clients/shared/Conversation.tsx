@@ -17,8 +17,8 @@ import {
   Circle,
   GitBranch,
   MessageSquare,
+  Play,
   TerminalSquare,
-  Volume2,
   Wrench,
   X,
 } from "lucide-react";
@@ -614,7 +614,7 @@ export const Conversation = memo(function Conversation({
                         .catch(onError)
                     }
                   >
-                    <Volume2 size={13} />
+                    <Play size={13} aria-hidden="true" />
                   </button>
                 )}
                 <CopyButton

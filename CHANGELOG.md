@@ -16,6 +16,10 @@ All notable changes to twr are recorded here. The format is based on [Keep a Cha
 - Attention items carry `spoken` (what may be said of a Claude Code or Codex permission: its tool, target, where it runs or searches, and whether the runtime flagged it as reaching outside what it may touch) or `screen_only` (why it is answered on screen only).
 - `voice.session_end {session?}`: a client ends its own spoken-approval sessions (all of them without `session`), with what waits in them; hands-free calls it as it stops, and the phone gateway as soon as a phone's connection closes, so a phone's proposals don't outlive it while the gateway's companion stays connected. A `voice.confirm` that reaches the gateway after the phone's connection closed answers nothing.
 
+### Changed
+
+- In the desktop and phone apps, buttons that start or stop reading aloud show play and stop icons instead of a speaker and a muted speaker, which read as volume controls: a message's and a briefing's read aloud (play), and Quiet in the voice dock, the phone's Talk row and voice bar, a briefing's header and the window header (stop). The speaker icons stay where they mean a speaker: the header's automatic reading on/off switch, Settings › Speakers, and the reading status.
+
 ## [0.7.0] - 2026-11-25
 
 Pair a phone with a hub on any computer, a server over SSH included, with no certificate or domain: `twr phone` shows a QR code, and the phone pins the hub's own key. Rename or delete any workspace, `default` included, and choose which one is the default, from the command line or the TUI's new workspace menu. The hub tells you when its machine loses its internet connection instead of calling its threads stalled. `twr relay serve` runs a twr relay, which hubs and phones will use in a later release. Also text-size shortcuts and a working cursor in the desktop and phone apps, workers' updates drawn in their own boxes, and shorter delete cards.
