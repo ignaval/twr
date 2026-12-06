@@ -1,7 +1,8 @@
 // Briefings (docs/voice.md#briefings): "Catch me up" and "What needs me", answered by the hub
 // without a model (`briefing`). The app shows each as a block in the orchestrator's
-// conversation, kept for this session only (never sent to the hub or the orchestrator),
-// and reads it aloud on this device, even with live reading off: the summary, then a line
+// conversation, kept for this session only (never sent to the hub or the orchestrator) and
+// only while that conversation lasts (a reset or switch of the orchestrator ends it), and
+// reads it aloud on this device, even with live reading off: the summary, then a line
 // per worker. Pure helpers, tested without a DOM; BriefingBlock.tsx draws it.
 import type {
   Briefing,
@@ -16,6 +17,10 @@ export interface LocalBriefing {
   kind: BriefingKind;
   /** The workspace it is about (the conversation shows its own only). */
   workspace: string;
+  /** The orchestrator thread whose conversation it was asked in: it belongs to that
+   * conversation, and goes once a reset or switch starts another (`conversationEnded`).
+   * Undefined when the workspace had no orchestrator then. */
+  orchestrator?: string;
   /** When it was asked (RFC 3339): it sits in the conversation at that time. */
   at: string;
   /** The hub's answer, once it came. */
@@ -102,16 +107,18 @@ export function briefingWord(kind: "catchUp" | "needsMe"): BriefingKind {
 }
 
 let counter = 0;
-/** A briefing just asked for, waiting for the hub's answer. */
+/** A briefing just asked for in a workspace's orchestrator conversation (`orchestrator`, its
+ * thread's id), waiting for the hub's answer. */
 export function askBriefing(
   kind: BriefingKind,
-  workspace: string,
+  where: { workspace: string; orchestrator?: string },
   now = new Date(),
 ): LocalBriefing {
   return {
     id: `briefing-${now.getTime()}-${++counter}`,
     kind,
-    workspace,
+    workspace: where.workspace,
+    ...(where.orchestrator ? { orchestrator: where.orchestrator } : {}),
     at: now.toISOString(),
   };
 }
@@ -128,4 +135,63 @@ export function withBriefing(
   return [...others, next]
     .sort((a, b) => a.at.localeCompare(b.at))
     .slice(-BRIEFINGS_KEPT);
+}
+
+/** `next` in place of the briefing of its id, only if that one is still kept: an answer that
+ * comes after its conversation ended (or after it was dropped as the oldest) adds nothing. */
+export function updateBriefing(
+  list: readonly LocalBriefing[],
+  next: LocalBriefing,
+): readonly LocalBriefing[] {
+  return list.some((b) => b.id === next.id) ? withBriefing(list, next) : list;
+}
+
+/** The briefings a workspace's orchestrator conversation shows: those asked in it. */
+export function briefingsOf(
+  list: readonly LocalBriefing[],
+  workspace: string,
+  orchestrator: string | undefined,
+): LocalBriefing[] {
+  return list.filter(
+    (b) => b.workspace === workspace && b.orchestrator === orchestrator,
+  );
+}
+
+/** Where the orchestrator conversation on screen is: its hub, workspace and thread. */
+export interface BriefingConversation {
+  host: string;
+  workspace: string;
+  orchestrator?: string;
+}
+
+/**
+ * The orchestrator thread whose conversation ended between `before` and `now`, if one did: on
+ * the same hub and workspace, another orchestrator thread took over (a reset, `/clear`, or a
+ * switch with `twr orchestrator use`, from this client or another). Another hub or workspace
+ * ends nothing (its conversation is still there to go back to), and neither does a moment
+ * with no orchestrator known (a view being loaded): only a thread replacing another does.
+ */
+export function conversationEnded(
+  before: BriefingConversation | undefined,
+  now: BriefingConversation,
+): string | undefined {
+  if (
+    before?.orchestrator &&
+    now.orchestrator &&
+    before.host === now.host &&
+    before.workspace === now.workspace &&
+    before.orchestrator !== now.orchestrator
+  )
+    return before.orchestrator;
+  return undefined;
+}
+
+/** The session's briefings without those of an orchestrator conversation that ended. */
+export function withoutConversation(
+  list: readonly LocalBriefing[],
+  orchestrator: string,
+): readonly LocalBriefing[] {
+  return list.some((b) => b.orchestrator === orchestrator)
+    ? list.filter((b) => b.orchestrator !== orchestrator)
+    : list;
 }
