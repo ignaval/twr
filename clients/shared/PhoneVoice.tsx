@@ -15,7 +15,7 @@ import {
   Loader,
   Mic,
   ShieldQuestion,
-  VolumeX,
+  Square,
 } from "lucide-react";
 import { handsFreeHint, type DockModel } from "./voiceDockState";
 import {
@@ -291,7 +291,7 @@ export function PhoneTalk({
               aria-label="Quiet: stop reading the briefing"
               onClick={quiet}
             >
-              <VolumeX size={15} aria-hidden="true" /> Quiet
+              <Square size={15} aria-hidden="true" /> Quiet
             </button>
             <button
               type="button"
@@ -389,7 +389,7 @@ export function PhoneTalk({
               data-voice-talk
             >
               {speaking ? (
-                <VolumeX size={28} aria-hidden="true" />
+                <Square size={28} aria-hidden="true" />
               ) : (
                 icons[model.state]
               )}

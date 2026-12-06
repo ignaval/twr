@@ -386,3 +386,5 @@ The old conversation stays in the event log, readable by the retired thread's id
 `twr events <id> --hydrate --pretty`. Reset records a conversation boundary: a later `orchestrator use`
 handoff includes only conversation since the latest reset, including across hub restarts.
 The fresh session still has twr's normal system instructions and tools to inspect workers.
+The apps clear the [briefings](voice.md#briefings) they showed in the old conversation, as they
+do after a switch.

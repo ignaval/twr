@@ -28,7 +28,6 @@ import {
   ShieldQuestion,
   SlidersHorizontal,
   Square,
-  VolumeX,
   X,
 } from "lucide-react";
 import { flushSync } from "react-dom";
@@ -1274,7 +1273,7 @@ export function VoiceDock(props: VoiceDockProps) {
             {orb}
             {text}
             <span className="voice-dock-key" aria-hidden="true">
-              <VolumeX size={14} /> Quiet <kbd>Space</kbd>
+              <Square size={14} aria-hidden="true" /> Quiet <kbd>Space</kbd>
             </span>
           </button>
         ) : (

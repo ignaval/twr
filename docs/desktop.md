@@ -152,8 +152,8 @@ view.
 voice is doing (Hold to talk, Listening, Thinking, Speaking, Waiting for confirmation) and
 holds **Catch me up** and **What needs me**, the microphone, hands-free, read aloud and the
 voice settings (with **Spoken approvals**). See [voice.md](voice.md). A briefing shows in the
-conversation as a block of its own, a row per worker that opens its drawer
-([briefings](voice.md#briefings)). While a spoken approval waits, the attention dock shows its
+conversation as a block of its own, a row per worker that opens its drawer, until a new
+orchestrator conversation starts (`/clear`, a reset or a switch) ([briefings](voice.md#briefings)). While a spoken approval waits, the attention dock shows its
 request as **Confirm by voice**, with the read-back, the countdown, **Confirm allow** and
 **Never mind**, and the next request as one line; a request the hub answers on screen only
 carries a 🔒 **Screen only** badge ([confirming a spoken
