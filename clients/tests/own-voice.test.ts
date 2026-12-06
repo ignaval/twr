@@ -11,10 +11,14 @@ import type { LocalSpeech } from "../shared/localSpeech";
 import {
   BRIEFINGS_KEPT,
   askBriefing,
+  briefingsOf,
   briefingSpeech,
+  conversationEnded,
   lineWords,
   readingLine,
+  updateBriefing,
   withBriefing,
+  withoutConversation,
   type LocalBriefing,
 } from "../shared/briefing";
 import { withBriefings } from "../shared/Conversation";
@@ -227,7 +231,11 @@ describe("briefing helpers", () => {
     for (let i = 0; i < BRIEFINGS_KEPT + 3; i++)
       list = withBriefing(
         list,
-        askBriefing("catch_up", "default", new Date(start + i * 1000)),
+        askBriefing(
+          "catch_up",
+          { workspace: "default", orchestrator: "o1" },
+          new Date(start + i * 1000),
+        ),
       );
     expect(list).toHaveLength(BRIEFINGS_KEPT);
     expect(list.at(-1)!.at).toBe(new Date(start + 22_000).toISOString());
@@ -244,13 +252,96 @@ describe("briefing helpers", () => {
         block("m1", "2026-12-04T09:59:00Z"),
         block("m2", "2026-12-04T10:01:00Z"),
       ],
-      [askBriefing("needs_me", "default", new Date("2026-12-04T10:00:00Z"))],
+      [
+        askBriefing(
+          "needs_me",
+          { workspace: "default", orchestrator: "o1" },
+          new Date("2026-12-04T10:00:00Z"),
+        ),
+      ],
     );
     expect(rows.map((r) => r.kind)).toEqual([
       "assistant",
       "briefing",
       "assistant",
     ]);
+  });
+});
+
+describe("briefings belong to the orchestrator conversation they were asked in", () => {
+  const at = (s: number) =>
+    new Date(Date.parse("2026-12-04T10:00:00Z") + s * 1000);
+  const ask = (
+    workspace: string,
+    orchestrator: string | undefined,
+    s: number,
+  ) => askBriefing("catch_up", { workspace, orchestrator }, at(s));
+
+  it("records the conversation it was asked in", () => {
+    expect(ask("default", "o1", 0).orchestrator).toBe("o1");
+    expect("orchestrator" in ask("default", undefined, 0)).toBe(false);
+  });
+
+  it("shows a conversation only its own, never one from before a reset", () => {
+    const old = ask("default", "o1", 0);
+    const fresh = ask("default", "o2", 1);
+    const other = ask("api", "o9", 2);
+    const list = [old, fresh, other];
+    expect(briefingsOf(list, "default", "o2")).toEqual([fresh]);
+    expect(briefingsOf(list, "default", "o1")).toEqual([old]);
+    expect(briefingsOf(list, "api", "o9")).toEqual([other]);
+    // A workspace with no orchestrator shows only what was asked while it had none.
+    expect(briefingsOf(list, "default", undefined)).toEqual([]);
+  });
+
+  it("tells a reset or switch from another workspace, hub or a view being loaded", () => {
+    const here = { host: "local", workspace: "default", orchestrator: "o1" };
+    // Another orchestrator thread in the same place: a reset, /clear or switch.
+    expect(conversationEnded(here, { ...here, orchestrator: "o2" })).toBe("o1");
+    // The same thread, or the first one seen: nothing ended.
+    expect(conversationEnded(here, here)).toBeUndefined();
+    expect(conversationEnded(undefined, here)).toBeUndefined();
+    // No orchestrator known (loading, or none chosen yet), before or now: nothing ended.
+    expect(
+      conversationEnded(here, { ...here, orchestrator: undefined }),
+    ).toBeUndefined();
+    expect(
+      conversationEnded({ ...here, orchestrator: undefined }, here),
+    ).toBeUndefined();
+    // Another workspace or hub: its conversation is still there to go back to.
+    expect(
+      conversationEnded(here, {
+        ...here,
+        workspace: "api",
+        orchestrator: "o9",
+      }),
+    ).toBeUndefined();
+    expect(
+      conversationEnded(here, { ...here, host: "remote", orchestrator: "o9" }),
+    ).toBeUndefined();
+  });
+
+  it("drops the ended conversation's briefings and keeps the rest", () => {
+    const old = ask("default", "o1", 0);
+    const older = ask("default", "o1", 1);
+    const other = ask("api", "o9", 2);
+    const list = [old, older, other];
+    expect(withoutConversation(list, "o1")).toEqual([other]);
+    // Nothing of it kept: the same list back, so nothing redraws.
+    expect(withoutConversation(list, "o7")).toBe(list);
+  });
+
+  it("never brings back a briefing whose answer came after its conversation ended", () => {
+    const asked = ask("default", "o1", 0);
+    const fresh = ask("default", "o2", 1);
+    const after = withoutConversation([asked, fresh], "o1");
+    const answered = updateBriefing(after, { ...asked, briefing });
+    expect(answered).toBe(after);
+    expect(answered).toEqual([fresh]);
+    // One still kept takes its answer in place.
+    const kept = updateBriefing([asked, fresh], { ...asked, briefing });
+    expect(kept.map((b) => b.id)).toEqual([asked.id, fresh.id]);
+    expect(kept[0].briefing).toBe(briefing);
   });
 });
 

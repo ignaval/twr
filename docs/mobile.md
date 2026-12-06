@@ -126,7 +126,8 @@ anywhere but a button is Quiet. The sheet asks the screen to stay awake where th
 offers it (the Screen Wake Lock API; Android's web view may not, and the screen then sleeps
 as usual); the phone can't tell headphones, so the sheet says nothing about them. **Catch me
 up** beside Talk asks for a [briefing](voice.md#briefings) of the workspace: it shows in the
-conversation, a row per worker that opens its peek, and is read aloud while the Talk row is a
+conversation (until a new orchestrator conversation starts), a row per worker that opens its
+peek, and is read aloud while the Talk row is a
 small voice bar (the line said, **Quiet** and **Skip ›**). **Dictate** keeps its place in the
 row for a keyboard or a screen reader. **⌨ Type** shows the message box and the voice dock
 below.
