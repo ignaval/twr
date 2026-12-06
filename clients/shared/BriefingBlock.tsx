@@ -10,10 +10,11 @@ import {
   Loader,
   Moon,
   Newspaper,
+  Play,
   Repeat2,
   SkipForward,
+  Square,
   Volume2,
-  VolumeX,
   XCircle,
 } from "lucide-react";
 import { createContext, useContext, type ReactNode } from "react";
@@ -121,7 +122,7 @@ export function BriefingBlock({
               title="Quiet (say “stop”)"
               onClick={() => onControl("quiet")}
             >
-              <VolumeX size={14} aria-hidden="true" />
+              <Square size={14} aria-hidden="true" />
             </button>
           </span>
         ) : (
@@ -134,7 +135,7 @@ export function BriefingBlock({
               title="Read it aloud again"
               onClick={onRead}
             >
-              <Volume2 size={14} aria-hidden="true" />
+              <Play size={14} aria-hidden="true" />
             </button>
           )
         )}
