@@ -1,4 +1,4 @@
-import { VolumeX } from "lucide-react";
+import { Square } from "lucide-react";
 import type { DesktopAPI, Json } from "./types";
 import {
   quietSpeaker,
@@ -31,7 +31,7 @@ export function SpeakingIndicator({
       title="Reading a reply aloud · Quiet stops it"
       onClick={() => void quietSpeaker(host, rpc, speaker.info).catch(onError)}
     >
-      <VolumeX size={14} aria-hidden="true" />
+      <Square size={14} aria-hidden="true" />
       <span>Quiet</span>
     </button>
   );

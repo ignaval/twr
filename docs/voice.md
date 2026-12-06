@@ -370,6 +370,11 @@ or through the time to confirm.
 The briefing shows in the orchestrator's conversation as a block of its own, kept for this
 session only (never written to the hub), newest at the bottom: the summary, then a row per
 worker with its state as an icon and a word (Needs you, Working, Failed, Finished, Idle).
+It belongs to the conversation it was asked in: when a new orchestrator conversation starts
+(`/clear`, `twr orchestrator reset`, or a switch with `twr orchestrator use`, from this app or
+any other client), the earlier briefings are cleared from it, one being read stops, and one
+whose answer comes after is neither shown nor read. Another workspace or hub ends nothing:
+its briefings are there again when you go back.
 A row opens that worker's drawer. It is read aloud on this device even with live reading off:
 the summary, then each line, the row being read marked (and announced as current); **Skip**,
 **Repeat** and **Quiet**, as buttons on the block or said ("skip", "repeat", "stop"), act on

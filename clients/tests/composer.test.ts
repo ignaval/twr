@@ -1762,6 +1762,11 @@ describe("reading aloud away from the conversation", () => {
     await app().settle();
     expect(app().all(".thread-grid")).toHaveLength(1);
     expect(app().all(".voice-dock")).toHaveLength(0);
+    expect(
+      app()
+        .find(".topbar .speaking-indicator")
+        .querySelector("svg.lucide-square"),
+    ).toBeTruthy();
     await app().click(app().find(".topbar .speaking-indicator"));
     expect(ops).toContain("silence");
     await speaking(false);
@@ -4770,6 +4775,123 @@ describe("the phone's single screen", () => {
     await app().settle();
     expect(app().all(".attention-dock.expanded")).toHaveLength(0);
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+  });
+
+  it("clears briefings when a reset or switch starts a new orchestrator conversation", async () => {
+    const said: string[] = [];
+    let briefings = 0;
+    mounted = await mount({
+      phone: true,
+      voice: true,
+      // Each line is still being said: the first briefing is mid-read at the reset.
+      nativeSay: (text) => {
+        said.push(text);
+        return new Promise(() => {});
+      },
+      rpc: (method) => {
+        if (method !== "briefing") return undefined;
+        briefings++;
+        return Promise.resolve({
+          workspace: "default",
+          kind: "catch_up",
+          generated_at: `2026-12-04T10:0${briefings}:00Z`,
+          summary: `Briefing ${briefings}.`,
+          lines: [
+            {
+              thread: "w1",
+              thread_name: "web",
+              state: "working",
+              text: "web is working.",
+            },
+          ],
+          counts: { waiting: 0, working: 1, failed: 0, finished: 0, idle: 0 },
+        });
+      },
+    });
+    // The transcript's rows are drawn by a virtualizer this DOM gives no size, so the
+    // conversation's rows show by its empty state: there while it has none.
+    const empty = () =>
+      app()
+        .all(".content-column .empty")
+        .some((n) => n.textContent.includes("What are we building?"));
+    const reading = () =>
+      app()
+        .all(".phone-mini-voice")
+        .map((n) => n.querySelector(".phone-mini-line")?.textContent);
+    const catchUp = () =>
+      app().click(app().find(".phone-voice-side", "Catch me up"));
+    expect(empty()).toBe(true);
+    await catchUp();
+    // The briefing is the conversation's one row, and is being read.
+    expect(empty()).toBe(false);
+    expect(said).toEqual(["Briefing 1."]);
+    expect(reading()).toEqual(["“Briefing 1.”"]);
+    // A reset (`/clear`, `twr orchestrator reset`) or switch, here or from another client:
+    // the orchestrator is a new thread, its conversation a new one.
+    await app().live("default", [
+      thread({ id: "orch-new", name: "orchestrator", is_orchestrator: true }),
+      ...views.default.filter((t) => !t.is_orchestrator),
+    ]);
+    expect(empty()).toBe(true);
+    // The one being read stopped, its bar gone, and nothing more of it said.
+    expect(reading()).toEqual([]);
+    expect(said).toEqual(["Briefing 1."]);
+    // One asked in the new conversation shows and reads as before.
+    await catchUp();
+    expect(empty()).toBe(false);
+    expect(said).toEqual(["Briefing 1.", "Briefing 2."]);
+    expect(reading()).toEqual(["“Briefing 2.”"]);
+    // Another update of the same orchestrator keeps it.
+    await app().live("default", [
+      thread({ id: "orch-new", name: "orchestrator", is_orchestrator: true }),
+      ...views.default.filter((t) => !t.is_orchestrator),
+    ]);
+    expect(empty()).toBe(false);
+    expect(reading()).toEqual(["“Briefing 2.”"]);
+  });
+
+  it("drops a briefing whose answer comes after the orchestrator conversation was reset", async () => {
+    const said: string[] = [];
+    let answer!: (value: Json) => void;
+    mounted = await mount({
+      phone: true,
+      voice: true,
+      nativeSay: (text) => {
+        said.push(text);
+        return new Promise(() => {});
+      },
+      rpc: (method) =>
+        method === "briefing"
+          ? new Promise<Json>((resolve) => (answer = resolve))
+          : undefined,
+    });
+    const empty = () =>
+      app()
+        .all(".content-column .empty")
+        .some((n) => n.textContent.includes("What are we building?"));
+    await app().click(app().find(".phone-voice-side", "Catch me up"));
+    // Asked: its block waits for the hub's answer.
+    expect(empty()).toBe(false);
+    await app().live("default", [
+      thread({ id: "orch-new", name: "orchestrator", is_orchestrator: true }),
+      ...views.default.filter((t) => !t.is_orchestrator),
+    ]);
+    expect(empty()).toBe(true);
+    await app().act(async () =>
+      answer({
+        workspace: "default",
+        kind: "catch_up",
+        generated_at: "2026-12-04T10:01:00Z",
+        summary: "Late.",
+        lines: [],
+        counts: { waiting: 0, working: 0, failed: 0, finished: 0, idle: 0 },
+      }),
+    );
+    await app().settle();
+    // Neither shown in the new conversation nor read.
+    expect(empty()).toBe(true);
+    expect(said).toEqual([]);
+    expect(app().all(".phone-mini-voice")).toHaveLength(0);
   });
 
   it("starts hands-free only at a tap that stays on Talk", async () => {

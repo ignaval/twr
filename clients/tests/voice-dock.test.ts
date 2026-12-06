@@ -403,6 +403,10 @@ describe("the dock on screen", () => {
     // The orb and the words are inside it: the whole row is the target.
     expect(quiet.querySelector(".voice-orb")).not.toBeNull();
     expect(quiet.querySelector(".voice-dock-text")).not.toBeNull();
+    // Quiet stops playback: a stop icon, not a mute one.
+    expect(
+      quiet.querySelector(".voice-dock-key svg.lucide-square"),
+    ).not.toBeNull();
     // Stop hands-free stays a separate button beside it.
     expect(quiet.querySelector("[data-voice-hands-free]")).toBeNull();
     expect(dock.find("[data-voice-hands-free]")).not.toBeNull();

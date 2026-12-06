@@ -179,8 +179,13 @@ import { VoiceDock, voiceAvailable } from "./VoiceDock";
 import { BriefingContext, type BriefingEnv } from "./BriefingBlock";
 import {
   askBriefing,
+  briefingsOf,
   briefingSpeech,
+  conversationEnded,
+  updateBriefing,
   withBriefing,
+  withoutConversation,
+  type BriefingConversation,
   type LocalBriefing,
 } from "./briefing";
 import { localSpeech, playChime } from "./localSpeech";
@@ -3015,9 +3020,10 @@ export default function App({
         onCancel={cancelApproval}
       />
     );
-  // Briefings: kept for this session, each workspace's own, newest last; never sent to the
-  // hub's conversation. Read aloud on this device even with live reading off.
-  const [briefings, setBriefings] = useState<LocalBriefing[]>([]);
+  // Briefings: kept for this session, each in the orchestrator conversation it was asked in,
+  // newest last; never sent to the hub's conversation. Read aloud on this device even with
+  // live reading off.
+  const [briefings, setBriefings] = useState<readonly LocalBriefing[]>([]);
   const [briefingSaid, setBriefingSaid] = useState("");
   /** When each workspace's last Catch me up was made: the next one says what finished since. */
   const caughtUp = useRef<Record<string, string>>({});
@@ -3039,6 +3045,28 @@ export default function App({
   useEffect(() => {
     briefingScope.current++;
   }, [hostId, workspace, connected]);
+  // A new orchestrator conversation (a reset or `/clear`, a switch with `twr orchestrator
+  // use`, here or from another client): the old one's briefings go with it, one being read
+  // stops, and one still waiting for its answer is neither shown nor read.
+  const briefingConversation = useRef<BriefingConversation>(undefined);
+  useEffect(() => {
+    const now = { host: hostId, workspace, orchestrator: orchestrator?.id };
+    const before = briefingConversation.current;
+    const ended = conversationEnded(before, now);
+    // A moment with no orchestrator known (a view being loaded) keeps the last one's place.
+    if (
+      now.orchestrator ||
+      before?.host !== hostId ||
+      before?.workspace !== workspace
+    )
+      briefingConversation.current = now;
+    if (!ended) return;
+    briefingScope.current++;
+    // Only a briefing of the conversation that ended can be under way: another workspace's
+    // or hub's stopped when it changed, and the new conversation's has not been asked yet.
+    if (ownVoice.state.kind === "briefing") ownVoice.stop();
+    setBriefings((old) => withoutConversation(old, ended));
+  }, [hostId, workspace, orchestrator?.id, ownVoice]);
   /** A briefing asked before the hub was connected (the tray's Catch Me Up as twr starts,
    * a notification's Brief me): asked once it is, on the workspace it was meant for. */
   const [pendingBriefing, setPendingBriefing] = useState<{
@@ -3059,7 +3087,10 @@ export default function App({
       setNeedsYou(false);
       setDestination(undefined);
       const scope = briefingScope.current;
-      const asked = askBriefing(kind, workspace);
+      const asked = askBriefing(kind, {
+        workspace,
+        orchestrator: orchestrator?.id,
+      });
       setBriefings((old) => withBriefing(old, asked));
       const since =
         kind === "catch_up" ? caughtUp.current[workspace] : undefined;
@@ -3068,10 +3099,11 @@ export default function App({
           kind,
           ...(since ? { since } : {}),
         })) as unknown as Briefing;
-        // Another hub or workspace meanwhile: this one is not read over it.
+        // Another hub, workspace or orchestrator conversation meanwhile: this one is not
+        // read over it (and, its conversation ended, not shown either).
         if (scope !== briefingScope.current) {
           setBriefings((old) =>
-            withBriefing(old, {
+            updateBriefing(old, {
               ...asked,
               error: "Not read: the workspace changed meanwhile.",
             }),
@@ -3081,16 +3113,16 @@ export default function App({
         if (kind === "catch_up" && typeof result.generated_at === "string")
           caughtUp.current[workspace] = result.generated_at;
         const done = { ...asked, briefing: result };
-        setBriefings((old) => withBriefing(old, done));
+        setBriefings((old) => updateBriefing(old, done));
         setBriefingSaid(`Briefing: ${result.summary}`);
         readBriefing(done);
       } catch (e) {
         setBriefings((old) =>
-          withBriefing(old, { ...asked, error: errorMessage(e) }),
+          updateBriefing(old, { ...asked, error: errorMessage(e) }),
         );
       }
     },
-    [connected, workspace, rpc, readBriefing, approvals],
+    [connected, workspace, orchestrator?.id, rpc, readBriefing, approvals],
   );
   useEffect(() => {
     if (!pendingBriefing) return;
@@ -3110,8 +3142,8 @@ export default function App({
   }, [pendingBriefing, connected, workspace, brief, fail]);
   catchUpRef.current = (target?: string) => void brief("catch_up", target);
   const shownBriefings = useMemo(
-    () => briefings.filter((b) => b.workspace === workspace),
-    [briefings, workspace],
+    () => briefingsOf(briefings, workspace, orchestrator?.id),
+    [briefings, workspace, orchestrator?.id],
   );
   const briefingEnv = useMemo<BriefingEnv>(
     () => ({

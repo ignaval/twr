@@ -369,7 +369,10 @@ describe("a briefing in the conversation", () => {
     expect(b.find(".briefing-meta").textContent).toContain("6 threads");
     await b.click(b.find("button.briefing-open", "auth"));
     expect(b.opened).toEqual(["w2"]);
-    await b.click(b.find('[aria-label="Read the briefing aloud"]'));
+    // Reading aloud is playback: a play icon, not a speaker (that is a volume control).
+    const readAgain = b.find('[aria-label="Read the briefing aloud"]');
+    expect(readAgain.querySelector("svg.lucide-play")).toBeTruthy();
+    await b.click(readAgain);
     expect(b.read()).toBe(1);
   });
   it("marks the line being read, with Skip, Repeat and Quiet", async () => {
@@ -388,5 +391,11 @@ describe("a briefing in the conversation", () => {
     ])
       await b.click(b.find(`[aria-label="${label}"]`));
     expect(b.controls).toEqual(["skip", "repeat", "quiet"]);
+    // Quiet stops playback: a stop icon, not a mute one.
+    expect(
+      b
+        .find('[aria-label="Quiet: stop reading the briefing"]')
+        .querySelector("svg.lucide-square"),
+    ).toBeTruthy();
   });
 });
