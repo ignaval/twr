@@ -111,6 +111,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      # Gradle's dependencies come from a cache (written by runs on dev, read by pull
+      # requests), not from Maven Central on every run: a cold download of every plugin and
+      # library from GitHub's shared runners gets refused with 429 Too Many Requests.
+      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
       - name: Build the mobile UI and sync it into the native projects
         working-directory: clients
         run: |

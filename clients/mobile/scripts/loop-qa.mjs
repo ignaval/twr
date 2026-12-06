@@ -2729,12 +2729,15 @@ exit 1
       { what: "boxer's chip" },
     );
     await inspect("boxer");
+    // Measured once the loop's details (`loop.get`) are in: their Runs on row, above the
+    // controls, comes a moment after the status does, and would move them by itself. What is
+    // compared is the box going away, as loops-integration.mjs measures it on the desktop.
     const running = await run.until(
       "async (a, lq) => { const l = await (" +
         LOOPS +
-        ")(a, lq); return l && /waiting on the review$/.test(l.status) && l; }",
+        ")(a, lq); return l && /waiting on the review$/.test(l.status) && /^Runs on /.test(l.facts) && l; }",
       {},
-      { what: "the loop waits on its review" },
+      { what: "the loop waits on its review, its details in" },
     );
     await stopRunner();
     await poll(
