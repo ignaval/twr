@@ -52,7 +52,10 @@ a code once.
 On iOS or Android, choose **Pair a hub → Scan QR code**, confirm the hub/device
 names, and pair. You can still enter the address and code manually: a hub's address or
 IP (with `:port` if it isn't 47321) pairs by its key, checked against the code before the
-code is sent; an `https://` address pairs in certificate mode. The scanner
+code is sent; an `https://` address pairs in certificate mode, and against a hub with its
+own key (whose certificate no phone trusts) the app says to type the address without
+`https://` or scan the QR code instead of showing the TLS error. Errors show in the form,
+beside its buttons. The scanner
 uses native camera capture; Android keeps its minimum API level at 24.
 
 Under **Connect to another computer**, paste that invitation (the link, or either

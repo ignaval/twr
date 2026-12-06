@@ -198,7 +198,18 @@ public final class TwrTransportPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionTa
                 let id = UUID().uuidString; record["url"] = url.absoluteString; record["name"] = call.getString("hubName") ?? "My hub"
                 try insertHub(id, record)
                 call.resolve(metadata(id, record))
-            } catch { reject(call, error) }
+            } catch { reject(call, Self.untrustedCertificate(error) ?? error) }
+        }
+    }
+    /// Certificate mode against a hub whose certificate the system doesn't trust (a twr
+    /// gateway's own key, any self-signed one): said in words, with the code the web layer
+    /// words with the typed address (shared/pair-form.ts).
+    private static func untrustedCertificate(_ error: Error) -> Failure? {
+        guard let failure = error as? URLError else { return nil }
+        switch failure.code {
+        case .serverCertificateUntrusted, .serverCertificateHasUnknownRoot, .serverCertificateHasBadDate, .serverCertificateNotYetValid, .secureConnectionFailed:
+            return Failure("This hub's certificate isn't one this device trusts. A hub twr set up pairs by its key: type its address without https://, or scan its QR code.", code: "CERT_UNTRUSTED")
+        default: return nil
         }
     }
     /// Races the invitation's routes with its pin, then pairs on the winner.
