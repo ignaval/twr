@@ -91,6 +91,7 @@ Any other refusal (403, a 5xx while the hub is busy) and network loss keep
 retrying with backoff, up to 30 seconds apart.
 
 Validation: `npm test -- tests/connections.test.ts tests/desktop-remote.test.ts
- tests/gateway-setup.test.ts tests/desktop-inbox.test.ts tests/mobile-transport.test.ts`.
+ tests/gateway-setup.test.ts tests/desktop-inbox.test.ts tests/mobile-transport.test.ts
+ tests/remote-hub-voice.test.ts`.
 Native camera checks require an actual camera-enabled iOS/Android device; the
 manual code path works in simulators.

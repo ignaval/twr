@@ -694,6 +694,15 @@ utterance's words, which the app finds in the message it shows. A speaker withou
 (an older `twr`) gets the start of that message from the conversation instead. Never text
 from a permission prompt.
 
+When the desktop app shows a remote hub ([remote-clients.md](remote-clients.md)), the dock is
+there too, and the work is split. The microphone, recognition (this computer's speech
+model), read-backs of spoken approvals, briefings said aloud and the read-aloud voice stay on
+this computer, as does **Listen while speaking** (`[voice] listen_while_speaking` in this
+computer's config). What is said to a hub goes to the hub shown: messages, `voice.session`,
+`voice.listen` and `voice.confirm`, `briefing`. This computer's speaker registers with this
+computer's hubs only, so it is not used there: the dock has no read-aloud control, and
+hands-free sends what you say without reading the replies aloud.
+
 `twr speak --control stdio` is how any program can drive a speaker: controls on stdin, one per
 line (`pause`, `resume`, `stop`, `skip`, `quit`; anything else is ignored; `stop` also ends a
 followed answer on the hub, which sends nothing more of it), and what it plays
@@ -766,6 +775,8 @@ listening.
   hands-free session may hear twr: its own voice is dropped when recognized as such, but
   headphones are the reliable way.
 - The TUI has no microphone: voice mode is in the desktop and mobile apps.
+- The desktop app on a remote hub doesn't read replies aloud: its speaker can't register
+  with that hub ([Where it plays](#where-it-plays)).
 - Phones listen only in the foreground unless **Keep voice on in the background** is on, and
   then only for a hands-free session started on screen: locking the screen or switching apps
   ends any other session, and nothing starts listening in the background. Reading aloud goes
