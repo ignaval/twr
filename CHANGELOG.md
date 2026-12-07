@@ -20,6 +20,12 @@ All notable changes to twr are recorded here. The format is based on [Keep a Cha
 
 - In the desktop and phone apps, buttons that start or stop reading aloud show play and stop icons instead of a speaker and a muted speaker, which read as volume controls: a message's and a briefing's read aloud (play), and Quiet in the voice dock, the phone's Talk row and voice bar, a briefing's header and the window header (stop). The speaker icons stay where they mean a speaker: the header's automatic reading on/off switch, Settings › Speakers, and the reading status.
 
+### Fixed
+
+- Pairing a phone with an `https://` address of a hub that pairs by its key (a hub twr set up itself, with no certificate of yours) no longer shows the TLS stack's error (`java.security.cert.CertPathValidatorException: Trust anchor for certification path not found.` on Android): the phone says the hub's certificate isn't one it trusts, that such a hub pairs by its key, and the address to type without `https://` (or to scan its QR code). iOS says the same instead of its SSL error ([mobile.md](docs/mobile.md#pairing-a-phone)).
+- The phone's pairing form shows a scan's or a pairing's error in the form, beside its buttons, not at the top of the page where a scrolled form hid it, so a QR code that can't be read no longer looks like nothing happened.
+- On Android, a QR scan that finishes after the system stopped twr while the camera was open now reaches the pairing form when twr comes back (Capacitor's `appRestoredResult`), instead of being lost.
+
 ## [0.7.0] - 2026-11-25
 
 Pair a phone with a hub on any computer, a server over SSH included, with no certificate or domain: `twr phone` shows a QR code, and the phone pins the hub's own key. Rename or delete any workspace, `default` included, and choose which one is the default, from the command line or the TUI's new workspace menu. The hub tells you when its machine loses its internet connection instead of calling its threads stalled. `twr relay serve` runs a twr relay, which hubs and phones will use in a later release. Also text-size shortcuts and a working cursor in the desktop and phone apps, workers' updates drawn in their own boxes, and shorter delete cards.

@@ -4,6 +4,7 @@
  */
 import type { PairRequest } from "./remote";
 import {
+  DEFAULT_PORT,
   displayCode,
   displayRoute,
   normalizeCode,
@@ -131,11 +132,76 @@ export function requestFromAddress(
   return { ...base, address: address.trim(), code: normalizeCode(code)! };
 }
 
+/** The reject code the native layers give when certificate mode meets a certificate the
+ * system doesn't trust (TwrTransportPlugin on Android and iOS). */
+export const CERT_UNTRUSTED = "CERT_UNTRUSTED";
+
+/** Whether `error` is certificate mode refusing the hub's certificate: the native code, or
+ * the TLS stack's own words from a build that passes them through (Android's
+ * `CertPathValidatorException: Trust anchor for certification path not found`, Node's
+ * self-signed errors, iOS's `NSURLErrorServerCertificate…`). */
+export function isUntrustedCertificate(error: unknown): boolean {
+  if ((error as { code?: unknown } | null)?.code === CERT_UNTRUSTED)
+    return true;
+  return /CERT_UNTRUSTED|Trust anchor for certification path|CertPathValidatorException|self[- ]signed certificate|unable to verify the first certificate|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|ServerCertificate(?:Untrusted|HasUnknownRoot)|certificate for this server is invalid/i.test(
+    errorMessage(error),
+  );
+}
+
+/** The address to type instead of an `https://` one: its host, and `:port` unless 47321. */
+export function pinnedAddressFor(address: string): string | undefined {
+  if (!isCertificateAddress(address)) return undefined;
+  let url: URL;
+  try {
+    url = new URL(address.trim());
+  } catch {
+    return undefined;
+  }
+  if (!url.hostname) return undefined;
+  const port =
+    url.port && url.port !== String(DEFAULT_PORT) ? `:${url.port}` : "";
+  return `${url.hostname}${port}`;
+}
+
+/** Certificate mode against a hub whose certificate this device doesn't trust: most often
+ * a hub twr set up itself, which pairs by its key, not by a certificate. */
+export function untrustedCertificateText(address?: string): string {
+  const typed = address && pinnedAddressFor(address);
+  return `This hub's certificate isn't one this device trusts, so it can't pair by its https:// address. A hub twr set up itself pairs by its key: ${
+    typed
+      ? `enter ${typed} as the address (without https://)`
+      : "enter its address without https://"
+  }, or scan its QR code.`;
+}
+
 /** A pairing or connection error as the forms say it: machine tokens off, and the
- * three cases the contract names explained. */
-export function pairErrorText(error: unknown): string {
+ * three cases the contract names explained. `address`: the typed hub address, when the
+ * error came from pairing with one. */
+export function pairErrorText(error: unknown, address?: string): string {
+  if (isUntrustedCertificate(error)) return untrustedCertificateText(address);
   const text = errorMessage(error);
   if (/PIN_MISMATCH/.test(text))
     return `${text.replace(/PIN_MISMATCH:\s*/g, "")} If the hub's key was reset (twr phone rekey), forget it here and pair again.`;
   return text.replace(/^(?:Error:\s*)?(?:BAD_CODE|UNREACHABLE):\s*/, "");
+}
+
+/** What a QR scan that finished after Android restored the app carries (Capacitor's
+ * `appRestoredResult`): the scanned text, or undefined when the event is another plugin's,
+ * a cancelled scan or a failed one. Android may stop the app while the camera is open; the
+ * scan's result then reaches no waiting call, only this event. */
+export function restoredScan(event: {
+  pluginId?: string;
+  methodName?: string;
+  success?: boolean;
+  data?: unknown;
+}): string | undefined {
+  if (
+    event.pluginId !== "TwrTransport" ||
+    event.methodName !== "scanInvitation" ||
+    !event.success
+  )
+    return undefined;
+  const invitation = (event.data as { invitation?: unknown } | undefined)
+    ?.invitation;
+  return typeof invitation === "string" && invitation ? invitation : undefined;
 }

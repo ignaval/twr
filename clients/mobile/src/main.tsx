@@ -37,6 +37,7 @@ import {
   pairErrorText,
   requestFromAddress,
   requestFromInvitation,
+  restoredScan,
 } from "../../shared/pair-form";
 import {
   LINK_PREFIX,
@@ -309,8 +310,21 @@ function Mobile() {
     const listener = NativeApp.addListener("appUrlOpen", ({ url }) =>
       open(url),
     );
+    // Android may stop the app while the QR scanner is open; the scan then comes back
+    // with the restored app, not to the call that opened the camera.
+    const restored = NativeApp.addListener("appRestoredResult", (event) => {
+      const text = restoredScan(event);
+      if (!text) return;
+      try {
+        setIncoming(parseInvitation(text));
+      } catch (error) {
+        setPairing(true);
+        setError(pairErrorText(error));
+      }
+    });
     return () => {
       void listener.then((handle) => handle.remove());
+      void restored.then((handle) => handle.remove());
     };
   }, []);
   useEffect(() => {
@@ -500,7 +514,9 @@ function Mobile() {
       setPairing(false);
       await connect(hub);
     } catch (e) {
-      setError(pairErrorText(e));
+      setError(
+        pairErrorText(e, scanned?.version === 2 ? undefined : pairAddress),
+      );
     } finally {
       setBusy(false);
     }
@@ -725,7 +741,7 @@ function Mobile() {
         Follow your work, answer requests, and talk to your threads wherever you
         are.
       </p>
-      {error && (
+      {error && !pairing && (
         <p role="alert" className="error-banner">
           {error}
         </p>
@@ -889,6 +905,13 @@ function Mobile() {
               }
             />
           </label>
+          {/* In the form, beside its buttons: a scan's or a pairing's error, where the
+              person is looking, not at the top of a scrolled page. */}
+          {error && (
+            <p role="alert" className="error-banner">
+              {error}
+            </p>
+          )}
           <div className="button-row">
             <button
               type="button"

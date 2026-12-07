@@ -1,5 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { encodeInvitation, parseInvitation } from "../shared/connections";
+import { readFileSync } from "node:fs";
+import {
+  encodeInvitation,
+  invitationText,
+  parseInvitation,
+} from "../shared/connections";
+import {
+  CERT_UNTRUSTED,
+  addressProblem,
+  invitationAddresses,
+  invitationCode,
+  invitationHubName,
+  isUntrustedCertificate,
+  pairErrorText,
+  pinnedAddressFor,
+  requestFromAddress,
+  requestFromInvitation,
+  restoredScan,
+} from "../shared/pair-form";
+import { displayRoute } from "../shared/phone-pairing";
 import { gatewayUrl } from "../desktop/remote-transport";
 import {
   fieldsFromInvitation,
@@ -249,5 +268,128 @@ describe("details entered by hand", () => {
       error: pairFieldProblem({ ...manual, code: "abc" }),
       manual: false,
     });
+  });
+});
+
+describe("pairing a phone with a LAN hub (Android reports)", () => {
+  // What `twr phone` puts in its QR code: the version 2 JSON without `iroh` and `scopes`
+  // (crates/twr-tui/src/qr.rs, invitation_text), with a LAN hub's routes.
+  const scannedText = JSON.stringify({
+    type: "twr-pair",
+    version: 2,
+    id: "f2334c6b-2a07-4224-b5af-3e6a1a8ea3e3",
+    name: "xps-13",
+    pin: "r0tig_XENd_ie7YbQSmryIJrS4852XuQnRFFjX4xqs0",
+    code: "ABCDEFGHJK23",
+    expiresAt: now + 300_000,
+    routes: [
+      "tls:192.168.68.108:47321",
+      "tls:[fdce:238e:15ee:2463:538:9db0:a81:5803]:47321",
+    ],
+  });
+  it("reads the QR code of `twr phone` into the invitation the form confirms", () => {
+    const scanned = parseInvitation(scannedText);
+    expect(scanned).toMatchObject({
+      version: 2,
+      id: "f2334c6b-2a07-4224-b5af-3e6a1a8ea3e3",
+      code: "ABCDEFGHJK23",
+      scopes: [],
+    });
+    expect(invitationHubName(scanned)).toBe("xps-13");
+    expect(invitationCode(scanned)).toBe("ABCD-EFGH-JK23");
+    expect(invitationAddresses(scanned).map(displayRoute)).toEqual([
+      "192.168.68.108:47321",
+      "[fdce:238e:15ee:2463:538:9db0:a81:5803]:47321",
+    ]);
+    expect(
+      requestFromInvitation(scanned, { name: "Android", hubName: "xps-13" }),
+    ).toMatchObject({
+      pin: "r0tig_XENd_ie7YbQSmryIJrS4852XuQnRFFjX4xqs0",
+      gatewayId: "f2334c6b-2a07-4224-b5af-3e6a1a8ea3e3",
+      code: "ABCDEFGHJK23",
+    });
+    // The link form, as a tapped link or the system camera opens it.
+    expect(parseInvitation(invitationText(scanned))).toEqual(scanned);
+  });
+  it("takes a scan that comes back after Android restored the app", () => {
+    const event = {
+      pluginId: "TwrTransport",
+      methodName: "scanInvitation",
+      success: true,
+      data: { invitation: scannedText },
+    };
+    expect(restoredScan(event)).toBe(scannedText);
+    expect(restoredScan({ ...event, success: false })).toBeUndefined();
+    expect(restoredScan({ ...event, pluginId: "Camera" })).toBeUndefined();
+    expect(restoredScan({ ...event, methodName: "pair" })).toBeUndefined();
+    expect(restoredScan({ ...event, data: {} })).toBeUndefined();
+  });
+  it("pairs a plain host or IP address by the hub's key", () => {
+    const names = { name: "Android", hubName: "xps-13" };
+    for (const address of [
+      "192.168.68.108",
+      " 192.168.68.108:47321 ",
+      "xps-13.local",
+    ]) {
+      expect(addressProblem(address, "ABCD-EFGH-JK23"), address).toBe(
+        undefined,
+      );
+      expect(
+        requestFromAddress(address, "abcd-efgh-jk23", names),
+      ).toMatchObject({ address: address.trim(), code: "ABCDEFGHJK23" });
+    }
+    expect(
+      requestFromAddress("https://192.168.68.108:47321", "legacy-code", names),
+    ).toMatchObject({ url: "https://192.168.68.108:47321" });
+  });
+  it("leaves the phone's address field to the form's own check, not the browser's URL one", () => {
+    // `type="url"` made the WebView refuse `192.168.68.108` with "Please enter a URL".
+    const source = readFileSync(
+      new URL("../mobile/src/main.tsx", import.meta.url),
+      "utf8",
+    );
+    const form = source.slice(source.indexOf('<form className="pair-form"'));
+    expect(form.slice(0, form.indexOf("</form>"))).not.toMatch(/type="url"/);
+  });
+  it("says a certificate this device doesn't trust in words, with the address to type", () => {
+    const android = Object.assign(
+      new Error(
+        "javax.net.ssl.SSLHandshakeException: java.security.cert.CertPathValidatorException: Trust anchor for certification path not found.",
+      ),
+      { code: undefined },
+    );
+    const native = Object.assign(new Error("The certificate isn't trusted"), {
+      code: CERT_UNTRUSTED,
+    });
+    for (const error of [android, native]) {
+      expect(isUntrustedCertificate(error)).toBe(true);
+      const text = pairErrorText(error, "https://192.168.68.108:47321");
+      expect(text).toMatch(/pairs by its key/);
+      expect(text).toMatch(/enter 192\.168\.68\.108 as the address/);
+      expect(text).toMatch(/scan its QR code/);
+      expect(text).not.toMatch(/java|Exception|Trust anchor/);
+    }
+    expect(pairErrorText(native, "https://box.example:8443")).toMatch(
+      /enter box\.example:8443 as/,
+    );
+    expect(pairErrorText(native, "https://[2001:db8::5]:47321")).toMatch(
+      /enter \[2001:db8::5\] as/,
+    );
+    expect(pairErrorText(native)).toMatch(
+      /enter its address without https:\/\//,
+    );
+    expect(pinnedAddressFor("192.168.68.108")).toBeUndefined();
+    // Node's and iOS's words for the same thing.
+    for (const message of [
+      "self-signed certificate",
+      "unable to verify the first certificate",
+      "NSURLErrorServerCertificateUntrusted",
+    ])
+      expect(isUntrustedCertificate(new Error(message)), message).toBe(true);
+    // Other errors keep their words.
+    expect(isUntrustedCertificate(new Error("unreachable"))).toBe(false);
+    expect(pairErrorText(new Error("UNREACHABLE: timed out"))).toBe(
+      "timed out",
+    );
   });
 });
