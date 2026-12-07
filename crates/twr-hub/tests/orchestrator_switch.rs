@@ -19,7 +19,7 @@ use tokio::time::timeout;
 use twr_adapters::fake::FakeAdapter;
 use twr_adapters::pty::PtyAdapter;
 use twr_core::adapter::{
-    Adapter, AdapterCmd, AdapterEvent, AdapterHandle, AdapterInfo, SpawnConfig, Tier,
+    Adapter, AdapterCmd, AdapterEvent, AdapterHandle, AdapterInfo, Answer, SpawnConfig, Tier,
 };
 use twr_core::config::Config;
 use twr_core::event::*;
@@ -1073,6 +1073,80 @@ async fn a_switch_hands_the_summary_and_the_conversation_over() {
     hub.say("and the deploys?", None, &tui()).await.unwrap();
     let (prompt, _) = codex.next_turn().await;
     assert_eq!(prompt, "and the deploys?");
+    hub.shutdown().await;
+}
+
+/// After a switch (a handoff turn first), the new orchestrator's delete card answered by the
+/// user is said in its next user turn's background facts: the handoff turn is no delivery
+/// watermark, and the card is the hub thread's, not a worker's.
+#[tokio::test]
+async fn after_a_handoff_the_next_user_turn_is_told_its_delete_card_was_confirmed() {
+    let mut env = Env::new();
+    let hub = env.hub().await;
+    let api = env.worker(&hub, "api").await;
+    let web = env.worker(&hub, "web").await;
+    let mut sub = hub.subscribe_control(0);
+    hub.say("watch the builds", None, &tui()).await.unwrap();
+    let mut claude = env.orch().await;
+    let old = hub.orchestrator_thread().unwrap();
+    let (_, t) = claude.next_turn().await;
+    claude.reply(t, "Watching.");
+    until(&mut sub, |e| e.kind() == "turn.ended" && e.thread == old).await;
+
+    let r = switch(&hub, "codex", Some("o5"), quick()).await;
+    let new = r["thread"].as_str().unwrap().to_string();
+    claude.wait_stopped().await;
+    let mut codex = env.orch().await;
+    let (handoff, t1) = codex.next_turn().await;
+    assert!(handoff.starts_with("[twr handoff]"), "{handoff}");
+    codex.reply(t1, "Got the handoff.");
+    until(&mut sub, |e| e.kind() == "turn.ended" && e.thread == new).await;
+
+    // Turn 2, the user's: the new orchestrator asks to delete both workers.
+    hub.say("delete the finished workers", None, &tui())
+        .await
+        .unwrap();
+    let (_, t2) = codex.next_turn().await;
+    let card = hub
+        .delete_threads(&[api.clone(), web.clone()], &Caller::Orchestrator)
+        .await
+        .unwrap();
+    let attn = card["attn_id"].as_str().unwrap().to_string();
+    codex.reply(t2, "The delete card waits for you.");
+    until(&mut sub, |e| {
+        e.kind() == "turn.ended" && e.thread == new && e.turn == Some(t2)
+    })
+    .await;
+    hub.respond_at(
+        &attn,
+        Answer::new("Delete"),
+        card["revision"].as_u64(),
+        &tui(),
+    )
+    .unwrap();
+    let gone = std::cell::RefCell::new(Vec::new());
+    until(&mut sub, |e| {
+        if e.kind() == "thread.deleted" {
+            gone.borrow_mut().push(e.thread.clone());
+        }
+        [&api, &web].iter().all(|t| gone.borrow().contains(t))
+    })
+    .await;
+
+    hub.say("I clicked Delete", None, &tui()).await.unwrap();
+    let (prompt, t3) = codex.next_turn().await;
+    for part in [
+        format!("Delete card {attn} (api, web): the user confirmed it; it is no longer waiting."),
+        format!("api (thread_id={api}) was deleted"),
+        format!("web (thread_id={web}) was deleted"),
+    ] {
+        assert!(prompt.contains(&part), "{part:?} missing from:\n{prompt}");
+    }
+    assert!(
+        prompt.ends_with("[user message]\nI clicked Delete"),
+        "{prompt}"
+    );
+    codex.end_turn(t3);
     hub.shutdown().await;
 }
 

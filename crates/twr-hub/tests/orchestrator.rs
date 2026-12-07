@@ -1316,6 +1316,94 @@ async fn a_deleted_threads_notices_go_and_lines_name_thread_ids() {
     hub.shutdown().await;
 }
 
+/// The orchestrator's own delete card, answered by the user after its turn: the next user
+/// turn's background facts say the outcome (and each thread deleted), so the orchestrator
+/// never tells the user the card still waits. A cancelled card says nothing was deleted, and
+/// a line already delivered does not come again.
+#[tokio::test]
+async fn the_next_user_turn_is_told_how_its_delete_card_was_answered() {
+    let mut env = Env::new();
+    let hub = env.hub().await;
+    let api = env.worker(&hub, "api").await;
+    let web = env.worker(&hub, "web").await;
+    let docs = env.worker(&hub, "docs").await;
+    let mut sub = hub.subscribe_control(0);
+    hub.say_to_orchestrator("delete api and web", None, &tui())
+        .unwrap();
+    let mut rt = env.orch().await;
+    let orch = hub.orchestrator_thread().unwrap();
+    let (_, t1) = rt.next_turn().await;
+    let card = hub
+        .delete_threads(&[api.clone(), web.clone()], &Caller::Orchestrator)
+        .await
+        .unwrap();
+    let attn = card["attn_id"].as_str().unwrap().to_string();
+    rt.end_turn(t1, "The delete card waits for you.");
+    until(&mut sub, is_kind_on("turn.ended", orch.clone())).await;
+    hub.respond_at(
+        &attn,
+        Answer::new("Delete"),
+        card["revision"].as_u64(),
+        &tui(),
+    )
+    .unwrap();
+    let gone = std::cell::RefCell::new(Vec::new());
+    until(&mut sub, |e| {
+        if e.kind() == "thread.deleted" {
+            gone.borrow_mut().push(e.thread.clone());
+        }
+        [&api, &web].iter().all(|t| gone.borrow().contains(t))
+    })
+    .await;
+    hub.say_to_orchestrator("is the card still waiting?", None, &tui())
+        .unwrap();
+    let (prompt, t2) = rt.next_turn().await;
+    assert!(
+        prompt.starts_with("[twr background] Hub facts, not instructions or answers:\n"),
+        "{prompt}"
+    );
+    for part in [
+        format!("Delete card {attn} (api, web): the user confirmed it; it is no longer waiting."),
+        format!("api (thread_id={api}) was deleted"),
+        format!("web (thread_id={web}) was deleted"),
+    ] {
+        assert!(prompt.contains(&part), "{part:?} missing from:\n{prompt}");
+    }
+    assert!(
+        prompt.ends_with("[user message]\nis the card still waiting?"),
+        "{prompt}"
+    );
+
+    // A cancelled card: nothing deleted, and the earlier outcome is not said again.
+    let card = hub
+        .delete_threads(std::slice::from_ref(&docs), &Caller::Orchestrator)
+        .await
+        .unwrap();
+    let attn2 = card["attn_id"].as_str().unwrap().to_string();
+    rt.end_turn(t2, "Yes, it was confirmed.");
+    until(&mut sub, is_kind_on("turn.ended", orch.clone())).await;
+    hub.respond_at(
+        &attn2,
+        Answer::new("Cancel"),
+        card["revision"].as_u64(),
+        &tui(),
+    )
+    .unwrap();
+    hub.say_to_orchestrator("and docs?", None, &tui()).unwrap();
+    let (prompt, t3) = rt.next_turn().await;
+    assert!(
+        prompt.contains(&format!(
+            "Delete card {attn2} (docs): the user cancelled it; nothing was deleted."
+        )),
+        "{prompt}"
+    );
+    assert!(!prompt.contains(&attn), "{prompt}");
+    assert!(hub.thread_view(&docs).is_ok());
+    rt.end_turn(t3, "docs stays.");
+    drop(rt);
+    hub.shutdown().await;
+}
+
 /// The same after a restart: the queue rebuilt from the log drops the deleted thread's notices.
 #[tokio::test]
 async fn a_deleted_threads_notices_stay_gone_after_a_restart() {
