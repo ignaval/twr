@@ -99,6 +99,22 @@ try {
       secureRead: async (key) => vault.get(key) || null,
       secureWrite: async (key, value) => vault.set(key, value),
       secureDelete: async (key) => vault.delete(key),
+      // This computer's voice (desktop/preload.ts): kept on a remote hub, but for its speaker.
+      voiceStatus: async () => ({ available: true, local: true }),
+      voiceSetup: async () => ({ available: true, local: true }),
+      voiceArm: async () => {},
+      voiceTranscribe: async () => ({ text: "" }),
+      voiceSpeaker: async () => ({
+        running: false,
+        active: false,
+        name: "fixture desktop",
+        playing: false,
+        paused: false,
+        queued: 0,
+      }),
+      voiceSay: async () => "completed",
+      voiceSayStop: async () => {},
+      screenReader: async () => false,
     };
     window.twrRemote = {
       settings: async () => null,
@@ -263,6 +279,21 @@ try {
     .filter({ hasText: "Saved workstation" })
     .waitFor();
   assert.equal(await page.evaluate(() => window.fixtureListeners.size), 1);
+  // The voice dock on the remote hub: this computer's microphone and recognizer, no speaker.
+  const voiceDock = page.getByRole("region", { name: "Voice", exact: true });
+  await voiceDock.waitFor();
+  assert.equal(
+    await voiceDock.getByRole("button", { name: "Hands-free voice" }).count(),
+    1,
+  );
+  assert.deepEqual(
+    await page.evaluate(() => ({
+      transcribe: typeof window.twr.voiceTranscribe,
+      say: typeof window.twr.voiceSay,
+      speaker: typeof window.twr.voiceSpeaker,
+    })),
+    { transcribe: "function", say: "function", speaker: "undefined" },
+  );
   await page.evaluate(() => {
     window.fixtureOldRemote = window.twr;
   });
@@ -275,6 +306,12 @@ try {
     .filter({ hasText: "This computer" })
     .waitFor();
   assert.equal(await page.evaluate(() => window.fixtureListeners.size), 0);
+  // Back on this computer's hub: the dock, and its own speaker, as before.
+  await voiceDock.waitFor();
+  assert.equal(
+    await page.evaluate(() => typeof window.twr.voiceSpeaker),
+    "function",
+  );
   assert.match(
     await page.evaluate(async () => {
       try {
@@ -288,7 +325,7 @@ try {
   );
   assert.deepEqual(errors, []);
   console.log(
-    "Connection UI passed: expiring QR, read-only hub selection, local return, listener cleanup, stale API fencing.",
+    "Connection UI passed: expiring QR, read-only hub selection, voice dock on the remote hub and back, local return, listener cleanup, stale API fencing.",
   );
 } finally {
   await browser?.close();

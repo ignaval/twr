@@ -13,6 +13,7 @@ import type { DesktopAPI } from "../shared/types";
 import type {} from "../shared/connections";
 import { Connections } from "./Connections";
 import { routeRunnerControls } from "./runner-controls";
+import { remoteHubApi } from "./remote-hub-api";
 import { Dialog } from "../shared/ui";
 import { errorMessage } from "../shared/errors";
 import { withLocalUploads } from "../shared/local-uploads";
@@ -166,39 +167,8 @@ function Desktop() {
               throw new Error("Hub switch cancelled");
             // Keep local terminals intact until the destination handshake/bootstrap succeeds.
             if (!previous) await window.twrRemote.deactivateLocal();
-            const remoteApi = host.api();
-            api = {
-              ...remoteApi,
-              // This computer's screen reader, whichever hub is shown: spoken approvals stay
-              // off while one runs (docs/voice.md, "In the apps").
-              screenReader: local.screenReader,
-              onEvent: (callback) => {
-                const offRemote = remoteApi.onEvent(callback);
-                const offLocal = local.onEvent((event) => {
-                  if (
-                    [
-                      "menu-new",
-                      "menu-hands-free",
-                      "menu-catch-up",
-                      "screen-reader",
-                      "menu-palette",
-                      "menu-text-larger",
-                      "menu-text-smaller",
-                      "menu-text-reset",
-                      "menu-attention",
-                      "menu-settings",
-                      "inbox-poll",
-                      "theme",
-                    ].includes(event.type)
-                  )
-                    callback(event);
-                });
-                return () => {
-                  offRemote();
-                  offLocal();
-                };
-              },
-            };
+            // The remote hub's API, with this computer's menus, screen reader and voice.
+            api = remoteHubApi(host.api(), local);
           }
           if (token !== selection.current)
             throw new Error("Hub switch cancelled");

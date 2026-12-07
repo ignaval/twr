@@ -29,8 +29,10 @@ TAR_7 = (
 )
 ALLOWED = {
     "https://github.com/advisories/GHSA-25mm-r35j-6hgm": TAR_7,
+    "https://github.com/advisories/GHSA-343g-5v7x-x325": TAR_7,
     "https://github.com/advisories/GHSA-3wwj-8j6r-q339": TAR_7,
     "https://github.com/advisories/GHSA-4pf9-5fpx-xmr6": TAR_7,
+    "https://github.com/advisories/GHSA-5qxq-cgm8-6j7r": TAR_7,
     "https://github.com/advisories/GHSA-6wwr-g865-f46r": TAR_7,
     "https://github.com/advisories/GHSA-72fp-85cc-g945": TAR_7,
     "https://github.com/advisories/GHSA-7c32-79xj-j3jp": TAR_7,

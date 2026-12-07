@@ -63,6 +63,7 @@ fn may_update(body: &EventBody) -> bool {
             | EventBody::TaskUpdated(_)
             | EventBody::ConversationUpdate(_)
             | EventBody::AttentionResolved(_)
+            | EventBody::ThreadDeleted(_)
     )
 }
 
@@ -728,6 +729,26 @@ impl Core {
                         twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true})),
                     )
                 }
+                // A delete card's outcome (`hub::delete`): never routine, whoever asked for
+                // it, so that the orchestrator's next user turn knows the card is answered.
+                (EventBody::AttentionResolved(p), _)
+                    if e.thread == HUB_THREAD && self.delete_cards.contains_key(&p.attn_id) =>
+                {
+                    let Some(text) = self
+                        .delete_cards
+                        .get(&p.attn_id)
+                        .and_then(|card| card.outcome_text(p))
+                    else {
+                        continue;
+                    };
+                    (
+                        text,
+                        None,
+                        not_routine(twr_ext_map(
+                            json!({"attn_id": p.attn_id, "resolved": true}),
+                        )),
+                    )
+                }
                 (EventBody::AttentionResolved(p), _)
                     if e.thread == HUB_THREAD
                         && (self.hub_cards.contains_key(&p.attn_id)
@@ -766,6 +787,24 @@ impl Core {
                     };
                     (text, None, twr_ext_map(json!({"attn_id": p.attn_id})))
                 }
+                // A thread deleted (a delete card's work, or a deletion recorded late): what a
+                // delete card did, thread by thread.
+                (EventBody::ThreadDeleted(p), Some(_)) => (
+                    format!(
+                        "{} (thread_id={}) was deleted{}",
+                        p.name,
+                        e.thread,
+                        match (&p.trash, &p.worktree_left) {
+                            (_, Some(left)) => format!(
+                                "; part of its worktree stayed at {left} for the user to look at."
+                            ),
+                            (Some(item), None) => format!("; it is in the trash (item {item})."),
+                            (None, None) => ".".into(),
+                        }
+                    ),
+                    Some(e.thread.clone()),
+                    not_routine(None),
+                ),
                 _ => continue,
             };
             out.push(BatchEvent {
