@@ -192,7 +192,8 @@ conversation) and **✕**. Two tabs:
 
 Drag the drawer's left edge (the grip halfway down it) to make it wider or narrower: from
 280 px to as wide as the window allows while the conversation keeps 360 px (a pinned crew
-rail keeps its own width too); where the drawer lies over the conversation, in a window
+rail keeps its own width too; the drawer never gets narrower than 280 px, so in a window
+just over 1100 px with a wide sidebar and a pinned rail the conversation can have less); where the drawer lies over the conversation, in a window
 from 801 to 1100 px wide, up to nine tenths of the window. In a window 800 px wide or less
 it can't be resized. Double-click the edge to reset it to 320 px.
 With the edge focused, Left/Right change it by 10 px (50 px with Shift) and Home/End jump to
