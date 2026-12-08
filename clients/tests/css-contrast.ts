@@ -549,27 +549,30 @@ export function controlPairs(
       on("bg"),
     );
     check("pressed request filter on bg", filter, on("bg"));
-    // The voice dock (shared/VoiceDock.tsx) on its raised row: the recording orb's fill,
-    // and every state's ring.
+    // The voice dock's orb (shared/VoiceDock.tsx), beside Send on the message box's panel:
+    // the recording orb's fill, and every state's ring.
     check(
-      "recording microphone on the voice dock",
-      paint(style(".voice-orb.recording", "background"), on("raised")),
-      on("raised"),
+      "recording microphone in the message box",
+      paint(style(".voice-orb.recording", "background"), on("panel")),
+      on("panel"),
     );
     check(
-      "voice orb's ring on the voice dock",
-      paint(colorOf(style(".voice-orb", "border")), on("raised")),
-      on("raised"),
+      "voice orb's ring in the message box",
+      paint(colorOf(style(".voice-orb", "border")), on("panel")),
+      on("panel"),
     );
     check(
-      "confirming orb's ring on the voice dock",
+      "confirming orb's ring in the message box",
       paint(
         colorOf(
-          style('.voice-dock[data-state="confirming"] .voice-orb', "border"),
+          style(
+            '.voice-dock[data-state="confirming"] .voice-orb,\n.voice-orb[data-state="confirming"]',
+            "border",
+          ),
         ),
-        on("raised"),
+        on("panel"),
       ),
-      on("raised"),
+      on("panel"),
     );
   });
   part("spoken approvals and briefings", () => {

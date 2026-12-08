@@ -136,7 +136,11 @@ async function render(node: (h: typeof import("react")) => unknown) {
   };
 }
 
-async function dock(items: Attention[], state: Partial<ApprovalState> = {}) {
+async function dock(
+  items: Attention[],
+  state: Partial<ApprovalState> = {},
+  minimizedOver?: string[],
+) {
   const { AttentionDock } = await import("../shared/AttentionDock");
   const confirmed: Attention[] = [];
   let cancelled = 0;
@@ -148,8 +152,14 @@ async function dock(items: Attention[], state: Partial<ApprovalState> = {}) {
     windowMs: 10_000,
     ...state,
   };
-  const view = await render((React) =>
-    React.createElement(AttentionDock, {
+  const view = await render((React) => {
+    // The dock minimized before the approval began (AttentionDock's session key).
+    if (minimizedOver)
+      sessionStorage.setItem(
+        "twr.attention.minimized:",
+        JSON.stringify(minimizedOver),
+      );
+    return React.createElement(AttentionDock, {
       items,
       threads,
       readOnly: false,
@@ -169,8 +179,8 @@ async function dock(items: Attention[], state: Partial<ApprovalState> = {}) {
           cancelled++;
         },
       },
-    }),
-  );
+    });
+  });
   return {
     ...view,
     confirmed,
@@ -181,6 +191,14 @@ async function dock(items: Attention[], state: Partial<ApprovalState> = {}) {
 }
 
 describe("a spoken approval on screen", () => {
+  it("shows its card even while the dock is minimized", async () => {
+    const d = await dock([p1, d1], {}, ["p1", "d1"]);
+    expect(d.all(".attention-dock.minimized")).toHaveLength(0);
+    expect(
+      d.all(".attention-dock.confirming .voice-confirm-card"),
+    ).toHaveLength(1);
+  });
+
   it("shows what was heard, the read-back, the time left and which request it answers", async () => {
     const d = await dock([p1, d1]);
     const card = d.find(".attention-dock.confirming .voice-confirm-card");

@@ -1,5 +1,7 @@
 // The message box under a conversation: the text, its `/` command and `@` thread
-// suggestions, the reply suggestion, uploads and the send button (voice is the dock above it, VoiceDock.tsx). It owns the text
+// suggestions, the reply suggestion, uploads and the send button, and the voice dock's places
+// (VoiceDock.tsx renders into them: its state under the buttons, its tools beside Upload,
+// push to talk beside Send). It owns the text
 // as you type: the drafts live in a store outside React state (`Drafts`), and only this
 // component subscribes to the one on screen, so a keystroke re-renders the box, not the
 // whole app. App reads the drafts when it acts on them (sending, slash commands) and
@@ -8,6 +10,7 @@
 import {
   useEffect,
   useLayoutEffect,
+  useRef,
   useState,
   useSyncExternalStore,
   type FormEvent,
@@ -167,6 +170,15 @@ export function useHasDraft(drafts: Drafts, key: string) {
   return useSyncExternalStore(drafts.subscribe, read, read);
 }
 
+/** Where the voice dock (VoiceDock.tsx) puts itself in the message box: its state, notices
+ * and live region (a row of the box), its tools (in the bottom row, after Upload) and push to
+ * talk (beside Send). */
+export interface ComposerVoiceSlots {
+  top: HTMLElement;
+  tools: HTMLElement;
+  talk: HTMLElement;
+}
+
 /** Which suggestion list is dismissed or chosen in, kept while the box is unmounted
  * (another section is on screen), as it was when App held it. */
 export interface ComposerMemory {
@@ -210,6 +222,7 @@ export function Composer({
   onDismissKeyboard,
   fail,
   modelPicker,
+  onVoiceSlots,
 }: {
   drafts: Drafts;
   /** The destination on screen: its draft is the box's text. */
@@ -246,8 +259,25 @@ export function Composer({
   fail: (error: unknown) => void;
   /** The model and effort picker (`ModelPicker`), at the footer row's right. */
   modelPicker?: ReactNode;
+  /** The voice dock's places in the box, handed over once they are mounted (and `undefined`
+   * as they go): without it the box has none. */
+  onVoiceSlots?: (slots: ComposerVoiceSlots | undefined) => void;
 }) {
   const draft = useDraft(drafts, draftKey);
+  const voiceTop = useRef<HTMLDivElement>(null);
+  const voiceTools = useRef<HTMLDivElement>(null);
+  const voiceTalk = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    if (!onVoiceSlots) return;
+    const [top, tools, talk] = [
+      voiceTop.current,
+      voiceTools.current,
+      voiceTalk.current,
+    ];
+    if (!top || !tools || !talk) return;
+    onVoiceSlots({ top, tools, talk });
+    return () => onVoiceSlots(undefined);
+  }, [onVoiceSlots]);
   // The conversation's attached files: a message carries the uploaded ones (not a
   // command or a shell line), and waits while any is still on its way. They are keyed as
   // the draft is: the orchestrator's stay with it when its thread changes.
@@ -560,6 +590,9 @@ export function Composer({
               />
             </label>
           )}
+          {onVoiceSlots && (
+            <div className="composer-voice-tools" ref={voiceTools} />
+          )}
           {/* The hints show while the box is empty (they describe what typing can do), and
               once it starts with `!`, what the shell prefixes do. */}
           <span id="twr-composer-hints">
@@ -593,6 +626,7 @@ export function Composer({
                 onChange={setAsLoop}
               />
             )}
+            {onVoiceSlots && <span className="composer-talk" ref={voiceTalk} />}
             <button
               className={`send-button ${loopOn ? "as-loop" : ""}`}
               type="submit"
@@ -639,6 +673,7 @@ export function Composer({
             </button>
           </div>
         </div>
+        {onVoiceSlots && <div className="composer-voice" ref={voiceTop} />}
         {mentions.length > 0 && !mentionHidden && (
           <div
             className="mentions"

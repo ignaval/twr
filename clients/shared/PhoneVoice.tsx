@@ -3,7 +3,7 @@
 // hold Talk to dictate (push to talk, into the message box, as the dock's microphone does),
 // tap it for hands-free (which opens HandsFreeSheet); Dictate dictates by a plain tap, for
 // whoever can't hold. ⌨ Type shows the message box with the keyboard,
-// and the full voice dock above it, whose ⌨̸ comes back here; the choice is this device's.
+// and the voice dock in it, whose ⌨̸ comes back here; the choice is this device's.
 // The button is the voice dock's state too: a ring that follows your voice while it
 // listens, a dashed ring while it thinks, a filled disc while it speaks (then a tap is
 // Quiet), each with its word under it. No speech code of its own: VoiceDock hands it the
@@ -55,7 +55,7 @@ export function savePhoneInput(input: PhoneInput) {
 
 /** What the phone's voice dock is given by App (VoiceDock's `phone`). */
 export interface PhoneVoiceProps {
-  /** ⌨ Type was chosen: the message box and the full dock, not the Talk button. */
+  /** ⌨ Type was chosen: the message box with the dock in it, not the Talk button. */
   typing: boolean;
   setTyping(typing: boolean): void;
   /** Hands-free's sheet opened or closed: what it covers answers nothing meanwhile. */

@@ -604,6 +604,14 @@ try {
     await expect(page.locator(".composer")).toBeHidden();
     await phoneTyping();
     await expect(page.locator(".composer textarea")).toBeVisible();
+    // Typing, the voice dock is in the message box: push to talk beside Send, and the way
+    // back to the Talk row among its tools.
+    await expect(
+      page.locator(".composer .composer-actions [data-voice-push]"),
+    ).toBeVisible();
+    await expect(
+      page.locator(".composer .composer-voice-tools .phone-voice-back"),
+    ).toBeVisible();
     assert.equal(
       await page.evaluate(() => localStorage.getItem("twr.phone.input")),
       "type",

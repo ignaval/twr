@@ -1,8 +1,10 @@
-// The voice dock (docs/voice.md, docs/read-aloud.md): one surface, between the attention dock
-// and the message box, for talking to the orchestrator and hearing it. Its orb is push to talk
-// (click to talk and click again, or hold it and let go); Hands-free listens until stopped;
-// while this device reads a reply aloud the whole dock is Quiet (and so is Space, outside
-// fields and controls); live reading's switch and the voice settings sit at its end.
+// The voice dock (docs/voice.md, docs/read-aloud.md), for talking to the orchestrator and
+// hearing it, folded into the message box (Composer's places, `slots`): its orb, right before
+// Send, is push to talk (click to talk and click again, or hold it and let go); its tools
+// after Upload are the briefings, Hands-free (listens until stopped), live reading's switch
+// and the voice settings; a row at the box's foot says what voice does while it does
+// something. While this device reads a reply aloud the row and the orb are Quiet (and so is
+// Space, outside fields and controls).
 // Recognition and playback stay on this device; hands-free sends through `say` with
 // `voice: true`, dictation fills the message box.
 import {
@@ -30,12 +32,13 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { flushSync } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { ActionsMenu, type MenuItem } from "./ActionsMenu";
 import { HandsFreeSheet } from "./HandsFreeSheet";
 import { PhoneTalk, type PhoneVoiceProps } from "./PhoneVoice";
 import { usePhoneControls } from "./phoneControls";
 import { ReadAloudControl } from "./ReadAloudControl";
+import type { ComposerVoiceSlots } from "./Composer";
 import type { BriefingKind, DesktopAPI, Json } from "./types";
 import type { OwnVoice, OwnVoiceState } from "./ownVoice";
 import {
@@ -203,6 +206,10 @@ export interface VoiceDockProps {
   /** Requests waiting on the user in the workspace: a phone's notification and Live
    * Activity count them. */
   waiting?: number;
+  /** The message box's places for the dock (Composer's `onVoiceSlots`): its state and
+   * notices in the box, its tools in the box's bottom row, push to talk beside Send. `null`
+   * while the box is not on screen yet; absent, the dock is a bar of its own. */
+  slots?: ComposerVoiceSlots | null;
 }
 
 export function VoiceDock(props: VoiceDockProps) {
@@ -1100,6 +1107,13 @@ export function VoiceDock(props: VoiceDockProps) {
     speaking: <AudioLines size={18} aria-hidden="true" />,
     confirming: <ShieldQuestion size={18} aria-hidden="true" />,
   };
+  const stateIcon: Record<DockModel["state"], ReactNode> = {
+    idle: <Mic size={14} aria-hidden="true" />,
+    listening: <Mic size={14} aria-hidden="true" />,
+    thinking: <Loader size={14} aria-hidden="true" />,
+    speaking: <AudioLines size={14} aria-hidden="true" />,
+    confirming: <ShieldQuestion size={14} aria-hidden="true" />,
+  };
   const orbStyle = { "--voice-level": String(level) } as React.CSSProperties;
   // What the dock says is announced from a live region of its own, beside the row: it stays
   // in place as the row turns into the Quiet button and back (a region inside a button, or
@@ -1120,19 +1134,30 @@ export function VoiceDock(props: VoiceDockProps) {
       )}
     </span>
   );
-  // The orb: push to talk while idle and while dictating; Stop hands-free while it listens.
+  // The orb, beside Send: push to talk while idle and while dictating; Stop hands-free while
+  // it listens; Quiet while this device reads aloud; the state's sign otherwise.
   const pushes =
     !!session &&
     (model.state === "idle" || (model.state === "listening" && !handsFree));
   const orb =
     model.state === "speaking" ? (
-      <span className="voice-orb" style={orbStyle} aria-hidden="true">
-        {orbIcon.speaking}
-      </span>
+      <button
+        type="button"
+        className="voice-orb"
+        data-state={model.state}
+        style={orbStyle}
+        aria-label="Quiet: stop reading aloud"
+        title="Quiet: stop reading aloud · Space"
+        onClick={quiet}
+        data-voice-orb-quiet
+      >
+        <Square size={16} aria-hidden="true" />
+      </button>
     ) : pushes ? (
       <button
         type="button"
         className={`voice-orb ${recording ? "recording" : ""}`}
+        data-state={model.state}
         style={orbStyle}
         aria-pressed={recording}
         aria-label={
@@ -1141,7 +1166,7 @@ export function VoiceDock(props: VoiceDockProps) {
         title={
           recording
             ? "Click or let go to add text to the message box"
-            : "Dictate a message (click, or hold) · Mod+Shift+Space"
+            : `Dictate a message (click, or hold) · Mod+Shift+Space${model.detail ? ` · ${model.detail}` : ""}`
         }
         disabled={disabled || handsFree || busy}
         onPointerDown={micDown}
@@ -1156,6 +1181,7 @@ export function VoiceDock(props: VoiceDockProps) {
       <button
         type="button"
         className="voice-orb"
+        data-state={model.state}
         style={orbStyle}
         aria-label="Stop hands-free voice"
         title="Stop listening · Mod+Shift+L"
@@ -1163,11 +1189,16 @@ export function VoiceDock(props: VoiceDockProps) {
       >
         {orbIcon.listening}
       </button>
-    ) : (
-      <span className="voice-orb" style={orbStyle} aria-hidden="true">
+    ) : session ? (
+      <span
+        className="voice-orb"
+        data-state={model.state}
+        style={orbStyle}
+        aria-hidden="true"
+      >
         {orbIcon[model.state]}
       </span>
-    );
+    ) : null;
 
   const phone = props.phone;
   // A briefing being read: its line, Quiet and Skip (the phone's mini voice bar).
@@ -1248,80 +1279,42 @@ export function VoiceDock(props: VoiceDockProps) {
         {sheet}
       </>
     );
-  return (
-    <section
-      className="voice-dock"
-      data-state={model.state}
-      aria-label="Voice"
-      data-hands-free={handsFree || undefined}
-    >
-      {!sheet && problem}
-      {!sheet && review}
-      {/* Kept mounted, and quiet while the hands-free sheet announces the same words. */}
-      <span className="sr-only" role="status" aria-live="polite">
-        {sheet ? "" : announced}
-      </span>
-      <div className="voice-dock-row">
-        {model.state === "speaking" ? (
-          <button
-            type="button"
-            className="voice-dock-main voice-quiet"
-            aria-label={`Quiet: stop reading aloud. ${approval ? "" : model.detail}`}
-            title="Quiet: stop reading aloud · Space"
-            onClick={quiet}
-          >
-            {orb}
-            {text}
-            <span className="voice-dock-key" aria-hidden="true">
-              <Square size={14} aria-hidden="true" /> Quiet <kbd>Space</kbd>
-            </span>
-          </button>
-        ) : (
-          <div className="voice-dock-main">
-            {orb}
-            {text}
-          </div>
-        )}
-        {confirming && <ConfirmCountdown confirm={confirming} />}
+
+  const dictating =
+    state.mode === "push" && ["hearing", "transcribing"].includes(state.phase);
+  // The state in a line, only while something goes on (idle, the orb's title says what a
+  // press does and the live region what was heard): what it hears, says or waits for, and
+  // what goes with it (Quiet, the countdown, Skip, Cancel dictation, the headphones offer).
+  const row = (model.state !== "idle" || !!badge || !!briefingRead) && (
+    <div className="voice-dock-row">
+      {model.state === "speaking" ? (
+        <button
+          type="button"
+          className="voice-dock-main voice-quiet"
+          aria-label={`Quiet: stop reading aloud. ${approval ? "" : model.detail}`}
+          title="Quiet: stop reading aloud · Space"
+          onClick={quiet}
+        >
+          <span className="voice-dock-icon" aria-hidden="true">
+            {stateIcon.speaking}
+          </span>
+          {text}
+          <span className="voice-dock-key" aria-hidden="true">
+            <Square size={12} aria-hidden="true" /> Quiet <kbd>Space</kbd>
+          </span>
+        </button>
+      ) : (
+        <div className="voice-dock-main">
+          <span className="voice-dock-icon" aria-hidden="true">
+            {stateIcon[model.state]}
+          </span>
+          {text}
+        </div>
+      )}
+      {confirming && <ConfirmCountdown confirm={confirming} />}
+      {(badge || briefingRead || dictating) && (
         <div className="voice-dock-actions">
-          {phone && (
-            <button
-              type="button"
-              className="voice-dock-button phone-voice-back"
-              aria-label="Back to the Talk button"
-              title="Hide the keyboard: talk instead"
-              onClick={() => phone.setTyping(false)}
-            >
-              <KeyboardOff size={15} aria-hidden="true" />
-            </button>
-          )}
           {badge}
-          {brief && model.state !== "confirming" && (
-            <>
-              <button
-                type="button"
-                className="voice-dock-button"
-                aria-label="Catch me up"
-                title="A line per worker, read aloud: what they did and what waits"
-                onClick={() => brief("catch_up")}
-                data-voice-catch-up
-              >
-                <Newspaper size={14} aria-hidden="true" />
-                <span className="voice-dock-button-words">Catch me up</span>
-              </button>
-              <button
-                type="button"
-                className="voice-dock-button"
-                aria-label="What needs me"
-                title="Only what waits for you, read aloud"
-                onClick={() => brief("needs_me")}
-                data-voice-needs-me
-              >
-                <BellRing size={14} aria-hidden="true" />
-                <span className="voice-dock-button-words">What needs me</span>
-              </button>
-            </>
-          )}
           {briefingRead && (
             <button
               type="button"
@@ -1333,72 +1326,184 @@ export function VoiceDock(props: VoiceDockProps) {
               Skip ›
             </button>
           )}
-          {state.mode === "push" &&
-            ["hearing", "transcribing"].includes(state.phase) && (
-              <button
-                type="button"
-                className="voice-dock-button"
-                aria-label="Cancel dictation"
-                title="Cancel dictation: drop what was recorded"
-                onClick={() => quietly(session?.end())}
-              >
-                <X size={14} aria-hidden="true" />
-                <span className="voice-dock-button-words">
-                  Cancel dictation
-                </span>
-              </button>
-            )}
-          {session && (
+          {dictating && (
             <button
               type="button"
-              className={`voice-dock-button voice-hands-free ${handsFree ? "on" : ""}`}
-              aria-pressed={handsFree}
-              aria-label={
-                handsFree ? "Stop hands-free voice" : "Hands-free voice"
-              }
-              title={
-                handsFree
-                  ? "Stop listening · Mod+Shift+L"
-                  : "Hands-free conversation: automatically send to the orchestrator and read replies aloud · Mod+Shift+L"
-              }
-              disabled={!handsFree && (disabled || !props.conversationAllowed)}
-              onClick={() => void toggleHandsFree()}
-              data-voice-hands-free
+              className="voice-dock-button"
+              aria-label="Cancel dictation"
+              title="Cancel dictation: drop what was recorded"
+              onClick={() => quietly(session?.end())}
             >
-              {handsFree ? (
-                <>
-                  <Square size={12} aria-hidden="true" />
-                  <span className="voice-dock-button-words">Stop</span>
-                </>
-              ) : (
-                <>
-                  <AudioLines size={15} aria-hidden="true" />
-                  <span className="voice-dock-button-words">Hands-free</span>
-                </>
-              )}
+              <X size={14} aria-hidden="true" />
+              <span className="voice-dock-button-words">Cancel dictation</span>
             </button>
           )}
-          <ReadAloudControl
-            // Each workspace's live setting from its own hub: a switch starts afresh.
-            key={props.workspace}
-            host={host}
-            rpc={rpc}
-            workspace={props.workspace}
-            connected={props.connected}
-            localSpeaker={localSpeaker}
-          />
-          {menu.length > 0 && (
-            <ActionsMenu
-              label="Voice settings"
-              className="voice-dock-menu"
-              icon={<SlidersHorizontal size={16} aria-hidden="true" />}
-              items={menu}
-            />
-          )}
         </div>
-      </div>
-      {sheet}
+      )}
+    </div>
+  );
+  // A phone that types has room for few buttons beside the message: hands-free and the
+  // briefings move into the voice menu (the Talk button, one tap away, has them too).
+  const compact = !!phone;
+  const briefings = brief && model.state !== "confirming";
+  const handsFreeItem: MenuItem[] =
+    compact && session
+      ? [
+          {
+            key: "hands-free",
+            label: handsFree ? "Stop hands-free" : "Hands-free",
+            hint: "Talk with the orchestrator: each pause sends, replies are read aloud",
+            pressed: handsFree,
+            disabled: !handsFree && (disabled || !props.conversationAllowed),
+            onSelect: () => void toggleHandsFree(),
+          },
+        ]
+      : [];
+  const briefingItems: MenuItem[] =
+    compact && briefings
+      ? [
+          {
+            key: "catch-up",
+            label: "Catch me up",
+            hint: "A line per worker, read aloud: what they did and what waits",
+            onSelect: () => brief("catch_up"),
+          },
+          {
+            key: "needs-me",
+            label: "What needs me",
+            hint: "Only what waits for you, read aloud",
+            onSelect: () => brief("needs_me"),
+          },
+        ]
+      : [];
+  const items = [...handsFreeItem, ...briefingItems];
+  const menuItems: MenuItem[] = items.length
+    ? [
+        ...items,
+        ...menu.map((item, i) => (i ? item : { ...item, group: true })),
+      ]
+    : menu;
+  const tools = (
+    <>
+      {phone && (
+        <button
+          type="button"
+          className="voice-dock-button phone-voice-back"
+          aria-label="Back to the Talk button"
+          title="Hide the keyboard: talk instead"
+          onClick={() => phone.setTyping(false)}
+        >
+          <KeyboardOff size={15} aria-hidden="true" />
+        </button>
+      )}
+      {!compact && briefings && (
+        <>
+          <button
+            type="button"
+            className="voice-dock-button"
+            aria-label="Catch me up"
+            title="Catch me up: a line per worker, read aloud: what they did and what waits"
+            onClick={() => brief("catch_up")}
+            data-voice-catch-up
+          >
+            <Newspaper size={15} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="voice-dock-button"
+            aria-label="What needs me"
+            title="What needs me: only what waits for you, read aloud"
+            onClick={() => brief("needs_me")}
+            data-voice-needs-me
+          >
+            <BellRing size={15} aria-hidden="true" />
+          </button>
+        </>
+      )}
+      {!compact && session && (
+        <button
+          type="button"
+          className={`voice-dock-button voice-hands-free ${handsFree ? "on" : ""}`}
+          aria-pressed={handsFree}
+          aria-label={handsFree ? "Stop hands-free voice" : "Hands-free voice"}
+          title={
+            handsFree
+              ? "Stop listening · Mod+Shift+L"
+              : "Hands-free conversation: automatically send to the orchestrator and read replies aloud · Mod+Shift+L"
+          }
+          disabled={!handsFree && (disabled || !props.conversationAllowed)}
+          onClick={() => void toggleHandsFree()}
+          data-voice-hands-free
+        >
+          {handsFree ? (
+            <>
+              <Square size={12} aria-hidden="true" />
+              <span className="voice-dock-button-words">Stop</span>
+            </>
+          ) : (
+            <AudioLines size={15} aria-hidden="true" />
+          )}
+        </button>
+      )}
+      <ReadAloudControl
+        // Each workspace's live setting from its own hub: a switch starts afresh.
+        key={props.workspace}
+        host={host}
+        rpc={rpc}
+        workspace={props.workspace}
+        connected={props.connected}
+        localSpeaker={localSpeaker}
+      />
+      {menuItems.length > 0 && (
+        <ActionsMenu
+          label="Voice settings"
+          className="voice-dock-menu"
+          icon={<SlidersHorizontal size={16} aria-hidden="true" />}
+          items={menuItems}
+        />
+      )}
+    </>
+  );
+  const section = (inComposer: boolean) => (
+    <section
+      className={`voice-dock ${inComposer ? "in-composer" : ""}`}
+      data-state={model.state}
+      aria-label="Voice"
+      data-hands-free={handsFree || undefined}
+    >
+      {!sheet && problem}
+      {!sheet && review}
+      {/* Kept mounted, and quiet while the hands-free sheet announces the same words. */}
+      <span className="sr-only" role="status" aria-live="polite">
+        {sheet ? "" : announced}
+      </span>
+      {row}
+      {!inComposer && (
+        <div className="voice-dock-tools">
+          {tools}
+          {orb}
+        </div>
+      )}
     </section>
+  );
+  // In the message box (Composer's slots): the state and its notices in the box, the tools
+  // in its bottom row, the orb beside Send. Not yet mounted: nothing, for a moment.
+  const slots = props.slots;
+  if (slots === null) return sheet;
+  if (slots)
+    return (
+      <>
+        {createPortal(section(true), slots.top)}
+        {createPortal(tools, slots.tools)}
+        {orb && createPortal(orb, slots.talk)}
+        {sheet}
+      </>
+    );
+  return (
+    <>
+      {section(false)}
+      {sheet}
+    </>
   );
 }
 
