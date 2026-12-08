@@ -1321,6 +1321,8 @@ kbd {
 .attention-dock-item {
   min-height: 0;
   overflow: auto;
+  /* An answer scrolled to (keyboard focus, a find) stops below the sticky header. */
+  scroll-padding-top: 44px;
   scrollbar-width: thin;
   border-radius: 8px;
 }
@@ -1591,6 +1593,11 @@ kbd {
 @media (max-height: 660px) {
   .content-column:has(.attention-dock) .latest-user-message {
     display: none;
+  }
+  /* A short window has no lines to spare: the request's answers come first, and Minimize
+     gives the conversation the room. */
+  .content-column:has(.attention-dock) .conversation-scroll {
+    min-height: 0;
   }
   .main-shell:has(.attention-dock) > .status-strip {
     max-height: 56px;
