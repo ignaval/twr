@@ -132,9 +132,11 @@ export function Settings({
       .then(setInfo)
       .catch(() => {});
   }, [rpc, fail, canAdmin]);
+  // Read again on reconnecting and when the hub's info changes (`refreshKey`): a read that
+  // failed while the connection was down would otherwise leave Agents blank.
   useEffect(() => {
-    if (canAdmin || canOperate) readShow();
-  }, [readShow, canAdmin, canOperate]);
+    if (connected && (canAdmin || canOperate)) readShow();
+  }, [readShow, canAdmin, canOperate, connected, refreshKey]);
   useEffect(() => {
     if (!config || text === config.content) return;
     const listener = (event: BeforeUnloadEvent) => {

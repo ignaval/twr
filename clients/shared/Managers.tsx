@@ -70,7 +70,7 @@ export function Manager(props: ManagerProps) {
         action={props.action}
         cliAction={props.cliAction}
         canAdmin={props.canAdmin !== false}
-        canOperate={props.canOperate !== false}
+        canOperate={props.canOperate ?? props.canAdmin !== false}
         connected={props.connected !== false}
         refreshKey={props.refreshKey}
         orchestratorAccess={props.orchestratorAccess}

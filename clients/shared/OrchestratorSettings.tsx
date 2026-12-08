@@ -100,6 +100,9 @@ export function OrchestratorSettings({
       : [];
   if (runtime && !runtimes.includes(runtime)) runtimes.push(runtime);
   const efforts = effortChoices(show?.models, runtime);
+  // No orchestrator yet (it starts with the first message): what to start is a switch,
+  // admin's; a device without admin changes its model and effort once it runs.
+  const notStarted = !admin && Boolean(show) && !show?.thread;
   const plan = orchestratorChange(show, runtime, model, effort);
   const apply = () => {
     if (plan.kind === "none") return;
@@ -138,7 +141,13 @@ export function OrchestratorSettings({
           ? "The agent you talk to. A model or effort changes in place; another runtime is a new orchestrator that gets a handoff summary."
           : "The agent you talk to. A model or effort changes in place. Switching its runtime, a fresh conversation and its access need a device with admin access."}
       </p>
-      {show && runtimes.length > 0 && (
+      {notStarted && (
+        <p className="muted">
+          It hasn't started yet: it starts with your first message. Its model
+          and effort can be changed here once it runs.
+        </p>
+      )}
+      {show && runtimes.length > 0 && !notStarted && (
         <div className="orchestrator-pick">
           <div className="field">
             <label htmlFor={`${ids}-runtime`}>Runtime</label>
@@ -197,11 +206,13 @@ export function OrchestratorSettings({
               // A switch (no orchestrator yet to change in place) is admin's.
               (!admin && plan.kind === "switch")
             }
-            aria-haspopup={plan.kind === "switch" ? "dialog" : undefined}
+            aria-haspopup={
+              admin && plan.kind === "switch" ? "dialog" : undefined
+            }
             onClick={apply}
           >
             {busy && <Spinner />}
-            {plan.kind === "switch" ? "Switch…" : "Apply"}
+            {admin && plan.kind === "switch" ? "Switch…" : "Apply"}
           </button>
         </div>
       )}

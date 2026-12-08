@@ -1160,8 +1160,11 @@ async fn background_reports_and_completion_updates_do_not_spam_notice_turns() {
     hub.shutdown().await;
 }
 
+/// A command the orchestrator runs in the background (`gh pr checks --watch`, for most of an
+/// hour) doesn't hold the hub's notices: a worker's error card wakes it while the command
+/// still runs, as your message would, and the command's end after that starts nothing more.
 #[tokio::test]
-async fn orchestrator_notice_turns_wait_for_its_own_background_work() {
+async fn orchestrator_notice_turns_go_while_its_own_background_work_runs() {
     let mut env = Env::new();
     let hub = env.hub().await;
     let worker = env.worker(&hub, "api").await;
@@ -1174,41 +1177,35 @@ async fn orchestrator_notice_turns_wait_for_its_own_background_work() {
     let mut startup = hub.subscribe_control(0);
     until(&mut startup, is_kind_on("thread.started", orch.clone())).await;
     drop(startup);
-    hub.append(
-        &orch,
-        None,
-        Source::Hub,
-        EventBody::TaskUpdated(TaskUpdated {
-            task_id: "review".into(),
-            running: true,
-            ..Default::default()
-        }),
-        None,
-    )
-    .unwrap();
+    let task = |running: bool| {
+        hub.append(
+            &orch,
+            None,
+            Source::Hub,
+            EventBody::TaskUpdated(TaskUpdated {
+                task_id: "pr-checks".into(),
+                running,
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+    };
+    task(true);
     raise(&hub, &worker, "build-error", AttentionReason::Error, &[]);
-    rt.end_turn(turn, "Review is running.");
+    rt.end_turn(turn, "Watching the checks.");
+    let (notice, next) = rt.next_turn().await;
+    assert!(notice.contains("build-error"), "{notice}");
+    assert!(hub.thread_view(&orch).unwrap().runtime_tasks());
+    rt.end_turn(next, "Build failed.");
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(
         hub.thread_view(&orch).unwrap().status().as_str(),
         "background"
     );
-    assert_eq!(hub.thread_view(&orch).unwrap().turns, 1);
-    hub.append(
-        &orch,
-        None,
-        Source::Hub,
-        EventBody::TaskUpdated(TaskUpdated {
-            task_id: "review".into(),
-            running: false,
-            ..Default::default()
-        }),
-        None,
-    )
-    .unwrap();
-    let (notice, next) = rt.next_turn().await;
-    assert!(notice.contains("build-error"));
-    rt.end_turn(next, "Build failed.");
+    task(false);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(hub.thread_view(&orch).unwrap().turns, 2);
     drop(rt);
     hub.shutdown().await;
 }

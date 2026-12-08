@@ -2515,8 +2515,10 @@ impl Core {
     }
 
     /// Dispatches the queued notices as one notice turn if the orchestrator is idle (no queued
-    /// prompt, and [`Core::may_take_turn`]: no open turn or background tasks, not attached, parked, stopping or
-    /// exiting, no start failure holding it). Notices about items that closed
+    /// prompt, no open turn, not attached, parked, stopping or exiting, no start failure
+    /// holding it). Its own background tasks don't hold them, as they don't hold your
+    /// messages ([`Core::dispatch_next`]): a command it watches in the background (a pull
+    /// request's checks) can run for most of an hour. Notices about items that closed
     /// meanwhile are dropped.
     pub(super) fn maybe_notify(&mut self, hub: &Arc<Inner>) -> anyhow::Result<()> {
         // The proposals of a turn that ended go on their card first.
@@ -2544,14 +2546,23 @@ impl Core {
         if view.crashed {
             return Ok(());
         }
-        // The same lifecycle guard as any other turn: in particular not while a runtime that
-        // exited has its closing sequence unrecorded (a runtime started now would be closed by
-        // it), nor while it is being stopped, attached or parked, nor after a start failure.
-        if !self.may_take_turn(&orch) || self.store.pending_count(&orch)? > 0 {
+        // The same lifecycle guard as a queued prompt ([`Core::dispatch_next`]): in particular
+        // not while a runtime that exited has its closing sequence unrecorded (a runtime
+        // started now would be closed by it), nor while it is being stopped, attached or
+        // parked, nor after a start failure. Not [`Core::may_take_turn`]: the orchestrator's
+        // own background tasks (`gh pr checks --watch`) would hold every notice and watch for
+        // as long as they run. The runtime's own turn when one ends, racing the notice turn, is
+        // taken into it as into a prompt's (`hub::supervisor`).
+        if !self.thread_free(&orch)
+            || self.rt.get(&orch).is_some_and(|r| r.queue_held)
+            || self.store.pending_count(&orch)? > 0
+        {
             return Ok(());
         }
         // A runtime that started with another access level, model or effort is restarted
-        // first (`hub::orch_access`, `hub::model`): the notices go to the new one.
+        // first (`hub::orch_access`, `hub::model`): the notices go to the new one. While its
+        // background tasks defer that restart (unless it narrows), the notices wait with it:
+        // nothing runs in the old settings.
         if self.restart_for_settings(hub, &orch)? {
             return Ok(());
         }

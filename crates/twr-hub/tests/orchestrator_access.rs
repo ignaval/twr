@@ -517,6 +517,58 @@ async fn the_recorded_mode_follows_a_level_changed_across_hub_restarts() {
     hub.shutdown().await;
 }
 
+/// A message queued for the orchestrator when the hub stopped, with the level changed in the
+/// file meanwhile (or by an upgrade's new default): at startup the recorded mode follows the
+/// level before the message is dispatched, so the start of its runtime records the mode it
+/// runs in, not the old one.
+#[tokio::test]
+async fn a_message_queued_across_a_level_change_starts_in_the_new_mode() {
+    let mut env = Env::new();
+    let hub = env.hub().await;
+    hub.say_to_orchestrator("hello", None, &tui()).unwrap();
+    let rt = env.orch().await;
+    assert_limited(&rt.cfg);
+    // Busy with its first turn: the second message waits in its queue.
+    hub.say_to_orchestrator("and then this", None, &tui())
+        .unwrap();
+    hub.shutdown().await;
+    drop((hub, rt));
+    std::fs::write(
+        env.config_file(),
+        CONFIG.replace("access = \"limited\"", "access = \"full\""),
+    )
+    .unwrap();
+    let hub = env.reopen().await;
+    let mut rt = env.orch().await;
+    assert_full(&rt.cfg);
+    let (text, turn) = rt.next_turn().await;
+    assert!(text.contains("and then this"), "{text}");
+    rt.end_turn(turn);
+    wait_idle(&hub).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !rt.was_stopped(),
+        "restarted after its turn: {:?}",
+        stops(&hub)
+    );
+    // Its start records the mode it runs in.
+    let orch = hub.orchestrator_thread().unwrap();
+    let started = hub
+        .thread_events(&orch, 0, 10_000)
+        .unwrap()
+        .1
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EventBody::ThreadStarted(p) => Some(p.ext.unwrap_or_default()["twr"]["mode"].clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(started, [json!("dontAsk"), json!("bypassPermissions")]);
+    assert!(env.no_spawn());
+    assert_eq!(mode(&hub), "bypassPermissions");
+    hub.shutdown().await;
+}
+
 /// A level that can't be kept in the file (an inline `[orchestrator]` table config_edit won't
 /// rewrite, or a hub without a config file) still applies until the hub stops, and says why.
 #[tokio::test]

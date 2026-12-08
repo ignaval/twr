@@ -366,7 +366,8 @@ device's read-aloud voice, on a computer **Hands-free › Listen while speaking*
 pause, resume, skip and stop, **Read new messages** and reading speed) and **Advanced** (offline
 history, diagnostics, **Hub & storage**, the config file and the effective configuration).
 Arrow keys move between the tabs. A device without admin access sees General, Loops, Voice
-(its own voice only) and Advanced (its own offline history). New thread defaults are
+(its own voice only) and Advanced (its own offline history); one with operate access also
+sees Agents, with only the orchestrator's model and effort, which it changes in place. New thread defaults are
 switches and lists of the values the config takes, in words: each saves as you change it and
 says **Saved** (changes made quickly save one at a time, the last one winning, and the file
 is read again once they end); a hub setting adds that it applies after the hub restarts. The rarer ones
