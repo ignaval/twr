@@ -19,6 +19,34 @@ export const defaultLayout: LayoutPreferences = {
   crew: "strip",
 };
 const storageKey = "twr.layout.v1";
+/** The narrowest the conversation gets beside the worker panel (the inspector), which can
+ * otherwise be dragged as wide as the window allows; style.css keeps the same room. */
+export const MIN_CONVERSATION = 360;
+/** The widths each pane may be saved at; the window may allow less (`paneMaximum`). */
+export const PANE_LIMITS = {
+  sidebar: { min: 200, max: 440 },
+  inspector: { min: 280, max: 1600 },
+} as const;
+/**
+ * The widest a pane can be dragged in this window: the sidebar a third of it or so; the
+ * worker panel, beside the conversation, all of `available` (the work area, a pinned crew
+ * rail left out) but the conversation's `MIN_CONVERSATION`, and over it (1100 px and less)
+ * nine tenths of it. Never under the pane's minimum.
+ */
+export function paneMaximum(
+  pane: "sidebar" | "inspector",
+  windowWidth: number,
+  available: number,
+) {
+  const { min, max } = PANE_LIMITS[pane];
+  const room =
+    pane === "sidebar"
+      ? windowWidth * (windowWidth <= 1100 ? 0.34 : 0.38)
+      : windowWidth <= 1100
+        ? available * 0.9
+        : available - MIN_CONVERSATION;
+  return Math.max(min, Math.floor(Math.min(max, room)));
+}
 const clamp = (value: unknown, fallback: number, min: number, max: number) =>
   typeof value === "number" && Number.isFinite(value)
     ? Math.max(min, Math.min(max, Math.round(value)))
@@ -29,8 +57,18 @@ export function validateLayout(value: unknown): LayoutPreferences {
       ? (value as Partial<LayoutPreferences>)
       : {};
   return {
-    sidebar: clamp(v.sidebar, 260, 200, 440),
-    inspector: clamp(v.inspector, 320, 280, 600),
+    sidebar: clamp(
+      v.sidebar,
+      260,
+      PANE_LIMITS.sidebar.min,
+      PANE_LIMITS.sidebar.max,
+    ),
+    inspector: clamp(
+      v.inspector,
+      320,
+      PANE_LIMITS.inspector.min,
+      PANE_LIMITS.inspector.max,
+    ),
     density: v.density === "compact" ? "compact" : "comfortable",
     textSize: clamp(v.textSize, 13, 12, 22),
     codeSize: clamp(v.codeSize, 13, 11, 24),

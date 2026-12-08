@@ -12,7 +12,9 @@ import type { Attention, Thread } from "./types";
  * or (`rail`, Settings › Layout & text) a narrow column at the left.
  *
  * A chip's click is `onOpen` with the thread's id: App keeps what that opens in one place.
- * Memoized: `attentionFor` and `onOpen` are stable while nothing they read changes.
+ * Its double click is `onTalk`: the thread's whole conversation, as the drawer's "Talk to
+ * this thread" opens it. Memoized: `attentionFor`, `onOpen` and `onTalk` are stable while
+ * nothing they read changes.
  */
 export const CrewStrip = memo(function CrewStrip({
   workers,
@@ -20,6 +22,7 @@ export const CrewStrip = memo(function CrewStrip({
   selected,
   destination,
   onOpen,
+  onTalk,
   onMore,
   rail = false,
 }: {
@@ -30,6 +33,8 @@ export const CrewStrip = memo(function CrewStrip({
   /** The thread whose conversation is open. */
   destination?: string;
   onOpen: (id: string) => void;
+  /** Opens the thread full screen, to talk to it. */
+  onTalk: (id: string) => void;
   onMore: () => void;
   rail?: boolean;
 }) {
@@ -59,6 +64,7 @@ export const CrewStrip = memo(function CrewStrip({
               selected={selected === entry.thread.id}
               current={destination === entry.thread.id}
               onOpen={onOpen}
+              onTalk={onTalk}
             />
           </li>
         ))}
@@ -92,11 +98,13 @@ function CrewChip({
   selected,
   current,
   onOpen,
+  onTalk,
 }: {
   entry: CrewEntry;
   selected: boolean;
   current: boolean;
   onOpen: (id: string) => void;
+  onTalk: (id: string) => void;
 }) {
   return (
     <button
@@ -109,7 +117,17 @@ function CrewChip({
       aria-controls={selected ? "twr-inspector" : undefined}
       aria-current={current ? "location" : undefined}
       title={state.label}
-      onClick={() => onOpen(thread.id)}
+      onClick={(event) => {
+        // A double click's second click: its first opened the drawer, and the double
+        // click (below) takes it from there, so the drawer isn't toggled shut and open again.
+        if (event.detail > 1) return;
+        onOpen(thread.id);
+      }}
+      onDoubleClick={(event) => {
+        // The drawer its first click opened took focus, and closes now: it stays here.
+        event.currentTarget.focus({ preventScroll: true });
+        onTalk(thread.id);
+      }}
     >
       <span className="thread-color-dot" aria-hidden="true" />
       <span className="crew-name thread-ink">{thread.name}</span>

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   defaultLayout,
+  MIN_CONVERSATION,
+  paneMaximum,
   steppedLayout,
   textSizeShortcut,
   textSizeStepGate,
@@ -8,6 +10,23 @@ import {
 } from "../shared/layoutPreferences";
 
 describe("layout preferences", () => {
+  it("lets the worker panel grow until the conversation beside it would be too narrow", () => {
+    // Beside the conversation: all of the work area but the conversation's minimum.
+    expect(paneMaximum("inspector", 1440, 1440)).toBe(1440 - MIN_CONVERSATION);
+    // A pinned crew rail is left out of the work area by the caller.
+    expect(paneMaximum("inspector", 1440, 1440 - 177)).toBe(
+      1440 - 177 - MIN_CONVERSATION,
+    );
+    // Never past what can be saved, nor under the panel's minimum.
+    expect(paneMaximum("inspector", 4000, 4000)).toBe(1600);
+    expect(paneMaximum("inspector", 1101, 500)).toBe(280);
+    // Over the conversation (1100 px and less): nine tenths of it.
+    expect(paneMaximum("inspector", 1000, 1000)).toBe(900);
+    // The sidebar keeps its own bounds.
+    expect(paneMaximum("sidebar", 900, 900)).toBe(306);
+    expect(paneMaximum("sidebar", 2000, 2000)).toBe(440);
+  });
+
   it("recovers malformed saved preferences and bounds pane/text sizes", () => {
     expect(validateLayout(null)).toEqual(defaultLayout);
     expect(
@@ -18,7 +37,7 @@ describe("layout preferences", () => {
         codeSize: NaN,
         density: "dense",
       }),
-    ).toEqual({ ...defaultLayout, inspector: 600, textSize: 12 });
+    ).toEqual({ ...defaultLayout, inspector: 1600, textSize: 12 });
     expect(
       validateLayout({
         sidebar: 0,

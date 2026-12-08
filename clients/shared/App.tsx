@@ -4117,6 +4117,7 @@ export default function App({
             selected={selected}
             destination={destination}
             onOpen={showWorker}
+            onTalk={openThread}
             onMore={showThreadList}
           />
         )}
@@ -4130,6 +4131,7 @@ export default function App({
               selected={selected}
               destination={destination}
               onOpen={showWorker}
+              onTalk={openThread}
               onMore={showThreadList}
             />
           )}
@@ -4443,15 +4445,12 @@ export default function App({
           {selectedThread && (
             <Inspector
               selectedThread={selectedThread}
-              setSelected={setSelected}
               destination={destination}
               section={section}
               notice={notice}
               error={error}
               noticeInInspector={noticeInInspector}
               setNotice={setNotice}
-              setDestination={setDestination}
-              setSection={setSection}
               openTerminal={openTerminal}
               has={has}
               pins={pins}

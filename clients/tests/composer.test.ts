@@ -1599,6 +1599,21 @@ describe("the worker drawer", () => {
         data: { about_thread: "w2", text: "tester finished the suite" },
       },
     ],
+    w1: [
+      {
+        id: "b1",
+        thread: "w1",
+        seq: 5,
+        turn: 1,
+        ts: at,
+        kind: "turn.started",
+        data: {
+          from: "user",
+          prompt:
+            "Match this layout\nUploaded file: mock.png\n/w/.twr-uploads/u1/mock.png",
+        },
+      },
+    ],
     w2: [
       {
         id: "t1",
@@ -1686,6 +1701,78 @@ describe("the worker drawer", () => {
       app().document.activeElement === app().find(".crew .crew-chip", "tester"),
       "focus back on the chip after ✕",
     ).toBe(true);
+  });
+
+  it("opens a worker full screen on a crew chip's double click, as Talk to this thread does", async () => {
+    const chip = () => app().find(".crew .crew-chip", "tester");
+    const doubleClick = async () => {
+      // As a browser sends it: two clicks, counted, then the double click.
+      await app().click(chip(), { detail: 1 });
+      const drawers = app().all("#twr-inspector").length;
+      // Its second click leaves the drawer as the first left it.
+      await app().click(chip(), { detail: 2 });
+      expect(app().all("#twr-inspector")).toHaveLength(drawers);
+      await app().act(async () => {
+        chip().dispatchEvent(
+          new FakeEvent("dblclick", {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            detail: 2,
+          }),
+        );
+      });
+      await app().settle();
+    };
+    await doubleClick();
+    // The drawer its first click opened is gone, not toggled shut and open again.
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message tester directly",
+    );
+    expect(chip().getAttribute("aria-current")).toBe("location");
+    expect(app().document.activeElement === chip(), "focus on the chip").toBe(
+      true,
+    );
+    const orchestrator = async () => {
+      await app().drawer();
+      await app().click(
+        app().find("[data-workspace=default] .workspace-orchestrator"),
+      );
+      expect(app().box().getAttribute("aria-label")).toBe(
+        "Message orchestrator",
+      );
+    };
+    // Its drawer open beforehand: the same.
+    await orchestrator();
+    await app().click(chip());
+    expect(app().all("#twr-inspector")).toHaveLength(1);
+    await doubleClick();
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message tester directly",
+    );
+    // Talk to this thread, in its details, goes the same way.
+    await orchestrator();
+    await app().click(chip());
+    await app().click(app().find('#twr-inspector [role="tab"]', "Details"));
+    await app().click(
+      app().find("#twr-inspector button", "Talk to this thread"),
+    );
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message tester directly",
+    );
+    expect(chip().getAttribute("aria-current")).toBe("location");
+  });
+
+  it("names the files a prompt carries in the transcript, never their paths", async () => {
+    await app().click(app().find(".crew .crew-chip", "builder"));
+    const prompt = app().find("#twr-inspector .worker-tail-prompt");
+    expect(prompt.textContent).toContain("Match this layout");
+    expect(prompt.textContent).toContain("mock.png");
+    expect(prompt.textContent).not.toContain(".twr-uploads");
+    expect(prompt.textContent).not.toContain("Uploaded file:");
   });
 
   it("switches to Details & loops, and sends a direct message as the composer does", async () => {

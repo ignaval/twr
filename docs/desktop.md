@@ -86,7 +86,7 @@ command palette and **Settings** the settings, Read aloud and Hub & storage amon
 
 Drag the sidebar's right edge to resize it (200 to 440 px, default 260, and at most
 about a third of the window). Double-click the edge to reset it. With the edge focused,
-Left/Right change it by 10 px and Home/End jump to the limits. The width is saved with
+Left/Right change it by 10 px (50 px with Shift) and Home/End jump to the limits. The width is saved with
 the other layout settings (Settings › General › Layout & text) and restored on the next launch.
 
 ## The header
@@ -130,7 +130,8 @@ first, then what works, then what failed, then what finished in the last 30 minu
 parked and long-finished threads fold into a `+N` chip that opens the sidebar's thread
 list; while fewer than three chips would show, the most recently active of them fill the
 row first. A click on a chip opens (or closes) that worker's drawer beside the
-conversation ([below](#the-worker-drawer)); the row scrolls sideways when the chips don't fit. **Pin crew as a rail**
+conversation ([below](#the-worker-drawer)); a double click opens its whole conversation, as
+**Talk to this thread** does. The row scrolls sideways when the chips don't fit. **Pin crew as a rail**
 (Settings › General › Layout & text) shows the chips as a column at the conversation's
 left instead, in a window wider than 800 px.
 
@@ -180,6 +181,14 @@ conversation) and **✕**. Two tabs:
   **Review loop** (when no loop runs on it), **Open full** and **Attach**.
 - **Details & loops**: what the inspector showed: runtime, mode, model, git, its loops, its
   requests and its actions.
+
+Drag the drawer's left edge (the grip halfway down it) to make it wider or narrower: from
+280 px to as wide as the window allows while the conversation keeps 360 px (a pinned crew
+rail keeps its own width too); where the drawer lies over the conversation, in a window
+1100 px wide or less, up to nine tenths of it. Double-click the edge to reset it to 320 px.
+With the edge focused, Left/Right change it by 10 px (50 px with Shift) and Home/End jump to
+the limits. The width is saved per device with the other layout settings, and a window made
+narrower takes it in without hiding the conversation.
 
 Esc (outside a field with text) or ✕ closes it, and focus goes back to what opened it: the
 crew chip or the box's ⤢, in the orchestrator's conversation too. **Show thread details**

@@ -18,10 +18,14 @@ All notable changes to twr are recorded here. The format is based on [Keep a Cha
 
 ### Changed
 
+- The desktop app's worker drawer, beside the orchestrator's conversation, is resized by dragging its whole left edge, which shows a grip, or with the arrow keys on the focused edge (Shift for 50 px). It can be as wide as the window allows while the conversation keeps 360 px, instead of at most 600 px and 38% of the window; the width is saved per device and fits a window made narrower ([desktop.md](docs/desktop.md#the-worker-drawer)).
+- A double click on a crew chip opens that worker's whole conversation, as **Talk to this thread** does, and its second click no longer closes the drawer its first click opened.
+- In the worker drawer's Transcript, a prompt that carries files shows all its text on one line, then the files' names, instead of its first line, which for a prompt that was only files was `Uploaded file: <name>`.
 - In the desktop and phone apps, buttons that start or stop reading aloud show play and stop icons instead of a speaker and a muted speaker, which read as volume controls: a message's and a briefing's read aloud (play), and Quiet in the voice dock, the phone's Talk row and voice bar, a briefing's header and the window header (stop). The speaker icons stay where they mean a speaker: the header's automatic reading on/off switch, Settings › Speakers, and the reading status.
 
 ### Fixed
 
+- The worker drawer's Transcript shows each tool and command row in full. Before, once the transcript was longer than the drawer, every row was squashed to a sliver about 13 px tall with its text cut through the middle: those rows clip their overflow, which let the drawer's column shrink them instead of scrolling. In Markdown tables, a narrow pane no longer breaks words a letter per line; a cell wraps at spaces and the table scrolls.
 - Pairing a phone with an `https://` address of a hub that pairs by its key (a hub twr set up itself, with no certificate of yours) no longer shows the TLS stack's error (`java.security.cert.CertPathValidatorException: Trust anchor for certification path not found.` on Android): the phone says the hub's certificate isn't one it trusts, that such a hub pairs by its key, and the address to type without `https://` (or to scan its QR code). iOS says the same instead of its SSL error ([mobile.md](docs/mobile.md#pairing-a-phone)).
 - The phone's pairing form shows a scan's or a pairing's error in the form, beside its buttons, not at the top of the page where a scrolled form hid it, so a QR code that can't be read no longer looks like nothing happened.
 - On Android, a QR scan that finishes after the system stopped twr while the camera was open now reaches the pairing form when twr comes back (Capacitor's `appRestoredResult`), instead of being lost.
