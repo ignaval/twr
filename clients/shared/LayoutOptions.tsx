@@ -2,6 +2,9 @@ import { useEffect, useId, useRef, useState, type PointerEvent } from "react";
 import {
   defaultLayout,
   initializeLayout,
+  PANE_LIMITS,
+  paneMaximum,
+  paneWidthForKey,
   textSizeChoices,
   updateLayout,
   useLayoutPreferences,
@@ -61,7 +64,7 @@ export function PaneResize({ pane }: { pane: "sidebar" | "inspector" }) {
   const prefs = useLayoutPreferences();
   const handle = useRef<HTMLDivElement>(null);
   const [rendered, setRendered] = useState(prefs[pane]);
-  const [maximum, setMaximum] = useState(pane === "sidebar" ? 440 : 600);
+  const [maximum, setMaximum] = useState<number>(PANE_LIMITS[pane].max);
   const drag = useRef<{
     x: number;
     width: number;
@@ -70,7 +73,7 @@ export function PaneResize({ pane }: { pane: "sidebar" | "inspector" }) {
     oldWidth: string;
     oldMin: string;
   } | null>(null);
-  const minimum = pane === "sidebar" ? 200 : 280;
+  const minimum = PANE_LIMITS[pane].min;
   useEffect(() => {
     initializeLayout();
     const node = handle.current?.parentElement;
@@ -78,21 +81,30 @@ export function PaneResize({ pane }: { pane: "sidebar" | "inspector" }) {
     const measure = () => {
       const width = node.getBoundingClientRect().width;
       if (width) setRendered(Math.round(width));
-      const available =
-        node.parentElement?.getBoundingClientRect().width || innerWidth;
-      const max =
-        pane === "sidebar"
-          ? Math.min(440, innerWidth * (innerWidth <= 1100 ? 0.34 : 0.38))
-          : Math.min(600, available * (innerWidth <= 1100 ? 0.9 : 0.38));
-      setMaximum(Math.max(minimum, Math.floor(max)));
+      // The worker panel shares the work area with the conversation and a pinned crew
+      // rail, which keep their room beside it (not under it, where it lies over them).
+      const rail = node.parentElement?.querySelector(":scope > .crew-rail");
+      setMaximum(
+        paneMaximum(
+          pane,
+          innerWidth,
+          node.parentElement?.getBoundingClientRect().width || innerWidth,
+          rail?.getBoundingClientRect().width || 0,
+        ),
+      );
     };
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     if (node.parentElement) observer.observe(node.parentElement);
+    // A crew rail pinned or unpinned while the pane is open.
+    const children = new MutationObserver(measure);
+    if (node.parentElement)
+      children.observe(node.parentElement, { childList: true });
     window.addEventListener("resize", measure);
     measure();
     return () => {
       observer.disconnect();
+      children.disconnect();
       window.removeEventListener("resize", measure);
     };
   }, [pane]);
@@ -131,7 +143,7 @@ export function PaneResize({ pane }: { pane: "sidebar" | "inspector" }) {
       ref={handle}
       role="separator"
       tabIndex={0}
-      aria-label={`Resize ${pane}`}
+      aria-label={pane === "sidebar" ? "Resize sidebar" : "Resize thread panel"}
       aria-controls={`twr-${pane}`}
       aria-orientation="vertical"
       aria-valuemin={minimum}
@@ -139,7 +151,7 @@ export function PaneResize({ pane }: { pane: "sidebar" | "inspector" }) {
       aria-valuenow={Math.min(maximum, Math.max(minimum, rendered))}
       aria-valuetext={`${rendered} pixels`}
       className={`pane-resize pane-resize-${pane}`}
-      title="Drag to resize or use the arrow keys. Double-click to reset."
+      title="Drag to resize or use the arrow keys (Shift for bigger steps). Double-click to reset."
       onPointerDown={(event) => {
         const node = event.currentTarget.parentElement;
         if (event.button !== 0 || !node) return;
@@ -168,18 +180,15 @@ export function PaneResize({ pane }: { pane: "sidebar" | "inspector" }) {
         const width =
           handle.current?.parentElement?.getBoundingClientRect().width ||
           rendered;
-        const value =
-          event.key === "Home"
-            ? minimum
-            : event.key === "End"
-              ? maximum
-              : width +
-                (event.key === "ArrowRight" ? 10 : -10) *
-                  (pane === "sidebar" ? 1 : -1);
-        const clamped = Math.max(minimum, Math.min(maximum, value));
-        if (event.key.startsWith("Arrow") && Math.abs(clamped - width) < 1)
-          return;
-        updateLayout({ [pane]: clamped });
+        const value = paneWidthForKey(
+          pane,
+          event.key,
+          event.shiftKey,
+          width,
+          minimum,
+          maximum,
+        );
+        if (value !== undefined) updateLayout({ [pane]: value });
       }}
     />
   );

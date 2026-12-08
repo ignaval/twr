@@ -1599,6 +1599,21 @@ describe("the worker drawer", () => {
         data: { about_thread: "w2", text: "tester finished the suite" },
       },
     ],
+    w1: [
+      {
+        id: "b1",
+        thread: "w1",
+        seq: 5,
+        turn: 1,
+        ts: at,
+        kind: "turn.started",
+        data: {
+          from: "user",
+          prompt:
+            "Match this layout\nUploaded file: mock.png\n/w/.twr-uploads/u1/mock.png",
+        },
+      },
+    ],
     w2: [
       {
         id: "t1",
@@ -1686,6 +1701,140 @@ describe("the worker drawer", () => {
       app().document.activeElement === app().find(".crew .crew-chip", "tester"),
       "focus back on the chip after ✕",
     ).toBe(true);
+  });
+
+  it("opens a worker full screen on a crew chip's double click, as Talk to this thread does", async () => {
+    const chip = () => app().find(".crew .crew-chip", "tester");
+    const doubleClick = async () => {
+      // As a browser sends it: two clicks, counted, then the double click.
+      await app().click(chip(), { detail: 1 });
+      const drawers = app().all("#twr-inspector").length;
+      // Its second click leaves the drawer as the first left it.
+      await app().click(chip(), { detail: 2 });
+      expect(app().all("#twr-inspector")).toHaveLength(drawers);
+      await app().act(async () => {
+        chip().dispatchEvent(
+          new FakeEvent("dblclick", {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            detail: 2,
+          }),
+        );
+      });
+      await app().settle();
+    };
+    await doubleClick();
+    // The drawer its first click opened is gone, not toggled shut and open again.
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message tester directly",
+    );
+    expect(chip().getAttribute("aria-current")).toBe("location");
+    expect(app().document.activeElement === chip(), "focus on the chip").toBe(
+      true,
+    );
+    const orchestrator = async () => {
+      await app().drawer();
+      await app().click(
+        app().find("[data-workspace=default] .workspace-orchestrator"),
+      );
+      expect(app().box().getAttribute("aria-label")).toBe(
+        "Message orchestrator",
+      );
+    };
+    // Its drawer open beforehand: the same.
+    await orchestrator();
+    await app().click(chip());
+    expect(app().all("#twr-inspector")).toHaveLength(1);
+    await doubleClick();
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message tester directly",
+    );
+    // Talk to this thread, in its details, goes the same way.
+    await orchestrator();
+    await app().click(chip());
+    await app().click(app().find('#twr-inspector [role="tab"]', "Details"));
+    await app().click(
+      app().find("#twr-inspector button", "Talk to this thread"),
+    );
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message tester directly",
+    );
+    expect(chip().getAttribute("aria-current")).toBe("location");
+  });
+
+  it("opens a worker full screen on a crew chip's double click where the drawer is a sheet", async () => {
+    await mounted.unmount();
+    vi.resetModules();
+    mounted = await mount({ phone: true });
+    const chip = () => app().find(".crew .crew-chip", "tester");
+    // Its first click opens the sheet, and the scrim now lies over the chip: the second
+    // click and the double click land on the scrim.
+    await app().click(chip(), { detail: 1 });
+    expect(drawer().getAttribute("data-sheet")).toBe("true");
+    const scrim = () => app().find(".worker-drawer-scrim");
+    await app().click(scrim(), { detail: 2 });
+    expect(app().all("#twr-inspector")).toHaveLength(1);
+    await app().act(async () => {
+      scrim().dispatchEvent(
+        new FakeEvent("dblclick", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          detail: 2,
+        }),
+      );
+    });
+    await app().settle();
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(chip().getAttribute("aria-current")).toBe("location");
+    expect(app().document.activeElement === chip(), "focus on the chip").toBe(
+      true,
+    );
+    // A tap on the scrim still closes the sheet, and opens nothing.
+    await app().click(chip(), { detail: 1 });
+    await app().click(scrim(), { detail: 1 });
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+  });
+
+  it("resizes from its edge's keys, saves the width, and resets it on a double click", async () => {
+    await app().click(app().find(".crew .crew-chip", "tester"));
+    const edge = () =>
+      app().find('#twr-inspector [role="separator"]') as FakeElement;
+    expect(edge().getAttribute("aria-label")).toBe("Resize thread panel");
+    const saved = () =>
+      JSON.parse(localStorage.getItem("twr.layout.v1") || "{}").inspector;
+    const key = (name: string, init: Record<string, any> = {}) =>
+      app().act(async () => void press(edge(), name, init));
+    // This stand-in DOM lays nothing out: each step starts from the drawn 320 px.
+    await key("ArrowLeft");
+    expect(saved()).toBe(330);
+    await key("ArrowLeft", { shiftKey: true });
+    expect(saved()).toBe(370);
+    await key("Home");
+    expect(saved()).toBe(280);
+    // A 1200 px window: as wide as leaves the conversation 360 px.
+    await key("End");
+    expect(saved()).toBe(1200 - 360);
+    expect(edge().getAttribute("aria-valuemax")).toBe(String(1200 - 360));
+    await app().act(async () => {
+      edge().dispatchEvent(
+        new FakeEvent("dblclick", { bubbles: true, cancelable: true }),
+      );
+    });
+    expect(saved()).toBe(320);
+  });
+
+  it("names the files a prompt carries in the transcript, never their paths", async () => {
+    await app().click(app().find(".crew .crew-chip", "builder"));
+    const prompt = app().find("#twr-inspector .worker-tail-prompt");
+    expect(prompt.textContent).toContain("Match this layout");
+    expect(prompt.textContent).toContain("mock.png");
+    expect(prompt.textContent).not.toContain(".twr-uploads");
+    expect(prompt.textContent).not.toContain("Uploaded file:");
   });
 
   it("switches to Details & loops, and sends a direct message as the composer does", async () => {

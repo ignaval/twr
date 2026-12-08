@@ -19,6 +19,57 @@ export const defaultLayout: LayoutPreferences = {
   crew: "strip",
 };
 const storageKey = "twr.layout.v1";
+/** The narrowest the conversation gets beside the worker panel (the inspector), which can
+ * otherwise be dragged as wide as the window allows; style.css keeps the same room. */
+export const MIN_CONVERSATION = 360;
+/** The widths each pane may be saved at; the window may allow less (`paneMaximum`). */
+export const PANE_LIMITS = {
+  sidebar: { min: 200, max: 440 },
+  inspector: { min: 280, max: 1600 },
+} as const;
+/**
+ * The widest a pane can be dragged in this window: the sidebar a third of it or so; the
+ * worker panel, beside the conversation, all of the work area (`workArea`) but a pinned crew
+ * rail (`rail`) and the conversation's `MIN_CONVERSATION`, and over the conversation (1100 px
+ * and less, where it lies over the rail too) nine tenths of the work area, as style.css
+ * allows. Never under the pane's minimum.
+ */
+export function paneMaximum(
+  pane: "sidebar" | "inspector",
+  windowWidth: number,
+  workArea: number,
+  rail = 0,
+) {
+  const { min, max } = PANE_LIMITS[pane];
+  const room =
+    pane === "sidebar"
+      ? windowWidth * (windowWidth <= 1100 ? 0.34 : 0.38)
+      : windowWidth <= 1100
+        ? workArea * 0.9
+        : workArea - rail - MIN_CONVERSATION;
+  return Math.max(min, Math.floor(Math.min(max, room)));
+}
+/** A pane's width after a key on its focused edge: ←/→ move the edge 10 px (50 with Shift),
+ * Home and End go to the limits; undefined for any other key, or a step that moves nothing. */
+export function paneWidthForKey(
+  pane: "sidebar" | "inspector",
+  key: string,
+  shift: boolean,
+  width: number,
+  minimum: number,
+  maximum: number,
+): number | undefined {
+  if (key === "Home") return minimum;
+  if (key === "End") return maximum;
+  if (key !== "ArrowLeft" && key !== "ArrowRight") return;
+  // The sidebar's edge is at its right, the worker panel's at its left.
+  const wider = (key === "ArrowRight") === (pane === "sidebar");
+  const value = Math.max(
+    minimum,
+    Math.min(maximum, width + (wider ? 1 : -1) * (shift ? 50 : 10)),
+  );
+  return Math.abs(value - width) < 1 ? undefined : value;
+}
 const clamp = (value: unknown, fallback: number, min: number, max: number) =>
   typeof value === "number" && Number.isFinite(value)
     ? Math.max(min, Math.min(max, Math.round(value)))
@@ -29,8 +80,18 @@ export function validateLayout(value: unknown): LayoutPreferences {
       ? (value as Partial<LayoutPreferences>)
       : {};
   return {
-    sidebar: clamp(v.sidebar, 260, 200, 440),
-    inspector: clamp(v.inspector, 320, 280, 600),
+    sidebar: clamp(
+      v.sidebar,
+      260,
+      PANE_LIMITS.sidebar.min,
+      PANE_LIMITS.sidebar.max,
+    ),
+    inspector: clamp(
+      v.inspector,
+      320,
+      PANE_LIMITS.inspector.min,
+      PANE_LIMITS.inspector.max,
+    ),
     density: v.density === "compact" ? "compact" : "comfortable",
     textSize: clamp(v.textSize, 13, 12, 22),
     codeSize: clamp(v.codeSize, 13, 11, 24),

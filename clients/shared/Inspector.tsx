@@ -28,6 +28,7 @@ import type {
 } from "./appHelpers";
 import { AttentionCard } from "./AttentionViews";
 import { sendsOnEnter, useDraft, type Drafts } from "./Composer";
+import { QueuedText } from "./ComposerAttachments";
 import { QueuedMessages } from "./Conversation";
 import { errorMessage } from "./errors";
 import { PaneResize } from "./LayoutOptions";
@@ -304,7 +305,8 @@ function WorkerTail({
             <div className="worker-tail-prompt" key={block.id}>
               <span aria-hidden="true">›</span>
               <span className="worker-tail-prompt-text">
-                {block.text.split("\n")[0]}
+                {/* On one line, the files it carries by name, never their paths. */}
+                <QueuedText text={block.text} />
               </span>
               <time dateTime={block.ts}>{messageTime(block.ts)}</time>
             </div>
@@ -443,15 +445,12 @@ function useWorkerQueue(
  */
 export function Inspector({
   selectedThread,
-  setSelected,
   destination,
   section,
   notice,
   error,
   noticeInInspector,
   setNotice,
-  setDestination,
-  setSection,
   openTerminal,
   has,
   pins,
@@ -485,15 +484,12 @@ export function Inspector({
   setConfirmation,
 }: {
   selectedThread: Thread;
-  setSelected: Setter<string | undefined>;
   destination?: string;
   section: Section;
   notice: string;
   error: string;
   noticeInInspector: boolean;
   setNotice: Setter<string>;
-  setDestination: Setter<string | undefined>;
-  setSection: Setter<Section>;
   openTerminal: (
     request: Parameters<DesktopAPI["terminalOpen"]>[0],
   ) => Promise<unknown>;
@@ -526,7 +522,8 @@ export function Inspector({
     outcome: (words: string) => void,
   ) => Promise<void>;
   sending: boolean;
-  /** Opens the worker's whole conversation (a dive), closing the drawer. */
+  /** Opens the thread's whole conversation (a dive), closing the drawer: ⤢, Open full,
+   * Talk to this thread, and a crew chip's double click (App's `openThread`). */
   openFull: (id: string) => void;
   /** Closes the drawer, giving focus back to what opened it (App's `closeDrawer`, which Esc
    * from anywhere goes through too). */
@@ -813,11 +810,7 @@ export function Inspector({
           </div>
           <button
             className="primary full-width"
-            onClick={() => {
-              setDestination(thread.id);
-              setSection("chat");
-              setSelected(undefined);
-            }}
+            onClick={() => openFull(thread.id)}
           >
             <MessageSquare size={15} />
             Talk to this thread

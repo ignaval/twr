@@ -1767,6 +1767,9 @@ kbd {
   border: 1px solid var(--border);
   padding: 8px 12px;
   text-align: left;
+  /* A cell wraps at spaces, and a long word scrolls the table (above): breaking anywhere
+   * would let a narrow pane (the worker panel) shred every word a letter a line. */
+  overflow-wrap: break-word;
 }
 .markdown hr {
   border: 0;
@@ -2003,8 +2006,14 @@ kbd {
 .queue .eyebrow {
   font-size: 0.923077rem;
 }
+/* Beside the conversation, the worker panel is as wide as it was dragged (PaneResize), but
+ * the conversation keeps 360 px (`MIN_CONVERSATION`, layoutPreferences.ts) as the window
+ * narrows, and a pinned crew rail its own width. */
+.work-area:has(> .crew-rail) {
+  --crew-rail-space: 176px;
+}
 .inspector {
-  max-width: 38%;
+  max-width: max(280px, calc(100% - var(--crew-rail-space, 0px) - 360px));
   border-left: 1px solid var(--border);
   background: var(--panel);
   display: flex;
@@ -4029,6 +4038,11 @@ kbd {
   padding: 12px 14px;
   scrollbar-width: thin;
 }
+/* Each row keeps its height: the tail scrolls instead. A flex item's minimum height is 0
+ * once it clips (a tool row does), so its rows would be squashed to slivers. */
+.worker-tail > * {
+  flex: none;
+}
 .worker-tail .markdown {
   font-size: 0.961538rem;
 }
@@ -4469,14 +4483,37 @@ kbd {
   outline: 0;
   opacity: 0.6;
 }
+/* The worker panel's whole left edge resizes it, its grip in the middle in sight. */
 .pane-resize-inspector {
   left: 0;
+  bottom: 0;
+  height: auto;
+  width: 7px;
+}
+.pane-resize-inspector::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  width: 3px;
+  height: 32px;
+  border-radius: 2px;
+  background: var(--field-border);
+  translate: 0 -50%;
 }
 .pane-resize:hover,
 .pane-resize:focus-visible {
   background: var(--accent-soft);
   outline: 1px solid var(--accent);
   outline-offset: -1px;
+}
+.pane-resize-inspector:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.pane-resize-inspector:hover::after,
+.pane-resize-inspector:focus-visible::after {
+  background: var(--accent);
 }
 .resizing-pane,
 .resizing-pane * {
