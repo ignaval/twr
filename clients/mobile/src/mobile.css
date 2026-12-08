@@ -180,7 +180,7 @@ select {
 }
 [data-mobile="true"] .composer {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
   width: calc(100% - 24px);
   margin-bottom: 12px;
   border-radius: 10px;
@@ -212,7 +212,7 @@ select {
   min-height: 44px;
 }
 [data-mobile="true"] .composer > textarea {
-  grid-column: 1;
+  grid-column: 1 / -1;
   grid-row: 2;
   min-height: 44px;
   max-height: 120px;
@@ -220,12 +220,16 @@ select {
   font-size: 1.230769rem;
   line-height: 1.5;
 }
+/* Every control of the message is a 44-point target: Upload, the voice dock's tools, the
+ * model, Send as implementation loop, push to talk and Send. They have their own row under
+ * the message on every phone and tablet, Upload and the voice tools at its start and the rest
+ * at its end, and the message the composer's whole width: beside it they would leave the
+ * text a narrow column (a phone sideways, a tablet's voice tools). */
 [data-mobile="true"] .composer-bottom {
-  grid-column: 2;
-  grid-row: 2;
-  align-self: end;
+  grid-column: 1 / -1;
+  grid-row: 3;
   gap: 4px;
-  padding: 0 6px 6px 0;
+  padding: 0 6px 6px;
 }
 [data-mobile="true"] .composer-bottom > span {
   display: none;
@@ -265,29 +269,6 @@ select {
   /* Past every other row (attached files push the controls to the fourth). */
   grid-row: 5;
   min-width: 0;
-}
-/* Every control beside the message is a 44-point target: Upload, Send and Send as
- * implementation loop. A phone in portrait
- * (and a fold's narrow pane) gives them their own row under the message, Upload at its
- * start and the rest at its end, and the message the composer's whole width; a wider
- * screen (landscape, a tablet) keeps them beside it. */
-@media (max-width: 519px) {
-  [data-mobile="true"] .composer > textarea {
-    grid-column: 1 / -1;
-  }
-  [data-mobile="true"] .composer-bottom {
-    grid-column: 1 / -1;
-    grid-row: 3;
-    padding: 0 6px 6px;
-  }
-}
-[data-mobile="true"][data-fold="vertical"] .composer > textarea {
-  grid-column: 1 / -1;
-}
-[data-mobile="true"][data-fold="vertical"] .composer-bottom {
-  grid-column: 1 / -1;
-  grid-row: 3;
-  padding: 0 6px 6px;
 }
 [data-mobile="true"] .composer-actions {
   margin-left: auto;
@@ -737,11 +718,12 @@ select {
 :root[data-mobile="true"].tiny-content[data-keyboard="true"] .usage-panel {
   display: none;
 }
-/* The voice dock too (a phone sideways: the Talk row's rule below covers one upright): with
-   the keyboard up it would leave the message box no room to grow. A spoken approval waiting
-   on its confirmation stays. */
+/* The Talk row too (a phone sideways: its own rule below covers one upright): with the
+   keyboard up it would leave the message box no room to grow. A spoken approval waiting on
+   its confirmation stays, and so does the dock's row in the message box (what voice is
+   doing, Cancel dictation, an error or a message to review: the orb beside Send works). */
 :root[data-mobile="true"].tiny-content[data-keyboard="true"]
-  .voice-dock:not([data-state="confirming"]) {
+  .voice-dock:not(.in-composer):not([data-state="confirming"]) {
   display: none;
 }
 :root[data-mobile="true"].tiny-content .toast {
@@ -948,20 +930,10 @@ select {
   grid-column: 1 / -1;
   grid-row: 2;
 }
-[data-mobile="true"] .composer:has(> .composer-attachments) > textarea,
-[data-mobile="true"] .composer:has(> .composer-attachments) > .composer-bottom {
+[data-mobile="true"] .composer:has(> .composer-attachments) > textarea {
   grid-row: 3;
 }
-@media (max-width: 519px) {
-  [data-mobile="true"]
-    .composer:has(> .composer-attachments)
-    > .composer-bottom {
-    grid-row: 4;
-  }
-}
-[data-mobile="true"][data-fold="vertical"]
-  .composer:has(> .composer-attachments)
-  > .composer-bottom {
+[data-mobile="true"] .composer:has(> .composer-attachments) > .composer-bottom {
   grid-row: 4;
 }
 /* The strip scrolls past two rows of chips, and sooner on a short screen (a phone sideways

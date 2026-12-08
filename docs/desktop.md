@@ -150,7 +150,9 @@ scrolls inside, and the conversation above keeps a few lines; when you need more
 conversation to decide, **Minimize** (˅, beside the expand button) folds the dock to one
 line: how many requests wait, "N new" for those that came since, and the newest's thread and
 summary. Click the line to show the card again. The dock stays minimized for the window's
-session until every request is answered; the next one then shows in full. A spoken approval
+session, per hub and workspace (another page, workspace or hub and back finds it still
+minimized), until every request it was minimized over is answered; what waits then shows in
+full. A spoken approval
 waiting for its confirmation always shows its card. On a phone, the **Needs you** tab is the same expanded
 view.
 

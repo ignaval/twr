@@ -27,14 +27,18 @@ import { ScreenOnlyBadge, VoiceConfirmCard } from "./VoiceConfirmCard";
 
 const cardKey = (item: Attention) => item.attn_id + ":" + item.revision;
 
-/** Where this window keeps the dock minimized (a one-line bar), for the session: the
- * requests it showed then, so the bar can say which came since. */
+/** Where this window keeps the dock minimized (a one-line bar), for the session, under
+ * `<key>:<hub>:<workspace>`: the requests it showed then, so the bar can say which came
+ * since. Each hub's workspace has its own. */
 export const MINIMIZED_KEY = "twr.attention.minimized";
+const minimizedKey = (scope: string) => `${MINIMIZED_KEY}:${scope}`;
 
-/** The requests the dock was minimized over, or undefined when it shows its card. */
-export function readMinimized(): string[] | undefined {
+/** The requests the dock was minimized over in `scope`, or undefined when it shows its card. */
+export function readMinimized(scope: string): string[] | undefined {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(MINIMIZED_KEY) || "null");
+    const saved = JSON.parse(
+      sessionStorage.getItem(minimizedKey(scope)) || "null",
+    );
     return Array.isArray(saved)
       ? saved.filter((id): id is string => typeof id === "string")
       : undefined;
@@ -43,10 +47,10 @@ export function readMinimized(): string[] | undefined {
   }
 }
 
-export function saveMinimized(seen: string[] | undefined) {
+export function saveMinimized(scope: string, seen: string[] | undefined) {
   try {
-    if (seen) sessionStorage.setItem(MINIMIZED_KEY, JSON.stringify(seen));
-    else sessionStorage.removeItem(MINIMIZED_KEY);
+    if (seen) sessionStorage.setItem(minimizedKey(scope), JSON.stringify(seen));
+    else sessionStorage.removeItem(minimizedKey(scope));
   } catch {
     // Not kept: the dock shows its card again next time, as it does by default.
   }
@@ -101,8 +105,9 @@ export function stepWords(
  *
  * Minimized, it is one line (how many wait, how many came since, the newest's summary), so a
  * tall request leaves the conversation its room; a click shows the card again. It stays so
- * for the session (sessionStorage) until every request is answered: the next one to come
- * shows in full. A spoken approval always shows its card.
+ * for the session (sessionStorage, per hub and workspace) until every request it was
+ * minimized over is answered: what waits then shows in full. A spoken approval always
+ * shows its card.
  */
 export const AttentionDock = memo(function AttentionDock({
   items,
@@ -117,7 +122,13 @@ export const AttentionDock = memo(function AttentionDock({
   expandedView,
   obscured = false,
   approval,
+  scope = "",
+  loaded = true,
 }: {
+  /** Whose requests these are (`<hub>:<workspace>`): where the minimized state is kept. */
+  scope?: string;
+  /** The workspace's snapshot has come: `items` are what waits, not a placeholder. */
+  loaded?: boolean;
   items: Attention[];
   threads: Thread[];
   readOnly: boolean;
@@ -172,19 +183,26 @@ export const AttentionDock = memo(function AttentionDock({
   );
   const ids = useId();
   const count = ordered.length;
-  // Minimized: the requests it was minimized over (the bar counts the others as new).
-  const [minimizedOver, setMinimizedOver] = useState(readMinimized);
+  // Minimized: the requests it was minimized over (the bar counts the others as new), as
+  // kept for this hub's workspace; read again when the dock shows another.
+  const [kept, setKept] = useState(() => ({
+    scope,
+    over: readMinimized(scope),
+  }));
+  const minimizedOver = kept.scope === scope ? kept.over : readMinimized(scope);
+  if (kept.scope !== scope) setKept({ scope, over: minimizedOver });
   const minimized = !!minimizedOver && !expanded && count > 0;
   const minimize = (over: string[] | undefined) => {
-    setMinimizedOver(over);
-    saveMinimized(over);
+    setKept({ scope, over });
+    saveMinimized(scope, over);
   };
-  // Every request answered: the next one shows in full.
-  const lastCount = useRef(count);
+  // Every request it was minimized over answered (here or elsewhere, while the dock was
+  // off screen too): the next one shows in full. Only from the workspace's snapshot, not
+  // the empty list a workspace starts with as it connects.
   useEffect(() => {
-    if (lastCount.current > 0 && count === 0 && minimizedOver)
-      minimize(undefined);
-    lastCount.current = count;
+    if (!loaded || !minimizedOver) return;
+    const seen = new Set(minimizedOver);
+    if (!ordered.some((item) => seen.has(item.attn_id))) minimize(undefined);
   });
   // Said once the count settles, not as each request comes and goes in a burst; a step says
   // where it went at once.
@@ -307,8 +325,9 @@ export const AttentionDock = memo(function AttentionDock({
   if (!expanded && !shown) return live;
   if (minimized) {
     const seen = new Set(minimizedOver);
-    const fresh = ordered.filter((item) => !seen.has(item.attn_id));
-    // The newest since it was minimized, else the one it shows.
+    // In the hub's order, oldest first: the last is the newest since it was minimized,
+    // whatever its urgency; else the one it shows.
+    const fresh = items.filter((item) => !seen.has(item.attn_id));
     const about = fresh[fresh.length - 1] || shown;
     const name = threads.find((t) => t.id === about.thread)?.name || "twr";
     return (

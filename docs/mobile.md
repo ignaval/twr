@@ -17,7 +17,7 @@ A phone has no tab bar: the conversation is its only screen, and everything else
 
 **Android's back** steps back as Esc does: it closes the top dialog or sheet (hands-free's, the ⋯ sheet, the peek, a form), an open menu or Needs you, leaves a worker's conversation or another page for the orchestrator's conversation, and only then leaves the app.
 
-A tablet (800 points and wider, as an iPad or an unfolded foldable), and a half-open foldable whose left pane holds the sidebar, keep the desktop's layout: the sidebar, the header's own Needs you and ⋯ menu, the inspector beside the conversation, and the voice dock above the message box.
+A tablet (800 points and wider, as an iPad or an unfolded foldable), and a half-open foldable whose left pane holds the sidebar, keep the desktop's layout: the sidebar, the header's own Needs you and ⋯ menu, the inspector beside the conversation, and the voice dock in the message box (on every phone and tablet the message takes the box's full width, with Upload, the voice tools, push to talk and Send on the row under it).
 
 ## Local development
 
@@ -104,7 +104,7 @@ Uploads are explicit and never sent as messages automatically. Attached files sh
 
 Thirty seconds after the app leaves the foreground it closes its hub connection, so the gateway's heartbeats stop waking the radio; returning to the app reconnects. Remote terminals survive temporary connection loss. Mobile controls include Escape, Tab, Control and arrows. A reconnect restores the transcript and terminal history. While the app remains alive, reconnect reuses each pending mutation's original ID and payload. The gateway returns its durable receipt or waits for the original operation, without executing a second copy. Receipts live in the root twr data directory under `mobile/requests`, are bounded and expire after 24 hours. Plain messages also persist in the encrypted outbox across app termination and retain their original IDs for safe retries within 23 hours. Expired or uncertain outcomes require review before a new message is submitted. Other pending operations still require checking hub state after app termination. Gateway restarts end its PTYs; socket reconnects preserve them.
 
-The message field grows with what you write, wrapped lines included, at every text size up to the system's largest: to four lines (three on a very short screen) and never past 40% of the height the keyboard leaves, then the text scrolls inside it. It shrinks again when the text is deleted or sent. Upload and Send stay above the keyboard, on their own row under the message below 520 points of width, and the voice dock stays right above the message box.
+The message field grows with what you write, wrapped lines included, at every text size up to the system's largest: to four lines (three on a very short screen) and never past 40% of the height the keyboard leaves, then the text scrolls inside it. It shrinks again when the text is deleted or sent. Upload, the voice tools and Send stay above the keyboard, on their own row under the message at every width, and what voice is doing shows at the box's foot.
 
 ## Voice
 

@@ -4925,6 +4925,9 @@ button.voice-orb:hover:not(:disabled) {
   right: auto;
   left: 8px;
   max-width: calc(100% - 16px);
+  /* A phone's keyboard leaves little above the box: the actions scroll. */
+  max-height: min(60vh, 480px, calc(var(--viewport-height, 100dvh) * 0.6));
+  overflow-y: auto;
 }
 .composer .voice-orb {
   width: 32px;
@@ -4958,6 +4961,15 @@ button.voice-orb:hover:not(:disabled) {
   flex-direction: row;
   align-items: baseline;
   gap: 8px;
+}
+/* On one line the state's word keeps its room; what goes with it takes the rest. */
+.voice-dock.in-composer .voice-dock-state,
+.voice-dock.in-composer .voice-dock-leaves {
+  flex-shrink: 0;
+}
+.voice-dock.in-composer .voice-dock-detail {
+  flex: 1;
+  min-width: 0;
 }
 .voice-dock-text {
   display: flex;

@@ -4235,6 +4235,8 @@ export default function App({
                 />
                 <AttentionDock
                   items={dockAttention}
+                  scope={`${hostId}:${workspace}`}
+                  loaded={hasLiveSnapshot.current}
                   threads={view.threads}
                   readOnly={!connected || !permitted("operate")}
                   onRespond={respond}
