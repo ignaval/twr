@@ -145,13 +145,19 @@ screen for 600 ms (the same guard as a click); stepping to another request start
 guard again. The dock's expand button shows **Needs you**: every request of every
 workspace as cards (see [Needs you across workspaces](#needs-you-across-workspaces)); Esc,
 or the same button, folds it back, and opening a worker's conversation does too. With
-nothing waiting the dock isn't there. On a phone, the **Needs you** tab is the same expanded
+nothing waiting the dock isn't there. A request's card takes at most part of the column and
+scrolls inside, and the conversation above keeps a few lines; when you need more of the
+conversation to decide, **Minimize** (˅, beside the expand button) folds the dock to one
+line: how many requests wait, "N new" for those that came since, and the newest's thread and
+summary. Click the line to show the card again. The dock stays minimized for the window's
+session until every request is answered; the next one then shows in full. A spoken approval
+waiting for its confirmation always shows its card. On a phone, the **Needs you** tab is the same expanded
 view.
 
-**The voice dock**, under it and right above the message box, is always there: it says what
-voice is doing (Hold to talk, Listening, Thinking, Speaking, Waiting for confirmation) and
-holds **Catch me up** and **What needs me**, the microphone, hands-free, read aloud and the
-voice settings (with **Spoken approvals**). See [voice.md](voice.md). A briefing shows in the
+**The voice dock** is in the message box: the microphone right before **Send**; **Catch me
+up**, **What needs me**, hands-free, read aloud and the voice settings (with **Spoken
+approvals**) after Upload; and, while voice does something, a row at the box's foot that
+says what (Listening, Thinking, Speaking, Waiting for confirmation). See [voice.md](voice.md). A briefing shows in the
 conversation as a block of its own, a row per worker that opens its drawer, until a new
 orchestrator conversation starts (`/clear`, a reset or a switch) ([briefings](voice.md#briefings)). While a spoken approval waits, the attention dock shows its
 request as **Confirm by voice**, with the read-back, the countdown, **Confirm allow** and

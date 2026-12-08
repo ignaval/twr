@@ -522,7 +522,7 @@ describe("styles that keep controls usable", () => {
     expect(loopTargets).toContain("min-height: 44px");
     expect(loopTargets).toContain("min-width: 44px");
     // Every control in the composer's row: Upload, Send (and Run as loop, above), and the
-    // voice dock's orb above it.
+    // voice dock's orb beside Send.
     const composerTargets = rule(
       mobile,
       '[data-mobile="true"] .send-button,\n[data-mobile="true"] .voice-orb',
@@ -534,6 +534,13 @@ describe("styles that keep controls usable", () => {
     );
     expect(dockTargets).toContain("min-width: 44px");
     expect(dockTargets).toContain("min-height: 44px");
+    // Its live reading switch, in the message box's row of tools (⌨ Type).
+    const toolTargets = rule(
+      mobile,
+      '[data-mobile="true"] .composer-voice-tools .icon-button',
+    );
+    expect(toolTargets).toContain("min-width: 44px");
+    expect(toolTargets).toContain("min-height: 44px");
     for (const size of [
       "min-width: 44px",
       "min-height: 44px",
@@ -561,8 +568,9 @@ describe("styles that keep controls usable", () => {
       ),
     ).toContain("grid-row: 3");
     expect(narrow).not.toMatch(/(width|height): (3\d|2\d)px/);
-    // The desktop's orb is 40 pixels.
+    // The desktop's orb is 40 pixels, and Send's 32 in the message box, beside it.
     expect(rule(css, ".voice-orb")).toContain("width: 40px");
+    expect(rule(css, ".composer .voice-orb")).toContain("width: 32px");
     // iOS ignores min-height on a menu select: its height must say 44.
     expect(
       rule(mobile, '[data-mobile="true"] select:not([multiple]):not([size])'),

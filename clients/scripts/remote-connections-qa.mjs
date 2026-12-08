@@ -279,11 +279,19 @@ try {
     .filter({ hasText: "Saved workstation" })
     .waitFor();
   assert.equal(await page.evaluate(() => window.fixtureListeners.size), 1);
-  // The voice dock on the remote hub: this computer's microphone and recognizer, no speaker.
-  const voiceDock = page.getByRole("region", { name: "Voice", exact: true });
+  // The voice dock on the remote hub, in the message box: this computer's microphone and
+  // recognizer (push to talk beside Send, Hands-free among its tools), no speaker.
+  const composer = page.locator("form.composer");
+  const voiceDock = composer.getByRole("button", {
+    name: "Dictate a message",
+    exact: true,
+  });
   await voiceDock.waitFor();
   assert.equal(
-    await voiceDock.getByRole("button", { name: "Hands-free voice" }).count(),
+    await composer
+      .locator(".composer-voice-tools")
+      .getByRole("button", { name: "Hands-free voice" })
+      .count(),
     1,
   );
   assert.deepEqual(

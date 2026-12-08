@@ -1842,8 +1842,8 @@ export async function surfacesQA(driver, fixture, options) {
     await run.shots(name, { root: ".composer", ...opts });
     const boxes = await run.ev(`async (a, lq) => {
       const composer = lq.need('.composer');
-      const dock = document.querySelector('.voice-dock');
-      const controls = [...(dock ? lq.all('button, summary', dock) : []), ...lq.all('button, label.attachment-button, textarea', composer)];
+      // The voice dock's controls are the message box's own (push to talk, its tools, its menu).
+      const controls = lq.all('button, summary, label.attachment-button, textarea', composer).filter((e) => e.checkVisibility());
       return {
         viewport: { width: innerWidth, height: Math.round(visualViewport?.height || innerHeight) },
         composer: composer.getBoundingClientRect().toJSON(),
@@ -1861,7 +1861,7 @@ export async function surfacesQA(driver, fixture, options) {
           input.dispatchEvent(new Event('input', { bubbles: true }));
           await lq.settle();
           const style = getComputedStyle(input);
-          const controls = lq.all('button, label.attachment-button', lq.need('.composer-bottom')).map((e) => e.getBoundingClientRect());
+          const controls = lq.all('button, label.attachment-button', lq.need('.composer-bottom')).filter((e) => e.checkVisibility()).map((e) => e.getBoundingClientRect());
           return {
             height: Math.round(input.getBoundingClientRect().height * 10) / 10,
             min: parseFloat(style.minHeight),

@@ -368,16 +368,19 @@ describe("the dock on screen", () => {
       holds,
       drafted,
       state: () => find(".voice-dock")!.getAttribute("data-state"),
-      words: () => find(".voice-dock-text")!.textContent,
+      // The state's row shows only while something goes on: idle, none.
+      words: () => find(".voice-dock-text")?.textContent ?? "",
     };
   }
 
   it("goes idle → listening → thinking → idle as you dictate", async () => {
     const dock = await mount();
     expect(dock.state()).toBe("idle");
-    expect(dock.words()).toContain("Hold to talk");
+    // Idle, no row: the orb says what a press does.
+    expect(dock.find(".voice-dock-row")).toBeNull();
     // The orb is push to talk.
     const orb = dock.find("[data-voice-push]")!;
+    expect(orb.getAttribute("aria-label")).toBe("Dictate a message");
     await dock.click(orb);
     expect(dock.state()).toBe("listening");
     expect(dock.words()).toContain("Listening");
@@ -400,9 +403,12 @@ describe("the dock on screen", () => {
     expect(dock.words()).toContain("Speaking");
     const quiet = dock.find("button.voice-quiet")!;
     expect(quiet.getAttribute("aria-label")).toMatch(/^Quiet/);
-    // The orb and the words are inside it: the whole row is the target.
-    expect(quiet.querySelector(".voice-orb")).not.toBeNull();
+    // The state's sign and the words are inside it: the whole row is the target.
+    expect(quiet.querySelector(".voice-dock-icon")).not.toBeNull();
     expect(quiet.querySelector(".voice-dock-text")).not.toBeNull();
+    // The orb (beside Send in the message box) is Quiet too.
+    const orb = dock.find("[data-voice-orb-quiet]")!;
+    expect(orb.getAttribute("aria-label")).toBe("Quiet: stop reading aloud");
     // Quiet stops playback: a stop icon, not a mute one.
     expect(
       quiet.querySelector(".voice-dock-key svg.lucide-square"),

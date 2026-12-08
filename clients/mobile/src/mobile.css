@@ -110,13 +110,19 @@ select {
   min-height: 46px;
 }
 [data-mobile="true"] .attention-dock[data-bar="over"] .attention-card > header {
-  padding-inline-end: 56px;
+  padding-inline-end: 100px;
 }
 [data-mobile="true"]
   .attention-dock[data-bar="over"][data-stepper]
   .attention-card
   > header {
-  padding-inline-end: calc(132px + 4em + 24px);
+  padding-inline-end: calc(176px + 4em + 24px);
+}
+[data-mobile="true"] .attention-dock-bar.attention-dock-mini {
+  min-height: 46px;
+}
+[data-mobile="true"] .attention-dock-restore {
+  min-height: 44px;
 }
 [data-mobile="true"] .topbar {
   min-height: max(48px, 2.4rem);
@@ -242,6 +248,23 @@ select {
 [data-mobile="true"] .voice-dock {
   width: calc(100% - 16px);
   margin-bottom: 6px;
+}
+/* In the message box (⌨ Type): its tools are 44-point targets too, and its state row is the
+ * box's last, under the message and its buttons. */
+[data-mobile="true"] .composer-voice-tools .icon-button {
+  min-width: 44px;
+  min-height: 44px;
+}
+[data-mobile="true"] .voice-dock.in-composer {
+  width: auto;
+  margin: 0;
+  padding: 0 6px 6px;
+}
+[data-mobile="true"] .composer-voice {
+  grid-column: 1 / -1;
+  /* Past every other row (attached files push the controls to the fourth). */
+  grid-row: 5;
+  min-width: 0;
 }
 /* Every control beside the message is a 44-point target: Upload, Send and Send as
  * implementation loop. A phone in portrait

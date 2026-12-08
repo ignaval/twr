@@ -5,27 +5,30 @@ device you talk to turns speech into text. Ordinary microphone input fills the m
 for you to edit and send; hands-free conversation sends each utterance automatically to the
 orchestrator and reads its replies aloud ([read-aloud.md](read-aloud.md)) on that same device.
 
-Voice lives in the **voice dock**, the row between the requests ([attention
-dock](desktop.md#crew-and-attention-dock)) and the message box, on the desktop and on a
-tablet. A phone shows it as the **Talk row** in place of the message box until you pick
-**⌨ Type** ([on a phone](#on-a-phone)). It is always there, and says in words what voice is doing, each state with a shape of its own
-so it reads without colour (and without motion, under reduced motion):
+Voice lives in the **voice dock**, folded into the message box on the desktop and on a
+tablet: its microphone (the orb) sits right before **Send**, its tools after Upload, and a
+row at the box's foot says what voice is doing while something goes on. A phone shows it as
+the **Talk row** in place of the message box until you pick **⌨ Type** ([on a
+phone](#on-a-phone)). Each state has a shape of its own on the orb, so it reads without
+colour (and without motion, under reduced motion), and its words in the row:
 
 | State | The dock shows |
 |---|---|
-| Idle | "Hold to talk · ⌘⇧L hands-free" (`Ctrl+Shift+L` on Linux; on a phone, what a tap does) |
+| Idle | the hollow orb only; its tooltip says "Dictate a message (click, or hold)" with the shortcut and "⌘⇧L hands-free" (`Ctrl+Shift+L` on Linux; on a phone, what a tap does) |
 | Listening | a ring that follows your voice, and what it hears so far; a tap stops it |
 | Thinking | "Transcribing", "Sending to orchestrator", then "Thinking · Sent “…”" until a reply starts |
-| Speaking | the sentence being read; the whole dock is one **Quiet** button, and Space quiets too |
+| Speaking | the sentence being read; the row and the orb are **Quiet** buttons, and Space quiets too |
 | Confirming | an amber ring, "Waiting for confirmation", "Listening for “confirm allow” or “never mind”", a countdown and **Never mind** |
 
 Confirming is the one way a spoken answer can answer a request: the hub reads the request
 back and waits for a two-word confirmation ([below](#confirming-a-spoken-answer)). It only
 happens on a device where **Spoken approvals** is turned on (Settings › Voice, or the dock's
-Voice settings), which it is not by default. Beside the words are **Catch me up** and **What
-needs me** ([briefings](#briefings)), hands-free, on the local desktop app the
-[read-aloud](read-aloud.md) control (moved from the header), and **Voice settings** (Voice and
-speed…, and on a computer Listen while speaking). Every one is a button and has a key path.
+Voice settings), which it is not by default. The tools after Upload are **Catch me up** and
+**What needs me** ([briefings](#briefings)), **Hands-free**, on the local desktop app the
+[read-aloud](read-aloud.md) control, and **Voice settings** (Voice and speed…, and on a
+computer Listen while speaking), as icons, each named for a screen reader and in its tooltip.
+Every one is a button and has a key path; in a narrow window the box's bottom row wraps, Send
+and the orb at its end.
 
 - **Dictation (push to talk):** click the dock's microphone, talk, and click again to
   transcribe. Or hold it down while you talk and let go. Text is appended to the current
@@ -53,8 +56,9 @@ The audio stays on your device. The hub gets the text, never a recording.
 
 **Hands-free doesn't listen while twr reads a reply aloud,** nor for 0.8 s after it stops:
 what the microphone hears then is twr's own voice, and it would come back as a message. The
-dock shows Speaking, then "Listening again in a moment". To cut a reply short, click the dock
-(the whole of it is **Quiet** while it speaks) or press Space with the focus outside a field
+dock shows Speaking, then "Listening again in a moment". To cut a reply short, click the
+dock's row or its orb (both are **Quiet** while it speaks), click the reply's ■ (its ▶ while
+it is read, [read-aloud.md](read-aloud.md#live-mode-and-on-demand-reading)), or press Space with the focus outside a field
 or a control (it stops reading, and listening starts again a moment later), or **Stop
 hands-free voice**. Away from the conversation (the grid, Settings), where there is no dock,
 the header shows a **Quiet** button while this computer reads.
@@ -748,8 +752,9 @@ conversation behind it), the request that waits as one large card with its butto
 or the confirming card with its countdown, **Confirm allow** and **Never mind**, and ✕ (or
 Esc, or Android's back) to leave hands-free; while it speaks a tap anywhere but a button is
 Quiet. **Catch me up** asks for a [briefing](#briefings); **Dictate** keeps its place for a
-keyboard or a screen reader. **⌨ Type** shows the message box and this dock above it, whose ⌨̸
-goes back to the Talk row; the phone remembers which.
+keyboard or a screen reader. **⌨ Type** shows the message box with this dock in it: the
+microphone beside Send, and after Upload ⌨̸ (back to the Talk row) and **Voice settings**,
+which then also holds Hands-free, Catch me up and What needs me; the phone remembers which.
 
 A tablet has the desktop's voice dock, as a phone has after ⌨ Type, its controls at least 44 points. Recognition is the platform's own (iOS's
 Speech framework, Android's `SpeechRecognizer`), on the device where the platform supports it,

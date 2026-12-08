@@ -9,7 +9,14 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ChevronLeft, ChevronRight, Maximize2, Minimize2 } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Maximize2,
+  Minimize2,
+} from "lucide-react";
 import { AttentionCard, typingTarget } from "./AttentionViews";
 import { attentionKindLabel } from "./connectivity";
 import { dockIndex, dockOrder } from "./crew";
@@ -19,6 +26,36 @@ import type { ApprovalState } from "./spokenApprovals";
 import { ScreenOnlyBadge, VoiceConfirmCard } from "./VoiceConfirmCard";
 
 const cardKey = (item: Attention) => item.attn_id + ":" + item.revision;
+
+/** Where this window keeps the dock minimized (a one-line bar), for the session: the
+ * requests it showed then, so the bar can say which came since. */
+export const MINIMIZED_KEY = "twr.attention.minimized";
+
+/** The requests the dock was minimized over, or undefined when it shows its card. */
+export function readMinimized(): string[] | undefined {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(MINIMIZED_KEY) || "null");
+    return Array.isArray(saved)
+      ? saved.filter((id): id is string => typeof id === "string")
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function saveMinimized(seen: string[] | undefined) {
+  try {
+    if (seen) sessionStorage.setItem(MINIMIZED_KEY, JSON.stringify(seen));
+    else sessionStorage.removeItem(MINIMIZED_KEY);
+  } catch {
+    // Not kept: the dock shows its card again next time, as it does by default.
+  }
+}
+
+/** What the minimized bar says: how many wait, how many came since it was minimized. */
+export function minimizedWords(count: number, fresh: number) {
+  return `${count} ${count === 1 ? "request needs" : "requests need"} you${fresh ? `, ${fresh} new` : ""}`;
+}
 
 /** What the dock says as you step to a request: "Request 2 of 3: web, permission, git push". */
 export function stepWords(
@@ -61,6 +98,11 @@ export function stepWords(
  *
  * While a spoken approval waits (`approval`), the dock stays on its request, shown as
  * Confirm by voice (VoiceConfirmCard), with the next request as a one-line peek under it.
+ *
+ * Minimized, it is one line (how many wait, how many came since, the newest's summary), so a
+ * tall request leaves the conversation its room; a click shows the card again. It stays so
+ * for the session (sessionStorage) until every request is answered: the next one to come
+ * shows in full. A spoken approval always shows its card.
  */
 export const AttentionDock = memo(function AttentionDock({
   items,
@@ -130,6 +172,20 @@ export const AttentionDock = memo(function AttentionDock({
   );
   const ids = useId();
   const count = ordered.length;
+  // Minimized: the requests it was minimized over (the bar counts the others as new).
+  const [minimizedOver, setMinimizedOver] = useState(readMinimized);
+  const minimized = !!minimizedOver && !expanded && count > 0;
+  const minimize = (over: string[] | undefined) => {
+    setMinimizedOver(over);
+    saveMinimized(over);
+  };
+  // Every request answered: the next one shows in full.
+  const lastCount = useRef(count);
+  useEffect(() => {
+    if (lastCount.current > 0 && count === 0 && minimizedOver)
+      minimize(undefined);
+    lastCount.current = count;
+  });
   // Said once the count settles, not as each request comes and goes in a burst; a step says
   // where it went at once.
   const [said, setSaid] = useState("");
@@ -156,17 +212,24 @@ export const AttentionDock = memo(function AttentionDock({
     setSaid(stepWords(next, index + delta + 1, count, threads));
     return true;
   };
-  // Focus in the bar as this render began: a step that disabled the button pressed, or a
-  // stepper that went with all but one request, must not drop it to the page.
+  // Focus in the bar as this render began: a step that disabled the button pressed, a
+  // stepper that went with all but one request, or Minimize and the bar that shows the card
+  // again (each gone as it is pressed), must not drop it to the page.
   const bar = useRef<HTMLDivElement>(null);
   const previous = useRef<HTMLButtonElement>(null);
   const next = useRef<HTMLButtonElement>(null);
   const expand = useRef<HTMLButtonElement>(null);
+  const minimizeButton = useRef<HTMLButtonElement>(null);
+  const restore = useRef<HTMLButtonElement>(null);
   const refocusing = useRef(false);
+  /** The request was shown again from the minimized bar: focus goes to Minimize. */
+  const restored = useRef(false);
   const barHadFocus =
     typeof document !== "undefined" &&
     !!bar.current?.contains(document.activeElement);
   useLayoutEffect(() => {
+    const fromBar = restored.current;
+    restored.current = false;
     if (!barHadFocus) return;
     const active = document.activeElement as HTMLButtonElement | null;
     if (
@@ -181,7 +244,9 @@ export const AttentionDock = memo(function AttentionDock({
         ? [next, expand]
         : active === next.current
           ? [previous, expand]
-          : [expand, next, previous];
+          : fromBar
+            ? [minimizeButton, expand]
+            : [restore, expand, next, previous];
     // Not a turn to the request now shown: that is the person's to make.
     refocusing.current = true;
     order
@@ -240,6 +305,68 @@ export const AttentionDock = memo(function AttentionDock({
     );
   }
   if (!expanded && !shown) return live;
+  if (minimized) {
+    const seen = new Set(minimizedOver);
+    const fresh = ordered.filter((item) => !seen.has(item.attn_id));
+    // The newest since it was minimized, else the one it shows.
+    const about = fresh[fresh.length - 1] || shown;
+    const name = threads.find((t) => t.id === about.thread)?.name || "twr";
+    return (
+      <section
+        className="attention-dock minimized"
+        aria-label="Needs you"
+        data-bar="row"
+      >
+        {live}
+        <div
+          ref={bar}
+          className="attention-dock-bar attention-dock-mini"
+          data-fresh={fresh.length ? "true" : undefined}
+        >
+          <button
+            ref={restore}
+            type="button"
+            className="attention-dock-restore"
+            aria-expanded={false}
+            aria-label={`Show the request. ${minimizedWords(count, fresh.length)}`}
+            title="Show the request"
+            onClick={() => {
+              restored.current = true;
+              minimize(undefined);
+            }}
+          >
+            <ChevronUp size={15} aria-hidden="true" />
+            <span className="attention-dock-mini-count">
+              <b>{count}</b>{" "}
+              {count === 1 ? "request needs you" : "requests need you"}
+            </span>
+            {fresh.length > 0 && (
+              <span className="attention-dock-mini-new">
+                {fresh.length} new
+              </span>
+            )}
+            <span className="attention-dock-mini-what">
+              <b>{name}</b> {(about.summary || "").trim().split("\n")[0]}
+            </span>
+          </button>
+          <button
+            ref={expand}
+            type="button"
+            className="icon-button attention-dock-expand"
+            aria-expanded={false}
+            aria-label="Show all requests"
+            title="Show all requests as cards"
+            onClick={() => {
+              minimize(undefined);
+              setExpanded(true);
+            }}
+          >
+            <Maximize2 size={15} aria-hidden="true" />
+          </button>
+        </div>
+      </section>
+    );
+  }
   const loopSetup = !expanded && !!shown.loop_setup;
   return (
     <section
@@ -308,6 +435,18 @@ export const AttentionDock = memo(function AttentionDock({
                 <ChevronRight size={15} aria-hidden="true" />
               </button>
             </span>
+          )}
+          {!expanded && (
+            <button
+              ref={minimizeButton}
+              type="button"
+              className="icon-button attention-dock-minimize"
+              aria-label="Minimize requests"
+              title="Minimize to a line, for the conversation's room"
+              onClick={() => minimize(ordered.map((item) => item.attn_id))}
+            >
+              <ChevronDown size={15} aria-hidden="true" />
+            </button>
           )}
           <button
             ref={expand}

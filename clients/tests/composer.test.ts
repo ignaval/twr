@@ -920,9 +920,32 @@ describe("dictation in the shared desktop and mobile composer", () => {
     async (mobile) => {
       await start({ mobile });
       expect(app().all(".voice-bar")).toHaveLength(0);
-      // The voice dock sits between the attention dock and the message box, idle.
+      // The voice dock is in the message box, idle: push to talk right before Send, its
+      // tools beside Upload, and no state row until something goes on.
       expect(app().find(".voice-dock").getAttribute("data-state")).toBe("idle");
+      expect(app().all("form.composer .voice-dock.in-composer")).toHaveLength(
+        1,
+      );
+      expect(app().all("form.composer .voice-dock-row")).toHaveLength(0);
+      const actions = app().find("form.composer .composer-actions");
+      const order = actions
+        .querySelectorAll("button")
+        .map((node: FakeElement) =>
+          node.hasAttribute("data-voice-push")
+            ? "talk"
+            : node.className.includes("send-button")
+              ? "send"
+              : "other",
+        );
+      expect(order.slice(-2)).toEqual(["talk", "send"]);
+      if (!mobile)
+        expect(
+          app().all(
+            "form.composer .composer-voice-tools [data-voice-hands-free]",
+          ),
+        ).toHaveLength(1);
       await app().click(mic(), { detail: 0 });
+      expect(app().all("form.composer .voice-dock-row")).toHaveLength(1);
       expect(app().find(".voice-dock").getAttribute("data-state")).toBe(
         "listening",
       );
@@ -2310,10 +2333,11 @@ describe("the message box", () => {
   it("keeps one of each header and voice dock control across workspace switches", async () => {
     await mounted.unmount();
     mounted = await mount({ speaker: true });
-    // Live reading's switch is in the voice dock now, Usage limits in the header.
+    // Live reading's switch is in the voice dock's tools in the message box, Usage limits in
+    // the header.
     const count = (label: string) =>
       app().all(
-        `.topbar-actions [aria-label="${label}"], .voice-dock [aria-label="${label}"]`,
+        `.topbar-actions [aria-label="${label}"], .composer-voice-tools [aria-label="${label}"], .voice-dock [aria-label="${label}"]`,
       ).length;
     const readAloud =
       "Automatically read orchestrator replies aloud on this computer";
@@ -5252,10 +5276,21 @@ describe("the phone's single screen", () => {
     const zone = () =>
       app()
         .all("form.composer, .voice-dock")
-        .map((node) => (node.className.includes("composer") ? "box" : "voice"));
+        .map((node) =>
+          node.className.split(" ").includes("composer") ? "box" : "voice",
+        );
     expect(zone()).toEqual(["box", "voice"]);
     await app().click(app().find(".phone-voice button", "Type"));
-    expect(zone()).toEqual(["voice", "box"]);
+    // Typing, the dock is in the box: its state at the foot, its tools beside Upload and
+    // push to talk beside Send.
+    expect(zone()).toEqual(["box", "voice"]);
+    expect(app().all("form.composer .voice-dock.in-composer")).toHaveLength(1);
+    expect(
+      app().all("form.composer .composer-voice-tools .phone-voice-back"),
+    ).toHaveLength(1);
+    expect(
+      app().all("form.composer .composer-actions [data-voice-push]"),
+    ).toHaveLength(1);
   });
 
   it("lays a half-open foldable's panes out as a tablet", async () => {
