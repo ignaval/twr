@@ -78,7 +78,11 @@ encrypted native store. On Omarchy, the app selects GNOME Secret Service unless 
 Switching hosts fences old callbacks and removes their transport listeners.
 Switching hosts preserves local and remote terminals. Return to the original host to resume their views; quitting the desktop app still asks before closing its local terminals. Agents running in independent hubs continue. Permissions are
 checked by the hub for each operation; a read-only device cannot mutate threads,
-change settings or open a terminal. Without terminal access a device cannot start or
+change settings or open a terminal. With operate, a device changes the model and reasoning
+effort of a thread or of the orchestrator, from the model button in the message box or, for
+the orchestrator, from Settings › Agents, with the same checks as on the hub's computer;
+switching the orchestrator to another runtime, a fresh orchestrator conversation, its
+access level and the hub's configuration need admin. Without terminal access a device cannot start or
 move a thread onto a command line runtime (`pty:` or `acp:`), only onto an agent
 runtime or a configured preset; without admin access it cannot change a thread's
 permission mode or move it to another runtime by any path, including a typed command,

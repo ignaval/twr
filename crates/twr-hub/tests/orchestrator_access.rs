@@ -34,6 +34,7 @@ default_runtime = \"fake\"   # the test runtime
 
 [orchestrator]
 runtime = \"claude-code\"   # keep this comment
+access = \"limited\"
 
 [tui]
 suggest = true            # a small model suggests
@@ -348,7 +349,7 @@ async fn an_idle_orchestrator_restarts_with_the_new_level_on_its_session() {
     assert_eq!(stops(&hub), [json!(MODE_RESTART_REASON)]);
     assert_eq!(
         env.file(),
-        CONFIG.replace("[orchestrator]\n", "[orchestrator]\naccess = \"full\"\n")
+        CONFIG.replace("access = \"limited\"", "access = \"full\"")
     );
     let c = changes(&hub);
     assert_eq!(c.len(), 1);
@@ -455,6 +456,30 @@ async fn a_busy_orchestrator_restarts_after_its_turn_with_the_last_level_set() {
     hub.shutdown().await;
 }
 
+/// A config file without `[orchestrator] access`, an existing hub's included, starts the
+/// orchestrator with full access, the default: bypass, every tool and its system prompt saying
+/// so, with Claude Code's attachments still off. Nothing is written to the file.
+#[tokio::test]
+async fn full_access_is_the_default() {
+    let config = CONFIG.replace("access = \"limited\"\n", "");
+    let mut env = Env::with_config(&config);
+    let hub = env.hub().await;
+    assert_eq!(hub.info()["orchestrator"]["access"], "full");
+    let rt = idle_orchestrator(&mut env, &hub).await;
+    assert_full(&rt.cfg);
+    assert_eq!(mode(&hub), "bypassPermissions");
+    let sys = rt.cfg.system_append.as_deref().unwrap();
+    assert!(sys.contains("do simple tasks yourself"), "{sys}");
+    assert!(sys.contains("Spawn a worker for project work"), "{sys}");
+    assert!(!sys.contains("You write no code"), "{sys}");
+    assert!(rt
+        .cfg
+        .env
+        .contains(&("CLAUDE_CODE_DISABLE_ATTACHMENTS".into(), "1".into())));
+    assert_eq!(env.file(), config);
+    hub.shutdown().await;
+}
+
 /// The level changed in the file while the hub was down: the next hub starts with it, and the
 /// mode recorded on the orchestrator's thread follows.
 #[tokio::test]
@@ -466,7 +491,7 @@ async fn the_recorded_mode_follows_a_level_changed_across_hub_restarts() {
     drop((hub, rt));
     std::fs::write(
         env.config_file(),
-        CONFIG.replace("[tui]", "access = \"full\"\n\n[tui]"),
+        CONFIG.replace("access = \"limited\"", "access = \"full\""),
     )
     .unwrap();
     let hub = env.reopen().await;
@@ -496,7 +521,8 @@ async fn the_recorded_mode_follows_a_level_changed_across_hub_restarts() {
 /// rewrite, or a hub without a config file) still applies until the hub stops, and says why.
 #[tokio::test]
 async fn a_level_that_cant_be_kept_still_applies() {
-    let inline = "default_runtime = \"fake\"\norchestrator = { runtime = \"claude-code\" }\n";
+    let inline =
+        "default_runtime = \"fake\"\norchestrator = { runtime = \"claude-code\", access = \"limited\" }\n";
     let mut env = Env::with_config(inline);
     let hub = env.hub().await;
     let mut rt = idle_orchestrator(&mut env, &hub).await;

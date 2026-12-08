@@ -237,6 +237,8 @@ impl Env {
         config.orchestrator.runtime = Some("claude-code".into());
         config.orchestrator.cwd = Some(self.path().to_path_buf());
         config.orchestrator.model = Some("haiku".into());
+        // The limited level these tests check (an opt-in; full is the default).
+        config.orchestrator.access = twr_core::config::OrchestratorAccess::Limited;
         edit(&mut config);
         let mut o = HubOptions::new(self.path().join("data").join("twr.db"), config);
         let tx = self.tx.clone();

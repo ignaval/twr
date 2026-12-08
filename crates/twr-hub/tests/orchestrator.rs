@@ -181,6 +181,9 @@ impl Env {
         config.orchestrator.runtime = Some("claude-code".into());
         config.orchestrator.cwd = Some(self.path().to_path_buf());
         config.orchestrator.model = Some("haiku".into());
+        // These tests check the limited level's restrictions (an opt-in: full is the default,
+        // `orchestrator_access.rs`); a test that wants full access says so in `edit`.
+        config.orchestrator.access = twr_core::config::OrchestratorAccess::Limited;
         edit(&mut config);
         let mut o = HubOptions::new(self.path().join("data").join("twr.db"), config);
         let orch: Arc<dyn Adapter> = Arc::new(OrchAdapter(self.tx.clone()));

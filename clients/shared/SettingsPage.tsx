@@ -58,6 +58,7 @@ export function Settings({
   action,
   cliAction,
   canAdmin,
+  canOperate = canAdmin,
   connected,
   refreshKey,
   orchestratorAccess,
@@ -65,6 +66,9 @@ export function Settings({
 }: {
   section: Section;
   canAdmin: boolean;
+  /** This device may change threads (its `operate` scope): without admin, Agents shows only
+   * the orchestrator's model and effort, which it may change in place. */
+  canOperate?: boolean;
   connected: boolean;
   refreshKey?: number;
   orchestratorAccess?: string;
@@ -82,7 +86,7 @@ export function Settings({
     !!hostApi.readAloudVoices ||
     !!hostApi.voiceStatus ||
     !!hostApi.nativeVoice?.phone;
-  const tabs = settingsTabs(canAdmin, voicePrefs);
+  const tabs = settingsTabs(canAdmin, voicePrefs, canOperate);
   const [tab, setTab] = useState<SettingsTab>(() =>
     initialSettingsTab(section, savedSettingsTab(), tabs),
   );
@@ -101,8 +105,8 @@ export function Settings({
     {},
   );
 
-  // The hub's settings (admin only): the config file, the effective configuration, the
-  // orchestrator and what the hub found installed.
+  // The hub's settings (admin only): the config file, the effective configuration and what
+  // the hub found installed; the orchestrator's (`orchestrator.show`) for operate too.
   const [config, setConfig] = useState<ConfigFile>();
   const [text, setText] = useState("");
   const [loaded, setLoaded] = useState<Json>();
@@ -124,11 +128,13 @@ export function Settings({
       })
       .catch(fail);
     void rpc("config.show").then(setLoaded).catch(fail);
-    readShow();
     void rpc("hub.info")
       .then(setInfo)
       .catch(() => {});
   }, [rpc, fail, canAdmin]);
+  useEffect(() => {
+    if (canAdmin || canOperate) readShow();
+  }, [readShow, canAdmin, canOperate]);
   useEffect(() => {
     if (!config || text === config.content) return;
     const listener = (event: BeforeUnloadEvent) => {
@@ -173,6 +179,7 @@ export function Settings({
         <OrchestratorSettings
           rpc={rpc}
           action={action}
+          admin={canAdmin}
           show={show}
           reload={readShow}
           loaded={settings}
@@ -181,7 +188,7 @@ export function Settings({
           refreshKey={refreshKey}
           infoChanged={infoChanged}
         />
-        {settings ? (
+        {!canAdmin ? null : settings ? (
           <ThreadDefaults
             loaded={settings}
             info={info}

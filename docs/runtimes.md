@@ -227,7 +227,7 @@ A Codex orchestrator gets twr's MCP server and no other. Codex adds the servers 
 
 ## Grok Build
 
-`grok --permission-mode <mode> agent --no-leader stdio`, with auto-update off. Permission requests, questions and plan approvals become cards. twr only ever picks "allow once" or "reject once", never an "always" option. Grok ignores MCP allow rules, so a Grok orchestrator asks you before each of its twr tool calls unless its mode is `bypassPermissions`, as it is with `[orchestrator] access = "full"`. With the default limited access, its web search may ask too: twr passes `--allow WebSearch`, which grok may not honor in `agent stdio` (not checked).
+`grok --permission-mode <mode> agent --no-leader stdio`, with auto-update off. Permission requests, questions and plan approvals become cards. twr only ever picks "allow once" or "reject once", never an "always" option. Grok ignores MCP allow rules, so a Grok orchestrator asks you before each of its twr tool calls unless its mode is `bypassPermissions`, as it is with `[orchestrator] access = "full"`. With limited access, its web search may ask too: twr passes `--allow WebSearch`, which grok may not honor in `agent stdio` (not checked).
 
 When a turn fails, the error card quotes Grok's error, or says why Grok stopped, such as "Grok refused to continue (stopReason refusal)".
 

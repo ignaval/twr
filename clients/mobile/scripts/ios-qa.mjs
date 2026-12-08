@@ -320,7 +320,7 @@ for (const [
   writeFileSync(token, randomUUID(), { mode: 0o600 });
   writeFileSync(
     join(fixture, "config.toml"),
-    `default_runtime = "fake"\n[projects.demo]\nrepo = ${JSON.stringify(repo)}\n[orchestrator]\nruntime = "fake"\nautostart = false\n[tui]\nsuggest = false\nsummaries = false\n`,
+    `default_runtime = "fake"\n[projects.demo]\nrepo = ${JSON.stringify(repo)}\n[orchestrator]\nruntime = "fake"\nautostart = false\naccess = "limited"\n[tui]\nsuggest = false\nsummaries = false\n`,
     { mode: 0o600 },
   );
   // A fake reviewer and loop templates, for the review-loop QA (loop-qa.mjs).

@@ -4415,6 +4415,7 @@ export default function App({
                 key={workspace + ":" + section}
                 section={section}
                 canAdmin={permitted("admin")}
+                canOperate={permitted("operate")}
                 workspace={workspace}
                 refreshKey={refresh}
                 orchestratorAccess={info?.orchestrator?.access}

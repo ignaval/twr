@@ -44,10 +44,14 @@ export function orchestratorChange(
 
 /** Settings › Agents › Orchestrator: its runtime, model and effort (changed in place on its
  * runtime, switched with a handoff to another), a fresh conversation, its access, and
- * whether it starts with the hub. */
+ * whether it starts with the hub. A device without `admin` (one connected to a remote hub
+ * with operate) gets the model and effort on the runtime it runs, which `thread.set_model`
+ * changes for it as for the local app; switching, a fresh conversation, the access and the
+ * config file's settings stay admin's. */
 export function OrchestratorSettings({
   rpc,
   action,
+  admin = true,
   show,
   reload,
   loaded,
@@ -58,6 +62,9 @@ export function OrchestratorSettings({
 }: {
   rpc: (method: string, params?: Json) => Promise<Json>;
   action: (id: string, initial?: Json) => void;
+  /** This device may switch the orchestrator, reset it, change its access and the config
+   * file (its `admin` scope; the local app always may). */
+  admin?: boolean;
   /** `orchestrator.show`, if read. */
   show?: Json;
   /** Read `orchestrator.show` again. */
@@ -85,9 +92,12 @@ export function OrchestratorSettings({
     setModel(current.model);
     setEffort(current.effort);
   }, [current.runtime, current.model, current.effort]);
-  const runtimes: string[] = Array.isArray(show?.runtimes)
-    ? show.runtimes.filter((r: unknown) => typeof r === "string")
-    : [];
+  // Without admin only the runtime it runs: another one is a switch (`orchestrator.use`).
+  const runtimes: string[] = !admin
+    ? []
+    : Array.isArray(show?.runtimes)
+      ? show.runtimes.filter((r: unknown) => typeof r === "string")
+      : [];
   if (runtime && !runtimes.includes(runtime)) runtimes.push(runtime);
   const efforts = effortChoices(show?.models, runtime);
   const plan = orchestratorChange(show, runtime, model, effort);
@@ -124,8 +134,9 @@ export function OrchestratorSettings({
     <section className="settings-section orchestrator-settings">
       <h2>Orchestrator</h2>
       <p>
-        The agent you talk to. A model or effort changes in place; another
-        runtime is a new orchestrator that gets a handoff summary.
+        {admin
+          ? "The agent you talk to. A model or effort changes in place; another runtime is a new orchestrator that gets a handoff summary."
+          : "The agent you talk to. A model or effort changes in place. Switching its runtime, a fresh conversation and its access need a device with admin access."}
       </p>
       {show && runtimes.length > 0 && (
         <div className="orchestrator-pick">
@@ -134,7 +145,7 @@ export function OrchestratorSettings({
             <select
               id={`${ids}-runtime`}
               value={runtime}
-              disabled={busy}
+              disabled={busy || !admin}
               onChange={(e) => {
                 setRuntime(e.target.value);
                 // Another runtime's models and efforts: start from its defaults.
@@ -179,7 +190,13 @@ export function OrchestratorSettings({
           <button
             type="button"
             className="primary"
-            disabled={plan.kind === "none" || busy || !runtime}
+            disabled={
+              plan.kind === "none" ||
+              busy ||
+              !runtime ||
+              // A switch (no orchestrator yet to change in place) is admin's.
+              (!admin && plan.kind === "switch")
+            }
             aria-haspopup={plan.kind === "switch" ? "dialog" : undefined}
             onClick={apply}
           >
@@ -191,29 +208,34 @@ export function OrchestratorSettings({
       <p className="success-text" role="status">
         {status}
       </p>
-      <div className="manager-actions">
-        {!(show && runtimes.length > 0) && (
-          // An older hub lists no runtimes here: the palette's form still switches.
-          <button onClick={() => action("orch")}>Switch orchestrator…</button>
-        )}
-        <button onClick={() => action("clear")}>Fresh conversation…</button>
-      </div>
-      <OrchestratorAccessOptions
-        rpc={rpc}
-        live={orchestratorAccess}
-        refreshKey={refreshKey}
-        changed={infoChanged}
-      />
-      {settingValue(loaded, ["orchestrator"], "autostart") !== undefined && (
-        <SettingSwitch
-          table={["orchestrator"]}
-          name="autostart"
-          label="Start with the hub"
-          detail="Otherwise it starts with your first message."
-          initial={settingValue(loaded, ["orchestrator"], "autostart")}
-          context={context}
+      {admin && (
+        <div className="manager-actions">
+          {!(show && runtimes.length > 0) && (
+            // An older hub lists no runtimes here: the palette's form still switches.
+            <button onClick={() => action("orch")}>Switch orchestrator…</button>
+          )}
+          <button onClick={() => action("clear")}>Fresh conversation…</button>
+        </div>
+      )}
+      {admin && (
+        <OrchestratorAccessOptions
+          rpc={rpc}
+          live={orchestratorAccess}
+          refreshKey={refreshKey}
+          changed={infoChanged}
         />
       )}
+      {admin &&
+        settingValue(loaded, ["orchestrator"], "autostart") !== undefined && (
+          <SettingSwitch
+            table={["orchestrator"]}
+            name="autostart"
+            label="Start with the hub"
+            detail="Otherwise it starts with your first message."
+            initial={settingValue(loaded, ["orchestrator"], "autostart")}
+            context={context}
+          />
+        )}
     </section>
   );
 }

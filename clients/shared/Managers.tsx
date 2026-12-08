@@ -42,6 +42,8 @@ export interface ManagerProps {
   cliAction: (path: string, initial?: Json) => void;
   fail: (error: unknown) => void;
   canAdmin?: boolean;
+  /** This device may change threads (its `operate` scope; the local app always may). */
+  canOperate?: boolean;
   /** A live hub connection (Settings › Loops reads the hub). */
   connected?: boolean;
   /** `hub.info`'s `orchestrator.access` (absent on an older hub). */
@@ -68,6 +70,7 @@ export function Manager(props: ManagerProps) {
         action={props.action}
         cliAction={props.cliAction}
         canAdmin={props.canAdmin !== false}
+        canOperate={props.canOperate !== false}
         connected={props.connected !== false}
         refreshKey={props.refreshKey}
         orchestratorAccess={props.orchestratorAccess}
