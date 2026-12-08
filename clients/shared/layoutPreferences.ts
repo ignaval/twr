@@ -29,23 +29,46 @@ export const PANE_LIMITS = {
 } as const;
 /**
  * The widest a pane can be dragged in this window: the sidebar a third of it or so; the
- * worker panel, beside the conversation, all of `available` (the work area, a pinned crew
- * rail left out) but the conversation's `MIN_CONVERSATION`, and over it (1100 px and less)
- * nine tenths of it. Never under the pane's minimum.
+ * worker panel, beside the conversation, all of the work area (`workArea`) but a pinned crew
+ * rail (`rail`) and the conversation's `MIN_CONVERSATION`, and over the conversation (1100 px
+ * and less, where it lies over the rail too) nine tenths of the work area, as style.css
+ * allows. Never under the pane's minimum.
  */
 export function paneMaximum(
   pane: "sidebar" | "inspector",
   windowWidth: number,
-  available: number,
+  workArea: number,
+  rail = 0,
 ) {
   const { min, max } = PANE_LIMITS[pane];
   const room =
     pane === "sidebar"
       ? windowWidth * (windowWidth <= 1100 ? 0.34 : 0.38)
       : windowWidth <= 1100
-        ? available * 0.9
-        : available - MIN_CONVERSATION;
+        ? workArea * 0.9
+        : workArea - rail - MIN_CONVERSATION;
   return Math.max(min, Math.floor(Math.min(max, room)));
+}
+/** A pane's width after a key on its focused edge: ←/→ move the edge 10 px (50 with Shift),
+ * Home and End go to the limits; undefined for any other key, or a step that moves nothing. */
+export function paneWidthForKey(
+  pane: "sidebar" | "inspector",
+  key: string,
+  shift: boolean,
+  width: number,
+  minimum: number,
+  maximum: number,
+): number | undefined {
+  if (key === "Home") return minimum;
+  if (key === "End") return maximum;
+  if (key !== "ArrowLeft" && key !== "ArrowRight") return;
+  // The sidebar's edge is at its right, the worker panel's at its left.
+  const wider = (key === "ArrowRight") === (pane === "sidebar");
+  const value = Math.max(
+    minimum,
+    Math.min(maximum, width + (wider ? 1 : -1) * (shift ? 50 : 10)),
+  );
+  return Math.abs(value - width) < 1 ? undefined : value;
 }
 const clamp = (value: unknown, fallback: number, min: number, max: number) =>
   typeof value === "number" && Number.isFinite(value)

@@ -2719,7 +2719,7 @@ export default function App({
   /** A crew chip's click: the worker's drawer, beside the conversation, at what it says now.
    * Again: it closes. */
   const showWorker = useCallback((id: string) => {
-    drawerOpener.current = { thread: id };
+    drawerOpener.current = { thread: id, chip: true };
     setDrawerTab({ thread: id, tab: "transcript" });
     setSelected((old) => (old === id ? undefined : id));
   }, []);
@@ -2731,9 +2731,12 @@ export default function App({
   }, []);
   /** What opened the worker drawer (a crew chip, a box's ⤢), which gets focus back as it
    * closes: the element, or else the chip of that thread. */
-  const drawerOpener = useRef<{ thread: string; element?: HTMLElement | null }>(
-    undefined,
-  );
+  const drawerOpener = useRef<{
+    thread: string;
+    element?: HTMLElement | null;
+    /** A crew chip opened it (its click). */
+    chip?: boolean;
+  }>(undefined);
   // Closed, or opened another way (the details toggle, a loop): no opener to go back to.
   useEffect(() => {
     if (drawerOpener.current?.thread !== selected)
@@ -4439,7 +4442,22 @@ export default function App({
               aria-label="Dismiss thread details"
               tabIndex={-1}
               data-modal-keep
-              onClick={closeDrawer}
+              onClick={(event) => {
+                // The second click of a double click whose first opened the sheet (on a
+                // crew chip, now under the scrim) is not a tap on the scrim.
+                if (event.detail > 1) return;
+                closeDrawer();
+              }}
+              onDoubleClick={() => {
+                // A crew chip's double click: its whole conversation, as on a wider window
+                // (CrewStrip's `onTalk`), focus back on the chip.
+                const opener = drawerOpener.current;
+                if (!selected || !opener?.chip || opener.thread !== selected)
+                  return;
+                const chip = drawerReturn(selected);
+                flushSync(() => openThread(selected));
+                if (chip?.isConnected) chip.focus({ preventScroll: true });
+              }}
             />
           )}
           {selectedThread && (

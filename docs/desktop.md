@@ -130,7 +130,7 @@ first, then what works, then what failed, then what finished in the last 30 minu
 parked and long-finished threads fold into a `+N` chip that opens the sidebar's thread
 list; while fewer than three chips would show, the most recently active of them fill the
 row first. A click on a chip opens (or closes) that worker's drawer beside the
-conversation ([below](#the-worker-drawer)); a double click opens its whole conversation, as
+conversation ([below](#the-worker-drawer)); a double click opens its whole conversation (where the drawer is a sheet from the bottom, too), as
 **Talk to this thread** does. The row scrolls sideways when the chips don't fit. **Pin crew as a rail**
 (Settings › General › Layout & text) shows the chips as a column at the conversation's
 left instead, in a window wider than 800 px.
@@ -185,7 +185,8 @@ conversation) and **✕**. Two tabs:
 Drag the drawer's left edge (the grip halfway down it) to make it wider or narrower: from
 280 px to as wide as the window allows while the conversation keeps 360 px (a pinned crew
 rail keeps its own width too); where the drawer lies over the conversation, in a window
-1100 px wide or less, up to nine tenths of it. Double-click the edge to reset it to 320 px.
+from 801 to 1100 px wide, up to nine tenths of the window. In a window 800 px wide or less
+it can't be resized. Double-click the edge to reset it to 320 px.
 With the edge focused, Left/Right change it by 10 px (50 px with Shift) and Home/End jump to
 the limits. The width is saved per device with the other layout settings, and a window made
 narrower takes it in without hiding the conversation.

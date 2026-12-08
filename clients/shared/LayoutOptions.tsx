@@ -4,6 +4,7 @@ import {
   initializeLayout,
   PANE_LIMITS,
   paneMaximum,
+  paneWidthForKey,
   textSizeChoices,
   updateLayout,
   useLayoutPreferences,
@@ -80,13 +81,17 @@ export function PaneResize({ pane }: { pane: "sidebar" | "inspector" }) {
     const measure = () => {
       const width = node.getBoundingClientRect().width;
       if (width) setRendered(Math.round(width));
-      // The worker panel shares the work area with the conversation (and a pinned crew
-      // rail, which keeps its width).
+      // The worker panel shares the work area with the conversation and a pinned crew
+      // rail, which keep their room beside it (not under it, where it lies over them).
       const rail = node.parentElement?.querySelector(":scope > .crew-rail");
-      const available =
-        (node.parentElement?.getBoundingClientRect().width || innerWidth) -
-        (rail?.getBoundingClientRect().width || 0);
-      setMaximum(paneMaximum(pane, innerWidth, available));
+      setMaximum(
+        paneMaximum(
+          pane,
+          innerWidth,
+          node.parentElement?.getBoundingClientRect().width || innerWidth,
+          rail?.getBoundingClientRect().width || 0,
+        ),
+      );
     };
     const observer = new ResizeObserver(measure);
     observer.observe(node);
@@ -175,19 +180,15 @@ export function PaneResize({ pane }: { pane: "sidebar" | "inspector" }) {
         const width =
           handle.current?.parentElement?.getBoundingClientRect().width ||
           rendered;
-        const value =
-          event.key === "Home"
-            ? minimum
-            : event.key === "End"
-              ? maximum
-              : width +
-                (event.key === "ArrowRight" ? 1 : -1) *
-                  (event.shiftKey ? 50 : 10) *
-                  (pane === "sidebar" ? 1 : -1);
-        const clamped = Math.max(minimum, Math.min(maximum, value));
-        if (event.key.startsWith("Arrow") && Math.abs(clamped - width) < 1)
-          return;
-        updateLayout({ [pane]: clamped });
+        const value = paneWidthForKey(
+          pane,
+          event.key,
+          event.shiftKey,
+          width,
+          minimum,
+          maximum,
+        );
+        if (value !== undefined) updateLayout({ [pane]: value });
       }}
     />
   );

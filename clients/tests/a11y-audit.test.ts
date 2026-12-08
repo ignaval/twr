@@ -397,6 +397,24 @@ describe("styles that keep controls usable", () => {
     }
     expect(rule(css, ".inspector-body")).toContain("position: relative");
   });
+  it("keeps every row of the worker drawer's transcript whole", () => {
+    // Its rows clip (a tool row ends in …), which takes a flex item's minimum height to 0:
+    // in the scrolling column they were squashed to 13 px slivers instead of scrolling.
+    expect(rule(css, ".worker-tail > *")).toContain("flex: none");
+    // A table cell in a narrow pane wraps at spaces, never a letter per line.
+    expect(rule(css, ".markdown th")).toContain("overflow-wrap: break-word");
+  });
+  it("shows the worker drawer's resize edge with a focus ring, and leaves the rail its width", () => {
+    const focused = rule(css, ".pane-resize-inspector:focus-visible");
+    expect(focused).toContain("outline: 2px solid var(--focus)");
+    expect(focused).not.toContain("outline: 0");
+    // The drawer's room beside the conversation leaves out exactly the rail's width.
+    const width = /width: (\d+px)/.exec(rule(css, ".crew-rail"))?.[1];
+    expect(width).toBeTruthy();
+    expect(rule(css, ".work-area:has(> .crew-rail)")).toContain(
+      `--crew-rail-space: ${width}`,
+    );
+  });
   it("cues a request that goes on below the attention dock's fold", () => {
     // The dock holds part of the column at most and scrolls its one request; the answers
     // below the fold are cued.

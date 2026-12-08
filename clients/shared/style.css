@@ -2010,7 +2010,7 @@ kbd {
  * the conversation keeps 360 px (`MIN_CONVERSATION`, layoutPreferences.ts) as the window
  * narrows, and a pinned crew rail its own width. */
 .work-area:has(> .crew-rail) {
-  --crew-rail-space: 177px;
+  --crew-rail-space: 176px;
 }
 .inspector {
   max-width: max(280px, calc(100% - var(--crew-rail-space, 0px) - 360px));
@@ -4507,10 +4507,9 @@ kbd {
   outline: 1px solid var(--accent);
   outline-offset: -1px;
 }
-.pane-resize-inspector:hover,
 .pane-resize-inspector:focus-visible {
-  background: var(--accent-soft);
-  outline: 0;
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 .pane-resize-inspector:hover::after,
 .pane-resize-inspector:focus-visible::after {
