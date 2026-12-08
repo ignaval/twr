@@ -936,6 +936,32 @@ select {
 [data-mobile="true"] .composer:has(> .composer-attachments) > .composer-bottom {
   grid-row: 4;
 }
+/* A phone sideways with the keyboard up (tiny-content, wide enough): the message needs its
+ * few lines of height more than its width, so the controls go back beside it, at its foot.
+ * Under it they took a row of the little height left, and the message could not grow to its
+ * cap (fitToText keeps it inside the column). */
+@media (min-width: 520px) {
+  :root[data-mobile="true"].tiny-content:not([data-fold="vertical"]) .composer {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  :root[data-mobile="true"].tiny-content:not([data-fold="vertical"])
+    .composer
+    > textarea {
+    grid-column: 1;
+  }
+  :root[data-mobile="true"].tiny-content:not([data-fold="vertical"])
+    .composer-bottom {
+    grid-column: 2;
+    grid-row: 2;
+    align-self: end;
+    padding: 0 6px 6px 0;
+  }
+  :root[data-mobile="true"].tiny-content:not([data-fold="vertical"])
+    .composer:has(> .composer-attachments)
+    > .composer-bottom {
+    grid-row: 3;
+  }
+}
 /* The strip scrolls past two rows of chips, and sooner on a short screen (a phone sideways
  * with the keyboard open): it gets the height the keyboard leaves after the top bar, the
  * conversation at its least and the rest of the composer (the destination, the message at
