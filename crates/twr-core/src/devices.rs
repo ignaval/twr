@@ -834,6 +834,13 @@ mod tests {
         assert!(!operate.allows_params("thread.new", &bypass));
         assert!(admin.allows_params("thread.new", &bypass));
         assert!(operate.allows_params("thread.new", &json!({"project": "p", "mode": "plan"})));
+        // The orchestrator's model and effort in place are operate's (its settings and the
+        // composer's picker on a remote hub): read it, change them; switching it is admin's.
+        assert!(operate.allows("orchestrator.show"));
+        let in_place = json!({"thread": "orch", "model": "opus", "effort": "high"});
+        assert!(operate.allows_params("thread.set_model", &in_place));
+        assert!(!device(&["read"]).allows_params("thread.set_model", &in_place));
+        assert!(!operate.allows_params("orchestrator.use", &json!({"runtime": "codex"})));
         // `orchestrator.use` is admin's, and a command line there needs terminal too.
         let acp = json!({"runtime": "acp:agent"});
         assert!(!admin.allows_params("orchestrator.use", &acp));

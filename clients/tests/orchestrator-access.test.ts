@@ -260,7 +260,7 @@ describe("Settings › Orchestrator access", () => {
 
 describe("Settings › Orchestrator access and the admin scope", () => {
   /** Settings, its other sections stubbed: only who sees the access choice is tested. */
-  async function settings(canAdmin: boolean) {
+  async function settings(canAdmin: boolean, canOperate = canAdmin) {
     vi.doMock("../shared/LoopViews", () => ({
       LoopSettingsPanel: () => null,
     }));
@@ -272,7 +272,8 @@ describe("Settings › Orchestrator access and the admin scope", () => {
     ])
       vi.doMock(path, () => ({ [name]: () => null }));
     const rpc: Rpc = async (method) => {
-      if (method === "orchestrator.show") return { access: "limited" };
+      if (method === "orchestrator.show")
+        return { access: "limited", runtime: "claude-code", thread: "t-orch" };
       if (method === "config.show") return {};
       throw new Error(`unexpected ${method}`);
     };
@@ -300,6 +301,7 @@ describe("Settings › Orchestrator access and the admin scope", () => {
             cliAction: () => {},
             fail: () => {},
             canAdmin,
+            canOperate,
             connected: true,
             orchestratorAccess: "limited",
           }),
@@ -326,15 +328,18 @@ describe("Settings › Orchestrator access and the admin scope", () => {
     expect(admin.text()).toContain("Orchestrator access");
     expect(admin.find(".segmented button", "Full")).toBeDefined();
     await admin.unmount();
-    const device = await settings(false);
-    // A device without admin has no Agents tab.
-    expect(device.find("[role=tab]", "Agents")).toBeUndefined();
-    for (const tab of device.all("[role=tab]")) {
-      await device.click(tab);
-      expect(device.text()).not.toContain("Orchestrator access");
+    // A device with operate but not admin has Agents for the orchestrator's model and
+    // effort, never its access; a read-only one has no Agents tab.
+    for (const operate of [true, false]) {
+      const device = await settings(false, operate);
+      expect(!!device.find("[role=tab]", "Agents")).toBe(operate);
+      for (const tab of device.all("[role=tab]")) {
+        await device.click(tab);
+        expect(device.text()).not.toContain("Orchestrator access");
+      }
+      expect(device.find(".segmented button", "Full")).toBeUndefined();
+      await device.unmount();
     }
-    expect(device.find(".segmented button", "Full")).toBeUndefined();
-    await device.unmount();
   });
 });
 

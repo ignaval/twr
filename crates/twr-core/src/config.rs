@@ -16,8 +16,8 @@
 //! autostart = false
 //! model = "sonnet"          # unset = threads.model, else the runtime's default
 //! account = "work"          # the first orchestrator's account; unset = the policy's default
-//! access = "limited"        # limited (default): only twr's tools and web search; "full": every
-//!                           # tool, like a worker in bypassPermissions (read when it starts)
+//! access = "full"           # full (default): every tool, like a worker in bypassPermissions;
+//!                           # "limited": only twr's tools and web search (read when it starts)
 //!
 //! [hub]
 //! socket = "/run/user/1000/twr/hub.sock"   # defaults to the resolved path
@@ -360,7 +360,7 @@ pub struct OrchestratorConfig {
     /// them that can be used); `None`: the policy's default, else the native account. `twr
     /// orchestrator use <runtime>:<account>` switches it (the switch is kept in the log).
     pub account: Option<Pin>,
-    /// What the orchestrator's own tools may do ([`OrchestratorAccess`]; default `limited`).
+    /// What the orchestrator's own tools may do ([`OrchestratorAccess`]; default `full`).
     /// The level the hub starts with; `orchestrator.access` changes it while the hub runs (and
     /// writes it back here), the orchestrator's runtime restarting with it after its turn
     /// (`twr-hub`'s `hub::orch_access`).
@@ -374,12 +374,14 @@ pub struct OrchestratorConfig {
 pub enum OrchestratorAccess {
     /// twr's tools and a web search only: no shell, no file tools (Claude Code keeps Read,
     /// Write and Edit for its memory directory), none of the user's own MCP servers, and a
-    /// mode that never runs anything else unasked.
-    #[default]
+    /// mode that never runs anything else unasked. Opt-in.
     Limited,
     /// Every tool, like a worker in `bypassPermissions`: its runtime's shell, files and web,
     /// and the user's own MCP servers, plugins and apps, in every turn. A generic ACP agent is
-    /// unchanged (ACP cannot take its tools away, nor give it more than it has).
+    /// unchanged (ACP cannot take its tools away, nor give it more than it has). The default:
+    /// the orchestrator handles simple tasks itself (a lookup, a quick command, a PR check,
+    /// an image) and hands project work to workers.
+    #[default]
     Full,
 }
 
@@ -405,7 +407,7 @@ impl Default for OrchestratorConfig {
             read_deny: Vec::new(),
             memory: true,
             account: None,
-            access: OrchestratorAccess::Limited,
+            access: OrchestratorAccess::Full,
         }
     }
 }
@@ -3741,12 +3743,14 @@ account = "gpu-work"
         }
     }
 
-    /// `[orchestrator] access` is `limited` unless the config says `full`; anything else is
-    /// refused.
+    /// `[orchestrator] access` is `full` unless the config says `limited` (an `[orchestrator]`
+    /// table without the key too); anything else is refused.
     #[test]
-    fn the_orchestrators_access_is_limited_by_default() {
+    fn the_orchestrators_access_is_full_by_default() {
         let d = Config::from_toml_str("").unwrap();
-        assert_eq!(d.orchestrator.access, OrchestratorAccess::Limited);
+        assert_eq!(d.orchestrator.access, OrchestratorAccess::Full);
+        let table = Config::from_toml_str("[orchestrator]\nautostart = true").unwrap();
+        assert_eq!(table.orchestrator.access, OrchestratorAccess::Full);
         for (toml, want) in [
             ("access = \"limited\"", OrchestratorAccess::Limited),
             ("access = \"full\"", OrchestratorAccess::Full),

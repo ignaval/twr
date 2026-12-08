@@ -67,6 +67,13 @@ describe("sections, pages and tabs", () => {
     ]);
     expect(ids(false, true)).toEqual(["general", "loops", "voice", "advanced"]);
     expect(ids(false, false)).toEqual(["general", "loops", "advanced"]);
+    // With operate, Agents: the orchestrator's model and effort.
+    expect(settingsTabs(false, false, true).map((t) => t.id)).toEqual([
+      "general",
+      "agents",
+      "loops",
+      "advanced",
+    ]);
   });
 
   it("opens Read aloud on Voice, Hub & storage on Advanced, else the last tab", () => {
@@ -263,15 +270,17 @@ async function mountManager(
     canAdmin: true,
     connected: true,
   };
-  await act(async () =>
-    root.render(
-      createElement(
-        editors.EditorSessionsProvider,
-        null,
-        createElement(managers.Manager, { ...base, ...props }),
+  const render = (over: Json) =>
+    act(async () =>
+      root.render(
+        createElement(
+          editors.EditorSessionsProvider,
+          null,
+          createElement(managers.Manager, { ...base, ...props, ...over }),
+        ),
       ),
-    ),
-  );
+    );
+  await render({});
   await settle();
   const all = (selector: string, text?: string) =>
     document
@@ -306,6 +315,11 @@ async function mountManager(
     choose: (node: FakeElement, value: string) => {
       (node as any).value = value;
       return dispatch(node, new FakeEvent("change", { bubbles: true }));
+    },
+    /** Renders again with `over` on top of the props it was mounted with. */
+    rerender: async (over: Json) => {
+      await render(over);
+      await settle();
     },
     unmount: () => act(async () => root.unmount()),
   };
@@ -394,6 +408,128 @@ describe("Settings, mounted", () => {
       "default_mode",
       "plan",
     );
+    await m.unmount();
+  });
+});
+
+describe("Settings › Agents on a device without admin", () => {
+  /** A device paired with read and operate (a phone or a desktop app on a remote hub):
+   * the orchestrator's model and effort, changed in place with `thread.set_model`; nothing
+   * that is admin's (switching, a fresh conversation, the access, the config file). */
+  it("changes the orchestrator's model and effort in place, and nothing else", async () => {
+    const calls: [string, Json | undefined][] = [];
+    const rpc = async (method: string, params?: Json): Promise<Json> => {
+      calls.push([method, params]);
+      if (method === "orchestrator.show")
+        return {
+          runtime: "claude-code",
+          thread: "t-orch",
+          model: "sonnet",
+          effort: "",
+          runtimes: ["claude-code", "codex"],
+          installed: { "claude-code": true, codex: true },
+          models: {
+            "claude-code": {
+              models: [{ id: "sonnet" }, { id: "opus" }],
+              efforts: ["low", "high"],
+            },
+            codex: { models: [{ id: "gpt-5" }], efforts: ["low"] },
+          },
+          access: "full",
+        };
+      if (method === "thread.set_model")
+        return { model: "opus", effort: "high" };
+      throw new Error(`unexpected ${method}`);
+    };
+    const m = await mountManager(
+      { section: "settings", canAdmin: false, canOperate: true },
+      rpc,
+    );
+    await m.click(m.find("[role=tab]", "Agents"));
+    expect(m.find("h2", "Orchestrator")).toBeDefined();
+    expect(m.find("h2", "New thread defaults")).toBeUndefined();
+    expect(m.find("h2", "Orchestrator access")).toBeUndefined();
+    expect(m.find("button", "Fresh conversation")).toBeUndefined();
+    expect(m.find("button", "Switch orchestrator")).toBeUndefined();
+    // Its own runtime only: another one is a switch, admin's.
+    const runtime = m.find(".field", "Runtime")!.querySelector("select")!;
+    expect(runtime.getAttribute("disabled")).not.toBeNull();
+    expect(
+      runtime.querySelectorAll("option").map((o) => o.textContent),
+    ).toEqual(["claude-code"]);
+    await m.choose(m.find(".field", "Model")!.querySelector("select")!, "opus");
+    await m.choose(
+      m.find(".field", "Effort")!.querySelector("select")!,
+      "high",
+    );
+    await m.click(m.find("button", "Apply")!);
+    expect(calls).toContainEqual([
+      "thread.set_model",
+      { thread: "t-orch", model: "opus", effort: "high" },
+    ]);
+    expect(calls.map(([method]) => method)).not.toContain("config.show");
+    expect(m.find(".orchestrator-settings [role=status]")!.textContent).toBe(
+      "The orchestrator now runs opus at high effort, on the same session.",
+    );
+    await m.unmount();
+  });
+
+  it("says an orchestrator not started yet starts with the first message, and offers no switch", async () => {
+    const rpc = async (method: string): Promise<Json> => {
+      if (method === "orchestrator.show")
+        return {
+          runtime: "claude-code",
+          model: "",
+          runtimes: ["claude-code", "codex"],
+          installed: { "claude-code": true, codex: true },
+          models: { "claude-code": { models: [{ id: "opus" }] } },
+          access: "full",
+        };
+      throw new Error(`unexpected ${method}`);
+    };
+    const m = await mountManager(
+      { section: "settings", canAdmin: false, canOperate: true },
+      rpc,
+    );
+    await m.click(m.find("[role=tab]", "Agents"));
+    expect(
+      m.find(".orchestrator-settings p", "starts with your first message"),
+    ).toBeDefined();
+    expect(m.find(".field", "Model")).toBeUndefined();
+    expect(m.find("button", "Switch")).toBeUndefined();
+    expect(m.find("button", "Apply")).toBeUndefined();
+    await m.unmount();
+  });
+
+  it("reads the orchestrator again once the connection is back", async () => {
+    const methods: string[] = [];
+    const rpc = async (method: string): Promise<Json> => {
+      methods.push(method);
+      return hubRpc(method);
+    };
+    const m = await mountManager(
+      {
+        section: "settings",
+        canAdmin: false,
+        canOperate: true,
+        connected: false,
+      },
+      rpc,
+    );
+    expect(methods).not.toContain("orchestrator.show");
+    await m.rerender({ connected: true });
+    expect(methods.filter((x) => x === "orchestrator.show")).toHaveLength(1);
+    await m.rerender({ connected: true, refreshKey: 1 });
+    expect(methods.filter((x) => x === "orchestrator.show")).toHaveLength(2);
+    await m.unmount();
+  });
+
+  it("is not offered to a read-only device", async () => {
+    const m = await mountManager(
+      { section: "settings", canAdmin: false, canOperate: false },
+      hubRpc,
+    );
+    expect(m.find("[role=tab]", "Agents")).toBeUndefined();
     await m.unmount();
   });
 });
