@@ -292,6 +292,49 @@ fn updates(hub: &Hub, thread: &str) -> Vec<String> {
         .collect()
 }
 
+/// A watch fires while the orchestrator's own background command runs (it watches a pull
+/// request's checks with `gh pr checks --watch`, say): the worker's final report wakes it
+/// then, not when the command ends.
+#[tokio::test]
+async fn a_watch_fires_while_the_orchestrators_background_command_runs() {
+    let mut env = Env::new();
+    let hub = env.hub(None).await;
+    let api = env.worker(&hub, "api").await;
+    let mut sub = hub.subscribe_control(0);
+    let (mut rt, t1) = env.orchestrator(&hub).await;
+    let orch = hub.orchestrator_thread().unwrap();
+    // Its runtime's start is recorded first (a start clears the tasks).
+    until(&mut sub, |e| {
+        e.kind() == "thread.started" && e.thread == orch
+    })
+    .await;
+    hub.append(
+        &orch,
+        None,
+        Source::Hub,
+        EventBody::TaskUpdated(TaskUpdated {
+            task_id: "pr-checks".into(),
+            running: true,
+            ..Default::default()
+        }),
+        None,
+    )
+    .unwrap();
+    watch(&hub, "api", "tell the user", false);
+    rt.end_turn(t1, "Watching the checks and api.");
+    hub.send_by(&api, "api is done", &tui()).unwrap();
+    let (notice, t2) = rt.next_turn().await;
+    assert!(
+        notice.contains(" watch=w1 note=\"tell the user\""),
+        "{notice}"
+    );
+    assert!(hub.thread_view(&orch).unwrap().runtime_tasks());
+    assert!(watch_ids(&hub).is_empty());
+    rt.end_turn(t2, "api is done.");
+    drop(rt);
+    hub.shutdown().await;
+}
+
 /// The user's request ("when api is done, send its branch to the integrator") as a watch:
 /// another worker's report and api's failed turn do not fire it; api's next finished turn
 /// wakes the orchestrator with the report and the note, once.

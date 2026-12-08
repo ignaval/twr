@@ -86,7 +86,7 @@ command palette and **Settings** the settings, Read aloud and Hub & storage amon
 
 Drag the sidebar's right edge to resize it (200 to 440 px, default 260, and at most
 about a third of the window). Double-click the edge to reset it. With the edge focused,
-Left/Right change it by 10 px and Home/End jump to the limits. The width is saved with
+Left/Right change it by 10 px (50 px with Shift) and Home/End jump to the limits. The width is saved with
 the other layout settings (Settings › General › Layout & text) and restored on the next launch.
 
 ## The header
@@ -130,7 +130,8 @@ first, then what works, then what failed, then what finished in the last 30 minu
 parked and long-finished threads fold into a `+N` chip that opens the sidebar's thread
 list; while fewer than three chips would show, the most recently active of them fill the
 row first. A click on a chip opens (or closes) that worker's drawer beside the
-conversation ([below](#the-worker-drawer)); the row scrolls sideways when the chips don't fit. **Pin crew as a rail**
+conversation ([below](#the-worker-drawer)); a double click opens its whole conversation (where the drawer is a sheet from the bottom, too), as
+**Talk to this thread** does. The row scrolls sideways when the chips don't fit. **Pin crew as a rail**
 (Settings › General › Layout & text) shows the chips as a column at the conversation's
 left instead, in a window wider than 800 px.
 
@@ -145,13 +146,21 @@ screen for 600 ms (the same guard as a click); stepping to another request start
 guard again. The dock's expand button shows **Needs you**: every request of every
 workspace as cards (see [Needs you across workspaces](#needs-you-across-workspaces)); Esc,
 or the same button, folds it back, and opening a worker's conversation does too. With
-nothing waiting the dock isn't there. On a phone, the **Needs you** tab is the same expanded
+nothing waiting the dock isn't there. A request's card takes at most part of the column and
+scrolls inside, and the conversation above keeps a few lines; when you need more of the
+conversation to decide, **Minimize** (˅, beside the expand button) folds the dock to one
+line: how many requests wait, "N new" for those that came since, and the newest's thread and
+summary. Click the line to show the card again. The dock stays minimized for the window's
+session, per hub and workspace (another page, workspace or hub and back finds it still
+minimized), until every request it was minimized over is answered; what waits then shows in
+full. A spoken approval
+waiting for its confirmation always shows its card. On a phone, the **Needs you** tab is the same expanded
 view.
 
-**The voice dock**, under it and right above the message box, is always there: it says what
-voice is doing (Hold to talk, Listening, Thinking, Speaking, Waiting for confirmation) and
-holds **Catch me up** and **What needs me**, the microphone, hands-free, read aloud and the
-voice settings (with **Spoken approvals**). See [voice.md](voice.md). A briefing shows in the
+**The voice dock** is in the message box: the microphone right before **Send**; **Catch me
+up**, **What needs me**, hands-free, read aloud and the voice settings (with **Spoken
+approvals**) after Upload; and, while voice does something, a row at the box's foot that
+says what (Listening, Thinking, Speaking, Waiting for confirmation). See [voice.md](voice.md). A briefing shows in the
 conversation as a block of its own, a row per worker that opens its drawer, until a new
 orchestrator conversation starts (`/clear`, a reset or a switch) ([briefings](voice.md#briefings)). While a spoken approval waits, the attention dock shows its
 request as **Confirm by voice**, with the read-back, the countdown, **Confirm allow** and
@@ -180,6 +189,16 @@ conversation) and **✕**. Two tabs:
   **Review loop** (when no loop runs on it), **Open full** and **Attach**.
 - **Details & loops**: what the inspector showed: runtime, mode, model, git, its loops, its
   requests and its actions.
+
+Drag the drawer's left edge (the grip halfway down it) to make it wider or narrower: from
+280 px to as wide as the window allows while the conversation keeps 360 px (a pinned crew
+rail keeps its own width too; the drawer never gets narrower than 280 px, so in a window
+just over 1100 px with a wide sidebar and a pinned rail the conversation can have less); where the drawer lies over the conversation, in a window
+from 801 to 1100 px wide, up to nine tenths of the window. In a window 800 px wide or less
+it can't be resized. Double-click the edge to reset it to 320 px.
+With the edge focused, Left/Right change it by 10 px (50 px with Shift) and Home/End jump to
+the limits. The width is saved per device with the other layout settings, and a window made
+narrower takes it in without hiding the conversation.
 
 Esc (outside a field with text) or ✕ closes it, and focus goes back to what opened it: the
 crew chip or the box's ⤢, in the orchestrator's conversation too. **Show thread details**
@@ -366,7 +385,8 @@ device's read-aloud voice, on a computer **Hands-free › Listen while speaking*
 pause, resume, skip and stop, **Read new messages** and reading speed) and **Advanced** (offline
 history, diagnostics, **Hub & storage**, the config file and the effective configuration).
 Arrow keys move between the tabs. A device without admin access sees General, Loops, Voice
-(its own voice only) and Advanced (its own offline history). New thread defaults are
+(its own voice only) and Advanced (its own offline history); one with operate access also
+sees Agents, with only the orchestrator's model and effort, which it changes in place. New thread defaults are
 switches and lists of the values the config takes, in words: each saves as you change it and
 says **Saved** (changes made quickly save one at a time, the last one winning, and the file
 is read again once they end); a hub setting adds that it applies after the hub restarts. The rarer ones

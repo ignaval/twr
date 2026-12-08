@@ -920,9 +920,32 @@ describe("dictation in the shared desktop and mobile composer", () => {
     async (mobile) => {
       await start({ mobile });
       expect(app().all(".voice-bar")).toHaveLength(0);
-      // The voice dock sits between the attention dock and the message box, idle.
+      // The voice dock is in the message box, idle: push to talk right before Send, its
+      // tools beside Upload, and no state row until something goes on.
       expect(app().find(".voice-dock").getAttribute("data-state")).toBe("idle");
+      expect(app().all("form.composer .voice-dock.in-composer")).toHaveLength(
+        1,
+      );
+      expect(app().all("form.composer .voice-dock-row")).toHaveLength(0);
+      const actions = app().find("form.composer .composer-actions");
+      const order = actions
+        .querySelectorAll("button")
+        .map((node: FakeElement) =>
+          node.hasAttribute("data-voice-push")
+            ? "talk"
+            : node.className.includes("send-button")
+              ? "send"
+              : "other",
+        );
+      expect(order.slice(-2)).toEqual(["talk", "send"]);
+      if (!mobile)
+        expect(
+          app().all(
+            "form.composer .composer-voice-tools [data-voice-hands-free]",
+          ),
+        ).toHaveLength(1);
       await app().click(mic(), { detail: 0 });
+      expect(app().all("form.composer .voice-dock-row")).toHaveLength(1);
       expect(app().find(".voice-dock").getAttribute("data-state")).toBe(
         "listening",
       );
@@ -950,6 +973,33 @@ describe("dictation in the shared desktop and mobile composer", () => {
       expect(app().box().value).toBe("Editable words");
     },
   );
+  it("puts the dock back in the message box once after another page", async () => {
+    await start();
+    const grid = () =>
+      app().click(
+        app().find(
+          ".conversation-menu .actions-menu-items button",
+          "Thread grid",
+        ),
+      );
+    for (let round = 0; round < 2; round++) {
+      await grid();
+      expect(app().all(".voice-dock")).toHaveLength(0);
+      expect(app().all("[data-voice-push]")).toHaveLength(0);
+      await app().switchTo("default");
+      // One dock, one push to talk, one set of tools: in the new box, none left behind.
+      expect(app().all(".voice-dock")).toHaveLength(1);
+      expect(app().all("form.composer .voice-dock.in-composer")).toHaveLength(
+        1,
+      );
+      expect(app().all("[data-voice-push]")).toHaveLength(1);
+      expect(
+        app().all("form.composer .composer-actions [data-voice-push]"),
+      ).toHaveLength(1);
+      expect(app().all("[data-voice-hands-free]")).toHaveLength(1);
+      expect(app().all(".voice-dock-menu")).toHaveLength(1);
+    }
+  });
   it("removes model setup feedback after download without a ready dialog or acknowledgement", async () => {
     let finish!: (status: VoiceCaptureStatus) => void;
     await start({
@@ -1599,6 +1649,21 @@ describe("the worker drawer", () => {
         data: { about_thread: "w2", text: "tester finished the suite" },
       },
     ],
+    w1: [
+      {
+        id: "b1",
+        thread: "w1",
+        seq: 5,
+        turn: 1,
+        ts: at,
+        kind: "turn.started",
+        data: {
+          from: "user",
+          prompt:
+            "Match this layout\nUploaded file: mock.png\n/w/.twr-uploads/u1/mock.png",
+        },
+      },
+    ],
     w2: [
       {
         id: "t1",
@@ -1688,6 +1753,140 @@ describe("the worker drawer", () => {
     ).toBe(true);
   });
 
+  it("opens a worker full screen on a crew chip's double click, as Talk to this thread does", async () => {
+    const chip = () => app().find(".crew .crew-chip", "tester");
+    const doubleClick = async () => {
+      // As a browser sends it: two clicks, counted, then the double click.
+      await app().click(chip(), { detail: 1 });
+      const drawers = app().all("#twr-inspector").length;
+      // Its second click leaves the drawer as the first left it.
+      await app().click(chip(), { detail: 2 });
+      expect(app().all("#twr-inspector")).toHaveLength(drawers);
+      await app().act(async () => {
+        chip().dispatchEvent(
+          new FakeEvent("dblclick", {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            detail: 2,
+          }),
+        );
+      });
+      await app().settle();
+    };
+    await doubleClick();
+    // The drawer its first click opened is gone, not toggled shut and open again.
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message tester directly",
+    );
+    expect(chip().getAttribute("aria-current")).toBe("location");
+    expect(app().document.activeElement === chip(), "focus on the chip").toBe(
+      true,
+    );
+    const orchestrator = async () => {
+      await app().drawer();
+      await app().click(
+        app().find("[data-workspace=default] .workspace-orchestrator"),
+      );
+      expect(app().box().getAttribute("aria-label")).toBe(
+        "Message orchestrator",
+      );
+    };
+    // Its drawer open beforehand: the same.
+    await orchestrator();
+    await app().click(chip());
+    expect(app().all("#twr-inspector")).toHaveLength(1);
+    await doubleClick();
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message tester directly",
+    );
+    // Talk to this thread, in its details, goes the same way.
+    await orchestrator();
+    await app().click(chip());
+    await app().click(app().find('#twr-inspector [role="tab"]', "Details"));
+    await app().click(
+      app().find("#twr-inspector button", "Talk to this thread"),
+    );
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message tester directly",
+    );
+    expect(chip().getAttribute("aria-current")).toBe("location");
+  });
+
+  it("opens a worker full screen on a crew chip's double click where the drawer is a sheet", async () => {
+    await mounted.unmount();
+    vi.resetModules();
+    mounted = await mount({ phone: true });
+    const chip = () => app().find(".crew .crew-chip", "tester");
+    // Its first click opens the sheet, and the scrim now lies over the chip: the second
+    // click and the double click land on the scrim.
+    await app().click(chip(), { detail: 1 });
+    expect(drawer().getAttribute("data-sheet")).toBe("true");
+    const scrim = () => app().find(".worker-drawer-scrim");
+    await app().click(scrim(), { detail: 2 });
+    expect(app().all("#twr-inspector")).toHaveLength(1);
+    await app().act(async () => {
+      scrim().dispatchEvent(
+        new FakeEvent("dblclick", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          detail: 2,
+        }),
+      );
+    });
+    await app().settle();
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+    expect(chip().getAttribute("aria-current")).toBe("location");
+    expect(app().document.activeElement === chip(), "focus on the chip").toBe(
+      true,
+    );
+    // A tap on the scrim still closes the sheet, and opens nothing.
+    await app().click(chip(), { detail: 1 });
+    await app().click(scrim(), { detail: 1 });
+    expect(app().all("#twr-inspector")).toHaveLength(0);
+  });
+
+  it("resizes from its edge's keys, saves the width, and resets it on a double click", async () => {
+    await app().click(app().find(".crew .crew-chip", "tester"));
+    const edge = () =>
+      app().find('#twr-inspector [role="separator"]') as FakeElement;
+    expect(edge().getAttribute("aria-label")).toBe("Resize thread panel");
+    const saved = () =>
+      JSON.parse(localStorage.getItem("twr.layout.v1") || "{}").inspector;
+    const key = (name: string, init: Record<string, any> = {}) =>
+      app().act(async () => void press(edge(), name, init));
+    // This stand-in DOM lays nothing out: each step starts from the drawn 320 px.
+    await key("ArrowLeft");
+    expect(saved()).toBe(330);
+    await key("ArrowLeft", { shiftKey: true });
+    expect(saved()).toBe(370);
+    await key("Home");
+    expect(saved()).toBe(280);
+    // A 1200 px window: as wide as leaves the conversation 360 px.
+    await key("End");
+    expect(saved()).toBe(1200 - 360);
+    expect(edge().getAttribute("aria-valuemax")).toBe(String(1200 - 360));
+    await app().act(async () => {
+      edge().dispatchEvent(
+        new FakeEvent("dblclick", { bubbles: true, cancelable: true }),
+      );
+    });
+    expect(saved()).toBe(320);
+  });
+
+  it("names the files a prompt carries in the transcript, never their paths", async () => {
+    await app().click(app().find(".crew .crew-chip", "builder"));
+    const prompt = app().find("#twr-inspector .worker-tail-prompt");
+    expect(prompt.textContent).toContain("Match this layout");
+    expect(prompt.textContent).toContain("mock.png");
+    expect(prompt.textContent).not.toContain(".twr-uploads");
+    expect(prompt.textContent).not.toContain("Uploaded file:");
+  });
+
   it("switches to Details & loops, and sends a direct message as the composer does", async () => {
     await app().click(app().find(".crew .crew-chip", "tester"));
     await app().click(app().find('#twr-inspector [role="tab"]', "Details"));
@@ -1718,6 +1917,22 @@ describe("the worker drawer", () => {
 describe("reading aloud away from the conversation", () => {
   afterEach(async () => {
     await mounted.unmount();
+  });
+
+  it("puts a speaker-only computer's read-aloud control in the message box, with no push to talk", async () => {
+    vi.resetModules();
+    mounted = await mount({ speaker: true });
+    await app().settle();
+    expect(app().all("form.composer .voice-dock.in-composer")).toHaveLength(1);
+    expect(
+      app().all(
+        'form.composer .composer-voice-tools [aria-label="Automatically read orchestrator replies aloud on this computer"]',
+      ),
+    ).toHaveLength(1);
+    // Nothing to listen with: no orb beside Send, no hands-free.
+    expect(app().all(".voice-orb")).toHaveLength(0);
+    expect(app().all("[data-voice-push]")).toHaveLength(0);
+    expect(app().all("[data-voice-hands-free]")).toHaveLength(0);
   });
 
   it("offers Quiet in the header while this computer reads, on a page without the dock", async () => {
@@ -2310,10 +2525,11 @@ describe("the message box", () => {
   it("keeps one of each header and voice dock control across workspace switches", async () => {
     await mounted.unmount();
     mounted = await mount({ speaker: true });
-    // Live reading's switch is in the voice dock now, Usage limits in the header.
+    // Live reading's switch is in the voice dock's tools in the message box, Usage limits in
+    // the header.
     const count = (label: string) =>
       app().all(
-        `.topbar-actions [aria-label="${label}"], .voice-dock [aria-label="${label}"]`,
+        `.topbar-actions [aria-label="${label}"], .composer-voice-tools [aria-label="${label}"], .voice-dock [aria-label="${label}"]`,
       ).length;
     const readAloud =
       "Automatically read orchestrator replies aloud on this computer";
@@ -4695,6 +4911,31 @@ describe("the phone's single screen", () => {
     expect(app().all("[data-voice-talk]")).toHaveLength(1);
   });
 
+  it("keeps hands-free and the briefings in Voice settings while it types", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().click(app().find(".phone-voice button", "Type"));
+    // Few buttons beside the message: the way back to Talk, read aloud, Voice settings.
+    expect(app().all("form.composer [data-voice-hands-free]")).toHaveLength(0);
+    expect(app().all("form.composer [data-voice-catch-up]")).toHaveLength(0);
+    expect(app().all("form.composer [data-voice-needs-me]")).toHaveLength(0);
+    const items = app()
+      .all(
+        "form.composer .composer-voice-tools .voice-dock-menu .actions-menu-items button",
+      )
+      .map((node: FakeElement) => node.textContent);
+    for (const label of ["Hands-free", "Catch me up", "What needs me"])
+      expect(items.some((text: string) => text.includes(label))).toBe(true);
+    await app().click(
+      app().find(
+        "form.composer .voice-dock-menu .actions-menu-items button",
+        "Hands-free",
+      ),
+    );
+    expect(app().host.voiceOps.some((op) => op.startsWith("start:"))).toBe(
+      true,
+    );
+  });
+
   it("reaches every place the tab bar did", async () => {
     mounted = await mount({ phone: true, voice: true });
     await app().live("default", views.default, [
@@ -5252,10 +5493,21 @@ describe("the phone's single screen", () => {
     const zone = () =>
       app()
         .all("form.composer, .voice-dock")
-        .map((node) => (node.className.includes("composer") ? "box" : "voice"));
+        .map((node) =>
+          node.className.split(" ").includes("composer") ? "box" : "voice",
+        );
     expect(zone()).toEqual(["box", "voice"]);
     await app().click(app().find(".phone-voice button", "Type"));
-    expect(zone()).toEqual(["voice", "box"]);
+    // Typing, the dock is in the box: its state at the foot, its tools beside Upload and
+    // push to talk beside Send.
+    expect(zone()).toEqual(["box", "voice"]);
+    expect(app().all("form.composer .voice-dock.in-composer")).toHaveLength(1);
+    expect(
+      app().all("form.composer .composer-voice-tools .phone-voice-back"),
+    ).toHaveLength(1);
+    expect(
+      app().all("form.composer .composer-actions [data-voice-push]"),
+    ).toHaveLength(1);
   });
 
   it("lays a half-open foldable's panes out as a tablet", async () => {

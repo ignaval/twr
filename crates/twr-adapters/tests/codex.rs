@@ -2674,9 +2674,10 @@ async fn missing_binary_fails_spawn() {
 // Hub: Codex as the orchestrator
 // ---------------------------------------------------------------------------------------------
 
-/// The hub starts its orchestrator on Codex: the thread/start the stub receives carries the
-/// twr MCP server (token in its env, no approval prompts), the relay system prompt and no
-/// built-in tools, and the token appears nowhere on the command line.
+/// The hub starts its orchestrator on Codex with limited access (`[orchestrator] access =
+/// "limited"`, an opt-in): the thread/start the stub receives carries the twr MCP server
+/// (token in its env, no approval prompts), the relay system prompt and no built-in tools, and
+/// the token appears nowhere on the command line.
 #[tokio::test]
 async fn hub_orchestrator_on_codex() {
     use twr_core::config::Config;
@@ -2711,6 +2712,7 @@ async fn hub_orchestrator_on_codex() {
     config.orchestrator.runtime = Some(codex::NAME.into());
     config.orchestrator.cwd = Some(dir.path().to_path_buf());
     config.orchestrator.autostart = true;
+    config.orchestrator.access = twr_core::config::OrchestratorAccess::Limited;
     let mut opts = HubOptions::new(dir.path().join("data").join("twr.db"), config);
     let adapter: Arc<dyn Adapter> =
         Arc::new(CodexAdapter::with_bin(&bin).stop_grace(Duration::from_millis(500)));

@@ -203,6 +203,7 @@ describe("a crew chip with its words hidden", () => {
             attentionFor: (id: string) =>
               id === "web" ? [item({ thread: "web" })] : [],
             onOpen: () => {},
+            onTalk: () => {},
             onMore: () => {},
           }),
         ),

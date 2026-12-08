@@ -445,7 +445,10 @@ export function QueuedText({ text }: { text: string }) {
   const { body, files } = splitAttachments(text);
   return (
     <span className="queued-text">
-      {body}
+      {/* Its own element, so the files' gap (attachments.css) knows text comes first,
+          and a space between them, so they are read apart ("later Attached: …"). */}
+      {body && <span className="queued-body">{body}</span>}
+      {body && files.length > 0 && " "}
       {files.length > 0 && (
         <span className="queued-files">
           <Paperclip size={12} aria-hidden="true" />

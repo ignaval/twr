@@ -876,9 +876,12 @@ try {
       const style = getComputedStyle(field);
       const controls = [
         ...document.querySelectorAll(
-          ".composer-bottom button, .composer-bottom label, .voice-dock [data-voice-push]",
+          ".composer-bottom button, .composer-bottom label",
         ),
-      ].map((e) => e.getBoundingClientRect());
+      ]
+        // A closed menu's actions (the voice settings') have boxes but are not shown.
+        .filter((e) => e.checkVisibility())
+        .map((e) => e.getBoundingClientRect());
       const composer = field.parentElement;
       return {
         height: field.getBoundingClientRect().height,
@@ -947,6 +950,21 @@ try {
           box.controlsRight <= box.width + 1,
         `${where}: Send, Upload and the microphone stay on screen: ${JSON.stringify(box)}`,
       );
+    // The voice settings, opened from the box's row of tools, open over it and on screen.
+    const menu = await page.evaluate(() => {
+      const details = document.querySelector(
+        ".composer-voice-tools .voice-dock-menu",
+      );
+      if (!details) return undefined;
+      details.open = true;
+      const r = details.querySelector(":scope > div").getBoundingClientRect();
+      details.open = false;
+      return { left: r.left, right: r.right, top: r.top, width: innerWidth };
+    });
+    assert(
+      menu && menu.left >= -1 && menu.right <= menu.width + 1 && menu.top >= 0,
+      `${where}: the voice settings open on screen: ${JSON.stringify(menu)}`,
+    );
   }
   await page.setViewportSize(fullViewport);
   await settings(page);
