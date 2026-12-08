@@ -699,6 +699,11 @@ function register() {
   handle("deactivate-local", async () => {
     ++localGeneration;
     workspaceReady = false;
+    // The app shows a remote hub now: this computer's speaker, which reads this computer's
+    // hubs, stops, so it doesn't go on reading the hub left behind (the remote hub's replies
+    // are read by a speaker of its gateway's: docs/voice.md, "Where it plays"). Coming back
+    // starts it again, with live reading as it was.
+    void voice?.speakerControl("stop").catch(() => {});
     void bridge?.call("notify.looking", { looking: false }).catch(() => {});
     bridge?.close();
     bridge = undefined;

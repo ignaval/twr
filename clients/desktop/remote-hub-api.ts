@@ -1,10 +1,13 @@
 // The page's host while the desktop app shows a remote hub (renderer.tsx): the remote hub's
 // API, with what belongs to this computer kept from the local one. Voice is split: the
-// microphone, recognition (`twr voice`), one-off speech (spoken approvals' read-backs,
-// briefings) and the read-aloud voice stay on this computer; everything said to a hub
-// (`rpc`: messages, `voice.session`, `voice.listen`, `voice.confirm`, `briefing`) goes to the
-// hub that is shown, because the page's `rpc` is the remote one.
-import type { DesktopAPI, DesktopEvent } from "../shared/types";
+// microphone, recognition (`twr voice`) and every word said aloud stay on this computer;
+// everything said to a hub (`rpc`: messages, `voice.session`, `voice.listen`,
+// `voice.confirm`, `briefing`) goes to the hub that is shown, because the page's `rpc` is the
+// remote one. Replies are read aloud here by a speaker the hub's gateway runs for this app
+// (desktop/remote-speaker.ts), and every request to read or control reading names it.
+import type { VoiceGateway } from "../shared/gatewaySpeaker";
+import type { DesktopAPI, DesktopEvent, Json } from "../shared/types";
+import { createRemoteSpeaker } from "./remote-speaker";
 
 /**
  * This computer's events a remote hub's view still takes: the app's menus and tray, its
@@ -31,17 +34,40 @@ export const LOCAL_EVENTS_FOR_REMOTE: ReadonlySet<DesktopEvent["type"]> =
   ]);
 
 /**
- * The host for a remote hub's view. `voiceSpeaker` is left out on purpose: this computer's
- * speaker (`twr speak --control stdio`) registers with this computer's hubs only, so on a
- * remote hub it would read another hub's replies and announce its requests, and live reading
- * turned on through the remote hub would never find it. Without it the voice dock still
- * dictates, sends hands-free and says read-backs and briefings here; replies are not read
- * aloud (docs/voice.md, "Where it plays").
+ * The gateway's events of a device's speaker and voices: the app's speaker
+ * (desktop/remote-speaker.ts) takes them, and the page hears its `voice-speaker` events
+ * instead. The voices' downloads and previews are this computer's (`voice-install` and
+ * `voice-preview` from the local host).
+ */
+export const GATEWAY_VOICE_EVENTS: ReadonlySet<DesktopEvent["type"]> = new Set([
+  "voice-speak",
+  "voice-audio",
+  "voice-speak-stop",
+  "voice-device-speaker",
+  "voice-preview-error",
+  "voice-install",
+]);
+
+/** The hub methods that read aloud or control reading: they name this app's speaker. */
+const SPEAKER_METHODS = new Set(["speech.request", "speech.control"]);
+
+export type RemoteHubApi = DesktopAPI & {
+  /** The app leaves this hub: its speaker there stops. */
+  dispose(): Promise<void>;
+};
+
+/**
+ * The host for a remote hub's view. With `gateway` (the hub connection's own calls) and a
+ * voice on this computer, the app reads aloud here through a speaker the gateway runs for it;
+ * without, nothing is read aloud (`voiceSpeaker` is left out).
  */
 export function remoteHubApi(
   remote: DesktopAPI,
   local: DesktopAPI,
-): DesktopAPI {
+  gateway?: VoiceGateway,
+): RemoteHubApi {
+  const speaker =
+    gateway && local.voiceSay ? createRemoteSpeaker(gateway, local) : undefined;
   return {
     ...remote,
     // This computer's screen reader, whichever hub is shown: spoken approvals stay off while
@@ -52,11 +78,24 @@ export function remoteHubApi(
     voiceSetup: local.voiceSetup,
     voiceArm: local.voiceArm,
     voiceTranscribe: local.voiceTranscribe,
-    // Said once on this computer, with its read-aloud voice.
-    voiceSay: local.voiceSay,
-    voiceSayStop: local.voiceSayStop,
+    // Said on this computer, with its read-aloud voice: twr's own words through the speaker,
+    // which holds the hub's sentences while they are said.
+    voiceSay: speaker?.voiceSay ?? local.voiceSay,
+    voiceSayStop: speaker?.voiceSayStop ?? local.voiceSayStop,
     readAloudVoices: local.readAloudVoices,
-    voiceSpeaker: undefined,
+    voiceSpeaker: speaker?.voiceSpeaker,
+    // What is read aloud, or how, without naming a speaker: this app's, never every speaker
+    // of the hub (the hub machine's own would play it there).
+    rpc: async (method: string, params?: Json) =>
+      remote.rpc(
+        method,
+        speaker &&
+          SPEAKER_METHODS.has(method) &&
+          !params?.speaker &&
+          !params?.attachment
+          ? { ...params, ...(await speaker.target()) }
+          : params,
+      ),
     // `[voice] listen_while_speaking` is this computer's setting (its `voiceStatus` reads
     // it): written here, not into the remote hub's config.
     configSet: (table, key, value) =>
@@ -66,14 +105,21 @@ export function remoteHubApi(
         ? local.configSet(table, key, value)
         : remote.configSet(table, key, value),
     onEvent: (callback) => {
-      const offRemote = remote.onEvent(callback);
+      const offRemote = remote.onEvent((event) => {
+        if (!GATEWAY_VOICE_EVENTS.has(event.type)) callback(event);
+      });
       const offLocal = local.onEvent((event) => {
         if (LOCAL_EVENTS_FOR_REMOTE.has(event.type)) callback(event);
       });
+      const offSpeaker = speaker?.onEvent(callback);
       return () => {
         offRemote();
         offLocal();
+        offSpeaker?.();
       };
+    },
+    dispose: async () => {
+      await speaker?.dispose();
     },
   };
 }

@@ -2386,7 +2386,7 @@ if entries.len()>=200{truncated=true;break}entries.push(json!({"name":entry.file
                 remote::voice::allowed(&self.device)?;
                 let op = remote::voice::Op::parse(p)?;
                 self.voice
-                    .control(op, || self.voice_start(server, &workspace))
+                    .control(op, |kind| self.voice_start(server, &workspace, kind))
                     .await
             }
             // The phone's read-aloud voices: its choice per language, and twr's natural voices
@@ -2445,10 +2445,15 @@ impl Session {
         remote::voice::state_store(&paths.root().data_dir.join("mobile"), &self.device.id)
     }
 
-    /// The phone's speaker for `workspace`: this machine's hub of it, the device's own state
+    /// The device's speaker for `workspace` (a phone's, or a desktop app's, `kind`): this machine's hub of it, the device's own state
     /// file, `[speech]`'s choices of what is read and attention announcements (its engine
     /// settings are this machine's and play no part: the phone speaks). It ends once the device is revoked or loses `read`.
-    fn voice_start(&self, server: &Server, workspace: &str) -> Result<remote::voice::Start> {
+    fn voice_start(
+        &self,
+        server: &Server,
+        workspace: &str,
+        kind: remote::voice::Kind,
+    ) -> Result<remote::voice::Start> {
         let paths = by_id(workspace)?;
         let root = paths.root();
         let mut config = twr_core::config::Config::load_from(&root)
@@ -2463,7 +2468,7 @@ impl Session {
         let (auth, device) = (server.auth.clone(), self.device.clone());
         Ok(remote::voice::Start {
             workspace: workspace.to_owned(),
-            name: remote::voice::speaker_name(&self.device.name),
+            name: remote::voice::speaker_name(&self.device.name, kind),
             store,
             link: twr_speech::LinkSpec::Local {
                 paths,

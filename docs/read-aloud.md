@@ -157,8 +157,17 @@ button is also available in deep dives: it still controls the **orchestrator's**
 not automatic reading of worker messages. Use `/read N` to hear a worker on demand. Playback
 pause remains independent of the live setting. A disconnected or unavailable speaker shows
 an unknown state instead of claiming live mode is off; reconnecting reads the actual setting.
-The button needs no microphone or speech recognition model. It is not offered for remote hub
-views or phones, whose speaker bridge does not expose the same local device controls.
+The button needs no microphone or speech recognition model. Phones don't offer it (their
+speaker turns live reading on as it starts).
+
+When the desktop app shows a **remote hub**, the button and the rest of reading aloud work the
+same, on this computer: the hub's gateway runs a speaker for the app, which says each sentence
+here with this computer's read-aloud voice ([voice.md](voice.md#where-it-plays)). A
+message's play button, `/read N` and `/read stop` without `on <speaker>`, Quiet and the
+button itself name that speaker (its `attachment`, else its device id), so the hub
+machine's own speakers don't play them; `on <speaker>` still reaches the speaker named. With
+the gateway of an older `twr`, nothing is read aloud and the app says to update twr on the
+hub's computer.
 
 ### Highlighting
 

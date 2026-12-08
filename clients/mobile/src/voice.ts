@@ -26,6 +26,15 @@ import type {
   VoiceCaptureStatus,
   VoiceMode,
 } from "../../shared/voice";
+import {
+  HOLD_MAX_MS,
+  SPEAKER_TIMEOUT,
+  VOICE_ENDED,
+  createGatewaySpeaker,
+  isVoiceEnded,
+  speakerState as gatewaySpeakerState,
+} from "../../shared/gatewaySpeaker";
+import type { SpeakerOp, VoiceGateway } from "../../shared/gatewaySpeaker";
 
 /** What voice is doing, as the dock shows it: the notification's, Now Playing's and the Live Activity's words. */
 export type VoiceActivity =
@@ -357,24 +366,9 @@ export interface PhoneVoiceControls {
 /** One of twr's natural voices (`<model>/<voice>`): the hub's computer makes it. */
 export const isNatural = (voice: string) => voice.includes("/");
 
-/**
- * What a pending `say` rejects with when the plugin ended voice (a call, Stop, twr leaving the
- * screen) or the adapter was let go: the words were cut off, never said. A read-back that
- * ends so must not open a spoken approval's confirmation window.
- */
-export const VOICE_ENDED = "Voice ended before twr finished saying it";
+export { VOICE_ENDED, isVoiceEnded, HOLD_MAX_MS };
+export type { VoiceGateway };
 
-/** `say`'s rejection when voice ended under it (`VOICE_ENDED`). */
-export const isVoiceEnded = (error: unknown) =>
-  error instanceof Error && error.message === VOICE_ENDED;
-
-/** The gateway connection: its calls and its events (a `RemoteHost`). */
-export interface VoiceGateway {
-  request(method: string, params?: Json, timeout?: number): Promise<any>;
-  onEvent(callback: (event: DesktopEvent) => void): () => void;
-}
-
-type SpeakerOp = "start" | "stop" | "pause" | "resume" | "skip" | "silence";
 export type MobileSpeakerState = SpeakerState & {
   running: boolean;
   name?: string;
@@ -382,25 +376,21 @@ export type MobileSpeakerState = SpeakerState & {
 
 /** The gateway's `voice-device-speaker` status, as the composer takes it. */
 export function speakerState(value: any): MobileSpeakerState {
+  const state = gatewaySpeakerState(value);
   return {
-    running: value?.running === true,
-    playing: value?.playing === true,
-    paused: value?.paused === true,
-    queued: Number.isFinite(value?.queued) ? Number(value.queued) : 0,
-    ...(typeof value?.name === "string" ? { name: value.name } : {}),
+    running: state.running,
+    playing: state.playing,
+    paused: state.paused,
+    queued: state.queued,
+    ...(state.name !== undefined ? { name: state.name } : {}),
   };
 }
 
-const SPEAKER_TIMEOUT = 15_000;
-/** The longest a spoken approval holds the gateway's utterances (`holdSpeech`): longer than
- * any approval (the hub waits 60 s for the read-back, then 15 s for the confirmation). */
-export const HOLD_MAX_MS = 120_000;
-
 /**
- * Voice mode over the native plugin and the gateway's speaker. Recognition events pass
- * through; the gateway's utterances are said and acked; its speaker state becomes `speaker`
- * events. Pausing, skipping and silencing stop the platform's voice at once, before the
- * gateway answers (barge-in never waits for the network).
+ * Voice mode over the native plugin and the gateway's speaker (shared/gatewaySpeaker.ts).
+ * Recognition events pass through; the gateway's utterances are said and acked; its speaker
+ * state becomes `speaker` events. Pausing, skipping and silencing stop the platform's voice
+ * at once, before the gateway answers (barge-in never waits for the network).
  */
 export function createMobileVoice(
   plugin: VoicePlugin,
@@ -434,53 +424,48 @@ export function createMobileVoice(
   let startingHandsFree: number | undefined;
   let activityRequest:
     { status: VoiceStatus; resolve(started: boolean): void } | undefined;
-  // twr's own words said by the phone (a spoken approval's read-back, a briefing): negative
-  // ids like a preview's, never acked to the gateway; each resolves `completed` once said,
-  // `stopped` once cut short (`endOwnWords`), and rejects (`VOICE_ENDED`) when voice ends
-  // under it.
-  const ownWords = new Map<
-    number,
-    { resolve(end: "completed" | "stopped"): void; reject(e: Error): void }
-  >();
-  // The gateway's utterances (`voice-speak`, `voice-audio`) that came while the phone said its
-  // own words or a spoken approval held the speaker (`holdSpeech`): they wait, in order, and
-  // play once both are over; one the gateway stops meanwhile goes. A hold is let go by
-  // itself after `HOLD_MAX_MS`, should nothing let it go.
-  type GatewayUtterance = DesktopEvent & {
-    id?: number;
-    text?: string;
-    voice?: string | null;
-    rate?: number;
-    lang?: string | null;
-    seq?: number;
-    pcm?: string;
-    last?: boolean;
-  };
-  let speechHeld = false;
-  let holdTimer: ReturnType<typeof setTimeout> | undefined;
-  let heldSpeech: GatewayUtterance[] = [];
-  const holding = () => speechHeld || ownWords.size > 0;
   // The plugin's last word on the background (`background` events).
   let away = { background: false, kept: false };
-  // The phone's speaker: the gateway's last state, the utterance the phone says or plays now
-  // (one at a time; previews aside), when it last fell silent, and whether reading counts as
-  // on (`READING_GRACE_MS` past its last sentence).
-  let running = false;
-  let speakerNow: MobileSpeakerState = speakerState(undefined);
-  let current: number | undefined;
-  let lastSpoke = -Infinity;
+  // Whether reading counts as on (`READING_GRACE_MS` past its last sentence).
   let reading = false;
   let readingTimer: ReturnType<typeof setTimeout> | undefined;
+  const voiceListeners = new Set<(event: ReadAloudVoicesEvent) => void>();
+  const voiceEvent = (event: ReadAloudVoicesEvent) =>
+    voiceListeners.forEach((listener) => listener(event));
+  // The preview playing: its utterance id (negative: said by the phone from its own text,
+  // never acked to the gateway) and voice.
+  let previewing: { id: number; voice: string } | undefined;
+  const endPreview = (id?: number) => {
+    if (!previewing || (id !== undefined && previewing.id !== id)) return;
+    previewing = undefined;
+    voiceEvent({ type: "preview" });
+  };
+  const emit = (event: NativeVoiceEvent) =>
+    listeners.forEach((listener) => listener(event));
+  // The phone's speaker: the gateway's, said with the platform's voice. Its words of twr's own
+  // (a spoken approval's read-back, a briefing) share the voice with it.
+  const core = createGatewaySpeaker(plugin, gateway, {
+    changed: () => refresh(),
+    reported: (state) =>
+      emit({ type: "speaker", speaker: speakerState(state) }),
+    otherEnded: (id) => endPreview(id),
+    // Previews and downloads of twr's natural voices.
+    otherEvent: (event) => {
+      const value = event as DesktopEvent & { id?: number; install?: any };
+      if (value.type === "voice-preview-error") {
+        if (Number.isSafeInteger(value.id)) {
+          void plugin.stopSpeaking({ id: value.id }).catch(() => {});
+          endPreview(value.id);
+        }
+      } else if (value.type === "voice-install" && value.install) {
+        voiceEvent({ type: "install", install: value.install });
+      }
+    },
+  });
   const status = (more?: Partial<VoiceStatus>): VoiceStatus => ({
     state: more?.state ?? shown.state,
     waiting: Math.max(0, Math.floor(more?.waiting ?? shown.waiting) || 0),
   });
-  const readingNow = () =>
-    current !== undefined ||
-    ownWords.size > 0 ||
-    (running &&
-      !speakerNow.paused &&
-      (speakerNow.playing || speakerNow.queued > 0));
   // Reading counts twr's own words too: a briefing keeps the background session and its
   // headset Quiet.
   const active = () => handsFree || reading;
@@ -496,26 +481,22 @@ export function createMobileVoice(
     readingTimer = undefined;
   };
   /** Works out `reading` again, then tells the plugin. */
-  const refresh = () => {
-    if (readingNow()) {
+  function refresh() {
+    if (core.reading()) {
       stopReadingTimer();
       reading = true;
-    } else if (!running) {
+    } else if (!core.running()) {
       stopReadingTimer();
       reading = false;
     } else if (reading && !readingTimer) {
       readingTimer = setTimeout(() => {
         readingTimer = undefined;
-        if (!readingNow()) reading = false;
+        if (!core.reading()) reading = false;
         sync();
       }, READING_GRACE_MS);
     }
     sync();
-  };
-  const saying = (id: number | undefined) => {
-    if (current !== undefined && id === undefined) lastSpoke = Date.now();
-    current = id;
-  };
+  }
   /** A Live Activity asked for while hands-free started: it won't start. */
   const dropActivityRequest = () => {
     const request = activityRequest;
@@ -551,80 +532,8 @@ export function createMobileVoice(
       backgroundEnabled = c.backgroundEnabled === true;
     })
     .catch(() => {});
-  const voiceListeners = new Set<(event: ReadAloudVoicesEvent) => void>();
-  const voiceEvent = (event: ReadAloudVoicesEvent) =>
-    voiceListeners.forEach((listener) => listener(event));
-  // The preview playing: its utterance id (negative: said by the phone from its own text,
-  // never acked to the gateway) and voice.
-  let previewing: { id: number; voice: string } | undefined;
-  let localPreview = 0;
-  const endPreview = (id?: number) => {
-    if (!previewing || (id !== undefined && previewing.id !== id)) return;
-    previewing = undefined;
-    voiceEvent({ type: "preview" });
-  };
-  const emit = (event: NativeVoiceEvent) =>
-    listeners.forEach((listener) => listener(event));
-  const said = (id: number, error?: string) => {
-    const waiting = ownWords.get(id);
-    if (!waiting) return false;
-    ownWords.delete(id);
-    lastSpoke = Date.now();
-    refresh();
-    if (error) waiting.reject(new Error(error));
-    else waiting.resolve("completed");
-    releaseSpeech();
-    return true;
-  };
-  /**
-   * Settles every word of twr's own still waiting: `stopped` when stopped or replaced here,
-   * or cut short by anything that stops the platform's voice without an event of it (the
-   * speaker paused, skipped, silenced or stopped, the gateway's utterance taking the voice);
-   * rejected (`VOICE_ENDED`) when voice ended under them, so a read-back cut off by a call
-   * never counts as said.
-   */
-  const endOwnWords = (ended = false, release = true) => {
-    if (!ownWords.size) return;
-    const waiting = [...ownWords.values()];
-    ownWords.clear();
-    lastSpoke = Date.now();
-    refresh();
-    for (const w of waiting) {
-      if (ended) w.reject(new Error(VOICE_ENDED));
-      else w.resolve("stopped");
-    }
-    if (release) releaseSpeech();
-  };
-  const ack = (id: number, error?: string) => {
-    if (said(id, error)) return Promise.resolve();
-    endPreview(id);
-    // A preview the phone says by itself is no utterance of the gateway's.
-    if (id < 0) return Promise.resolve();
-    return gateway
-      .request(
-        "voice-speaker",
-        error ? { op: "failed", id, error } : { op: "said", id },
-        SPEAKER_TIMEOUT,
-      )
-      .catch(() => {});
-  };
-  const speaker = async (op: SpeakerOp): Promise<MobileSpeakerState> => {
-    if (op === "pause" || op === "skip" || op === "silence" || op === "stop") {
-      void plugin.stopSpeaking({}).catch(() => {});
-      saying(undefined);
-      // The gateway drops what it sent (and sends it again on resume): nothing that waited
-      // plays now.
-      heldSpeech = [];
-      endOwnWords();
-    }
-    const state = speakerState(
-      await gateway.request("voice-speaker", { op }, SPEAKER_TIMEOUT),
-    );
-    running = state.running;
-    speakerNow = state;
-    refresh();
-    return state;
-  };
+  const speaker = async (op: SpeakerOp): Promise<MobileSpeakerState> =>
+    speakerState(await core.speaker(op));
   /**
    * The plugin ended voice (Stop from the notification or a media control, a call, twr leaving
    * the screen, voice ending in the background): hands-free, reading and twr's own words end
@@ -634,14 +543,10 @@ export function createMobileVoice(
    */
   const endedNatively = (message?: string) => {
     const wasHandsFree = handsFree;
-    const wasRunning = running;
     epoch++;
     startingHandsFree = undefined;
     setHandsFree(false);
-    running = false;
-    saying(undefined);
-    heldSpeech = [];
-    endOwnWords(true);
+    const wasRunning = core.end();
     refresh();
     if (wasRunning) void speaker("stop").catch(() => {});
     if (message && wasHandsFree) emit({ type: "error", message });
@@ -676,12 +581,12 @@ export function createMobileVoice(
       case "spoken":
       case "speakError":
         if (!Number.isSafeInteger(event.id)) return;
-        if (event.id === current) {
-          saying(undefined);
-          refresh();
-        }
-        if (event.type === "spoken") void ack(event.id!);
-        else void ack(event.id!, event.message || "The phone could not say it");
+        core.finished(
+          event.id!,
+          event.type === "spoken"
+            ? undefined
+            : event.message || "The phone could not say it",
+        );
         return;
       case "error":
         // A recognition error ends hands-free (the session hears it as one). Leaving the app,
@@ -715,101 +620,6 @@ export function createMobileVoice(
             ? { utterance: event.utterance }
             : {}),
         });
-    }
-  });
-  // The phone could not say or play an utterance: the gateway hears it failed.
-  const failed = (id: number, error: any) => {
-    if (id === current) {
-      saying(undefined);
-      refresh();
-    }
-    void ack(id, String(error?.message || error));
-  };
-  /** Says or plays one of the gateway's utterances (or a piece of one) now. */
-  function play(value: GatewayUtterance) {
-    if (value.type === "voice-speak") {
-      const id = value.id;
-      if (!Number.isSafeInteger(id) || typeof value.text !== "string") return;
-      // The gateway's utterance takes the platform's voice: what the phone said of its own
-      // is cut short.
-      endOwnWords();
-      saying(id);
-      refresh();
-      plugin
-        .speak({
-          id: id!,
-          text: value.text,
-          voice: typeof value.voice === "string" ? value.voice : null,
-          rate: Number.isFinite(value.rate) ? value.rate : 0,
-          lang: typeof value.lang === "string" ? value.lang : null,
-        })
-        .catch((error) => failed(id!, error));
-    } else if (value.type === "voice-audio") {
-      const id = value.id;
-      if (
-        !Number.isSafeInteger(id) ||
-        !Number.isSafeInteger(value.seq) ||
-        typeof value.pcm !== "string" ||
-        !Number.isFinite(value.rate)
-      )
-        return;
-      if (value.seq === 0) {
-        endOwnWords();
-        saying(id);
-        refresh();
-      }
-      plugin
-        .playAudio({
-          id: id!,
-          seq: value.seq!,
-          pcm: value.pcm,
-          sampleRate: value.rate!,
-          last: value.last === true,
-        })
-        .catch((error) => failed(id!, error));
-    }
-  }
-  /** What waited plays, once nothing holds it. */
-  function releaseSpeech() {
-    if (holding() || !heldSpeech.length) return;
-    const waiting = heldSpeech;
-    heldSpeech = [];
-    for (const value of waiting) play(value);
-  }
-  const offGateway = gateway.onEvent((event) => {
-    const value = event as GatewayUtterance & { install?: any };
-    if (value.type === "voice-speak" || value.type === "voice-audio") {
-      // The phone's own words, or a spoken approval, hold it: it waits.
-      if (holding()) heldSpeech.push(value);
-      else play(value);
-    } else if (value.type === "voice-preview-error") {
-      if (Number.isSafeInteger(value.id)) {
-        void plugin.stopSpeaking({ id: value.id }).catch(() => {});
-        endPreview(value.id);
-      }
-    } else if (value.type === "voice-install" && value.install) {
-      voiceEvent({ type: "install", install: value.install });
-    } else if (value.type === "voice-speak-stop") {
-      if (Number.isSafeInteger(value.id)) {
-        heldSpeech = heldSpeech.filter((held) => held.id !== value.id);
-        void plugin.stopSpeaking({ id: value.id }).catch(() => {});
-        if (value.id === current) {
-          saying(undefined);
-          refresh();
-        }
-      }
-    } else if (value.type === "voice-device-speaker" && value.speaker) {
-      const state = speakerState(value.speaker);
-      running = state.running;
-      speakerNow = state;
-      if (!state.running) {
-        void plugin.stopSpeaking({}).catch(() => {});
-        saying(undefined);
-        heldSpeech = [];
-        endOwnWords();
-      }
-      refresh();
-      emit({ type: "speaker", speaker: state });
     }
   });
   return {
@@ -854,49 +664,11 @@ export function createMobileVoice(
       sync();
       return plugin.cancel();
     },
-    async say(text) {
-      const id = --localPreview;
-      // One voice at a time: what the phone says of the gateway's waits (VoiceDock pauses
-      // it), and a word of its own replaces the last one.
-      for (const old of ownWords.keys())
-        void plugin.stopSpeaking({ id: old }).catch(() => {});
-      // What the gateway sent meanwhile keeps waiting: these words come first.
-      endOwnWords(false, false);
-      const done = new Promise<"completed" | "stopped">((resolve, reject) =>
-        ownWords.set(id, { resolve, reject }),
-      );
-      refresh();
-      try {
-        await plugin.speak({ id, text, voice: null, lang: "en" });
-      } catch (error) {
-        ownWords.delete(id);
-        refresh();
-        releaseSpeech();
-        throw error;
-      }
-      return done;
-    },
-    holdSpeech(held) {
-      clearTimeout(holdTimer);
-      holdTimer = undefined;
-      speechHeld = held;
-      if (held)
-        holdTimer = setTimeout(() => {
-          holdTimer = undefined;
-          speechHeld = false;
-          releaseSpeech();
-        }, HOLD_MAX_MS);
-      else releaseSpeech();
-    },
+    say: (text) => core.say(text),
+    holdSpeech: (held) => core.holdSpeech(held),
     setDeaf: (deaf) =>
       plugin.setDeaf ? plugin.setDeaf({ deaf }) : Promise.resolve(),
-    async stopSaying() {
-      const ids = [...ownWords.keys()];
-      endOwnWords();
-      await Promise.all(
-        ids.map((id) => plugin.stopSpeaking({ id }).catch(() => {})),
-      );
-    },
+    stopSaying: () => core.stopSaying(),
     onEvent(callback) {
       listeners.add(callback);
       return () => {
@@ -955,10 +727,10 @@ export function createMobileVoice(
         };
       },
       remoteState: () => ({
-        speaking: current !== undefined || ownWords.size > 0,
+        speaking: core.speaking(),
         handsFree,
-        reading: readingNow(),
-        recentlySpoke: Date.now() - lastSpoke < QUIET_GRACE_MS,
+        reading: core.reading(),
+        recentlySpoke: Date.now() - core.lastSpoke() < QUIET_GRACE_MS,
         background: away.background,
       }),
       remoteAction,
@@ -1012,7 +784,7 @@ export function createMobileVoice(
       async preview(voice, lang) {
         await this.stopPreview();
         // The voice reading replies stops: one voice at a time.
-        if (running) await speaker("silence").catch(() => {});
+        if (core.running()) await speaker("silence").catch(() => {});
         if (voice && isNatural(voice)) {
           const { id } = await gateway.request(
             "voice-preview",
@@ -1021,11 +793,10 @@ export function createMobileVoice(
           );
           previewing = { id, voice };
         } else {
-          const id = --localPreview;
+          const id = core.localId();
           previewing = { id, voice: voice || `default:${lang}` };
           // The phone says one thing at a time: the preview replaces it.
-          saying(undefined);
-          refresh();
+          core.forgetCurrent();
           await plugin
             .speak({ id, text: previewText[lang], voice: voice || null, lang })
             .catch((error) => {
@@ -1053,7 +824,6 @@ export function createMobileVoice(
       },
     },
     dispose() {
-      offGateway();
       listeners.clear();
       voiceListeners.clear();
       remoteListeners.clear();
@@ -1063,10 +833,7 @@ export function createMobileVoice(
       handsFree = false;
       dropActivityRequest();
       activity = false;
-      running = false;
-      saying(undefined);
-      endOwnWords(true);
-      refresh();
+      core.dispose();
       void plugin.liveActivityEnd().catch(() => {});
       void native.then((handle) => handle.remove()).catch(() => {});
       void plugin.stopSpeaking({}).catch(() => {});

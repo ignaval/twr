@@ -699,9 +699,26 @@ there too, and the work is split. The microphone, recognition (this computer's s
 model), read-backs of spoken approvals, briefings said aloud and the read-aloud voice stay on
 this computer, as does **Listen while speaking** (`[voice] listen_while_speaking` in this
 computer's config). What is said to a hub goes to the hub shown: messages, `voice.session`,
-`voice.listen` and `voice.confirm`, `briefing`. This computer's speaker registers with this
-computer's hubs only, so it is not used there: the dock has no read-aloud control, and
-hands-free sends what you say without reading the replies aloud.
+`voice.listen` and `voice.confirm`, `briefing`.
+
+Replies are read aloud on this computer too, never on the hub's. This computer's own speaker
+registers with this computer's hubs only, so for a remote hub the app asks that hub's gateway
+to run a speaker for it, as a phone does ([mobile.md](mobile.md#voice)): the gateway attaches
+it to the hub as "`<this computer>` desktop", sends each sentence to the app, and the app says
+it with this computer's read-aloud voice and acknowledges it. Everything the app asks the hub
+to read or control without naming a speaker names that one (its `attachment`, or its device
+id from an older hub): a message's play button, `/read N`, `/read stop`, the dock's read-aloud
+control, Quiet, pause, resume and skip, and hands-free turning live reading on. A request that
+names a speaker (`/read 2 on <speaker>`, Settings › Speakers) still goes where it says. The
+app's speaker starts with live reading as it was saved for it (off at first); the dock's
+read-aloud control and hands-free turn it on as on this computer's hub. Its sentences and
+twr's own words (read-backs, briefings) take turns on the one voice: twr's own come first, and
+a sentence that arrives meanwhile waits. While one plays, hands-free doesn't listen (unless
+**Listen while speaking** is on), as on this computer's hub. If the connection drops, the
+sentence being said stops and the gateway goes on without it once the app is back. Leaving
+the hub (for another, or this computer's) stops the app's speaker there, and leaving this
+computer's hub for a remote one stops this computer's own speaker, so neither goes on reading
+the hub left behind; coming back starts it again with live reading as it was.
 
 `twr speak --control stdio` is how any program can drive a speaker: controls on stdin, one per
 line (`pause`, `resume`, `stop`, `skip`, `quit`; anything else is ignored; `stop` also ends a
@@ -775,8 +792,13 @@ listening.
   hands-free session may hear twr: its own voice is dropped when recognized as such, but
   headphones are the reliable way.
 - The TUI has no microphone: voice mode is in the desktop and mobile apps.
-- The desktop app on a remote hub doesn't read replies aloud: its speaker can't register
-  with that hub ([Where it plays](#where-it-plays)).
+- The desktop app on a remote hub reads replies aloud only through a gateway that runs a
+  speaker for it (this release's, on the hub's computer): an older one has none, and the app
+  then says to update twr there instead of reading anything, on this computer or the hub's.
+  It reads with this computer's read-aloud voice, at that voice's own speed (`/read rate`
+  doesn't change it), one sentence at a time with a moment between them (each is a `twr voices
+  try`), and the voice chosen for it is this computer's, not one chosen on the hub's
+  ([Where it plays](#where-it-plays)).
 - Phones listen only in the foreground unless **Keep voice on in the background** is on, and
   then only for a hands-free session started on screen: locking the screen or switching apps
   ends any other session, and nothing starts listening in the background. Reading aloud goes

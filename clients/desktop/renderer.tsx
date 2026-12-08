@@ -13,7 +13,7 @@ import type { DesktopAPI } from "../shared/types";
 import type {} from "../shared/connections";
 import { Connections } from "./Connections";
 import { routeRunnerControls } from "./runner-controls";
-import { remoteHubApi } from "./remote-hub-api";
+import { remoteHubApi, type RemoteHubApi } from "./remote-hub-api";
 import { Dialog } from "../shared/ui";
 import { errorMessage } from "../shared/errors";
 import { withLocalUploads } from "../shared/local-uploads";
@@ -106,6 +106,8 @@ function Desktop() {
   const remote = useRef<RemoteHost | undefined>(undefined);
   const tail = useRef<Promise<unknown>>(Promise.resolve());
   const starting = useRef<RemoteHost | undefined>(undefined);
+  // The remote hub's API shown: its speaker there stops as the app leaves that hub.
+  const remoteApi = useRef<RemoteHubApi | undefined>(undefined);
   const selection = useRef(0);
 
   const pendingNavigation = useRef<
@@ -122,12 +124,17 @@ function Desktop() {
         setError("");
         const previous = remote.current;
         let candidate: RemoteHost | undefined;
+        let candidateApi: RemoteHubApi | undefined;
         let epoch = hostEpoch;
         // A remote transport has one native socket. Fence its old view before replacing it.
         if (previous) {
           epoch = ++hostEpoch;
           setMounted(false);
           remote.current = undefined;
+          // Nothing more is read aloud of the hub left: its speaker for this app stops there.
+          const leaving = remoteApi.current;
+          remoteApi.current = undefined;
+          await leaving?.dispose().catch(() => {});
           await previous.stop();
         }
         try {
@@ -167,8 +174,17 @@ function Desktop() {
               throw new Error("Hub switch cancelled");
             // Keep local terminals intact until the destination handshake/bootstrap succeeds.
             if (!previous) await window.twrRemote.deactivateLocal();
-            // The remote hub's API, with this computer's menus, screen reader and voice.
-            api = remoteHubApi(host.api(), local);
+            // The remote hub's API, with this computer's menus, screen reader and voice, and
+            // a speaker the hub's gateway runs for this app, which plays here.
+            const remoteHub = host.api();
+            const shown = remoteHubApi(remoteHub, local, {
+              request: (method, params, timeout) =>
+                host.request(method, params, timeout),
+              onEvent: remoteHub.onEvent,
+            });
+            candidateApi = shown;
+            remoteApi.current = shown;
+            api = shown;
           }
           if (token !== selection.current)
             throw new Error("Hub switch cancelled");
@@ -190,6 +206,9 @@ function Desktop() {
           setManager(false);
           setMounted(true);
         } catch (error) {
+          if (candidateApi && remoteApi.current === candidateApi)
+            remoteApi.current = undefined;
+          await candidateApi?.dispose().catch(() => {});
           await candidate?.stop().catch(() => {});
           if (starting.current === candidate) starting.current = undefined;
           if (previous) {

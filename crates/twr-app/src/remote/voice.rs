@@ -23,8 +23,13 @@
 //!   beside the state file, so the hub machine's own speaker (a TUI's, `twr speak`) and the
 //!   phone's never stand by for each other: both speak.
 //! - **Lifetime.** Starting it turns live reading on for that device and workspace (its
-//!   state's live switch, before it attaches). It ends when the phone stops it, switches
-//!   workspace, has had no socket for [`SOCKET_GRACE`], or is revoked or loses `read`.
+//!   state's live switch, before it attaches), unless the device keeps it as saved
+//!   (`keep_live`: the desktop app showing this hub, which turns it on for hands-free or its
+//!   switch only). It ends when the device stops it, switches workspace, has had no socket
+//!   for [`SOCKET_GRACE`], or is revoked or loses `read`.
+//! - **Its own target.** Its status names its device id and, while attached, the hub's
+//!   attachment id: what the device asks of the hub (`speech.request`, `speech.control`) names
+//!   them, so it plays on the device and never on the hub machine's own speakers.
 //!
 //! Security: the hub refuses `speech.attach` on a device's own connection (no device scope
 //! names it), so the speaker attaches as this gateway's user, like `twr speak` on this
@@ -68,11 +73,34 @@ pub fn utterance_budget(text: &str) -> Duration {
     Duration::from_secs(15 + chars / 3).min(Duration::from_secs(180))
 }
 
+/// Which app a device's speaker plays in: its name in `/read status` says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    #[default]
+    Phone,
+    /// The desktop app showing this hub (`kind: "desktop"`): it plays on its own computer.
+    Desktop,
+}
+
+/// How a `voice-speaker` `start` starts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StartOpts {
+    /// Live reading as the device's state file has it (`keep_live: true`), instead of on: the
+    /// desktop app attaches its speaker to read what it asks for, and turns live reading on
+    /// only for hands-free or its switch.
+    pub keep_live: bool,
+    pub kind: Kind,
+}
+
 /// A `voice-speaker` call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
-    /// Start the phone's speaker for its current workspace (live reading on).
-    Start,
+    /// Start the device's speaker for its current workspace (live reading on, unless
+    /// [`StartOpts::keep_live`]).
+    Start(StartOpts),
+    /// The speaker's status, changing nothing (an older gateway refuses it: a client tells
+    /// from that whether this one names its speaker's device and attachment).
+    Status,
     /// End it.
     Stop,
     /// Pause it (the user started to talk).
@@ -94,7 +122,14 @@ impl Op {
     pub fn parse(params: &Value) -> Result<Op> {
         let id = || params["id"].as_u64().context("Utterance id required");
         Ok(match params["op"].as_str().unwrap_or("") {
-            "start" => Op::Start,
+            "start" => Op::Start(StartOpts {
+                keep_live: params["keep_live"] == true,
+                kind: match params["kind"].as_str() {
+                    Some("desktop") => Kind::Desktop,
+                    _ => Kind::Phone,
+                },
+            }),
+            "status" => Op::Status,
             "stop" => Op::Stop,
             "pause" => Op::Pause,
             "resume" => Op::Resume,
@@ -136,9 +171,13 @@ pub fn allowed(device: &Device) -> Result<()> {
     Ok(())
 }
 
-/// The phone's speaker name in `/read status`: its device name and "phone", 1-64 printable
-/// characters.
-pub fn speaker_name(device: &str) -> String {
+/// The device's speaker name in `/read status`: its device name and "phone" (or "desktop"),
+/// 1-64 printable characters.
+pub fn speaker_name(device: &str, kind: Kind) -> String {
+    let what = match kind {
+        Kind::Phone => "phone",
+        Kind::Desktop => "desktop",
+    };
     let clean: String = device
         .chars()
         .filter(|c| !c.is_control())
@@ -148,14 +187,14 @@ pub fn speaker_name(device: &str) -> String {
         .take(56)
         .collect();
     let name = if clean.is_empty() {
-        "phone".to_owned()
-    } else if clean.to_lowercase().ends_with("phone") {
+        what.to_owned()
+    } else if clean.to_lowercase().ends_with(what) {
         clean
     } else {
-        format!("{clean} phone")
+        format!("{clean} {what}")
     };
     if twr_core::speech::name_error("name", &name, 64).is_some() {
-        "phone".to_owned()
+        what.to_owned()
     } else {
         name
     }
@@ -791,6 +830,16 @@ pub struct Status {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// The speaker's device id on the hub (its state file's): `speech.control` and
+    /// `speech.request` naming it as `speaker` reach this speaker only, not the hub machine's
+    /// own speakers. Known once the hub has attached it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// The hub's id of this speaker's registration while it is attached (`speech.request`'s
+    /// and `speech.control`'s `attachment`, docs/read-aloud.md): gone with the registration.
+    /// An older hub gives none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// The message being said (or paused in), as `twr speak --control stdio`'s `reading`:
@@ -959,18 +1008,23 @@ impl DeviceVoice {
 
     /// Does `op`; `start` makes the speaker's [`Start`] only when it starts one. The status
     /// the phone was last told.
-    pub async fn control(&self, op: Op, start: impl FnOnce() -> Result<Start>) -> Result<Value> {
+    pub async fn control(
+        &self,
+        op: Op,
+        start: impl FnOnce(Kind) -> Result<Start>,
+    ) -> Result<Value> {
         match op {
             Op::Said(id) => return Ok(json!({"acked": self.out.ack(id, Ok(()))})),
             Op::Failed(id, why) => return Ok(json!({"acked": self.out.ack(id, Err(why))})),
-            Op::Start => {
+            Op::Status => {}
+            Op::Start(opts) => {
                 let _changing = self.changing.lock().await;
-                let start = start()?;
+                let start = start(opts.kind)?;
                 if self.workspace().as_deref() == Some(start.workspace.as_str()) {
                     return Ok(json!(self.status()));
                 }
                 self.stop().await;
-                self.start(start)?;
+                self.start(start, opts.keep_live)?;
             }
             Op::Stop => {
                 let _changing = self.changing.lock().await;
@@ -1011,15 +1065,17 @@ impl DeviceVoice {
         }
     }
 
-    fn start(&self, start: Start) -> Result<()> {
+    fn start(&self, start: Start, keep_live: bool) -> Result<()> {
         // Live reading on for this device and workspace, saved before it attaches: the attach
-        // carries it.
-        start
-            .store
-            .update(|s| {
-                s.live.insert(live_key(LOCAL_HOST, &start.workspace), true);
-            })
-            .context("Saving the phone speaker's state")?;
+        // carries it. Kept as saved when the device asked (`keep_live`).
+        if !keep_live {
+            start
+                .store
+                .update(|s| {
+                    s.live.insert(live_key(LOCAL_HOST, &start.workspace), true);
+                })
+                .context("Saving the phone speaker's state")?;
+        }
         let id = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
         let (keys, key_rx) = mpsc::channel(16);
         let (stop, stopped) = oneshot::channel::<()>();
@@ -1113,13 +1169,35 @@ impl DeviceVoice {
             }
         };
         let engine = Box::new(DeviceEngine::new(self.out.clone(), start.renderer.clone()));
+        // The device hears its speaker's device id and attachment, so what it asks of the hub
+        // (`speech.request`, `speech.control`) can name this speaker and no other.
+        let hooks = {
+            let (status, out) = (self.status.clone(), self.out.clone());
+            let (status2, out2) = (self.status.clone(), self.out.clone());
+            twr_speech::Hooks {
+                attached: Some(Arc::new(
+                    move |_ws: &str, device: &str, attachment: Option<&str>| {
+                        Self::publish(&status, &out, |s| {
+                            s.device = Some(device.to_owned());
+                            s.attachment = attachment.map(str::to_owned);
+                        })
+                    },
+                )),
+                detached: Some(Arc::new(move |_ws: &str| {
+                    Self::publish(&status2, &out2, |s| s.attachment = None)
+                })),
+                stopped: None,
+            }
+        };
         let task = tokio::spawn(async move {
-            let result = twr_speech::run(opts, start.link, engine, Some(key_rx), shutdown).await;
+            let result =
+                twr_speech::run_with(opts, start.link, engine, Some(key_rx), shutdown, hooks).await;
             Self::publish(&status, &out, |s| {
                 s.running = false;
                 s.playing = false;
                 s.paused = false;
                 s.queued = 0;
+                s.attachment = None;
                 s.error = result.err().map(|e| format!("{e:#}"));
             });
             let mut running = running.lock().unwrap();
@@ -1156,6 +1234,7 @@ impl DeviceVoice {
             s.playing = false;
             s.paused = false;
             s.queued = 0;
+            s.attachment = None;
         });
     }
 }
@@ -1205,7 +1284,8 @@ mod tests {
         assert!(allowed(&device(&[])).is_err());
         assert!(allowed(&device(&["operate"])).is_err());
         for (op, want) in [
-            ("start", Op::Start),
+            ("start", Op::Start(StartOpts::default())),
+            ("status", Op::Status),
             ("stop", Op::Stop),
             ("pause", Op::Pause),
             ("resume", Op::Resume),
@@ -1248,17 +1328,26 @@ mod tests {
         assert_eq!(Op::Resume.key(), Some(Key::Resume));
         assert_eq!(Op::Skip.key(), Some(Key::Skip));
         assert_eq!(Op::Silence.key(), Some(Key::Stop));
-        assert_eq!(Op::Start.key(), None);
+        assert_eq!(Op::Start(StartOpts::default()).key(), None);
+        assert_eq!(Op::Status.key(), None);
         assert_eq!(Op::Stop.key(), None);
         assert_eq!(Op::Said(1).key(), None);
     }
 
     #[test]
     fn speaker_names_are_printable_and_short() {
-        assert_eq!(speaker_name("Pixel 9"), "Pixel 9 phone");
-        assert_eq!(speaker_name("Nacho's iPhone"), "Nacho's iPhone");
-        assert_eq!(speaker_name("  \u{7}  "), "phone");
-        let long = speaker_name(&"x".repeat(80));
+        assert_eq!(speaker_name("Pixel 9", Kind::Phone), "Pixel 9 phone");
+        assert_eq!(
+            speaker_name("Nacho's iPhone", Kind::Phone),
+            "Nacho's iPhone"
+        );
+        assert_eq!(speaker_name("  \u{7}  ", Kind::Phone), "phone");
+        assert_eq!(
+            speaker_name("xps-13-omarchy", Kind::Desktop),
+            "xps-13-omarchy desktop"
+        );
+        assert_eq!(speaker_name("", Kind::Desktop), "desktop");
+        let long = speaker_name(&"x".repeat(80), Kind::Desktop);
         assert!(long.chars().count() <= 64);
         assert!(twr_core::speech::name_error("name", &long, 64).is_none());
         assert!(state_store(Path::new("/tmp"), "../escape").is_err());
@@ -1403,14 +1492,22 @@ mod tests {
             allowed: Arc<dyn Fn() -> bool + Send + Sync>,
             config: SpeechConfig,
         ) -> Value {
+            self.start_opts(allowed, config, StartOpts::default()).await
+        }
+        async fn start_opts(
+            &mut self,
+            allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+            config: SpeechConfig,
+            opts: StartOpts,
+        ) -> Value {
             let (link, hub) = manual();
             self.hub = Some(hub);
             let store = self.store.clone();
             self.voice
-                .control(Op::Start, || {
+                .control(Op::Start(opts), |kind| {
                     Ok(Start {
                         workspace: "work".into(),
-                        name: speaker_name("Pixel"),
+                        name: speaker_name("Pixel", kind),
                         store,
                         link: LinkSpec::Manual(link),
                         config,
@@ -1558,7 +1655,7 @@ mod tests {
         let e = next_event(&mut rig.events, "voice-speak").await;
         assert_eq!(e["voice"], "com.apple.voice.premium.en-US.Ava");
         rig.voice
-            .control(Op::Said(e["id"].as_u64().unwrap()), || unreachable!())
+            .control(Op::Said(e["id"].as_u64().unwrap()), |_| unreachable!())
             .await
             .unwrap();
         select(
@@ -1575,7 +1672,7 @@ mod tests {
         // English cleared: the Spanish choice is the voice of other languages too.
         assert_eq!(e["voice"], "es-us-x-esd-local");
         rig.voice
-            .control(Op::Stop, || unreachable!())
+            .control(Op::Stop, |_| unreachable!())
             .await
             .unwrap();
     }
@@ -1689,21 +1786,21 @@ mod tests {
         assert_eq!(reading.text.as_deref(), Some("The tests pass."));
         // Pause: a key, no hub round trip; the utterance stops on the phone.
         rig.voice
-            .control(Op::Pause, || unreachable!())
+            .control(Op::Pause, |_| unreachable!())
             .await
             .unwrap();
         let stop = next_event(&mut rig.events, "voice-speak-stop").await;
         assert_eq!(stop["id"], id);
         // Resume: said again.
         rig.voice
-            .control(Op::Resume, || unreachable!())
+            .control(Op::Resume, |_| unreachable!())
             .await
             .unwrap();
         let again = next_event(&mut rig.events, "voice-speak").await;
         assert_eq!(again["text"], "The tests pass.");
         let id = again["id"].as_u64().unwrap();
         rig.voice
-            .control(Op::Said(id), || unreachable!())
+            .control(Op::Said(id), |_| unreachable!())
             .await
             .unwrap();
         loop {
@@ -1716,7 +1813,7 @@ mod tests {
         assert!(hub.states.try_recv().is_ok());
         // Silence empties the queue (a key too).
         rig.voice
-            .control(Op::Silence, || unreachable!())
+            .control(Op::Silence, |_| unreachable!())
             .await
             .unwrap();
         // A second start for the same workspace keeps the one running.
@@ -1724,12 +1821,12 @@ mod tests {
         assert_eq!(again["running"], true);
         assert!(rig.voice.workspace().is_some());
         rig.voice
-            .control(Op::Stop, || unreachable!())
+            .control(Op::Stop, |_| unreachable!())
             .await
             .unwrap();
         assert!(!rig.voice.status().running);
         assert!(rig.voice.workspace().is_none());
-        let e = rig.voice.control(Op::Pause, || unreachable!()).await;
+        let e = rig.voice.control(Op::Pause, |_| unreachable!()).await;
         assert!(e.is_err(), "no speaker, no controls");
     }
 
@@ -1756,6 +1853,88 @@ mod tests {
         rig.voice.workspace_changed("other").await;
         assert!(rig.voice.workspace().is_none());
         let _ = rig.hub();
+    }
+
+    /// The desktop app's speaker (`kind: "desktop"`, `keep_live`) leaves live reading as saved,
+    /// and its status names its device and attachment, so what the app asks of the hub reaches
+    /// it alone; the attachment goes with the registration.
+    #[tokio::test]
+    async fn a_desktop_speaker_keeps_live_and_names_its_attachment() {
+        let mut rig = rig();
+        let _socket = rig.voice.socket();
+        assert_eq!(
+            rig.voice
+                .control(Op::Status, |_| unreachable!())
+                .await
+                .unwrap()["running"],
+            false
+        );
+        let status = rig
+            .start_opts(
+                Arc::new(|| true),
+                SpeechConfig::default(),
+                StartOpts {
+                    keep_live: true,
+                    kind: Kind::Desktop,
+                },
+            )
+            .await;
+        assert_eq!(status["running"], true);
+        assert_eq!(status["name"], "Pixel desktop");
+        assert!(status.get("attachment").is_none(), "not attached yet");
+        assert!(
+            !rig.store.load().unwrap().live(LOCAL_HOST, "work"),
+            "live reading stays as saved"
+        );
+        let mut hub = rig.hub.take().unwrap();
+        hub.events
+            .send(ManualEvent::Connect {
+                ws: "work".into(),
+                ack: SpeechAttachAck {
+                    orchestrator: Some("T".into()),
+                    head: 1,
+                    attachment: Some("a1".into()),
+                },
+            })
+            .unwrap();
+        let (_, params) = hub.attaches.recv().await.unwrap();
+        assert!(!params.live, "the attach leaves live reading off");
+        let device = rig.store.load().unwrap().device;
+        loop {
+            let event = next_event(&mut rig.events, "voice-device-speaker").await;
+            if event["speaker"]["attachment"] == "a1" {
+                assert_eq!(event["speaker"]["device"], json!(device));
+                break;
+            }
+        }
+        let status = rig
+            .voice
+            .control(Op::Status, |_| unreachable!())
+            .await
+            .unwrap();
+        assert_eq!(
+            (status["device"].clone(), status["attachment"].clone()),
+            (json!(device), json!("a1"))
+        );
+        hub.events
+            .send(ManualEvent::Disconnect { ws: "work".into() })
+            .unwrap();
+        loop {
+            let event = next_event(&mut rig.events, "voice-device-speaker").await;
+            if event["speaker"].get("attachment").is_none() {
+                assert_eq!(
+                    event["speaker"]["device"],
+                    json!(device),
+                    "its device stays"
+                );
+                break;
+            }
+        }
+        rig.voice
+            .control(Op::Stop, |_| unreachable!())
+            .await
+            .unwrap();
+        assert!(rig.voice.status().attachment.is_none());
     }
 
     #[tokio::test(start_paused = true)]
