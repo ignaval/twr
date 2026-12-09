@@ -43,7 +43,7 @@ import {
 import type { LocalBriefing } from "./briefing";
 import { LiveBriefing } from "./BriefingBlock";
 import { ReadingContext, ReadingReveal, type Reveal } from "./readingHighlight";
-import type { HubEvent, Json, Thread } from "./types";
+import type { DesktopAPI, HubEvent, Json, Thread } from "./types";
 import { CopyButton, Empty, Markdown, Spinner } from "./ui";
 import { cursorPlace } from "./working";
 
@@ -127,6 +127,17 @@ export function withBriefings(
 }
 
 /** Memoized: typing in the composer doesn't redraw the transcript. */
+/**
+ * A message's play button: the hub reads it to a speaker. It names none: the host's `rpc`
+ * picks this device's own (on a remote hub, the desktop app's speaker of that hub's gateway,
+ * desktop/remote-hub-api.ts), so it never plays on the hub machine's speakers instead.
+ */
+export const readMessageAloud = (
+  host: Pick<DesktopAPI, "rpc">,
+  thread: string,
+  seq: number,
+) => host.rpc("speech.request", { thread, seq });
+
 export const Conversation = memo(function Conversation({
   events,
   showTools,
@@ -654,12 +665,11 @@ export const Conversation = memo(function Conversation({
                   <ReadAloudButton
                     id={block.id}
                     play={() =>
-                      void hostApi
-                        .rpc("speech.request", {
-                          thread: target.id,
-                          seq: block.seq,
-                        })
-                        .catch(onError)
+                      void readMessageAloud(
+                        hostApi,
+                        target.id,
+                        block.seq,
+                      ).catch(onError)
                     }
                     stop={onStopReading}
                   />

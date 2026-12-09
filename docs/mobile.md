@@ -208,6 +208,8 @@ a phone's too, and beats the phone's voice for messages in neither language.
 
 Listening needs only the `read` scope: the speaker carries what the hub's speech feed sends a speaker (the orchestrator's finished messages, and those `/read N` asks for), which a read device can already open. Sending what you say needs `operate`, as typing does; asking the hub to repeat a message (`speech.request`) does too. The phone can only start, stop and control its speaker, acknowledge sentences, and choose and preview its voices: no call takes text, so it can never make the hub or another speaker say anything. The hub refuses `speech.attach` on a device's own connection, so the gateway attaches its speaker as your user, and checks the device's grant and revocation itself.
 
+The desktop app showing a remote hub uses the same speaker ([voice.md](voice.md#where-it-plays)), with two options to `voice-speaker`'s `start`: `kind: "desktop"` names it "`<device>` desktop" instead of "`<device>` phone", and `keep_live: true` leaves the device's live reading as saved instead of turning it on. `op: "status"` returns the speaker's status without changing anything (an older gateway refuses it, which tells an app that it has neither option). The status (`voice-device-speaker` and each call's answer) names the speaker's `device` id on the hub once it has attached, and the hub's `attachment` id of its registration while it is attached, so what the device asks of the hub (`speech.request`, `speech.control`) can name this speaker and no other.
+
 ### Voice in the background
 
 By default voice is foreground only: locking the screen or switching apps ends listening and the

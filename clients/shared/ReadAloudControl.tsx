@@ -12,7 +12,8 @@ interface Speaker {
   error?: string;
 }
 
-/** The existing desktop speaker's workspace live switch, independent of microphone use. */
+/** The desktop speaker's workspace live switch, independent of microphone use: this
+ * computer's `twr speak`, or on a remote hub the speaker its gateway runs for the app. */
 export function ReadAloudControl({
   host,
   rpc,
@@ -152,8 +153,9 @@ export function ReadAloudControl({
     };
   }, [host, rpc, workspace, connected]);
 
-  // Remote desktops and phones do not expose this local speaker bridge. The mobile
-  // speaker start operation also forces live on, so it cannot restore this setting.
+  // Phones do not expose this speaker bridge: their speaker's start turns live reading on,
+  // so it cannot restore this setting. The desktop app's speaker of a remote hub's gateway
+  // starts with live reading as saved (desktop/remote-speaker.ts), so it is here too.
   if (!host.voiceSpeaker) return null;
   const on = connected && speaker?.live;
   const status = !connected
