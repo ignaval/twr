@@ -159,8 +159,8 @@ view.
 
 **The voice dock** is in the message box: the microphone right before **Send**; **Catch me
 up**, **What needs me**, hands-free, read aloud and the voice settings (with **Spoken
-approvals**) after Upload; and, while voice does something, a row at the box's foot that
-says what (Listening, Thinking, Speaking, Waiting for confirmation). See [voice.md](voice.md). A briefing shows in the
+approvals**) after Upload; and, while voice does something, a row in the box's top line,
+beside **To:**, so the box doesn't grow or move, that says what (Listening, Thinking, Speaking, Waiting for confirmation). See [voice.md](voice.md). A briefing shows in the
 conversation as a block of its own, a row per worker that opens its drawer, until a new
 orchestrator conversation starts (`/clear`, a reset or a switch) ([briefings](voice.md#briefings)). While a spoken approval waits, the attention dock shows its
 request as **Confirm by voice**, with the read-back, the countdown, **Confirm allow** and

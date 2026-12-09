@@ -7,7 +7,8 @@ orchestrator and reads its replies aloud ([read-aloud.md](read-aloud.md)) on tha
 
 Voice lives in the **voice dock**, folded into the message box on the desktop and on a
 tablet: its microphone (the orb) sits right before **Send**, its tools after Upload, and a
-row at the box's foot says what voice is doing while something goes on. A phone shows it as
+row in the box's top line, beside **To:**, says what voice is doing while something goes on
+(on a tablet, at the box's foot), so the box keeps its size and place. A phone shows it as
 the **Talk row** in place of the message box until you pick **⌨ Type** ([on a
 phone](#on-a-phone)). Each state has a shape of its own on the orb, so it reads without
 colour (and without motion, under reduced motion), and its words in the row:
