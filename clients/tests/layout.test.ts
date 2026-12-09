@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   defaultLayout,
+  MIN_CONVERSATION,
+  paneMaximum,
+  paneWidthForKey,
   steppedLayout,
   textSizeShortcut,
   textSizeStepGate,
@@ -8,6 +11,49 @@ import {
 } from "../shared/layoutPreferences";
 
 describe("layout preferences", () => {
+  it("lets the worker panel grow until the conversation beside it would be too narrow", () => {
+    // Beside the conversation: all of the work area but the conversation's minimum.
+    expect(paneMaximum("inspector", 1440, 1440)).toBe(1440 - MIN_CONVERSATION);
+    // A pinned crew rail keeps its width beside it…
+    expect(paneMaximum("inspector", 1440, 1440, 176)).toBe(
+      1440 - 176 - MIN_CONVERSATION,
+    );
+    // …but not under it: over the conversation the drawer lies over the rail too.
+    expect(paneMaximum("inspector", 1000, 1000, 176)).toBe(900);
+    // Never past what can be saved, nor under the panel's minimum.
+    expect(paneMaximum("inspector", 4000, 4000)).toBe(1600);
+    expect(paneMaximum("inspector", 1101, 500)).toBe(280);
+    // Over the conversation (1100 px and less): nine tenths of it.
+    expect(paneMaximum("inspector", 1000, 1000)).toBe(900);
+    // The sidebar keeps its own bounds.
+    expect(paneMaximum("sidebar", 900, 900)).toBe(306);
+    expect(paneMaximum("sidebar", 2000, 2000)).toBe(440);
+  });
+
+  it("moves a pane's focused edge with the arrow keys, Shift, Home and End", () => {
+    const key = (
+      pane: "sidebar" | "inspector",
+      name: string,
+      shift = false,
+      width = 400,
+    ) => paneWidthForKey(pane, name, shift, width, 280, 800);
+    // The worker panel's edge is at its left: ← widens it, → narrows it.
+    expect(key("inspector", "ArrowLeft")).toBe(410);
+    expect(key("inspector", "ArrowRight")).toBe(390);
+    expect(key("inspector", "ArrowLeft", true)).toBe(450);
+    expect(key("inspector", "ArrowRight", true)).toBe(350);
+    // The sidebar's is at its right.
+    expect(key("sidebar", "ArrowRight")).toBe(410);
+    expect(key("sidebar", "ArrowLeft", true)).toBe(350);
+    // Within the limits; a step that moves nothing saves nothing.
+    expect(key("inspector", "ArrowLeft", true, 780)).toBe(800);
+    expect(key("inspector", "ArrowLeft", false, 800)).toBeUndefined();
+    expect(key("inspector", "ArrowRight", true, 300)).toBe(280);
+    expect(key("inspector", "Home")).toBe(280);
+    expect(key("inspector", "End")).toBe(800);
+    expect(key("inspector", "Enter")).toBeUndefined();
+  });
+
   it("recovers malformed saved preferences and bounds pane/text sizes", () => {
     expect(validateLayout(null)).toEqual(defaultLayout);
     expect(
@@ -18,7 +64,7 @@ describe("layout preferences", () => {
         codeSize: NaN,
         density: "dense",
       }),
-    ).toEqual({ ...defaultLayout, inspector: 600, textSize: 12 });
+    ).toEqual({ ...defaultLayout, inspector: 1600, textSize: 12 });
     expect(
       validateLayout({
         sidebar: 0,

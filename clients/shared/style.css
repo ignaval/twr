@@ -1321,6 +1321,8 @@ kbd {
 .attention-dock-item {
   min-height: 0;
   overflow: auto;
+  /* An answer scrolled to (keyboard focus, a find) stops below the sticky header. */
+  scroll-padding-top: 44px;
   scrollbar-width: thin;
   border-radius: 8px;
 }
@@ -1355,12 +1357,13 @@ kbd {
   background: linear-gradient(var(--warning-soft), var(--warning-soft))
     var(--panel);
 }
-/* Room at the header's end for the bar over it: the expand control, and the stepper. */
+/* Room at the header's end for the bar over it: the minimize and expand controls, and the
+   stepper. */
 .attention-dock[data-bar="over"] .attention-card > header {
-  padding-inline-end: 44px;
+  padding-inline-end: 76px;
 }
 .attention-dock[data-bar="over"][data-stepper] .attention-card > header {
-  padding-inline-end: calc(10.5em + 16px);
+  padding-inline-end: calc(10.5em + 48px);
 }
 .attention-dock .attention-body {
   max-height: none;
@@ -1410,6 +1413,64 @@ kbd {
   top: 8px;
   right: 8px;
   min-height: 0;
+}
+/* Minimized (AttentionDock.tsx): one line, the card's amber, how many wait and how many came
+   since, the newest's summary; the whole line shows the card again. */
+.attention-dock-bar.attention-dock-mini {
+  gap: 2px;
+  min-height: 36px;
+  padding: 2px 4px 2px 2px;
+  border: 1px solid var(--warning);
+  border-radius: 8px;
+  background: linear-gradient(var(--warning-soft), var(--warning-soft))
+    var(--panel);
+}
+.attention-dock-restore {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  text-align: start;
+  font-size: 0.923077rem;
+}
+.attention-dock-restore:hover {
+  background: var(--hover);
+}
+.attention-dock-restore > svg,
+.attention-dock-mini-count,
+.attention-dock-mini-new {
+  flex-shrink: 0;
+}
+.attention-dock-mini-count {
+  white-space: nowrap;
+}
+.attention-dock-mini-new {
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 0.846154rem;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.attention-dock-mini-what {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attention-dock-mini-what > b {
+  color: var(--text);
+  font-weight: 500;
 }
 .attention-dock.expanded {
   position: relative;
@@ -1524,9 +1585,19 @@ kbd {
    attention dock takes the bar's place until it is answered, and the notices above
    (shared/StatusStrip.tsx), which never shrink, keep to two lines meanwhile: a notice that
    wraps in a narrow window took the rest, leaving the request 3 px. They scroll. */
+/* A request (its card at most part of the column, scrolling inside) leaves the conversation
+   some lines to read, the ones a decision may need; Minimize gives it the rest. */
+.content-column:has(.attention-dock) .conversation-scroll {
+  min-height: min(120px, 18vh);
+}
 @media (max-height: 660px) {
   .content-column:has(.attention-dock) .latest-user-message {
     display: none;
+  }
+  /* A short window has no lines to spare: the request's answers come first, and Minimize
+     gives the conversation the room. */
+  .content-column:has(.attention-dock) .conversation-scroll {
+    min-height: 0;
   }
   .main-shell:has(.attention-dock) > .status-strip {
     max-height: 56px;
@@ -1767,6 +1838,9 @@ kbd {
   border: 1px solid var(--border);
   padding: 8px 12px;
   text-align: left;
+  /* A cell wraps at spaces, and a long word scrolls the table (above): breaking anywhere
+   * would let a narrow pane (the worker panel) shred every word a letter a line. */
+  overflow-wrap: break-word;
 }
 .markdown hr {
   border: 0;
@@ -1921,15 +1995,23 @@ kbd {
 }
 .composer-bottom {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   padding: 0 10px 10px;
-  gap: 8px;
+  gap: 6px 8px;
 }
 .composer-bottom > span {
   color: var(--faint);
   font-size: 0.923077rem;
   min-width: 0;
+}
+/* Beside the voice tools the hints take the room left, and keep to a line. */
+.composer-voice-tools:not(:empty) + span {
+  flex: 1 1 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .composer-bottom > span > span {
   padding: 0 4px;
@@ -2003,8 +2085,14 @@ kbd {
 .queue .eyebrow {
   font-size: 0.923077rem;
 }
+/* Beside the conversation, the worker panel is as wide as it was dragged (PaneResize), but
+ * the conversation keeps 360 px (`MIN_CONVERSATION`, layoutPreferences.ts) as the window
+ * narrows, and a pinned crew rail its own width. */
+.work-area:has(> .crew-rail) {
+  --crew-rail-space: 176px;
+}
 .inspector {
-  max-width: 38%;
+  max-width: max(280px, calc(100% - var(--crew-rail-space, 0px) - 360px));
   border-left: 1px solid var(--border);
   background: var(--panel);
   display: flex;
@@ -4029,6 +4117,11 @@ kbd {
   padding: 12px 14px;
   scrollbar-width: thin;
 }
+/* Each row keeps its height: the tail scrolls instead. A flex item's minimum height is 0
+ * once it clips (a tool row does), so its rows would be squashed to slivers. */
+.worker-tail > * {
+  flex: none;
+}
 .worker-tail .markdown {
   font-size: 0.961538rem;
 }
@@ -4469,14 +4562,37 @@ kbd {
   outline: 0;
   opacity: 0.6;
 }
+/* The worker panel's whole left edge resizes it, its grip in the middle in sight. */
 .pane-resize-inspector {
   left: 0;
+  bottom: 0;
+  height: auto;
+  width: 7px;
+}
+.pane-resize-inspector::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  width: 3px;
+  height: 32px;
+  border-radius: 2px;
+  background: var(--field-border);
+  translate: 0 -50%;
 }
 .pane-resize:hover,
 .pane-resize:focus-visible {
   background: var(--accent-soft);
   outline: 1px solid var(--accent);
   outline-offset: -1px;
+}
+.pane-resize-inspector:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.pane-resize-inspector:hover::after,
+.pane-resize-inspector:focus-visible::after {
+  background: var(--accent);
 }
 .resizing-pane,
 .resizing-pane * {
@@ -4658,19 +4774,23 @@ kbd {
   border: 0;
 }
 
+/* A narrow window (or large text) wraps the row: Send and the orb stay at its end. */
 .composer-actions {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  margin-inline-start: auto;
 }
 
-/* The voice dock (shared/VoiceDock.tsx), between the attention dock and the message box:
-   one row with the orb, the state in a word and what goes with it, and its buttons. Each
-   state has a shape of its own, never a colour alone: idle a hollow ring, listening a filled
-   ring that grows with the voice, thinking a dashed ring, speaking a filled disc (the whole
-   row is then Quiet), confirming a double ring with its countdown. Problems (no model, an
-   error) and a spoken message to review sit above the row. */
+/* The voice dock (shared/VoiceDock.tsx), in the message box (shared/Composer.tsx's places
+   for it): the orb beside Send, the tools after Upload, and, while something goes on, a row
+   at the box's foot with the state in a word and what goes with it (Quiet, the countdown,
+   Cancel). Each state has a shape of its own, never a colour alone: idle a hollow ring,
+   listening a filled ring that grows with the voice, thinking a dashed ring, speaking a
+   filled disc (a Quiet button, and the whole row is Quiet too), confirming a double ring
+   with its countdown. Problems (no model, an error) and a spoken message to review sit
+   above the row. Without the box (a test's dock alone) it is a bar of its own. */
 .voice-dock {
   flex-shrink: 0;
   width: calc(100% - 48px);
@@ -4743,7 +4863,8 @@ button.voice-dock-main:hover {
 button.voice-orb:hover:not(:disabled) {
   background: var(--accent-soft);
 }
-.voice-dock[data-state="listening"] .voice-orb {
+.voice-dock[data-state="listening"] .voice-orb,
+.voice-orb[data-state="listening"] {
   background: var(--accent-soft);
   box-shadow: 0 0 0 calc(2px + var(--voice-level, 0) * 8px) var(--accent-soft);
 }
@@ -4753,27 +4874,150 @@ button.voice-orb:hover:not(:disabled) {
   border-color: var(--danger);
   color: var(--danger-fg);
 }
-.voice-dock[data-state="listening"] .voice-orb.recording {
+.voice-dock[data-state="listening"] .voice-orb.recording,
+.voice-orb.recording[data-state="listening"] {
   background: var(--danger);
 }
-.voice-dock[data-state="thinking"] .voice-orb {
+.voice-dock[data-state="thinking"] .voice-orb,
+.voice-orb[data-state="thinking"] {
   border-style: dashed;
 }
-.voice-dock[data-state="thinking"] .voice-orb > svg {
+.voice-dock[data-state="thinking"] .voice-orb > svg,
+.voice-orb[data-state="thinking"] > svg {
   animation: spin 1.2s linear infinite;
 }
-.voice-dock[data-state="speaking"] .voice-orb {
+.voice-dock[data-state="speaking"] .voice-orb,
+.voice-orb[data-state="speaking"] {
   background: var(--accent);
   color: var(--accent-fg);
   box-shadow: 0 0 0 4px var(--accent-soft);
 }
-.voice-dock[data-state="confirming"] .voice-orb {
+.voice-dock[data-state="confirming"] .voice-orb,
+.voice-orb[data-state="confirming"] {
   border: 4px double var(--warning);
   background: var(--warning-soft);
   color: var(--warning);
 }
 .voice-dock[data-state="confirming"] .voice-dock-row {
   border-color: var(--warning);
+}
+.voice-dock-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: var(--accent);
+}
+.voice-dock[data-state="speaking"] .voice-dock-icon {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+.voice-dock[data-state="confirming"] .voice-dock-icon {
+  color: var(--warning);
+}
+.voice-dock[data-state="thinking"] .voice-dock-icon > svg {
+  animation: spin 1.2s linear infinite;
+}
+.voice-dock-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+/* In the message box: no bar of its own. Its section is the box's foot, empty (but for its
+   live region) while nothing goes on; the orb is Send's size, beside it. */
+/* A box squeezed narrow (a wide worker drawer beside a pinned crew rail) wraps its tools
+   rather than letting them run past its edge. */
+.composer-voice-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 1;
+  min-width: 0;
+}
+.composer-voice-tools:empty {
+  display: none;
+}
+.composer-talk {
+  display: contents;
+}
+.composer-voice-tools .voice-dock-button {
+  justify-content: center;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 4px 7px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.composer-voice-tools .voice-dock-button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.composer-voice-tools .voice-hands-free.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+/* Over the message box, at its start edge and never wider than it: the menu sits at the
+   row's left, and a narrow window (or a phone) has no room for it to open from there. */
+.composer-voice-tools .voice-dock-menu {
+  position: static;
+}
+.composer-voice-tools .voice-dock-menu > div {
+  top: auto;
+  bottom: calc(100% + 6px);
+  right: auto;
+  left: 8px;
+  max-width: calc(100% - 16px);
+  /* A phone's keyboard leaves little above the box: the actions scroll. */
+  max-height: min(60vh, 480px, calc(var(--viewport-height, 100dvh) * 0.6));
+  overflow-y: auto;
+}
+.composer .voice-orb {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  border-width: 1.5px;
+}
+.voice-dock.in-composer {
+  width: auto;
+  max-width: none;
+  margin: 0;
+  padding: 0 10px 10px;
+}
+.voice-dock.in-composer:not(:has(> :not(.sr-only))) {
+  display: contents;
+}
+.voice-dock.in-composer .voice-dock-row {
+  min-height: 36px;
+  padding: 2px 4px 2px 6px;
+  border-radius: 8px;
+}
+.voice-dock.in-composer .voice-dock-main,
+.voice-dock.in-composer button.voice-dock-main {
+  gap: 8px;
+}
+.voice-dock.in-composer button.voice-dock-main {
+  min-height: 32px;
+}
+.voice-dock.in-composer .voice-dock-text {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 8px;
+}
+/* On one line the state's word keeps its room; what goes with it takes the rest. */
+.voice-dock.in-composer .voice-dock-state,
+.voice-dock.in-composer .voice-dock-leaves {
+  flex-shrink: 0;
+}
+.voice-dock.in-composer .voice-dock-detail {
+  flex: 1;
+  min-width: 0;
 }
 .voice-dock-text {
   display: flex;
@@ -5277,10 +5521,13 @@ button.briefing-open:focus-visible {
   .voice-confirm-bar > i {
     transition: none;
   }
-  .voice-dock[data-state="listening"] .voice-orb {
+  .voice-dock[data-state="listening"] .voice-orb,
+  .voice-orb[data-state="listening"] {
     box-shadow: 0 0 0 4px var(--accent-soft);
   }
-  .voice-dock[data-state="thinking"] .voice-orb > svg {
+  .voice-dock[data-state="thinking"] .voice-orb > svg,
+  .voice-orb[data-state="thinking"] > svg,
+  .voice-dock[data-state="thinking"] .voice-dock-icon > svg {
     animation: none;
   }
 }

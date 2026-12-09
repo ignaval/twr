@@ -251,22 +251,34 @@ try {
   await page
     .getByRole("button", { name: "Transcribe what you said" })
     .waitFor({ timeout: 10000 });
-  // The voice dock, between the requests and the message box, says it is listening; it
-  // takes its own row and covers nothing.
+  // The voice dock is in the message box: push to talk right before Send, and a row at the
+  // box's foot that says it is listening; it covers nothing.
   const placement = await page
     .locator('.voice-dock[data-state="listening"]')
     .evaluate((dock) => {
       const composer = document.querySelector(".composer");
-      const bounds = dock.getBoundingClientRect();
+      const row = dock.querySelector(".voice-dock-row");
+      const bounds = row.getBoundingClientRect();
+      const box = composer.getBoundingClientRect();
+      const actions = [
+        ...composer.querySelectorAll(".composer-actions button"),
+      ];
+      const talk = actions.findIndex((b) => b.matches("[data-voice-push]"));
       return {
         words: dock.querySelector(".voice-dock-text")?.textContent || "",
-        position: getComputedStyle(dock).position,
-        aboveComposer:
-          bounds.bottom <= composer.getBoundingClientRect().top + 1,
+        position: getComputedStyle(row).position,
+        inComposer:
+          composer.contains(dock) &&
+          bounds.top >= box.top - 1 &&
+          bounds.bottom <= box.bottom + 1,
+        beforeSend:
+          talk >= 0 && actions[talk + 1]?.classList.contains("send-button"),
       };
     });
   assert(
-    /Listening/.test(placement.words) && placement.aboveComposer,
+    /Listening/.test(placement.words) &&
+      placement.inComposer &&
+      placement.beforeSend,
     JSON.stringify(placement),
   );
   assert(
@@ -291,7 +303,9 @@ try {
     0,
     "dictation opens no ready dialog",
   );
-  await page.locator('.voice-dock[data-state="idle"]').waitFor();
+  await page
+    .locator('.voice-dock[data-state="idle"]')
+    .waitFor({ state: "attached" });
   const heard = await page
     .getByRole("textbox", { name: "Message orchestrator" })
     .inputValue();
@@ -378,7 +392,9 @@ try {
     .getByRole("button", { name: "Stop hands-free voice" })
     .first()
     .click();
-  await page.locator('.voice-dock[data-state="idle"]').waitFor();
+  await page
+    .locator('.voice-dock[data-state="idle"]')
+    .waitFor({ state: "attached" });
   await app.close();
   app = undefined;
 
@@ -443,7 +459,9 @@ try {
     .getByRole("button", { name: "Stop hands-free voice" })
     .first()
     .click();
-  await page.locator('.voice-dock[data-state="idle"]').waitFor();
+  await page
+    .locator('.voice-dock[data-state="idle"]')
+    .waitFor({ state: "attached" });
   await page.getByRole("button", { name: "What needs me" }).click();
   await page
     .locator(".briefing-block")

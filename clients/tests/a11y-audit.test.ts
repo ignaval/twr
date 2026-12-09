@@ -397,6 +397,24 @@ describe("styles that keep controls usable", () => {
     }
     expect(rule(css, ".inspector-body")).toContain("position: relative");
   });
+  it("keeps every row of the worker drawer's transcript whole", () => {
+    // Its rows clip (a tool row ends in …), which takes a flex item's minimum height to 0:
+    // in the scrolling column they were squashed to 13 px slivers instead of scrolling.
+    expect(rule(css, ".worker-tail > *")).toContain("flex: none");
+    // A table cell in a narrow pane wraps at spaces, never a letter per line.
+    expect(rule(css, ".markdown th")).toContain("overflow-wrap: break-word");
+  });
+  it("shows the worker drawer's resize edge with a focus ring, and leaves the rail its width", () => {
+    const focused = rule(css, ".pane-resize-inspector:focus-visible");
+    expect(focused).toContain("outline: 2px solid var(--focus)");
+    expect(focused).not.toContain("outline: 0");
+    // The drawer's room beside the conversation leaves out exactly the rail's width.
+    const width = /width: (\d+px)/.exec(rule(css, ".crew-rail"))?.[1];
+    expect(width).toBeTruthy();
+    expect(rule(css, ".work-area:has(> .crew-rail)")).toContain(
+      `--crew-rail-space: ${width}`,
+    );
+  });
   it("cues a request that goes on below the attention dock's fold", () => {
     // The dock holds part of the column at most and scrolls its one request; the answers
     // below the fold are cued.
@@ -522,7 +540,7 @@ describe("styles that keep controls usable", () => {
     expect(loopTargets).toContain("min-height: 44px");
     expect(loopTargets).toContain("min-width: 44px");
     // Every control in the composer's row: Upload, Send (and Run as loop, above), and the
-    // voice dock's orb above it.
+    // voice dock's orb beside Send.
     const composerTargets = rule(
       mobile,
       '[data-mobile="true"] .send-button,\n[data-mobile="true"] .voice-orb',
@@ -534,6 +552,13 @@ describe("styles that keep controls usable", () => {
     );
     expect(dockTargets).toContain("min-width: 44px");
     expect(dockTargets).toContain("min-height: 44px");
+    // Its live reading switch, in the message box's row of tools (⌨ Type).
+    const toolTargets = rule(
+      mobile,
+      '[data-mobile="true"] .composer-voice-tools .icon-button',
+    );
+    expect(toolTargets).toContain("min-width: 44px");
+    expect(toolTargets).toContain("min-height: 44px");
     for (const size of [
       "min-width: 44px",
       "min-height: 44px",
@@ -543,26 +568,24 @@ describe("styles that keep controls usable", () => {
       expect(composerTargets).toContain(size);
     expect(rule(mobile, ".attachment-button")).toContain("min-width: 44px");
     expect(rule(mobile, ".attachment-button")).toContain("min-height: 44px");
-    // 5 × 44 points and their gaps do not fit beside the message on a 360-point phone:
-    // in portrait (and a fold's narrow pane) they get their own row under it, at full size.
-    const narrowAt = mobile.indexOf("@media (max-width: 519px) {");
-    expect(narrowAt).toBeGreaterThan(0);
-    const narrow = mobile.slice(narrowAt, mobile.indexOf("\n}\n", narrowAt));
-    expect(narrow).toMatch(
-      /\.composer > textarea \{\s*grid-column: 1 \/ -1;\s*\}/,
+    // 5 × 44 points and their gaps do not fit beside the message on a 360-point phone, and
+    // a tablet's voice tools would leave the text a narrow column: on every phone and
+    // tablet they get their own row under it, at full size.
+    expect(rule(mobile, '[data-mobile="true"] .composer > textarea')).toContain(
+      "grid-column: 1 / -1",
     );
-    expect(narrow).toMatch(
-      /\.composer-bottom \{\s*grid-column: 1 \/ -1;\s*grid-row: 3;/,
-    );
+    const controlsRow = rule(mobile, '[data-mobile="true"] .composer-bottom');
+    expect(controlsRow).toMatch(/grid-column: 1 \/ -1;\s*grid-row: 3;/);
+    expect(controlsRow).not.toMatch(/(width|height): (3\d|2\d)px/);
     expect(
       rule(
         mobile,
-        '[data-mobile="true"][data-fold="vertical"] .composer-bottom',
+        '[data-mobile="true"] .composer:has(> .composer-attachments) > .composer-bottom',
       ),
-    ).toContain("grid-row: 3");
-    expect(narrow).not.toMatch(/(width|height): (3\d|2\d)px/);
-    // The desktop's orb is 40 pixels.
+    ).toContain("grid-row: 4");
+    // The desktop's orb is 40 pixels, and Send's 32 in the message box, beside it.
     expect(rule(css, ".voice-orb")).toContain("width: 40px");
+    expect(rule(css, ".composer .voice-orb")).toContain("width: 32px");
     // iOS ignores min-height on a menu select: its height must say 44.
     expect(
       rule(mobile, '[data-mobile="true"] select:not([multiple]):not([size])'),

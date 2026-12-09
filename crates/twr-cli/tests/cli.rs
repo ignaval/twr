@@ -1865,7 +1865,8 @@ fn orchestrator_show_and_use_switch_the_runtime() {
 fn orchestrator_access_shows_and_sets_the_level() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
-    let config = "default_runtime = \"fake\"\n[orchestrator]\nruntime = \"claude-code\" # mine\n";
+    // Limited, as the file says (an opt-in: full is the default).
+    let config = "default_runtime = \"fake\"\n[orchestrator]\nruntime = \"claude-code\" # mine\naccess = \"limited\"\n";
     std::fs::write(home.join("config.toml"), config).unwrap();
     let _hub = start_hub(home);
     assert_eq!(
@@ -1884,7 +1885,7 @@ fn orchestrator_access_shows_and_sets_the_level() {
     let file = std::fs::read_to_string(home.join("config.toml")).unwrap();
     assert_eq!(
         file,
-        config.replace("[orchestrator]\n", "[orchestrator]\naccess = \"full\"\n")
+        config.replace("access = \"limited\"", "access = \"full\"")
     );
     assert!(ok(home, &["orchestrator", "show"]).contains("access:       full"));
     let out = ok(home, &["orchestrator", "access", "full"]);

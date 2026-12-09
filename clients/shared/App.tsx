@@ -22,7 +22,13 @@ import {
   type NamedFile,
 } from "./attachmentText";
 import { UsagePanel } from "./UsageLimits";
-import { Composer, Drafts, composerMemory, useHasDraft } from "./Composer";
+import {
+  Composer,
+  Drafts,
+  composerMemory,
+  useHasDraft,
+  type ComposerVoiceSlots,
+} from "./Composer";
 import { ModelPicker, openModelPicker } from "./ModelPicker";
 import { onSaveNow } from "./save-now";
 import {
@@ -198,7 +204,11 @@ import {
 } from "./spokenApprovals";
 import { VoiceConfirmCard } from "./VoiceConfirmCard";
 import { SpeakingIndicator } from "./SpeakingIndicator";
-import { speakerPlaying, useLocalSpeaker } from "./useLocalSpeaker";
+import {
+  quietSpeaker,
+  speakerPlaying,
+  useLocalSpeaker,
+} from "./useLocalSpeaker";
 import {
   useStableList,
   useStableThread,
@@ -238,6 +248,9 @@ export default function App({
   // This device's speaker, followed on every page: the voice dock starts from it, and the
   // header offers Quiet while it reads on a page without the dock.
   const localSpeaker = useLocalSpeaker(hostApi);
+  // A reply's Stop (Conversation.tsx): this device's speaker quiets, as the header's Quiet.
+  const localSpeakerRef = useRef(localSpeaker);
+  localSpeakerRef.current = localSpeaker;
   const [allowedMethods, setAllowedMethods] = useState<string[]>();
   const permitted = (scope: string) =>
     !deviceScopes || deviceScopes.includes(scope);
@@ -296,6 +309,8 @@ export default function App({
   const drawerSheet = phone || narrowDrawer;
   /** The phone's input: the Talk button, or (⌨ Type) the message box; this device's choice. */
   const [phoneInput, setPhoneInputState] = useState<PhoneInput>(readPhoneInput);
+  /** Where the voice dock goes in the message box (Composer's places), once it is mounted. */
+  const [voiceSlots, setVoiceSlots] = useState<ComposerVoiceSlots>();
   /** Hands-free's sheet covers a phone's screen. */
   const [handsFreeSheet, setHandsFreeSheet] = useState(false);
   /** The attention dock expanded: Needs you, every workspace's requests as cards (the
@@ -581,6 +596,11 @@ export default function App({
   const rpc = useCallback(
     (method: string, params: Json = {}) => hostApi.rpc(method, params),
     [],
+  );
+  const stopReading = useCallback(
+    () =>
+      void quietSpeaker(hostApi, rpc, localSpeakerRef.current.info).catch(fail),
+    [hostApi, rpc, fail],
   );
   const usageRevision = useMemo(
     () => workspace + ":" + JSON.stringify(view.usage ?? null),
@@ -2719,7 +2739,7 @@ export default function App({
   /** A crew chip's click: the worker's drawer, beside the conversation, at what it says now.
    * Again: it closes. */
   const showWorker = useCallback((id: string) => {
-    drawerOpener.current = { thread: id };
+    drawerOpener.current = { thread: id, chip: true };
     setDrawerTab({ thread: id, tab: "transcript" });
     setSelected((old) => (old === id ? undefined : id));
   }, []);
@@ -2731,9 +2751,12 @@ export default function App({
   }, []);
   /** What opened the worker drawer (a crew chip, a box's ⤢), which gets focus back as it
    * closes: the element, or else the chip of that thread. */
-  const drawerOpener = useRef<{ thread: string; element?: HTMLElement | null }>(
-    undefined,
-  );
+  const drawerOpener = useRef<{
+    thread: string;
+    element?: HTMLElement | null;
+    /** A crew chip opened it (its click). */
+    chip?: boolean;
+  }>(undefined);
   // Closed, or opened another way (the details toggle, a loop): no opener to go back to.
   useEffect(() => {
     if (drawerOpener.current?.thread !== selected)
@@ -3988,7 +4011,8 @@ export default function App({
     !composerFocused &&
     !hasFiles;
   /** The thumb zone in the order it is seen: with the Talk row, the message box above it;
-   * otherwise the voice dock above the box. Keyed, so neither remounts as they swap. */
+   * otherwise the voice dock puts itself in the box (`voiceSlots`) and draws nothing of its
+   * own here but the hands-free sheet. Keyed, so neither remounts as they swap. */
   const thumbZone = (dock: ReactNode, box: ReactNode) =>
     phoneTalk && phoneInput === "voice" ? [box, dock] : [dock, box];
   /** ⌨ Type, or back to the Talk button: the message box, focused within the tap so the
@@ -4117,6 +4141,7 @@ export default function App({
             selected={selected}
             destination={destination}
             onOpen={showWorker}
+            onTalk={openThread}
             onMore={showThreadList}
           />
         )}
@@ -4130,6 +4155,7 @@ export default function App({
               selected={selected}
               destination={destination}
               onOpen={showWorker}
+              onTalk={openThread}
               onMore={showThreadList}
             />
           )}
@@ -4141,6 +4167,7 @@ export default function App({
                     <ReadingContext.Provider value={readingStore}>
                       <Conversation
                         key={target?.id || "orchestrator"}
+                        onStopReading={stopReading}
                         events={presentedEvents}
                         showTools={showTools}
                         showThinking={showThinking}
@@ -4213,6 +4240,8 @@ export default function App({
                 />
                 <AttentionDock
                   items={dockAttention}
+                  scope={`${hostId}:${workspace}`}
+                  loaded={hasLiveSnapshot.current}
                   threads={view.threads}
                   readOnly={!connected || !permitted("operate")}
                   onRespond={respond}
@@ -4306,6 +4335,7 @@ export default function App({
                     }
                     localSpeaker={localSpeaker}
                     waiting={dockAttention.length}
+                    slots={voiceSlots ?? null}
                   />,
                   <Composer
                     key="composer"
@@ -4339,6 +4369,7 @@ export default function App({
                     uploads={uploads}
                     onDismissKeyboard={onDismissKeyboard}
                     fail={fail}
+                    onVoiceSlots={setVoiceSlots}
                     modelPicker={
                       <ModelPicker
                         target={target}
@@ -4415,6 +4446,7 @@ export default function App({
                 key={workspace + ":" + section}
                 section={section}
                 canAdmin={permitted("admin")}
+                canOperate={permitted("operate")}
                 workspace={workspace}
                 refreshKey={refresh}
                 orchestratorAccess={info?.orchestrator?.access}
@@ -4437,21 +4469,33 @@ export default function App({
               aria-label="Dismiss thread details"
               tabIndex={-1}
               data-modal-keep
-              onClick={closeDrawer}
+              onClick={(event) => {
+                // The second click of a double click whose first opened the sheet (on a
+                // crew chip, now under the scrim) is not a tap on the scrim.
+                if (event.detail > 1) return;
+                closeDrawer();
+              }}
+              onDoubleClick={() => {
+                // A crew chip's double click: its whole conversation, as on a wider window
+                // (CrewStrip's `onTalk`), focus back on the chip.
+                const opener = drawerOpener.current;
+                if (!selected || !opener?.chip || opener.thread !== selected)
+                  return;
+                const chip = drawerReturn(selected);
+                flushSync(() => openThread(selected));
+                if (chip?.isConnected) chip.focus({ preventScroll: true });
+              }}
             />
           )}
           {selectedThread && (
             <Inspector
               selectedThread={selectedThread}
-              setSelected={setSelected}
               destination={destination}
               section={section}
               notice={notice}
               error={error}
               noticeInInspector={noticeInInspector}
               setNotice={setNotice}
-              setDestination={setDestination}
-              setSection={setSection}
               openTerminal={openTerminal}
               has={has}
               pins={pins}

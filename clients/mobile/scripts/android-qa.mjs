@@ -81,7 +81,7 @@ const token = join(fixture, "test-user-token");
 writeFileSync(token, randomUUID(), { mode: 0o600 });
 writeFileSync(
   join(fixture, "config.toml"),
-  `default_runtime = "fake"\n[projects.demo]\nrepo = ${JSON.stringify(repo)}\n[projects.plain]\nrepo = ${JSON.stringify(plain)}\n[orchestrator]\nruntime = "fake"\nautostart = false\n[tui]\nsuggest = false\nsummaries = false\n`,
+  `default_runtime = "fake"\n[projects.demo]\nrepo = ${JSON.stringify(repo)}\n[projects.plain]\nrepo = ${JSON.stringify(plain)}\n[orchestrator]\nruntime = "fake"\nautostart = false\naccess = "limited"\n[tui]\nsuggest = false\nsummaries = false\n`,
   { mode: 0o600 },
 );
 // A fake reviewer and loop templates, for the review-loop QA (loop-qa.mjs).
@@ -604,6 +604,14 @@ try {
     await expect(page.locator(".composer")).toBeHidden();
     await phoneTyping();
     await expect(page.locator(".composer textarea")).toBeVisible();
+    // Typing, the voice dock is in the message box: push to talk beside Send, and the way
+    // back to the Talk row among its tools.
+    await expect(
+      page.locator(".composer .composer-actions [data-voice-push]"),
+    ).toBeVisible();
+    await expect(
+      page.locator(".composer .composer-voice-tools .phone-voice-back"),
+    ).toBeVisible();
     assert.equal(
       await page.evaluate(() => localStorage.getItem("twr.phone.input")),
       "type",

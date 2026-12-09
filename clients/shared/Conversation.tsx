@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -18,6 +19,7 @@ import {
   GitBranch,
   MessageSquare,
   Play,
+  Square,
   TerminalSquare,
   Wrench,
   X,
@@ -44,6 +46,51 @@ import { ReadingContext, ReadingReveal, type Reveal } from "./readingHighlight";
 import type { DesktopAPI, HubEvent, Json, Thread } from "./types";
 import { CopyButton, Empty, Markdown, Spinner } from "./ui";
 import { cursorPlace } from "./working";
+
+/**
+ * A reply's read-aloud button: Play asks the hub to read it (`speech.request`); while this
+ * device reads that very message (the reading store's message, playing or paused in it) it
+ * is Stop, which quiets the speaker. Back to Play once the reading ends, is stopped, or
+ * moves to another message. Subscribes itself: a sentence said redraws only this button.
+ */
+export function ReadAloudButton({
+  id,
+  play,
+  stop,
+}: {
+  /** The message's block id (the reading store names the message read by it). */
+  id: string;
+  play: () => void;
+  stop?: () => void;
+}) {
+  const store = useContext(ReadingContext);
+  const reading = useSyncExternalStore(
+    store?.subscribe ?? noSubscription,
+    () => !!stop && store?.get()?.id === id,
+  );
+  return reading ? (
+    <button
+      type="button"
+      className="icon-button read-aloud-stop on"
+      aria-label="Stop reading message aloud"
+      title="Stop reading this message aloud"
+      onClick={stop}
+    >
+      <Square size={13} aria-hidden="true" />
+    </button>
+  ) : (
+    <button
+      type="button"
+      className="icon-button"
+      aria-label="Read message aloud"
+      title="Read this message aloud"
+      onClick={play}
+    >
+      <Play size={13} aria-hidden="true" />
+    </button>
+  );
+}
+const noSubscription = () => () => {};
 
 /** No worker's latest box is in this reply. */
 const noLatest: readonly string[] = [];
@@ -111,7 +158,10 @@ export const Conversation = memo(function Conversation({
   working = false,
   animate = true,
   briefings,
+  onStopReading,
 }: {
+  /** Quiets this device's speaker: a reply's Play is Stop while it is read aloud. */
+  onStopReading?: () => void;
   /** This session's briefings (Catch me up, What needs me), placed by time. */
   briefings?: readonly LocalBriefing[];
   /** The thread shown runs a turn ([`conversationWorks`]): the working cursor waits where
@@ -612,20 +662,17 @@ export const Conversation = memo(function Conversation({
                 </time>
                 {block.pending && <Spinner />}
                 {block.kind === "assistant" && !block.pending && target && (
-                  <button
-                    className="icon-button"
-                    aria-label="Read message aloud"
-                    title="Read this message aloud"
-                    onClick={() =>
+                  <ReadAloudButton
+                    id={block.id}
+                    play={() =>
                       void readMessageAloud(
                         hostApi,
                         target.id,
                         block.seq,
                       ).catch(onError)
                     }
-                  >
-                    <Play size={13} aria-hidden="true" />
-                  </button>
+                    stop={onStopReading}
+                  />
                 )}
                 <CopyButton
                   className="icon-button copy-message"

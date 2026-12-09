@@ -84,13 +84,29 @@ async function mount(items: Attention[]) {
   const answers: [string, string][] = [];
   let setItems!: (items: Attention[]) => void;
   let setObscured!: (obscured: boolean) => void;
+  let setPlace!: (place: {
+    scope: string;
+    loaded: boolean;
+    shown: boolean;
+  }) => void;
   function Host() {
     const [list, set] = useState(items);
     const [expanded, setExpanded] = useState(false);
     const [obscured, cover] = useState(false);
+    // Whose requests (hub and workspace), whether its snapshot came, and whether the dock is
+    // on screen at all (another page unmounts it).
+    const [place, move] = useState({
+      scope: "local:default",
+      loaded: true,
+      shown: true,
+    });
     setItems = set;
     setObscured = cover;
+    setPlace = move;
+    if (!place.shown) return null;
     return createElement(AttentionDock, {
+      scope: place.scope,
+      loaded: place.loaded,
       items: list,
       threads,
       readOnly: false,
@@ -139,6 +155,19 @@ async function mount(items: Attention[]) {
     said: () => find(".attention-dock [role=status]").textContent,
     set: async (next: Attention[]) => {
       await act(async () => setItems(next));
+      await settle();
+    },
+    place: async (
+      place: Partial<{ scope: string; loaded: boolean; shown: boolean }>,
+    ) => {
+      await act(async () =>
+        setPlace({
+          scope: "local:default",
+          loaded: true,
+          shown: true,
+          ...place,
+        }),
+      );
       await settle();
     },
     cover: async (obscured: boolean) => {
@@ -480,6 +509,116 @@ describe("the attention dock", () => {
     await dock.click(dock.find(".attention-dock-expand"));
     expect(dock.all(".all-requests")).toHaveLength(0);
     expect(dock.find(".attention-dock-expand")).toBe(expand);
+  });
+
+  it("minimizes to one line, says what came since, and shows the card again", async () => {
+    const dock = await mount([p1, p2]);
+    const minimize = dock.find(".attention-dock-minimize");
+    await dock.focus(minimize);
+    await dock.click(minimize);
+    // One line: no card, how many wait, and focus on it.
+    expect(dock.all(".attention-dock .attention-card")).toHaveLength(0);
+    expect(dock.dock().className).toContain("minimized");
+    const bar = dock.find(".attention-dock-restore");
+    expect(bar.textContent).toContain("2 requests need you");
+    expect(bar.getAttribute("aria-expanded")).toBe("false");
+    expect(dock.active()).toBe(bar);
+    expect(dock.all(".attention-dock-mini-new")).toHaveLength(0);
+    // The card is hidden: its number keys answer nothing.
+    await dock.arm();
+    await dock.key("1");
+    expect(dock.answers).toEqual([]);
+    // A request that comes meanwhile is counted, named and marked new, never hidden quietly.
+    await dock.set([p1, p2, q1]);
+    expect(dock.find(".attention-dock-restore").textContent).toContain(
+      "3 requests need you",
+    );
+    expect(dock.find(".attention-dock-mini-new").textContent).toBe("1 new");
+    expect(dock.find(".attention-dock-mini-what").textContent).toContain(
+      "Which branch?",
+    );
+    expect(
+      dock.find(".attention-dock-restore").getAttribute("aria-label"),
+    ).toBe("Show the request. 3 requests need you, 1 new");
+    // Kept for the session.
+    const { MINIMIZED_KEY } = await import("../shared/AttentionDock");
+    const key = `${MINIMIZED_KEY}:local:default`;
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual(["p1", "p2"]);
+    // Shown again: the card, and focus on Minimize, where it was.
+    await dock.click(dock.find(".attention-dock-restore"));
+    expect(dock.all(".attention-dock .attention-card")).toHaveLength(1);
+    expect(dock.active()).toBe(dock.find(".attention-dock-minimize"));
+    expect(sessionStorage.getItem(key)).toBeNull();
+  });
+
+  it("shows the next request in full once every one was answered", async () => {
+    const dock = await mount([p1]);
+    await dock.click(dock.find(".attention-dock-minimize"));
+    expect(dock.all(".attention-dock .attention-card")).toHaveLength(0);
+    await dock.set([]);
+    await dock.set([p2]);
+    expect(dock.all(".attention-dock.minimized")).toHaveLength(0);
+    expect(dock.card().textContent).toContain("git push");
+  });
+
+  it("names the newest request that came since, not the most urgent", async () => {
+    const dock = await mount([r1]);
+    await dock.click(dock.find(".attention-dock-minimize"));
+    // A permission (more urgent) came first, then a review: the review is the newest.
+    await dock.set([
+      r1,
+      p1,
+      item({ ...r1, attn_id: "r2", summary: "Review b" }),
+    ]);
+    expect(dock.find(".attention-dock-mini-new").textContent).toBe("2 new");
+    expect(dock.find(".attention-dock-mini-what").textContent).toContain(
+      "Review b",
+    );
+  });
+
+  it("keeps the minimized line per hub and workspace, and while the dock is off screen", async () => {
+    const dock = await mount([p1, p2]);
+    await dock.click(dock.find(".attention-dock-minimize"));
+    // Another workspace (or hub): its own requests, in full, with nothing called new.
+    await dock.place({ scope: "local:other" });
+    await dock.set([q1]);
+    expect(dock.all(".attention-dock.minimized")).toHaveLength(0);
+    expect(dock.card().textContent).toContain("Which branch?");
+    await dock.place({ scope: "remote-hub:default" });
+    expect(dock.all(".attention-dock.minimized")).toHaveLength(0);
+    // Back: still minimized. As it connects its list is empty for a moment (no snapshot
+    // yet): that answers nothing.
+    await dock.place({ scope: "local:default", loaded: false });
+    await dock.set([]);
+    await dock.set([p1, p2]);
+    await dock.place({ scope: "local:default" });
+    expect(dock.all(".attention-dock.minimized")).toHaveLength(1);
+    expect(dock.all(".attention-dock-mini-new")).toHaveLength(0);
+    // Another page (the dock unmounted) and back: still minimized.
+    await dock.place({ shown: false });
+    await dock.place({});
+    expect(dock.all(".attention-dock.minimized")).toHaveLength(1);
+  });
+
+  it("shows what waits in full once the requests it was minimized over were answered, even off screen", async () => {
+    const dock = await mount([p1]);
+    await dock.click(dock.find(".attention-dock-minimize"));
+    await dock.place({ shown: false });
+    // Answered elsewhere while the dock was off screen, and a new request came.
+    await dock.set([p2]);
+    await dock.place({});
+    expect(dock.all(".attention-dock.minimized")).toHaveLength(0);
+    expect(dock.card().textContent).toContain("git push");
+  });
+
+  it("expands from the minimized line into Needs you", async () => {
+    const dock = await mount([p1, p2]);
+    await dock.click(dock.find(".attention-dock-minimize"));
+    await dock.click(dock.find(".attention-dock-expand"));
+    expect(dock.all(".attention-dock.expanded .all-requests")).toHaveLength(1);
+    // Folded back, the card shows: expanding from the line ended minimized.
+    await dock.click(dock.find(".attention-dock-expand"));
+    expect(dock.all(".attention-dock .attention-card")).toHaveLength(1);
   });
 
   it("draws nothing but its live region when nothing waits", async () => {
