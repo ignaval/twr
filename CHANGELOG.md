@@ -19,6 +19,7 @@ All notable changes to twr are recorded here. The format is based on [Keep a Cha
 
 ### Changed
 
+- On a computer, the voice dock's state row (Listening, Thinking, Speaking with **Quiet**, Waiting for confirmation) sits in the message box's top line, beside **To:**, instead of at the box's foot: the box no longer grows and moves up while voice listens or reads aloud. Phones and tablets keep it at the foot.
 - The desktop app's worker drawer, beside the orchestrator's conversation, is resized by dragging its whole left edge, which shows a grip, or with the arrow keys on the focused edge (Shift for 50 px). It can be as wide as the window allows while the conversation keeps 360 px (when the window has room for that and the drawer's 280 px), instead of at most 600 px and 38% of the window; the width is saved per device and fits a window made narrower ([desktop.md](docs/desktop.md#the-worker-drawer)).
 - A double click on a crew chip opens that worker's whole conversation, as **Talk to this thread** does, and its second click no longer closes the drawer its first click opened.
 - In the worker drawer's Transcript, a prompt that carries files shows all its text on one line, then the files' names, instead of its first line, which for a prompt that was only files was `Uploaded file: <name>`.

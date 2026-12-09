@@ -4898,6 +4898,7 @@ button.voice-orb:hover:not(:disabled) {
   background: var(--warning-soft);
   color: var(--warning);
 }
+.voice-dock-status[data-state="confirming"] .voice-dock-row,
 .voice-dock[data-state="confirming"] .voice-dock-row {
   border-color: var(--warning);
 }
@@ -4910,13 +4911,16 @@ button.voice-orb:hover:not(:disabled) {
   border-radius: 50%;
   color: var(--accent);
 }
+.voice-dock-status[data-state="speaking"] .voice-dock-icon,
 .voice-dock[data-state="speaking"] .voice-dock-icon {
   background: var(--accent);
   color: var(--accent-fg);
 }
+.voice-dock-status[data-state="confirming"] .voice-dock-icon,
 .voice-dock[data-state="confirming"] .voice-dock-icon {
   color: var(--warning);
 }
+.voice-dock-status[data-state="thinking"] .voice-dock-icon > svg,
 .voice-dock[data-state="thinking"] .voice-dock-icon > svg {
   animation: spin 1.2s linear infinite;
 }
@@ -4993,31 +4997,74 @@ button.voice-orb:hover:not(:disabled) {
 .voice-dock.in-composer:not(:has(> :not(.sr-only))) {
   display: contents;
 }
+.voice-dock-status .voice-dock-row,
 .voice-dock.in-composer .voice-dock-row {
   min-height: 36px;
   padding: 2px 4px 2px 6px;
   border-radius: 8px;
 }
+.voice-dock-status .voice-dock-main,
 .voice-dock.in-composer .voice-dock-main,
+.voice-dock-status button.voice-dock-main,
 .voice-dock.in-composer button.voice-dock-main {
   gap: 8px;
 }
+.voice-dock-status button.voice-dock-main,
 .voice-dock.in-composer button.voice-dock-main {
   min-height: 32px;
 }
+.voice-dock-status .voice-dock-text,
 .voice-dock.in-composer .voice-dock-text {
   flex-direction: row;
   align-items: baseline;
   gap: 8px;
 }
 /* On one line the state's word keeps its room; what goes with it takes the rest. */
+.voice-dock-status .voice-dock-state,
 .voice-dock.in-composer .voice-dock-state,
+.voice-dock-status .voice-dock-leaves,
 .voice-dock.in-composer .voice-dock-leaves {
   flex-shrink: 0;
 }
+.voice-dock-status .voice-dock-detail,
 .voice-dock.in-composer .voice-dock-detail {
   flex: 1;
   min-width: 0;
+}
+/* The state row in the box's top line (Composer's status slot), between the destination and
+   its status: it takes that line's free room, so the box keeps its size and place while voice
+   listens, thinks or reads aloud. */
+.composer-voice-status {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  /* No height of its own: the row is centred on the line and may stand a few pixels past
+     it (into the box's top padding), so the line, and the box, keep their height. */
+  height: 0;
+  align-items: center;
+  justify-content: center;
+}
+.voice-dock-status {
+  flex: 1;
+  min-width: 0;
+  max-width: 640px;
+}
+.composer-label .voice-dock-status .voice-dock-row {
+  min-height: 30px;
+  padding: 0 2px 0 4px;
+}
+.composer-label .voice-dock-status button.voice-dock-main {
+  min-height: 28px;
+}
+.composer-label .voice-dock-status .voice-dock-icon {
+  width: 20px;
+  height: 20px;
+}
+.composer-label .voice-dock-status .voice-dock-key {
+  padding: 1px 8px;
+}
+.composer-label .voice-dock-status .voice-dock-button {
+  min-height: 26px;
 }
 .voice-dock-text {
   display: flex;
@@ -5035,9 +5082,11 @@ button.voice-orb:hover:not(:disabled) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.voice-dock-status[data-state="idle"] .voice-dock-state,
 .voice-dock[data-state="idle"] .voice-dock-state {
   color: var(--muted);
 }
+.voice-dock-status[data-state="confirming"] .voice-dock-state,
 .voice-dock[data-state="confirming"] .voice-dock-state,
 .voice-dock-leaves {
   color: var(--warning);
@@ -5049,6 +5098,7 @@ button.voice-orb:hover:not(:disabled) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.voice-dock-status[data-state="idle"] .voice-dock-detail,
 .voice-dock[data-state="idle"] .voice-dock-detail {
   color: var(--muted);
 }
@@ -5527,6 +5577,7 @@ button.briefing-open:focus-visible {
   }
   .voice-dock[data-state="thinking"] .voice-orb > svg,
   .voice-orb[data-state="thinking"] > svg,
+  .voice-dock-status[data-state="thinking"] .voice-dock-icon > svg,
   .voice-dock[data-state="thinking"] .voice-dock-icon > svg {
     animation: none;
   }

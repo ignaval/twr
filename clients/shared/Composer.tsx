@@ -175,6 +175,9 @@ export function useHasDraft(drafts: Drafts, key: string) {
  * talk (beside Send). */
 export interface ComposerVoiceSlots {
   top: HTMLElement;
+  /** In the box's top line, between the destination and its status: the state row, which
+   * takes that line's free room instead of growing the box. */
+  status: HTMLElement;
   tools: HTMLElement;
   talk: HTMLElement;
 }
@@ -265,17 +268,19 @@ export function Composer({
 }) {
   const draft = useDraft(drafts, draftKey);
   const voiceTop = useRef<HTMLDivElement>(null);
+  const voiceStatus = useRef<HTMLDivElement>(null);
   const voiceTools = useRef<HTMLDivElement>(null);
   const voiceTalk = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     if (!onVoiceSlots) return;
-    const [top, tools, talk] = [
+    const [top, status, tools, talk] = [
       voiceTop.current,
+      voiceStatus.current,
       voiceTools.current,
       voiceTalk.current,
     ];
-    if (!top || !tools || !talk) return;
-    onVoiceSlots({ top, tools, talk });
+    if (!top || !status || !tools || !talk) return;
+    onVoiceSlots({ top, status, tools, talk });
     return () => onVoiceSlots(undefined);
   }, [onVoiceSlots]);
   // The conversation's attached files: a message carries the uploaded ones (not a
@@ -410,7 +415,9 @@ export function Composer({
                   : "Orchestrator"}
             </b>
           </span>
-
+          {onVoiceSlots && (
+            <div className="composer-voice-status" ref={voiceStatus} />
+          )}
           <span>
             {!connected
               ? "Disconnected"

@@ -1464,6 +1464,13 @@ export function VoiceDock(props: VoiceDockProps) {
       )}
     </>
   );
+  // In the box on a computer, the state row takes the box's top line, so the box neither
+  // grows nor moves while voice works. A phone's or tablet's box keeps it at its foot: its
+  // 44-point buttons don't fit in that line.
+  const rowInLabel =
+    !!props.slots &&
+    !phone &&
+    document.documentElement.dataset.mobile !== "true";
   const section = (inComposer: boolean) => (
     <section
       className={`voice-dock ${inComposer ? "in-composer" : ""}`}
@@ -1477,7 +1484,7 @@ export function VoiceDock(props: VoiceDockProps) {
       <span className="sr-only" role="status" aria-live="polite">
         {sheet ? "" : announced}
       </span>
-      {row}
+      {!rowInLabel && row}
       {!inComposer && (
         <div className="voice-dock-tools">
           {tools}
@@ -1494,6 +1501,14 @@ export function VoiceDock(props: VoiceDockProps) {
     return (
       <>
         {createPortal(section(true), slots.top)}
+        {rowInLabel &&
+          row &&
+          createPortal(
+            <div className="voice-dock-status" data-state={model.state}>
+              {row}
+            </div>,
+            slots.status,
+          )}
         {createPortal(tools, slots.tools)}
         {orb && createPortal(orb, slots.talk)}
         {sheet}

@@ -247,17 +247,20 @@ try {
   let page = await app.firstWindow();
   const talk = page.getByRole("button", { name: "Dictate a message" });
   await talk.waitFor();
+  const boxBefore = await page
+    .locator(".composer")
+    .evaluate((box) => box.getBoundingClientRect().toJSON());
   await talk.click();
   await page
     .getByRole("button", { name: "Transcribe what you said" })
     .waitFor({ timeout: 10000 });
-  // The voice dock is in the message box: push to talk right before Send, and a row at the
-  // box's foot that says it is listening; it covers nothing.
+  // The voice dock is in the message box: push to talk right before Send, and a row in the
+  // box's top line that says it is listening; it covers nothing.
   const placement = await page
     .locator('.voice-dock[data-state="listening"]')
     .evaluate((dock) => {
       const composer = document.querySelector(".composer");
-      const row = dock.querySelector(".voice-dock-row");
+      const row = composer.querySelector(".composer-label .voice-dock-row");
       const bounds = row.getBoundingClientRect();
       const box = composer.getBoundingClientRect();
       const actions = [
@@ -265,7 +268,7 @@ try {
       ];
       const talk = actions.findIndex((b) => b.matches("[data-voice-push]"));
       return {
-        words: dock.querySelector(".voice-dock-text")?.textContent || "",
+        words: row?.querySelector(".voice-dock-text")?.textContent || "",
         position: getComputedStyle(row).position,
         inComposer:
           composer.contains(dock) &&
@@ -273,8 +276,15 @@ try {
           bounds.bottom <= box.bottom + 1,
         beforeSend:
           talk >= 0 && actions[talk + 1]?.classList.contains("send-button"),
+        box: box.toJSON(),
       };
     });
+  // The row takes the box's top line: the box keeps its size and place.
+  assert(
+    Math.abs(placement.box.top - boxBefore.top) <= 1 &&
+      Math.abs(placement.box.height - boxBefore.height) <= 1,
+    `the message box moved while listening: ${JSON.stringify({ before: boxBefore, after: placement.box })}`,
+  );
   assert(
     /Listening/.test(placement.words) &&
       placement.inComposer &&
@@ -388,6 +398,15 @@ try {
   );
   const marked = await (await highlighted).jsonValue();
   console.log(`PASS: the sentence being read was highlighted: "${marked}"`);
+  // Speaking, too, the state row is in the box's top line: the box has not moved.
+  const speakingBox = await page
+    .locator(".composer")
+    .evaluate((box) => box.getBoundingClientRect().toJSON());
+  assert(
+    Math.abs(speakingBox.top - boxBefore.top) <= 1 &&
+      Math.abs(speakingBox.height - boxBefore.height) <= 1,
+    `the message box moved while reading aloud: ${JSON.stringify({ before: boxBefore, after: speakingBox })}`,
+  );
   await page
     .getByRole("button", { name: "Stop hands-free voice" })
     .first()

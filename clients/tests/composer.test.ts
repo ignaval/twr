@@ -946,6 +946,16 @@ describe("dictation in the shared desktop and mobile composer", () => {
         ).toHaveLength(1);
       await app().click(mic(), { detail: 0 });
       expect(app().all("form.composer .voice-dock-row")).toHaveLength(1);
+      // On a computer, in the box's top line, so the box neither grows nor moves while voice
+      // works; a touch layout keeps it at the box's foot, for its 44-point buttons.
+      expect(
+        app().all(
+          'form.composer .composer-label .voice-dock-status[data-state="listening"] .voice-dock-row',
+        ),
+      ).toHaveLength(mobile ? 0 : 1);
+      expect(
+        app().all("form.composer .composer-voice .voice-dock-row"),
+      ).toHaveLength(mobile ? 1 : 0);
       expect(app().find(".voice-dock").getAttribute("data-state")).toBe(
         "listening",
       );
@@ -1963,7 +1973,9 @@ describe("reading aloud away from the conversation", () => {
     // In the conversation, the dock is Quiet: nothing in the header.
     await speaking(true);
     await app().settle();
-    expect(app().all(".voice-dock button.voice-quiet")).toHaveLength(1);
+    expect(
+      app().all("form.composer .voice-dock-status button.voice-quiet"),
+    ).toHaveLength(1);
     expect(app().all(".topbar .speaking-indicator")).toHaveLength(0);
     // The grid: no dock, and the reading goes on: Quiet is in the header.
     const grid = () =>
