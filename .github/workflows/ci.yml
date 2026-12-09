@@ -3,7 +3,8 @@ name: CI
 # Every push to dev and main and every pull request (`pull_request`, never
 # `pull_request_target`: a fork's code runs without the repository's secrets and with a
 # read-only token). `gh workflow run ci.yml` also runs the four release builds, before tagging a
-# release (docs/development.md).
+# release, and each push to dev runs the two Linux ones and keeps their archives as artifacts
+# (docs/development.md).
 on:
   push:
     branches: [dev, main]
@@ -360,18 +361,27 @@ jobs:
     # The release builds (release.yml), without publishing: the musl cross builds with
     # cargo-zigbuild and both macOS builds from the arm64 runner. Setup, commands, flags and
     # checks are release.yml's; keep them in step. A failure here would otherwise first show
-    # on the tag push. Only on a manual run (`gh workflow run ci.yml`), before tagging: they
-    # are the slow jobs.
-    if: github.event_name == 'workflow_dispatch' && inputs.release-builds
+    # on the tag push. All four on a manual run (`gh workflow run ci.yml`), before tagging:
+    # they are the slow jobs. Each push to dev runs the two Linux ones and keeps their archives
+    # as artifacts (`twr-cli-<target>`), so a box can install the latest dev CLI without
+    # building it (docs/install.md). Never on pull requests, and never a required check.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.release-builds) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/dev')
     name: release build ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[
+            {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-latest", "zig": true},
+            {"target": "aarch64-unknown-linux-musl", "os": "ubuntu-latest", "zig": true},
+            {"target": "aarch64-apple-darwin", "os": "macos-latest"},
+            {"target": "x86_64-apple-darwin", "os": "macos-latest"}
+          ]' || '[
+            {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-latest", "zig": true},
+            {"target": "aarch64-unknown-linux-musl", "os": "ubuntu-latest", "zig": true}
+          ]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -547,3 +557,14 @@ jobs:
             echo "::error::$archive holds docs/tools"
             exit 1
           fi
+
+      # The dev branch's CLI, for a box to install without building it (docs/install.md):
+      # unsigned, unlike a release, and kept for two weeks.
+      - name: Keep the archive (dev pushes)
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: twr-cli-${{ matrix.target }}
+          path: dist/twr-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
