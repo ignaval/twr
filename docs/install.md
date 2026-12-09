@@ -202,6 +202,16 @@ gh attestation verify twr-<version>.AppImage --repo ignaval/twr \
 
 On macOS, check the disk image with `grep ' twr-<version>-arm64.dmg$' desktop-sha256sums.txt | shasum -a 256 -c`.
 
+## The latest dev build (Linux)
+
+Each push to `dev` builds the static Linux CLI the way a release does, and CI keeps the archives for two weeks as artifacts of the CI run: `twr-cli-x86_64-unknown-linux-musl` and `twr-cli-aarch64-unknown-linux-musl`. With [`gh`](https://cli.github.com) signed in, this installs the newest one that passed into `~/.local/bin`, without a Rust toolchain (use the `aarch64` name on arm64):
+
+```sh
+cd "$(mktemp -d)" && run=$(gh run list -R ignaval/twr -w ci.yml -b dev -e push -s success -L 1 --json databaseId -q '.[0].databaseId') && gh run download "$run" -R ignaval/twr -n twr-cli-x86_64-unknown-linux-musl && tar -xzf twr-*.tar.gz twr && install -Dm755 twr ~/.local/bin/twr && twr --version
+```
+
+These builds are unsigned: unlike a release's, their checksums carry no signature, so you trust GitHub's CI artifacts. Like the release's Linux builds, they leave out twr's own voices. A running hub, and a running phone gateway, keep their version until you restart them (`twr hub stop`; `twr phone off`, then `twr phone`). `twr update` installs releases only: it leaves this build as it is until a newer release is out.
+
 ## From source
 
 You need a stable Rust toolchain, 1.98 or newer, and git. The repository's `rust-toolchain.toml` pins the Rust that CI and the releases use (1.98.1). With rustup, cargo installs that version and uses it in the repository. To build with another toolchain, run `cargo +<toolchain> ...`.
