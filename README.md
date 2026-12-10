@@ -160,7 +160,7 @@ Report a vulnerability privately, as [SECURITY.md](SECURITY.md) describes, not i
 
 ## Documentation
 
-- [Install](docs/install.md): installer, releases, platforms, building from source
+- [Install](docs/install.md): installer, releases, the latest dev builds (CLI, Android APK, desktop), platforms, building from source
 - [Usage](docs/usage.md): threads, answering cards, reports, attach, standing context
 - [TUI](docs/tui.md): views, keys and slash commands
 - [Desktop](docs/desktop.md): macOS and Linux graphical hub client

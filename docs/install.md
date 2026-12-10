@@ -202,7 +202,11 @@ gh attestation verify twr-<version>.AppImage --repo ignaval/twr \
 
 On macOS, check the disk image with `grep ' twr-<version>-arm64.dmg$' desktop-sha256sums.txt | shasum -a 256 -c`.
 
-## The latest dev build (Linux)
+## The latest dev builds
+
+Pushes to `dev` build twr between releases: the Linux CLI, the Android app and the desktop apps. None of them are releases: `twr update`, `install.sh` and the desktop app's updater follow the latest release only, and leave a dev build as it is until a newer release is out. A running hub, and a running phone gateway, keep their version until you restart them (`twr hub stop`; `twr phone off`, then `twr phone`).
+
+### Linux CLI
 
 Each push to `dev` builds the static Linux CLI the way a release does, and CI keeps the archives for two weeks as artifacts of the CI run: `twr-cli-x86_64-unknown-linux-musl` and `twr-cli-aarch64-unknown-linux-musl`. With [`gh`](https://cli.github.com) signed in, this installs the newest one that passed into `~/.local/bin`, without a Rust toolchain (use the `aarch64` name on arm64):
 
@@ -210,7 +214,27 @@ Each push to `dev` builds the static Linux CLI the way a release does, and CI ke
 cd "$(mktemp -d)" && run=$(gh run list -R ignaval/twr -w ci.yml -b dev -e push -s success -L 1 --json databaseId -q '.[0].databaseId') && gh run download "$run" -R ignaval/twr -n twr-cli-x86_64-unknown-linux-musl && tar -xzf twr-*.tar.gz twr && install -Dm755 twr ~/.local/bin/twr && twr --version
 ```
 
-These builds are unsigned: unlike a release's, their checksums carry no signature, so you trust GitHub's CI artifacts. Like the release's Linux builds, they leave out twr's own voices. A running hub, and a running phone gateway, keep their version until you restart them (`twr hub stop`; `twr phone off`, then `twr phone`). `twr update` installs releases only: it leaves this build as it is until a newer release is out.
+These builds are unsigned: unlike a release's, their checksums carry no signature, so you trust GitHub's CI artifacts. Like the release's Linux builds, they leave out twr's own voices.
+
+### Android app
+
+The latest dev build of the phone app is always at this link, to open on the phone itself (no GitHub sign-in, no zip):
+
+<https://github.com/ignaval/twr/releases/download/android-dev/twr-dev.apk>
+
+- It is the debug APK, application id `tools.twr.mobile.dev`, installed beside the store app with its own hubs and data.
+- `.github/workflows/mobile.yml` builds it on each push to `dev` that changes `clients/`, the crates or the workflow, and its `Publish the dev APK` job uploads it as `twr-dev.apk` to the `android-dev` pre-release, whose tag moves to that commit. It publishes only when the Android job passed and signed the APK with the shared debug key; a failed or stuck iOS job doesn't hold it back. The release notes name the commit and the run.
+- Every dev build is signed with one key, the repository secret `ANDROID_DEBUG_KEYSTORE` ([mobile.md](mobile.md#local-development)), which is also the maintainer's Mac's own `~/.android/debug.keystore`. So each one installs over the last and keeps its pairing, and that Mac's local builds and CI's builds update each other.
+- Android refuses an APK signed with another key over an installed one, with only "App not installed". A dev build installed before 2026-12-10 (each CI run then had a throwaway key) or built on another machine has to be uninstalled once first, which removes its data and pairing.
+- Each Mobile run also keeps the same APK, with the build reports, as its `twr-android-build` artifact (zipped, needs a sign-in), including pull requests' runs.
+
+### Desktop app
+
+The Desktop workflow keeps each `dev` run's packages as artifacts: `twr-desktop-arch-x86_64` (an Arch package), `twr-desktop-linux-portable-x86_64` and `twr-desktop-macos-arm64` (an ad hoc signed disk image, which macOS quarantines). On Arch, this installs the newest that passed, with the `twr` CLI it bundles:
+
+```sh
+cd "$(mktemp -d)" && run=$(gh run list -R ignaval/twr -w desktop.yml -b dev -s success -L 1 --json databaseId -q '.[0].databaseId') && gh run download "$run" -R ignaval/twr -n twr-desktop-arch-x86_64 && sudo pacman -U --noconfirm ./twr-desktop-*.pkg.tar.zst && install -Dm755 /opt/twr-desktop/resources/bin/twr ~/.local/bin/twr
+```
 
 ## From source
 
