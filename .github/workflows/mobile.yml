@@ -153,7 +153,8 @@ jobs:
           apksigner=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           certs=$("$apksigner" verify --print-certs clients/mobile/android/app/build/outputs/apk/debug/app-debug.apk)
           echo "$certs"
-          got=$(printf '%s\n' "$certs" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          # "Signer #1 certificate SHA-256 digest: …" or, from newer apksigners, "V2 Signer: certificate …".
+          got=$(printf '%s\n' "$certs" | sed -n 's/^.*[Ss]igner.*certificate SHA-256 digest: //p' | head -1)
           [ "$got" = "$WANT" ] || { echo "::error::the debug APK isn't signed with the shared debug key (want $WANT)"; exit 1; }
       # The store build (application id tools.twr.mobile), unsigned here: mobile-release.yml
       # signs it. Compiled so a change that breaks only the release variant fails in review.
