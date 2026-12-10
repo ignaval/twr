@@ -184,10 +184,9 @@ jobs:
 
   android-dev-release:
     # Republishes dev's debug APK as `twr-dev.apk` on the `android-dev` pre-release, a fixed
-    # link to the latest dev build: releases/download/android-dev/twr-dev.apk. Only from dev,
-    # only when the Android job passed and signed with the shared debug key (so each one
-    # installs over the last). A pre-release never becomes the latest release, which is all
-    # `twr update`, install.sh and the desktop updater read. docs/mobile.md, Local development.
+    # link to the latest dev build (.github/scripts/dev-release.sh; docs/install.md, The latest
+    # dev builds). Only when the Android job passed and signed with the shared debug key, so
+    # each one installs over the last; a failed iOS job doesn't hold it back.
     name: Publish the dev APK
     needs: android
     if: >-
@@ -198,25 +197,20 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: twr-android-build
-          path: build
-      - name: Move android-dev to this commit and replace its APK
+          path: ${{ runner.temp }}/build
+      - name: Publish on the android-dev pre-release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          cp build/outputs/apk/debug/app-debug.apk twr-dev.apk
-          notes="The latest debug build of the Android app from \`dev\`, at $SHA ([run]($RUN_URL)). Rebuilt on every push to \`dev\` that changes the app; not a release. Signed with the shared debug key, so it installs over the previous dev build and keeps its data. Application id \`tools.twr.mobile.dev\`, beside the store app."
-          if gh release view android-dev > /dev/null 2>&1; then
-            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/android-dev" -f sha="$SHA" -F force=true > /dev/null
-            gh release edit android-dev --prerelease --latest=false --notes "$notes"
-          else
-            gh release create android-dev --prerelease --latest=false --target "$SHA" \
-              --title "Android dev build" --notes "$notes"
-          fi
-          gh release upload android-dev twr-dev.apk --clobber
-          echo "https://github.com/$GH_REPO/releases/download/android-dev/twr-dev.apk"
+          .github/scripts/dev-release.sh android-dev "Android dev build" \
+            "The Android app's debug APK (\`tools.twr.mobile.dev\`, beside the store app), signed with the shared debug key so it installs over the previous dev build and keeps its data" \
+            "$RUNNER_TEMP/build/outputs/apk/debug/app-debug.apk=twr-dev.apk"

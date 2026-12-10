@@ -568,3 +568,36 @@ jobs:
           path: dist/twr-${{ matrix.target }}.tar.gz
           if-no-files-found: error
           retention-days: 14
+
+  cli-dev-release:
+    # Republishes dev's two Linux archives on the `cli-dev` pre-release, so each has a fixed
+    # link to the latest dev build (.github/scripts/dev-release.sh; docs/install.md, The latest
+    # dev builds). Only when both release builds passed; the other jobs don't hold it back.
+    name: Publish the dev CLI
+    needs: release-build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: twr-cli-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+      - name: Publish on the cli-dev pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          .github/scripts/dev-release.sh cli-dev "CLI dev build" \
+            "The static Linux CLI (unsigned, without twr's own voices)" \
+            "$RUNNER_TEMP/dist/twr-x86_64-unknown-linux-musl.tar.gz=twr-x86_64-unknown-linux-musl.tar.gz" \
+            "$RUNNER_TEMP/dist/twr-aarch64-unknown-linux-musl.tar.gz=twr-aarch64-unknown-linux-musl.tar.gz"
+
