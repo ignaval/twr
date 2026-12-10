@@ -120,9 +120,42 @@ jobs:
         run: |
           npm ci
           npm run mobile:build
+      # The debug APK is signed with one key on every run, the ANDROID_DEBUG_KEYSTORE secret (a
+      # base64 debug.keystore: password and alias are Android's defaults, `android` and
+      # `androiddebugkey`), which build.gradle takes from TWR_ANDROID_DEBUG_KEYSTORE. A phone then
+      # takes each run's build as an update of the last and keeps its pairing. Without the secret
+      # (a fork's pull request) Gradle makes a throwaway key, and a phone has to uninstall the
+      # previous build first (docs/mobile.md).
+      - name: Use the shared debug key
+        id: debug-key
+        env:
+          DEBUG_KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
+        run: |
+          if [ -z "$DEBUG_KEYSTORE" ]; then
+            echo "::notice::No ANDROID_DEBUG_KEYSTORE: the debug APK gets a throwaway key"
+            exit 0
+          fi
+          keystore="$RUNNER_TEMP/debug.keystore"
+          printf '%s' "$DEBUG_KEYSTORE" | base64 -d > "$keystore"
+          sha=$(keytool -list -v -keystore "$keystore" -storepass android -alias androiddebugkey \
+            | sed -n 's/^[[:space:]]*SHA256: //p' | tr -d ':' | tr 'A-F' 'a-f')
+          [ -n "$sha" ] || { echo "::error::ANDROID_DEBUG_KEYSTORE has no androiddebugkey with password android"; exit 1; }
+          echo "TWR_ANDROID_DEBUG_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
       - name: Assemble the debug APK
         working-directory: clients/mobile/android
         run: ./gradlew --no-daemon assembleDebug
+      - name: Check the debug APK's signer
+        if: steps.debug-key.outputs.sha256 != ''
+        env:
+          WANT: ${{ steps.debug-key.outputs.sha256 }}
+        run: |
+          apksigner=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          certs=$("$apksigner" verify --print-certs clients/mobile/android/app/build/outputs/apk/debug/app-debug.apk)
+          echo "$certs"
+          # "Signer #1 certificate SHA-256 digest: …" or, from newer apksigners, "V2 Signer: certificate …".
+          got=$(printf '%s\n' "$certs" | sed -n 's/^.*[Ss]igner.*certificate SHA-256 digest: //p' | head -1)
+          [ "$got" = "$WANT" ] || { echo "::error::the debug APK isn't signed with the shared debug key (want $WANT)"; exit 1; }
       # The store build (application id tools.twr.mobile), unsigned here: mobile-release.yml
       # signs it. Compiled so a change that breaks only the release variant fails in review.
       - name: Assemble the release bundle (unsigned)
