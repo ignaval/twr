@@ -20,6 +20,12 @@ def twrVersionCode = {
 // it the release build is left unsigned, which is what CI compiles. docs/mobile.md, Publishing.
 def twrKeystore = System.getenv('TWR_ANDROID_KEYSTORE')
 
+// A debug build is signed with the keystore TWR_ANDROID_DEBUG_KEYSTORE names, with Android's
+// default debug password and alias (`android`, `androiddebugkey`), when it is set: CI sets it, so
+// each run's APK installs over the last one on a phone. Otherwise Gradle's own
+// ~/.android/debug.keystore. docs/mobile.md, Local development.
+def twrDebugKeystore = System.getenv('TWR_ANDROID_DEBUG_KEYSTORE')
+
 android {
     buildFeatures { buildConfig true }
     // The Java package of the app's code. The application id is separate: `tools.twr.mobile`
@@ -41,6 +47,14 @@ android {
         }
     }
     signingConfigs {
+        if (twrDebugKeystore) {
+            debug {
+                storeFile file(twrDebugKeystore)
+                storePassword 'android'
+                keyAlias 'androiddebugkey'
+                keyPassword 'android'
+            }
+        }
         if (twrKeystore) {
             upload {
                 storeFile file(twrKeystore)
