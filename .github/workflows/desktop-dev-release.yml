@@ -1,0 +1,80 @@
+name: Desktop dev release
+
+# Republishes the desktop packages of a passing Desktop run on `dev` (a push, or a run by
+# hand: `gh workflow run desktop.yml --ref dev`) on the
+# `desktop-dev` pre-release, so each has a fixed link to the latest dev build
+# (.github/scripts/dev-release.sh; docs/install.md, The latest dev builds). A workflow of its
+# own, not a job in desktop.yml: release.yml calls desktop.yml with read-only contents, and a
+# job there asking to write would fail that call. A workflow_run workflow runs as the default
+# branch (dev) has it, with the Desktop run's artifacts read by its id.
+on:
+  workflow_run:
+    workflows: [Desktop]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-dev-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish the dev desktop apps
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.event == 'push' ||
+       github.event.workflow_run.event == 'workflow_dispatch') &&
+      github.event.workflow_run.head_branch == 'dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: twr-desktop-macos-arm64
+          path: ${{ runner.temp }}/mac
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: twr-desktop-linux-portable-x86_64
+          path: ${{ runner.temp }}/linux
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: twr-desktop-arch-x86_64
+          path: ${{ runner.temp }}/arch
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Publish on the desktop-dev pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          # Each package's file name carries the version; its asset name doesn't.
+          one() {
+            local found=("$@")
+            if [ "${#found[@]}" -ne 1 ] || [ ! -f "${found[0]}" ]; then
+              echo "::error::expected one file, found: ${found[*]}" >&2
+              exit 1
+            fi
+            printf '%s' "${found[0]}"
+          }
+          dir=$RUNNER_TEMP
+          .github/scripts/dev-release.sh desktop-dev "Desktop dev build" \
+            "The desktop app for macOS (Apple silicon, ad hoc signed) and Linux, each with the twr CLI it runs" \
+            "$(one "$dir"/mac/*.dmg)=twr-arm64.dmg" \
+            "$(one "$dir"/linux/*.AppImage)=twr-x86_64.AppImage" \
+            "$(one "$dir"/linux/*.deb)=twr-desktop_amd64.deb" \
+            "$(one "$dir"/linux/arch/*-linux-x64.tar.gz)=twr-desktop-linux-x64.tar.gz" \
+            "$(one "$dir"/arch/*.pkg.tar.zst)=twr-desktop-x86_64.pkg.tar.zst"
