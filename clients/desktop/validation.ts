@@ -1,8 +1,24 @@
 import { z } from "zod";
 import { SUMMARY_MAX_ITEMS } from "../shared/attentionSummary";
-export const workspaceSchema = z
+/** A workspace's id (`twr_core::paths::workspace_id_error`): what its data directory,
+ * socket and branches are named by, and what the app keeps a workspace by. */
+export const workspaceIdSchema = z
   .string()
   .regex(/^(?:[a-z0-9]|[a-z0-9][a-z0-9-]{0,30}[a-z0-9])$/);
+/** A workspace selector: its name or its id (`twr_core::paths::workspace_name_error`): up to
+ * 64 characters, any case, spaces and punctuation, but no control character, no space at
+ * either end and no `-` first. */
+export const workspaceSchema = z
+  .string()
+  .refine(
+    (name) =>
+      name.length > 0 &&
+      [...name].length <= 64 &&
+      !/\p{Cc}/u.test(name) &&
+      name.trim() === name &&
+      !name.startsWith("-"),
+    { message: "Invalid workspace name" },
+  );
 export const argsSchema = z
   .array(
     z

@@ -395,10 +395,16 @@ impl Device {
     }
     /// [`Device::allows`], and the parameters that widen what a method does past its scope:
     /// a new thread's mode outside [`OPERATE_MODES`] and `outside_pin` need `admin`; a command
-    /// line runtime ([`is_command_runtime`]) needs `terminal`. The hub applies the same rules,
-    /// and the rest of them (presets, moves, modes as canonicalized), where it decides.
+    /// line runtime ([`is_command_runtime`]) needs `terminal`. `orchestrator.use` is `admin`'s,
+    /// but its `first` form (a workspace's first orchestrator, refused by the hub once there is
+    /// one) is `operate`'s: whoever may make a workspace may choose what it starts. The hub
+    /// applies the same rules, and the rest of them (presets, moves, modes as canonicalized),
+    /// where it decides.
     pub fn allows_params(&self, method: &str, params: &serde_json::Value) -> bool {
-        if !self.allows(method) {
+        let first_orchestrator = method == "orchestrator.use"
+            && params["first"].as_bool() == Some(true)
+            && self.has("operate");
+        if !first_orchestrator && !self.allows(method) {
             return false;
         }
         let request = if method == "thread.spawn" {
@@ -845,6 +851,16 @@ mod tests {
         let acp = json!({"runtime": "acp:agent"});
         assert!(!admin.allows_params("orchestrator.use", &acp));
         assert!(device(&["admin", "terminal"]).allows_params("orchestrator.use", &acp));
+        // A workspace's first orchestrator is operate's to choose (the hub refuses `first`
+        // once there is one); still no command line without terminal, nothing for read.
+        let first = json!({"runtime": "codex", "first": true});
+        assert!(operate.allows_params("orchestrator.use", &first));
+        assert!(!device(&["read"]).allows_params("orchestrator.use", &first));
+        let first_acp = json!({"runtime": "acp:agent", "first": true});
+        assert!(!operate.allows_params("orchestrator.use", &first_acp));
+        assert!(terminal.allows_params("orchestrator.use", &first_acp));
+        let not_first = json!({"runtime": "codex", "first": false});
+        assert!(!operate.allows_params("orchestrator.use", &not_first));
     }
     #[test]
     fn pairing_is_one_use_and_revocation_is_immediate() {

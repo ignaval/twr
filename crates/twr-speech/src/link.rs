@@ -38,7 +38,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use twr_core::client::{Client, SpeechLink};
-use twr_core::paths::{sh_word, workspace_name_error, Paths, DEFAULT_WORKSPACE};
+use twr_core::paths::{sh_word, workspace_id_error, Paths, DEFAULT_WORKSPACE};
 use twr_core::proto::{codes, RpcError};
 use twr_core::speech::{
     ProxyIn, ProxyOut, ReadKind, SpeechAttachAck, SpeechAttachParams, SpeechItem,
@@ -212,13 +212,13 @@ pub struct SshSpec {
 
 impl SshSpec {
     /// `ssh` to `host` for `workspaces`. Fails on a host [`ssh_host_error`] refuses or a
-    /// workspace name [`workspace_name_error`] refuses.
+    /// workspace id [`workspace_id_error`] refuses (a workspace is linked by its id).
     pub fn new(host: &str, workspaces: Workspaces) -> anyhow::Result<SshSpec> {
         if let Some(e) = ssh_host_error(host) {
             bail!(e);
         }
         if let Workspaces::One(ws) = &workspaces {
-            if let Some(e) = workspace_name_error(ws) {
+            if let Some(e) = workspace_id_error(ws) {
                 bail!(e);
             }
         }
@@ -812,7 +812,7 @@ where
                         hello = true;
                     }
                     ProxyOut::Up { ws, .. } => {
-                        if let Some(e) = workspace_name_error(&ws) {
+                        if let Some(e) = workspace_id_error(&ws) {
                             tracing::warn!("speech feed: {e}");
                             continue;
                         }

@@ -67,6 +67,8 @@ export interface Command {
   group: string;
   method?: string;
   fields: Field[];
+  /** Parameters sent with every submission, whatever the form holds. */
+  params?: Record<string, unknown>;
   confirm?: string;
   /** A confirmation only some values ask for: `field`'s value `value` (see `confirmationOf`). */
   confirmWhen?: {
@@ -669,6 +671,21 @@ export function words(text: string): string[] {
   if (active) result.push(word);
   return result;
 }
+/** The Switch orchestrator form (`orch`) for a workspace's first orchestrator
+ * (`orchestrator.use` `first`, which the hub refuses once there is one): what a device without
+ * admin may choose with operate. There is nothing to hand off, so no summary to ask for. */
+export function firstOrchestratorCommand(orch: Command): Command {
+  return {
+    ...orch,
+    title: "Choose your orchestrator",
+    description:
+      "The agent that coordinates this workspace. Your existing subscriptions do the work.",
+    fields: orch.fields.filter(
+      (field) => field.key !== "summary" && field.key !== "wait_secs",
+    ),
+    params: { ...orch.params, first: true },
+  };
+}
 export function parameters(
   command: Command,
   values: Record<string, any>,
@@ -698,6 +715,7 @@ export function parameters(
     if (field.type === "number" && !Number.isFinite(result[field.key]))
       throw new Error(`${field.label} must be a number`);
   }
+  Object.assign(result, command.params);
   if (command.method === "thread.new") {
     const mode = result.workspace_mode;
     delete result.workspace_mode;

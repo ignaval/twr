@@ -105,6 +105,10 @@ pub struct SwitchOptions {
     /// takes, or `default` (or blank) for the runtime's own. `None`: not asked, so a switch
     /// gets the runtime's default and the first orchestrator `[orchestrator] effort`.
     pub effort: Option<String>,
+    /// Only the first orchestrator (`orchestrator.use` `first`): refused once the workspace
+    /// has one, so it never replaces one. What a device without `admin` may ask for
+    /// (`hub::device_scope`): choosing what a new workspace starts is `operate`'s.
+    pub first: bool,
 }
 
 impl Default for SwitchOptions {
@@ -113,6 +117,7 @@ impl Default for SwitchOptions {
             summary: true,
             wait: SUMMARY_WAIT,
             effort: None,
+            first: false,
         }
     }
 }

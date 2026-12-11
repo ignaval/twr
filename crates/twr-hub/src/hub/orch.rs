@@ -4176,6 +4176,10 @@ impl Hub {
     /// `opts.effort` is the new orchestrator's reasoning effort, checked like `thread.new`'s
     /// (one the runtime takes, `default` its own); not given, a switch runs the runtime's
     /// default and the first orchestrator `[orchestrator] effort`.
+    ///
+    /// `opts.first` asks for the workspace's first orchestrator only: refused (`conflict`)
+    /// once it has one. A device without `admin` asks only that (`hub::device_scope`): what a
+    /// new workspace starts is `operate`'s to choose, replacing one is `admin`'s.
     pub async fn use_orchestrator(
         &self,
         runtime: &str,
@@ -4183,8 +4187,31 @@ impl Hub {
         opts: SwitchOptions,
         caller: &Caller,
     ) -> Result<Value, RpcError> {
+        if !opts.first {
+            self.inner
+                .require_scope(caller, "switch the orchestrator", "admin")?;
+        }
         self.replace_orchestrator(Some((runtime, model)), opts, caller)
             .await
+    }
+
+    /// Whether the workspace has an orchestrator thread now.
+    fn has_orchestrator(&self) -> bool {
+        let core = self.inner.core();
+        core.orch
+            .thread
+            .as_deref()
+            .and_then(|id| core.registry.get(id))
+            .is_some()
+    }
+
+    /// The refusal of a first orchestrator's choice ([`SwitchOptions::first`]) once there is one.
+    fn already_chosen() -> RpcError {
+        rpc(
+            codes::CONFLICT,
+            "this workspace has an orchestrator already: switching it needs the admin \
+             permission on a paired device",
+        )
     }
 
     /// Starts a new session on the current runtime, model and account (its directory too),
@@ -4210,6 +4237,9 @@ impl Hub {
         let reset = choice.is_none();
         // Reset selects the current runtime under the same guard as a switch.
         let _switch = handoff::SwitchGuard::claim(&self.inner)?;
+        if opts.first && self.has_orchestrator() {
+            return Err(Self::already_chosen());
+        }
         // The account: the spec's on a switch (`claude-code:work`; another account of the
         // same runtime is a switch like any other), the current one's on a reset, the
         // configured one for a first orchestrator.
@@ -4288,6 +4318,10 @@ impl Hub {
                 .clone()
                 .filter(|t| core.registry.get(t).is_some())
         };
+        // (One may have started meanwhile, with a first message.)
+        if opts.first && current.is_some() {
+            return Err(Self::already_chosen());
+        }
         let mut to = match &model {
             Some(m) => format!("{runtime}, model {m}"),
             None => runtime.clone(),

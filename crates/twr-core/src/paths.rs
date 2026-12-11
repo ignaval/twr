@@ -56,35 +56,116 @@ pub const WORKSPACE_ENV: &str = "TWR_WORKSPACE";
 /// name.
 pub const WORKSPACE_ID_ENV: &str = "TWR_WORKSPACE_ID";
 
-/// Longest workspace name, in bytes (it is part of the socket path).
-pub const MAX_WORKSPACE_NAME: usize = 32;
+/// Longest workspace id, in bytes (it is part of the socket path).
+pub const MAX_WORKSPACE_ID: usize = 32;
 
-/// Why `name` cannot name a workspace: 1 to [`MAX_WORKSPACE_NAME`] lowercase letters, digits
-/// or `-`, starting and ending with a letter or digit. It becomes a directory, a socket file
-/// name, the branch component `@<name>` and part of the orchestrator's working directory,
-/// which Claude Code names its memory directory after with every other character turned into
-/// `-`: so two names never share one (nor a directory on a case-insensitive file system).
-pub fn workspace_name_error(name: &str) -> Option<String> {
+/// Longest workspace name, in characters.
+pub const MAX_WORKSPACE_NAME: usize = 64;
+
+/// Why `id` cannot be a workspace's id ([`crate::workspaces`]): 1 to [`MAX_WORKSPACE_ID`]
+/// lowercase letters, digits or `-`, starting and ending with a letter or digit. It becomes a
+/// directory, a socket file name, the branch component `@<id>` and part of the orchestrator's
+/// working directory, which Claude Code names its memory directory after with every other
+/// character turned into `-`: so two ids never share one (nor a directory on a
+/// case-insensitive file system).
+pub fn workspace_id_error(id: &str) -> Option<String> {
     let rule = format!(
-        "use 1-{MAX_WORKSPACE_NAME} of [a-z0-9-], starting and ending with a letter or digit"
+        "use 1-{MAX_WORKSPACE_ID} of [a-z0-9-], starting and ending with a letter or digit"
     );
-    let chars_ok = !name.is_empty()
-        && name.len() <= MAX_WORKSPACE_NAME
-        && name
+    let chars_ok = !id.is_empty()
+        && id.len() <= MAX_WORKSPACE_ID
+        && id
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    let ends_ok = name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && name.ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let ends_ok = id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id.ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit());
     if !(chars_ok && ends_ok) {
-        return Some(format!("invalid workspace name {name:?}: {rule}"));
+        return Some(format!("invalid workspace id {id:?}: {rule}"));
     }
-    if let Some(why) = crate::git::branch_component_error(&format!("@{name}")) {
+    if let Some(why) = crate::git::branch_component_error(&format!("@{id}")) {
         return Some(format!(
-            "invalid workspace name {name:?}: it names the git branch component @{name}, and \
-             it {why}"
+            "invalid workspace id {id:?}: it names the git branch component @{id}, and it {why}"
         ));
     }
     None
+}
+
+/// Why `name` cannot name a workspace (or select one: an id is a name too): 1 to
+/// [`MAX_WORKSPACE_NAME`] characters, any letters (either case), digits, spaces and
+/// punctuation, but no control character, no space at either end and no `-` first (it would
+/// read as an option after `-w`). Only shown and matched: what is kept on disk is keyed by the
+/// workspace's id ([`workspace_id_error`]), which [`crate::workspaces::create`] derives from
+/// a name that is no valid id ([`id_for_name`]).
+pub fn workspace_name_error(name: &str) -> Option<String> {
+    let rule = format!(
+        "use 1-{MAX_WORKSPACE_NAME} characters, without control characters, spaces at either \
+         end or a leading -"
+    );
+    let ok = !name.is_empty()
+        && name.chars().count() <= MAX_WORKSPACE_NAME
+        && !name.chars().any(char::is_control)
+        && name.trim() == name
+        && !name.starts_with('-');
+    (!ok).then(|| format!("invalid workspace name {name:?}: {rule}"))
+}
+
+/// The id a workspace named `name` would be made with, before it is made unique: `name`
+/// itself when it is a valid id, else its letters and digits lowercased (accents dropped from
+/// Latin letters) with each run of anything else as one `-`, cut to [`MAX_WORKSPACE_ID`];
+/// `workspace` when nothing is left.
+pub fn id_for_name(name: &str) -> String {
+    if workspace_id_error(name).is_none() {
+        return name.to_string();
+    }
+    let mut id = String::new();
+    for c in name.chars().flat_map(fold_latin) {
+        if c.is_ascii_alphanumeric() {
+            id.push(c.to_ascii_lowercase());
+        } else if !id.is_empty() && !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    id.truncate(MAX_WORKSPACE_ID);
+    let id = id.trim_end_matches('-').to_string();
+    if workspace_id_error(&id).is_none() {
+        id
+    } else {
+        "workspace".to_string()
+    }
+}
+
+/// `c` without the accent of a common accented Latin letter (`é` → `e`, `ß` → `ss`); else
+/// itself.
+fn fold_latin(c: char) -> Vec<char> {
+    let base = match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+        'À'..='Å' | 'Ā' | 'Ă' | 'Ą' => 'A',
+        'ç' | 'ć' | 'č' => 'c',
+        'Ç' | 'Ć' | 'Č' => 'C',
+        'è'..='ë' | 'ē' | 'ę' | 'ě' => 'e',
+        'È'..='Ë' | 'Ē' | 'Ę' | 'Ě' => 'E',
+        'ì'..='ï' | 'ī' => 'i',
+        'Ì'..='Ï' | 'Ī' => 'I',
+        'ñ' | 'ń' | 'ň' => 'n',
+        'Ñ' | 'Ń' | 'Ň' => 'N',
+        'ò'..='ö' | 'ø' | 'ō' | 'ő' => 'o',
+        'Ò'..='Ö' | 'Ø' | 'Ō' | 'Ő' => 'O',
+        'ù'..='ü' | 'ū' | 'ů' | 'ű' => 'u',
+        'Ù'..='Ü' | 'Ū' | 'Ů' | 'Ű' => 'U',
+        'ý' | 'ÿ' => 'y',
+        'Ý' => 'Y',
+        'ś' | 'š' => 's',
+        'Ś' | 'Š' => 'S',
+        'ź' | 'ż' | 'ž' => 'z',
+        'Ź' | 'Ż' | 'Ž' => 'Z',
+        'ł' => 'l',
+        'Ł' => 'L',
+        'ß' => return vec!['s', 's'],
+        'æ' => return vec!['a', 'e'],
+        'Æ' => return vec!['A', 'E'],
+        _ => c,
+    };
+    vec![base]
 }
 
 /// `s` as one POSIX shell word, so a suggested command can be pasted as shown: as it is when
@@ -287,12 +368,13 @@ impl Paths {
         }
     }
 
-    /// The paths of workspace `name` in this root: `default` is the root's own; any other
-    /// shares the root's config file and has its data in `<data>/workspaces/<name>/` and its
-    /// socket at `<socket dir>/ws/<name>.sock`. Fails on a name [`workspace_name_error`]
-    /// refuses. Whether the workspace exists is not checked here ([`Paths::exists`]).
+    /// The paths of the workspace whose id is `name` in this root: `default` is the root's
+    /// own; any other shares the root's config file and has its data in
+    /// `<data>/workspaces/<name>/` and its socket at `<socket dir>/ws/<name>.sock`. Fails on an
+    /// id [`workspace_id_error`] refuses. Whether the workspace exists is not checked here
+    /// ([`Paths::exists`]).
     pub fn workspace(&self, name: &str) -> anyhow::Result<Paths> {
-        if let Some(why) = workspace_name_error(name) {
+        if let Some(why) = workspace_id_error(name) {
             return Err(anyhow!(why));
         }
         let root = self.root();
@@ -346,7 +428,7 @@ impl Paths {
     }
 
     /// The root's named workspaces, sorted: the directories under [`Paths::workspaces_dir`]
-    /// whose names are valid workspace names (anything else there is not a workspace).
+    /// whose names are valid workspace ids (anything else there is not a workspace).
     pub fn named_workspaces(&self) -> std::io::Result<Vec<String>> {
         let entries = match std::fs::read_dir(self.workspaces_dir()) {
             Ok(e) => e,
@@ -360,7 +442,7 @@ impl Paths {
                 continue;
             };
             if name != DEFAULT_WORKSPACE
-                && workspace_name_error(&name).is_none()
+                && workspace_id_error(&name).is_none()
                 && e.file_type()?.is_dir()
             {
                 names.push(name);
@@ -1122,9 +1204,13 @@ mod tests {
         );
         let empty = [("HOME", "/home/u"), ("TWR_WORKSPACE", "")];
         assert_eq!(Paths::resolve(env(&empty)).unwrap().workspace, None);
-        let bad = [("HOME", "/home/u"), ("TWR_WORKSPACE", "../x")];
+        let bad = [("HOME", "/home/u"), ("TWR_WORKSPACE", "-x")];
         let e = Paths::resolve(env(&bad)).unwrap_err().to_string();
         assert!(e.contains("invalid workspace name"), "{e}");
+        // A name that is no id selects only a workspace so named: never a path of its own.
+        let none = [("HOME", "/home/u"), ("TWR_WORKSPACE", "../x")];
+        let e = Paths::resolve(env(&none)).unwrap_err().to_string();
+        assert!(e.contains("there is no workspace ../x"), "{e}");
         // Without the state and runtime variables the socket follows the state directory.
         let w = Paths::resolve_in(env(&[("HOME", "/home/u")]), Some("a")).unwrap();
         assert_eq!(
@@ -1153,26 +1239,69 @@ mod tests {
     }
 
     #[test]
-    fn workspace_names_are_checked() {
+    fn workspace_ids_are_checked() {
         for ok in [
             "a",
             "client-x",
             "a-b--c-1",
             "0",
-            &"w".repeat(MAX_WORKSPACE_NAME),
+            &"w".repeat(MAX_WORKSPACE_ID),
         ] {
+            assert_eq!(workspace_id_error(ok), None, "{ok}");
+            // Every id is a name too (a selector may be either).
             assert_eq!(workspace_name_error(ok), None, "{ok}");
         }
-        let long = "w".repeat(MAX_WORKSPACE_NAME + 1);
+        let long = "w".repeat(MAX_WORKSPACE_ID + 1);
         for bad in [
             "", "A", "Work", "-a", "a-", ".a", "a.", "a/b", "../x", "a b", "a@b", "a..b", "x.lock",
             "client_x", "client.x", &long,
         ] {
-            assert!(workspace_name_error(bad).is_some(), "{bad:?}");
+            assert!(workspace_id_error(bad).is_some(), "{bad:?}");
             assert!(Paths::with_home(Path::new("/h")).workspace(bad).is_err());
         }
-        // Every valid name is a valid branch component behind `@`.
+        // Every valid id is a valid branch component behind `@`.
         assert!(crate::git::branch_component_error("@client-x").is_none());
+    }
+
+    #[test]
+    fn workspace_names_are_checked() {
+        let longest = "é".repeat(MAX_WORKSPACE_NAME);
+        for ok in [
+            "Work",
+            "My Project",
+            "Client X (2026)",
+            "a/b",
+            "R&D: café #1!",
+            "日本",
+            longest.as_str(),
+        ] {
+            assert_eq!(workspace_name_error(ok), None, "{ok}");
+        }
+        let long = "w".repeat(MAX_WORKSPACE_NAME + 1);
+        for bad in ["", " a", "a ", " ", "-a", "a\nb", "a\tb", "\u{7f}", &long] {
+            assert!(workspace_name_error(bad).is_some(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ids_for_names() {
+        for (name, id) in [
+            ("client-x", "client-x"),
+            ("My Project", "my-project"),
+            ("  R&D: Café #1! ", "r-d-cafe-1"),
+            ("Straße", "strasse"),
+            ("日本", "workspace"),
+            ("---", "workspace"),
+            ("x.lock", "x-lock"),
+        ] {
+            assert_eq!(id_for_name(name), id, "{name:?}");
+            assert_eq!(workspace_id_error(&id_for_name(name)), None, "{name:?}");
+        }
+        let long = id_for_name(&format!("{} tail", "a".repeat(40)));
+        assert_eq!(long.len(), MAX_WORKSPACE_ID);
+        // Never cut to end in `-`.
+        let cut = id_for_name(&format!("{} b", "a".repeat(MAX_WORKSPACE_ID - 1)));
+        assert_eq!(cut, "a".repeat(MAX_WORKSPACE_ID - 1));
     }
 
     #[test]

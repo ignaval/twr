@@ -5656,7 +5656,7 @@
   {
     "id": "cli:ws new",
     "title": "twr ws new",
-    "description": "Create a workspace (1-32 of [a-z0-9-], starting and ending with a letter or digit). Its hub starts on first use: `twr -w <name>`. `default` makes the workspace in twr's own data directory again once it was removed",
+    "description": "Create a workspace. Its name may hold letters in either case, digits, spaces and punctuation (up to 64 characters); its id, which its data directory, socket and branches are named by, is the name when that is 1-32 of [a-z0-9-], else one made from it (`My Project`: `my-project`). Either selects it. Its hub starts on first use: `twr -w <name>`. `default` makes the workspace in twr's own data directory again once it was removed",
     "group": "CLI · ws",
     "fields": [
       {

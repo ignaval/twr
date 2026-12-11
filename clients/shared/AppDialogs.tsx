@@ -321,15 +321,14 @@ export function WorkspacesDialog({
               value={newWorkspace}
               onChange={(e) => setNewWorkspace(e.target.value)}
               aria-describedby="twr-workspace-name-hint"
-              pattern="[a-z0-9][a-z0-9-]{0,31}"
-              maxLength={32}
+              maxLength={64}
               required
-              placeholder="e.g. client-project"
+              placeholder="e.g. Client Project"
             />
           </label>
           <span className="visually-hidden" id="twr-workspace-name-hint">
-            Lowercase letters, numbers and hyphens, starting with a letter or
-            number; up to 32 characters.
+            Any name up to 64 characters: letters, numbers, spaces and
+            punctuation.
           </span>
           <button className="primary">
             <Plus size={15} />

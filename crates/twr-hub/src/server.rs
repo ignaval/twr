@@ -1589,6 +1589,9 @@ struct UseOrchestratorParams {
     /// How long to wait for a busy previous orchestrator (default 60, at most 600).
     #[serde(default)]
     wait_secs: Option<u64>,
+    /// Only the workspace's first orchestrator: refused once it has one (`SwitchOptions::first`).
+    #[serde(default)]
+    first: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -2663,6 +2666,7 @@ async fn call_async(
             let mut opts = SwitchOptions {
                 summary: p.summary,
                 effort: p.effort,
+                first: p.first,
                 ..SwitchOptions::default()
             };
             if let Some(w) = p.wait_secs {

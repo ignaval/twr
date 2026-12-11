@@ -418,6 +418,41 @@ async fn a_device_names_a_command_line_runtime_only_with_terminal() {
     hub.shutdown().await;
 }
 
+/// A device with operate chooses a workspace's first orchestrator (`orchestrator.use`
+/// `first`), never a switch: that is admin's, and `first` is refused once there is one.
+#[tokio::test]
+async fn a_device_with_operate_chooses_only_the_first_orchestrator() {
+    let env = Env::new();
+    let hub = env.hub().await;
+    let d = env.devices();
+    let first = || SwitchOptions {
+        first: true,
+        ..SwitchOptions::no_summary()
+    };
+    unauthorized(
+        hub.use_orchestrator("claude-code", None, SwitchOptions::no_summary(), &d.operate)
+            .await,
+        "admin",
+    );
+    assert!(hub.orchestrator_thread().is_none());
+    hub.use_orchestrator("claude-code", Some("haiku"), first(), &d.operate)
+        .await
+        .unwrap();
+    let chosen = hub.orchestrator_thread().unwrap();
+    let e = hub
+        .use_orchestrator("claude-code", None, first(), &d.operate)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::CONFLICT, "{e:?}");
+    unauthorized(
+        hub.use_orchestrator("claude-code", None, SwitchOptions::no_summary(), &d.operate)
+            .await,
+        "admin",
+    );
+    assert_eq!(hub.orchestrator_thread().unwrap(), chosen);
+    hub.shutdown().await;
+}
+
 /// A device moves a thread to another runtime, starts one in a mode that doesn't ask, or goes
 /// outside an account pin only with `admin`; a move between accounts and a restricted mode are
 /// operate's. The local user does all of it.

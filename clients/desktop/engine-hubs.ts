@@ -1,6 +1,6 @@
 import type { EngineHub } from "../shared/types";
 import { BUILD_ID, engineDifference, type Engine } from "../shared/engineHubs";
-import { workspaceSchema } from "./validation";
+import { workspaceIdSchema, workspaceSchema } from "./validation";
 import { workspaceId, workspaceLabel } from "../shared/workspaceTree";
 
 /**
@@ -18,7 +18,7 @@ export function engineHubs(workspaces: unknown, app: Engine): EngineHub[] {
   for (const row of workspaces) {
     if (!row || typeof row !== "object" || row.hub !== "running") continue;
     // Keyed by id, as the app's workspace is; named as shown (a renamed one's new name).
-    const workspace = workspaceSchema.parse(workspaceId(row));
+    const workspace = workspaceIdSchema.parse(workspaceId(row));
     const name = workspaceSchema.safeParse(workspaceLabel(row));
     const difference = engineDifference(app, row);
     if (!difference) continue;
