@@ -84,6 +84,7 @@ import {
 } from "lucide-react";
 import {
   commands as applicationCommands,
+  firstOrchestratorCommand,
   parameters,
   commandArguments,
   confirmationOf,
@@ -868,11 +869,26 @@ export default function App({
   }, [operation, connected]);
   const action = useCallback(
     (id: string, initialValues: Json = {}, options?: OperationOptions) => {
-      const command = commands.find((c) => c.id === id);
+      let command = commands.find((c) => c.id === id);
       // Choosing the first orchestrator starts from the one the hub would start: the
       // configured runtime with its configured model and effort (`[orchestrator] model /
       // effort`), unless the caller named a runtime of its own.
       const o = infoRef.current?.orchestrator;
+      const noOrchestrator = o
+        ? !o.thread
+        : !threadsRef.current.some((t) => t.is_orchestrator);
+      // A device without admin chooses only the first one (`orchestrator.use` `first`),
+      // with operate: switching one is admin's.
+      if (
+        id === "orch" &&
+        noOrchestrator &&
+        deviceScopes &&
+        !deviceScopes.includes("admin") &&
+        deviceScopes.includes("operate")
+      ) {
+        const orch = applicationCommands.find((c) => c.id === "orch");
+        if (orch) command = firstOrchestratorCommand(orch);
+      }
       if (id === "orch" && !initialValues.runtime && o && !o.thread) {
         const runtime = o.configured?.runtime || o.runtime;
         if (runtime) {
@@ -887,8 +903,15 @@ export default function App({
         }
       }
       if (command) openOperation(command, initialValues, options);
+      // Never a click that does nothing: say why this device can't.
+      else if (id === "orch")
+        setError(
+          noOrchestrator
+            ? "This device can't choose the orchestrator: that needs the operate permission. Choose it on the computer running the hub, or pair this device again with more access."
+            : "This device can't switch the orchestrator: that needs the admin permission. Switch it on the computer running the hub, or pair this device again with admin access.",
+        );
     },
-    [openOperation, commands],
+    [openOperation, commands, deviceScopes],
   );
   const actionRef = useRef(action);
   actionRef.current = action;

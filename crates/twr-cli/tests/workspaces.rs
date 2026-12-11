@@ -189,9 +189,10 @@ fn workspaces_are_separate_hubs_in_one_repository() {
         e.contains("there is no workspace a (from TWR_WORKSPACE)"),
         "{e}"
     );
-    assert!(fails(home, &["-w", "Bad", "thread", "list"]).contains("invalid workspace name"));
+    assert!(fails(home, &["-w", " Bad", "thread", "list"]).contains("invalid workspace name"));
+    assert!(fails(home, &["-w", "Bad", "thread", "list"]).contains("there is no workspace Bad"));
     assert!(fails(home, &["ws", "new", "default"]).contains("already exists"));
-    assert!(fails(home, &["ws", "new", "Bad"]).contains("invalid workspace name"));
+    assert!(fails(home, &["ws", "new", "Bad "]).contains("invalid workspace name"));
 
     assert_eq!(
         ok(home, &["ws", "new", "a"]).trim(),
@@ -402,6 +403,39 @@ fn ws_rm_removes_an_empty_workspace_and_keeps_a_trash() {
         "{e}"
     );
     assert!(c.data_dir.is_dir());
+}
+
+/// A name with capitals, spaces and punctuation: kept as the workspace's name, with an id
+/// made from it for what is kept on disk; either selects it, its hub included.
+#[test]
+fn a_workspace_name_may_hold_capitals_spaces_and_punctuation() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let root = Paths::with_home(home);
+    assert_eq!(
+        ok(home, &["ws", "new", "My Project #2!"]).trim(),
+        "created workspace My Project #2! (id my-project-2); open it with `twr -w my-project-2`"
+    );
+    assert!(fails(home, &["ws", "new", "my project #2!"]).contains("already exists"));
+    let row = workspaces(home)
+        .into_iter()
+        .find(|r| r["id"] == "my-project-2")
+        .expect("listed by its id");
+    assert_eq!(row["name"], "My Project #2!");
+    let ws = root.workspace("my-project-2").unwrap();
+    {
+        let _hub = start_hub(home, Some("My Project #2!"));
+        assert!(ws.db_file().exists());
+        let info: Value =
+            serde_json::from_str(&ok(home, &["-w", "My Project #2!", "info", "--json"])).unwrap();
+        assert_eq!(info["workspace"], "my-project-2", "{info}");
+    }
+    let said = ok(home, &["ws", "rm", "My Project #2!", "--yes"]);
+    assert!(
+        said.starts_with("removed workspace My Project #2!"),
+        "{said}"
+    );
+    assert!(!ws.data_dir.exists());
 }
 
 /// What a workspace's hub runs inherits `TWR_WORKSPACE`, so an agent's own `twr` reaches
@@ -1795,7 +1829,7 @@ fn a_workspace_renamed_while_its_hub_runs_keeps_everything() {
     assert!(
         fails(home, &["ws", "rename", "acme", "default"]).contains("a workspace default already")
     );
-    assert!(fails(home, &["ws", "rename", "acme", "Bad"]).contains("invalid workspace name"));
+    assert!(fails(home, &["ws", "rename", "acme", "Bad\n"]).contains("invalid workspace name"));
     assert!(fails(home, &["ws", "rename", "nope", "x"]).contains("there is no workspace nope"));
     ok(home, &["ws", "rename", "acme", "a"]);
     assert_eq!(pid("a").2, "a");

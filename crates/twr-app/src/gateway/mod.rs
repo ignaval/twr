@@ -1203,6 +1203,9 @@ mod socket_tests {
         for d in [&operate, &terminal, &admin] {
             assert!(device_cli_args(d, &line(&["ws", "new", "work"])).is_ok());
             assert!(device_cli_args(d, &line(&["ws", "new", "a-2"])).is_ok());
+            // A name is shown only (its id is made from it): any case, spaces, punctuation.
+            assert!(device_cli_args(d, &line(&["ws", "new", "Work"])).is_ok());
+            assert!(device_cli_args(d, &line(&["ws", "new", "My Project (2)"])).is_ok());
         }
         let refusals: &[&[&str]] = &[
             &[],
@@ -1217,9 +1220,9 @@ mod socket_tests {
             &["ws", "rm", "work", "--yes"],
             &["ws", "new"],
             &["ws", "new", "a", "b"],
-            &["ws", "new", "Work"],
-            &["ws", "new", "../work"],
             &["ws", "new", "-work"],
+            &["ws", "new", " work"],
+            &["ws", "new", "a\nb"],
             &["ws", "new", "--help"],
             &["ws", "new", "--", "work"],
             &["ws", "new", "work", "--socket", "/tmp/other.sock"],

@@ -182,6 +182,7 @@ export function Settings({
           rpc={rpc}
           action={action}
           admin={canAdmin}
+          operate={canOperate}
           show={show}
           reload={readShow}
           loaded={settings}

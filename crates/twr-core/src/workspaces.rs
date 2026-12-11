@@ -7,9 +7,13 @@
 //! directory under `<root data>/workspaces/`. Everything a workspace keeps is keyed by its id:
 //! its data directory, its socket (`ws/<id>.sock`), its branches (`@<id>`), its orchestrator's
 //! working directory (which Claude Code keys its sessions and memories by). A workspace is
-//! created with its name as its id.
+//! created with its name as its id when that is a valid id ([`workspace_id_error`]: lowercase
+//! letters, digits and `-`), else with one made from it ([`crate::paths::id_for_name`]:
+//! `My Project` is `my-project`, or `my-project-2` when that is taken).
 //!
 //! Its **name** is what it is shown as: the [`NAME_FILE`] in its data directory, else its id.
+//! A name may hold any letters (either case), digits, spaces and punctuation
+//! ([`workspace_name_error`]).
 //! Renaming writes that file and moves nothing, so a running hub, its threads, sessions,
 //! worktrees and the TUIs on it keep going.
 //!
@@ -32,7 +36,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context};
 
-use crate::paths::{workspace_name_error, Paths, DEFAULT_WORKSPACE};
+use crate::paths::{workspace_id_error, workspace_name_error, Paths, DEFAULT_WORKSPACE};
 
 /// The file in a workspace's data directory that holds its name, when it was renamed.
 pub const NAME_FILE: &str = "workspace-name";
@@ -154,7 +158,7 @@ impl Paths {
     /// else the root slot unless it was removed. `None`: there is none.
     pub fn default_id(&self) -> Option<String> {
         let root = self.root();
-        if let Some(id) = read_name(&root.data_dir.join(DEFAULT_FILE)) {
+        if let Some(id) = read_id(&root.data_dir.join(DEFAULT_FILE)) {
             if id != DEFAULT_WORKSPACE {
                 if root.workspace(&id).is_ok_and(|p| p.exists()) {
                     return Some(id);
@@ -166,9 +170,10 @@ impl Paths {
         (!root.root_removed()).then(|| DEFAULT_WORKSPACE.to_string())
     }
 
-    /// The paths of the workspace `selector` names in this root: the one so named, else the
-    /// one with that id ([`crate::workspaces`]). One that names none gives the paths it would
-    /// have as an id, which do not exist ([`Paths::exists`]). Fails on a selector that is no
+    /// The paths of the workspace `selector` names in this root: the one with that id, else
+    /// the one so named ([`crate::workspaces`]). One that names none gives the paths it would
+    /// have as an id, which do not exist ([`Paths::exists`]); one that names none and is no
+    /// valid id fails, saying there is no such workspace. Fails on a selector that is no
     /// valid name.
     pub fn find_workspace(&self, selector: &str) -> anyhow::Result<Paths> {
         if let Some(why) = workspace_name_error(selector) {
@@ -178,9 +183,12 @@ impl Paths {
         if selector == DEFAULT_WORKSPACE {
             return Ok(root);
         }
-        let by_id = root.workspace(selector)?;
-        if by_id.data_dir.is_dir() {
-            return Ok(by_id);
+        let by_id = match workspace_id_error(selector) {
+            None => Some(root.workspace(selector)?),
+            Some(_) => None,
+        };
+        if let Some(by_id) = by_id.as_ref().filter(|p| p.data_dir.is_dir()) {
+            return Ok(by_id.clone());
         }
         if !root.root_removed() && root.display_name() == selector {
             return Ok(root);
@@ -191,7 +199,7 @@ impl Paths {
                 return Ok(p);
             }
         }
-        Ok(by_id)
+        by_id.ok_or_else(|| anyhow!("there is no workspace {selector} (`twr ws` lists them)"))
     }
 
     /// The paths of the workspace whose id is `id`, while it exists: by id alone, never a
@@ -219,6 +227,11 @@ fn read_name(file: &Path) -> Option<String> {
     workspace_name_error(name)
         .is_none()
         .then(|| name.to_string())
+}
+
+/// An id read from `file` (its first line, trimmed), when it is a valid workspace id.
+fn read_id(file: &Path) -> Option<String> {
+    read_name(file).filter(|id| workspace_id_error(id).is_none())
 }
 
 /// Writes `text` to `path` whole or not at all: to a private temporary file beside it, then
@@ -552,22 +565,26 @@ pub fn on_registry_wait(hook: impl Fn() + Send + Sync + 'static) {
 
 /// Why `name` can't be the name of workspace `own` (an id; `None`: a new workspace) in the
 /// workspaces `all`: not a valid name, `default` for another than the root slot, or another
-/// workspace's name or id. `None` when it can.
+/// workspace's name or id, in any case (`Work` beside `work` would be told apart by case
+/// alone). `None` when it can.
 pub fn name_conflict(all: &[Entry], own: Option<&str>, name: &str) -> Option<String> {
     if let Some(why) = workspace_name_error(name) {
         return Some(why);
     }
+    let same = |other: &str| other.to_lowercase() == name.to_lowercase();
     for e in all {
         if Some(e.id.as_str()) == own {
             continue;
         }
-        if e.name == name {
+        if same(&e.name) {
+            let name = &e.name;
             return Some(match own {
                 None => format!("workspace {name} already exists"),
                 Some(_) => format!("there is a workspace {name} already (`twr ws` lists them)"),
             });
         }
-        if e.id == name {
+        if same(&e.id) {
+            let name = &e.id;
             return Some(format!(
                 "{name} is the original name of workspace {}, which it still answers to: \
                  pick another name (or rename {} back to {name})",
@@ -624,7 +641,8 @@ pub struct Created {
 }
 
 /// Creates workspace `name` in `root`, under the registry lock: a data directory of its own
-/// (private, like every data directory) named `name`, its id; or, for `default`, the root
+/// (private, like every data directory) named by its id ([`new_id`]: `name` when that is a
+/// valid id, else one made from it, with `name` kept as its name); or, for `default`, the root
 /// slot again once it was removed (what its removal left half done is removed first). The
 /// first workspace made while there is no default becomes the default. What removals no
 /// longer running left set aside ([`stale_asides`]), and what `default`'s own removal left,
@@ -689,11 +707,12 @@ fn create_locked(root: &Paths, name: &str, asides: &mut Vec<PathBuf>) -> anyhow:
     if let Some(why) = name_conflict(&all, None, name) {
         bail!(why);
     }
-    let ws = root.workspace(name)?;
+    let id = new_id(&root, &all, name);
+    let ws = root.workspace(&id)?;
     crate::paths::check_socket_path(&ws.socket)?;
     // A record of the default naming this id is left from a workspace that went (a removal cut
     // short): the new one does not become the default by it.
-    forget_default(&root, name).context("updating the default workspace")?;
+    forget_default(&root, &id).context("updating the default workspace")?;
     crate::paths::ensure_private_dir(&root.workspaces_dir())?;
     match std::fs::DirBuilder::new().mode(0o700).create(&ws.data_dir) {
         Ok(()) => {}
@@ -702,10 +721,19 @@ fn create_locked(root: &Paths, name: &str, asides: &mut Vec<PathBuf>) -> anyhow:
         }
         Err(e) => return Err(e).with_context(|| format!("creating {}", ws.data_dir.display())),
     }
+    // Its name, when that is not its id: written before anything lists it, so it is never
+    // shown by its id alone.
+    if id != name {
+        let file = ws.data_dir.join(NAME_FILE);
+        if let Err(e) = write_atomic(&file, &format!("{name}\n")) {
+            let _ = std::fs::remove_dir_all(&ws.data_dir);
+            return Err(e).with_context(|| format!("writing {}", file.display()));
+        }
+    }
     new_generation(&ws)?;
     let made_default = root.default_id().is_none();
     if made_default {
-        write_atomic(&root.data_dir.join(DEFAULT_FILE), &format!("{name}\n"))
+        write_atomic(&root.data_dir.join(DEFAULT_FILE), &format!("{id}\n"))
             .with_context(|| "recording the default workspace")?;
     }
     Ok(Created {
@@ -713,6 +741,37 @@ fn create_locked(root: &Paths, name: &str, asides: &mut Vec<PathBuf>) -> anyhow:
         root_slot: false,
         made_default,
     })
+}
+
+/// The id a new workspace named `name` gets among the workspaces `all` of `root`: `name`
+/// itself when it is a valid id (its conflicts were refused already, [`name_conflict`]); else
+/// [`crate::paths::id_for_name`]'s, with `-2`, `-3`... when that is another workspace's id or
+/// name, `default`, or a directory or file already in the workspaces' directory.
+fn new_id(root: &Paths, all: &[Entry], name: &str) -> String {
+    if workspace_id_error(name).is_none() {
+        return name.to_string();
+    }
+    let base = crate::paths::id_for_name(name);
+    let taken = |id: &str| {
+        id == DEFAULT_WORKSPACE
+            || all
+                .iter()
+                .any(|e| e.id == id || e.name.to_lowercase() == id)
+            || std::fs::symlink_metadata(root.workspaces_dir().join(id)).is_ok()
+    };
+    if !taken(&base) {
+        return base;
+    }
+    for n in 2.. {
+        let suffix = format!("-{n}");
+        let mut stem = base.clone();
+        stem.truncate(crate::paths::MAX_WORKSPACE_ID - suffix.len());
+        let id = format!("{}{suffix}", stem.trim_end_matches('-'));
+        if workspace_id_error(&id).is_none() && !taken(&id) {
+            return id;
+        }
+    }
+    unreachable!("some numbered id is free")
 }
 
 /// What the root slot's removal left in the root's data directory when it stopped half way
@@ -1067,7 +1126,7 @@ fn set_default_found(
 /// default by surprise. The default is then the root slot, when it exists.
 pub fn forget_default(root: &Paths, id: &str) -> std::io::Result<()> {
     let file = root.root().data_dir.join(DEFAULT_FILE);
-    if read_name(&file).as_deref() == Some(id) {
+    if read_id(&file).as_deref() == Some(id) {
         match std::fs::remove_file(&file) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1157,7 +1216,9 @@ mod tests {
         create(&root, "a").unwrap();
         create(&root, "b").unwrap();
         assert!(rename(&root, "a", "b").is_err());
-        assert!(rename(&root, "a", "Bad").is_err());
+        // Nor told apart by case alone.
+        assert!(rename(&root, "a", "B").is_err());
+        assert!(rename(&root, "a", "-bad").is_err());
         assert!(rename(&root, "a", "a").is_err());
         assert!(rename(&root, "nope", "c").is_err());
         rename(&root, "a", "c").unwrap();
@@ -1447,7 +1508,41 @@ mod tests {
     fn an_unreadable_or_invalid_name_file_shows_the_id() {
         let (_d, root) = home();
         let a = create(&root, "a").unwrap().paths;
-        std::fs::write(a.data_dir.join(NAME_FILE), "Not A Name\n").unwrap();
+        std::fs::write(a.data_dir.join(NAME_FILE), "-not a name\n").unwrap();
         assert_eq!(a.display_name(), "a");
+    }
+
+    /// A name that is no id (capitals, spaces, punctuation) is kept as the name of a
+    /// workspace whose id is made from it, unique among every name and id; either selects it.
+    #[test]
+    fn a_name_that_is_no_id_gets_an_id_made_from_it() {
+        let (_d, root) = home();
+        let made = create(&root, "My Project").unwrap().paths;
+        assert_eq!(made.workspace_id(), "my-project");
+        assert_eq!(made.display_name(), "My Project");
+        assert_eq!(root.find_workspace("My Project").unwrap(), made);
+        assert_eq!(root.find_workspace("my-project").unwrap(), made);
+        // Its id is taken: another name that makes it gets the next one.
+        let other = create(&root, "My  project!").unwrap().paths;
+        assert_eq!(other.workspace_id(), "my-project-2");
+        assert_eq!(other.display_name(), "My  project!");
+        // Names differing in case alone, or naming another's id, are refused.
+        assert!(create(&root, "my project").is_err());
+        assert!(create(&root, "MY-PROJECT").is_err());
+        // A name taken by another's name makes no id of it either.
+        rename(&root, "My  project!", "client-x").unwrap();
+        let third = create(&root, "Client X").unwrap().paths;
+        assert_eq!(third.workspace_id(), "client-x-2");
+        // A name with nothing to make an id of.
+        let made = create(&root, "日本").unwrap().paths;
+        assert_eq!(made.workspace_id(), "workspace");
+        assert_eq!(made.display_name(), "日本");
+        let listed: Vec<String> = root
+            .workspaces()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(listed.contains(&"日本".to_string()), "{listed:?}");
     }
 }

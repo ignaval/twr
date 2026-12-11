@@ -731,14 +731,18 @@ impl AppState {
         if let Some(why) = workspace_name_error(name) {
             return Some(why);
         }
+        // In any case, as the registry has it: `Work` beside `work` is refused.
+        let same = |other: &str| other.to_lowercase() == name.to_lowercase();
         for t in self.tabs.iter().filter(|t| Some(t.name.as_str()) != own) {
-            if t.label == name {
+            if same(&t.label) {
+                let name = &t.label;
                 return Some(match own {
                     None => format!("workspace {name} already exists (/ws {name} switches)"),
                     Some(_) => format!("there is a workspace {name} already"),
                 });
             }
-            if t.name == name {
+            if same(&t.name) {
+                let name = &t.name;
                 return Some(format!(
                     "{name} is the original name of workspace {}, which it still answers to",
                     t.label
@@ -1930,8 +1934,18 @@ mod tests {
             st.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE)),
             switch("new-one", true)
         );
+        // A name that is no id is asked about the same (its id is made from it).
         let mut st = in_workspaces("default", &["default", "a"]);
-        assert!(st.switch_workspace("Bad").is_empty());
+        assert!(st.switch_workspace("My Project").is_empty());
+        assert!(st
+            .view
+            .confirm
+            .as_ref()
+            .unwrap()
+            .prompt
+            .contains("no workspace My Project: create it"));
+        let mut st = in_workspaces("default", &["default", "a"]);
+        assert!(st.switch_workspace("-bad").is_empty());
         assert!(st.view.confirm.is_none());
         assert!(st
             .view

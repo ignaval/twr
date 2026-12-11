@@ -1111,9 +1111,12 @@ enum WsCmd {
         #[arg(long, requires = "json")]
         detail: bool,
     },
-    /// Create a workspace (1-32 of [a-z0-9-], starting and ending with a letter or digit).
-    /// Its hub starts on first use: `twr -w <name>`. `default` makes the workspace in twr's
-    /// own data directory again once it was removed.
+    /// Create a workspace. Its name may hold letters in either case, digits, spaces and
+    /// punctuation (up to 64 characters); its id, which its data directory, socket and
+    /// branches are named by, is the name when that is 1-32 of [a-z0-9-], else one made from
+    /// it (`My Project`: `my-project`). Either selects it. Its hub starts on first use:
+    /// `twr -w <name>`. `default` makes the workspace in twr's own data directory again once
+    /// it was removed.
     New {
         /// The workspace's name.
         name: String,
@@ -8533,8 +8536,8 @@ fn renamed_line(r: &twr_core::workspaces::Renamed) -> String {
         format!("renamed workspace {} back to {}", r.from, r.to)
     } else {
         format!(
-            "renamed workspace {} to {}; nothing in it moved, and `-w {}`, its original name, \
-             still selects it",
+            "renamed workspace {} to {}; nothing in it moved, and `-w {}`, its id, still \
+             selects it",
             r.from, r.to, r.id
         )
     }
@@ -8769,13 +8772,16 @@ async fn ws_new(paths: &Paths, name: &str) -> anyhow::Result<()> {
 
 /// What `twr ws new` (and the TUI) says it made.
 fn created_line(name: &str, made: &twr_core::workspaces::Created) -> String {
+    let id = made.paths.workspace_id();
     let mut line = if made.root_slot {
         format!(
             "created workspace {name} again, in twr's own data directory (its hub serves the \
-             boxes and `hub.listen`); open it with `twr -w {name}`"
+             boxes and `hub.listen`); open it with `twr -w {id}`"
         )
+    } else if id == name {
+        format!("created workspace {name}; open it with `twr -w {id}`")
     } else {
-        format!("created workspace {name}; open it with `twr -w {name}`")
+        format!("created workspace {name} (id {id}); open it with `twr -w {id}`")
     };
     if made.made_default {
         line.push_str("; it is the default workspace (there was none): `twr` opens it");
@@ -9393,9 +9399,11 @@ fn trash_items(ws: &Paths) -> anyhow::Result<usize> {
 /// Why workspace `name` can't be removed with `threads` (by name) and `trash` deleted threads
 /// in its trash, and what to do first; `None` when it can.
 fn removal_refusal(name: &str, threads: &[String], trash: usize) -> Option<String> {
+    // As a shell takes it, in the commands shown (a name may hold spaces).
+    let w = twr_core::paths::sh_word(name);
     if !threads.is_empty() {
         return Some(format!(
-            "workspace {name} still has {} thread{} ({}): delete them first (`twr -w {name} \
+            "workspace {name} still has {} thread{} ({}): delete them first (`twr -w {w} \
              delete <thread>...`, with its hub running), then stop its hub",
             threads.len(),
             if threads.len() == 1 { "" } else { "s" },
@@ -9405,7 +9413,7 @@ fn removal_refusal(name: &str, threads: &[String], trash: usize) -> Option<Strin
     if trash > 0 {
         return Some(format!(
             "the trash of workspace {name} holds {trash} deleted thread{}, whose commits stay \
-             referenced in their repositories until purged: empty it first (`twr -w {name} \
+             referenced in their repositories until purged: empty it first (`twr -w {w} \
              trash empty --all`, with its hub running), then stop its hub",
             if trash == 1 { "" } else { "s" }
         ));
@@ -9469,9 +9477,8 @@ async fn remove_workspace_deferring(
         .as_ref()
         .map_or_else(|| ws.socket.clone(), |c| c.socket_path(&ws));
     let running = || {
-        anyhow!(
-            "the hub of workspace {name} is running: stop it first with `twr -w {name} hub stop`"
-        )
+        let w = twr_core::paths::sh_word(&name);
+        anyhow!("the hub of workspace {name} is running: stop it first with `twr -w {w} hub stop`")
     };
     if probe_hub(&socket).await? != Probe::Absent {
         return Err(running());
@@ -9507,9 +9514,10 @@ async fn remove_checked(
         }
         Consent::NoTerminal => bail!(
             "not removing workspace {name} without confirmation (no terminal to ask on). {}Run \
-             `twr ws rm {name} --yes` to remove it",
+             `twr ws rm {w} --yes` to remove it",
             ws_rm_listing(&checked.name, &checked.ws.data_dir, &checked.goes),
-            name = checked.name
+            name = checked.name,
+            w = twr_core::paths::sh_word(&checked.name)
         ),
     }
     tokio::task::spawn_blocking(move || checked.remove()).await?
@@ -9561,9 +9569,8 @@ fn check_locked(
     registry: twr_core::workspaces::RegistryLock,
 ) -> anyhow::Result<CheckedRemoval> {
     let running = || {
-        anyhow!(
-            "the hub of workspace {name} is running: stop it first with `twr -w {name} hub stop`"
-        )
+        let w = twr_core::paths::sh_word(&name);
+        anyhow!("the hub of workspace {name} is running: stop it first with `twr -w {w} hub stop`")
     };
     // Again under the lock: removed, or renamed into another's name, meanwhile.
     if !ws.exists() || ws.display_name() != name {
@@ -9772,9 +9779,10 @@ fn runner_in_root_why(root: &Paths) -> Option<String> {
 /// Why workspace `name` can't be removed while messages are queued for its orchestrator:
 /// its next hub would send them.
 fn queued_why(name: &str) -> String {
+    let w = twr_core::paths::sh_word(name);
     format!(
         "messages are queued for the orchestrator of workspace {name}, which its next hub sends: \
-         start it (`twr -w {name}`) and let them run, or take them back, then remove the \
+         start it (`twr -w {w}`) and let them run, or take them back, then remove the \
          workspace"
     )
 }
@@ -9945,21 +9953,23 @@ fn log_schema_why(ws: &Paths) -> Option<String> {
 /// Why workspace `name` can't be removed while its log shows threads being made when its hub
 /// stopped, and how to end them.
 fn spawning_why(name: &str) -> String {
+    let w = twr_core::paths::sh_word(name);
     format!(
         "the log of workspace {name} shows threads being made when its hub stopped (a spawn \
-         that never finished): start its hub (`twr -w {name} hub`, then Ctrl-C; or open it with \
-         `twr -w {name}`), which ends them and says what they left, then remove the workspace"
+         that never finished): start its hub (`twr -w {w} hub`, then Ctrl-C; or open it with \
+         `twr -w {w}`), which ends them and says what they left, then remove the workspace"
     )
 }
 
 /// Why workspace `name` can't be removed while its log shows orchestrator work that never
 /// ended ([`ws_threads`]), and how to end it.
 fn unfinished_why(name: &str) -> String {
+    let w = twr_core::paths::sh_word(name);
     format!(
         "the log of workspace {name} shows its orchestrator's work that never ended (its hub \
          stopped without ending it, a crash say), whose processes may still run: start its hub \
-         (`twr -w {name} hub`, then Ctrl-C; or open it with `twr -w {name}` and stop it with \
-         `twr -w {name} hub stop`), which finds and ends them, then remove the workspace"
+         (`twr -w {w} hub`, then Ctrl-C; or open it with `twr -w {w}` and stop it with \
+         `twr -w {w} hub stop`), which finds and ends them, then remove the workspace"
     )
 }
 
@@ -10321,11 +10331,11 @@ impl twr_tui::Workspaces for TuiWorkspaces {
         })
     }
 
-    fn create(&self, name: &str) -> anyhow::Result<()> {
+    fn create(&self, name: &str) -> anyhow::Result<String> {
         // The TUI switches to it without waiting for what stale removals left to be deleted.
         let (asides, made) = create_workspace_deferring(&self.root, name);
         twr_core::workspaces::delete_asides_later(asides);
-        made.map(|_| ())
+        made.map(|m| m.paths.workspace_id().to_string())
     }
 
     fn rename(&self, id: &str, to: &str) -> anyhow::Result<String> {
@@ -10616,9 +10626,10 @@ fn stops_if_idle(hello: &Value) -> bool {
 
 /// Why the TUI can't stop workspace `name`'s hub for its removal: it is older than this twr.
 fn older_hub_why(name: &str) -> String {
+    let w = twr_core::paths::sh_word(name);
     format!(
         "its hub is older than this twr and can't be stopped safely from here: stop it with \
-         `twr -w {name} hub stop`, then delete it"
+         `twr -w {w} hub stop`, then delete it"
     )
 }
 

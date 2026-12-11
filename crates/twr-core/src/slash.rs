@@ -1534,7 +1534,8 @@ pub fn parse(line: &str) -> Result<Slash, String> {
         "/read" => parse_read(args, usage),
         "/ws" => match args {
             [new] if new == "new" => Ok(Slash::WsNew(None)),
-            [new, name] if new == "new" => Ok(Slash::WsNew(Some(name.clone()))),
+            // A name may hold spaces: the words after `new` are one (quoted, or not).
+            [new, name @ ..] if new == "new" => Ok(Slash::WsNew(Some(name.join(" ")))),
             [menu] if menu == "menu" => Ok(Slash::WsMenu(None)),
             [menu, name] if menu == "menu" => Ok(Slash::WsMenu(Some(name.clone()))),
             [rename, to] if rename == "rename" => Ok(Slash::WsRename(None, to.clone())),
@@ -3056,6 +3057,14 @@ mod tests {
         assert!(parse("/settings x").is_err());
         assert_eq!(parse("/ws new"), Ok(Slash::WsNew(None)));
         assert_eq!(parse("/ws new api"), Ok(Slash::WsNew(Some("api".into()))));
+        assert_eq!(
+            parse("/ws new My Project"),
+            Ok(Slash::WsNew(Some("My Project".into())))
+        );
+        assert_eq!(
+            parse("/ws new 'My  Project'"),
+            Ok(Slash::WsNew(Some("My  Project".into())))
+        );
         assert_eq!(parse("/ws api"), Ok(Slash::Ws(Some("api".into()))));
         assert_eq!(parse("/ws menu"), Ok(Slash::WsMenu(None)));
         assert_eq!(parse("/ws menu api"), Ok(Slash::WsMenu(Some("api".into()))));

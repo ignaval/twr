@@ -830,7 +830,8 @@ mod tests {
         assert!(text(&mut st, DESK).contains("name: acme"));
         for (bad, why) in [
             ("scratch", "there is a workspace scratch already"),
-            ("Bad", "invalid workspace name"),
+            ("-bad", "invalid workspace name"),
+            ("Scratch", "there is a workspace scratch already"),
             ("default", "there is a workspace default already"),
         ] {
             st.handle_key(crate::app::tests::ctrl('u'));

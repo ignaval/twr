@@ -46,12 +46,13 @@ export function orchestratorChange(
  * runtime, switched with a handoff to another), a fresh conversation, its access, and
  * whether it starts with the hub. A device without `admin` (one connected to a remote hub
  * with operate) gets the model and effort on the runtime it runs, which `thread.set_model`
- * changes for it as for the local app; switching, a fresh conversation, the access and the
- * config file's settings stay admin's. */
+ * changes for it as for the local app, and chooses the first one (before it starts);
+ * switching, a fresh conversation, the access and the config file's settings stay admin's. */
 export function OrchestratorSettings({
   rpc,
   action,
   admin = true,
+  operate = admin,
   show,
   reload,
   loaded,
@@ -65,6 +66,8 @@ export function OrchestratorSettings({
   /** This device may switch the orchestrator, reset it, change its access and the config
    * file (its `admin` scope; the local app always may). */
   admin?: boolean;
+  /** This device may choose the first orchestrator (`operate`; `admin` without it too). */
+  operate?: boolean;
   /** `orchestrator.show`, if read. */
   show?: Json;
   /** Read `orchestrator.show` again. */
@@ -101,7 +104,8 @@ export function OrchestratorSettings({
   if (runtime && !runtimes.includes(runtime)) runtimes.push(runtime);
   const efforts = effortChoices(show?.models, runtime);
   // No orchestrator yet (it starts with the first message): what to start is a switch,
-  // admin's; a device without admin changes its model and effort once it runs.
+  // admin's, or with operate the first one's choice (Choose your orchestrator); a device
+  // without admin changes its model and effort once it runs.
   const notStarted = !admin && Boolean(show) && !show?.thread;
   const plan = orchestratorChange(show, runtime, model, effort);
   const apply = () => {
@@ -142,10 +146,19 @@ export function OrchestratorSettings({
           : "The agent you talk to. A model or effort changes in place. Switching its runtime, a fresh conversation and its access need a device with admin access."}
       </p>
       {notStarted && (
-        <p className="muted">
-          It hasn't started yet: it starts with your first message. Its model
-          and effort can be changed here once it runs.
-        </p>
+        <>
+          <p className="muted">
+            It hasn't started yet: it starts with your first message. Its model
+            and effort can be changed here once it runs.
+          </p>
+          {operate && (
+            <div className="manager-actions">
+              <button onClick={() => action("orch")}>
+                Choose your orchestrator…
+              </button>
+            </div>
+          )}
+        </>
       )}
       {show && runtimes.length > 0 && !notStarted && (
         <div className="orchestrator-pick">

@@ -854,6 +854,40 @@ async fn only_users_switch_and_only_to_runtimes_that_attach_mcp() {
     hub.shutdown().await;
 }
 
+/// `orchestrator.use` `first`: the workspace's first orchestrator only. Chosen while there is
+/// none; refused (`conflict`) once there is one, which it never replaces.
+#[tokio::test]
+async fn a_first_choice_never_replaces_an_orchestrator() {
+    let env = Env::new();
+    let hub = env.hub().await;
+    let first = || SwitchOptions {
+        first: true,
+        ..quick()
+    };
+    assert!(hub.orchestrator_thread().is_none());
+    let r = hub
+        .use_orchestrator("codex", Some("o5"), first(), &tui())
+        .await
+        .unwrap();
+    assert_eq!(r["runtime"], "codex");
+    let chosen = hub.orchestrator_thread().unwrap();
+    let e = hub
+        .use_orchestrator("claude-code", None, first(), &tui())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::CONFLICT, "{}", e.message);
+    assert!(
+        e.message.contains("has an orchestrator already"),
+        "{}",
+        e.message
+    );
+    assert_eq!(hub.orchestrator_thread().unwrap(), chosen);
+    // A switch (without `first`) still replaces it.
+    let r = switch(&hub, "claude-code", None, quick()).await;
+    assert_ne!(r["thread"].as_str().unwrap(), chosen);
+    hub.shutdown().await;
+}
+
 /// A switch's own reasoning effort (`orchestrator.use` `effort`) starts the new orchestrator
 /// with it, in its runtime's spelling, and the result says it; one the runtime does not take
 /// is refused before anything happens; the next switch without one gets the runtime's
@@ -1170,6 +1204,7 @@ async fn a_busy_orchestrator_is_waited_for_then_skipped() {
         summary: true,
         wait: Duration::from_millis(400),
         effort: None,
+        first: false,
     };
     let started = std::time::Instant::now();
     let user = tui();
@@ -1250,6 +1285,7 @@ async fn a_handoff_summary_waits_for_background_work_then_stops_it_on_timeout() 
                 summary: true,
                 wait: Duration::from_millis(100),
                 effort: None,
+                first: false,
             },
             &tui(),
         )

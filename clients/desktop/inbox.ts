@@ -1,5 +1,5 @@
 import type { InboxSource } from "../shared/types";
-import { workspaceSchema } from "./validation";
+import { workspaceIdSchema } from "./validation";
 interface Reader {
   call(method: string, params?: any): Promise<any>;
   close(): void;
@@ -87,7 +87,7 @@ export async function localInboxSources(
   const listing = new Map<string, any>();
   for (const value of workspaces)
     listing.set(
-      workspaceSchema.parse(
+      workspaceIdSchema.parse(
         typeof value === "string" ? value : value?.id || value?.name,
       ),
       value,

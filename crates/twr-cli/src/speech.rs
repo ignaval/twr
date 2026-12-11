@@ -100,7 +100,7 @@ pub fn workspace_sockets(
     let mut out = Vec::new();
     for name in wanted {
         if name != DEFAULT_WORKSPACE {
-            if let Some(e) = twr_core::paths::workspace_name_error(&name) {
+            if let Some(e) = twr_core::paths::workspace_id_error(&name) {
                 anyhow::bail!("{e}");
             }
         }
