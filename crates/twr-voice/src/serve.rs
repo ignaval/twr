@@ -14,7 +14,7 @@
 //! ## Protocol
 //!
 //! One JSON object per line on stdin and on stdout. The first line out is
-//! `{"type":"ready","protocol":1,"features":["local_only"]}` (`features`: what requests may ask
+//! `{"type":"ready","protocol":1,"features":["local_only", "adaptive"]}` (`features`: what requests may ask
 //! beyond protocol 1; an older `twr` names none, and ignores `local_only`). Requests carry an `id` (any JSON value) echoed in their
 //! answer; answers may come out of order. At most [`MAX_IN_FLIGHT`] are answered at once, and
 //! only a few answers wait for stdout to be read: past that the next request waits in stdin.
@@ -28,6 +28,10 @@
 //!   request is taken keeps the audio on this machine (`whisper`); with another (a `command`,
 //!   which may send it anywhere) it answers `{"id":1,"error":"... not local ..."}` and runs
 //!   nothing, as `twr voice transcribe --local-only` does.
+//!   With the advertised `adaptive` feature, local manual requests may set
+//!   `"adaptive":true` plus `"local_only":true` for Small followed by optional Turbo.
+//!   `"preview":true` limits this to Small. A `via` of `withheld` means the models
+//!   disagreed and the empty result must not be dispatched or retried.
 //! - `{"id":2,"op":"warm"}`: starts the server now (a host calls it when it starts
 //!   listening) and answers once it is ready, or can't be: `{"id":2,"warm":true}`, or
 //!   `{"id":2,"warm":false,"reason":"..."}`.
@@ -84,7 +88,7 @@
 //! runs out of time after the server did is noted as taking at least what it had, and the
 //! server too: the next recording is not split the same way.
 //!
-//! It is used only where `twr voice transcribe` shows whisper its whole 30-second window:
+//! By default it is used only where `twr voice transcribe` shows whisper its whole 30-second window:
 //! with `[voice] language = "auto"` (and never asked for a smaller one). With a language
 //! named, the CLI and its window fitted to each recording (`-ac`, [`engine::audio_context`])
 //! are kept. whisper-server takes `audio_ctx` per request, but in whisper.cpp 1.9.5 what it
@@ -200,6 +204,9 @@ pub struct Options {
     pub startup: Duration,
     /// false: never a server, the CLI per recording (`--no-server`, for comparison).
     pub server: bool,
+    /// Experiment with the same whole server window even for a named language.
+    /// Never vary audio_ctx per request (see module docs).
+    pub warm_fixed: bool,
 }
 
 impl Default for Options {
@@ -208,6 +215,7 @@ impl Default for Options {
             idle: IDLE,
             startup: STARTUP,
             server: true,
+            warm_fixed: false,
         }
     }
 }
@@ -293,9 +301,12 @@ where
 {
     // Before any watchdog is spawned: the system must not reap one ([`Leader::signal`]).
     keep_zombies();
+    // Only adaptive manual requests can start the second server. Its idle
+    // shutdown, watchdog and inference time budget are independent.
+    let turbo = Arc::new(Warm::new(options.clone()));
     let warm = Arc::new(Warm::new(options));
     // Stops the server however this ends: answered, failed, or dropped (SIGTERM).
-    let _stop = StopOnDrop(warm.clone());
+    let _stop = [StopOnDrop(warm.clone()), StopOnDrop(turbo.clone())];
     let load = Arc::new(load);
     let (tx, mut rx) = mpsc::channel::<Value>(MAX_ANSWERS);
     // Told when output fails (its reader gone: a broken pipe), never when it ends answered.
@@ -325,9 +336,15 @@ where
         }
     };
     let _ = tx
-        .send(json!({"type": "ready", "protocol": PROTOCOL, "features": ["local_only"]}))
+        .send(
+            json!({"type": "ready", "protocol": PROTOCOL, "features": ["local_only", "adaptive"]}),
+        )
         .await;
-    let idle = tokio::spawn(warm.clone().idle_loop());
+    let first = warm.clone();
+    let second = turbo.clone();
+    let idle = tokio::spawn(async move {
+        tokio::join!(first.idle_loop(), second.idle_loop());
+    });
     let mut tasks = JoinSet::new();
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
     let mut input = BufReader::new(input);
@@ -379,8 +396,9 @@ where
                 }
             };
             let (warm, load, tx) = (warm.clone(), load.clone(), tx.clone());
+            let turbo = turbo.clone();
             tasks.spawn(async move {
-                let answer = answer(&warm, &*load, request).await;
+                let answer = answer(&warm, &turbo, &*load, request).await;
                 // The slot is held until the answer is queued for stdout.
                 let _ = tx.send(answer).await;
                 drop(slot);
@@ -402,7 +420,7 @@ where
     let drained = async {
         while tasks.join_next().await.is_some() {}
         idle.abort();
-        warm.stop_server().await;
+        tokio::join!(warm.stop_server(), turbo.stop_server());
         drop(tx);
         let _ = writer.await;
     };
@@ -414,7 +432,11 @@ where
 }
 
 /// [`run_until`]'s way out at once (`shutdown` resolved).
-async fn shut_down(idle: &tokio::task::JoinHandle<()>, tasks: &mut JoinSet<()>, stop: StopOnDrop) {
+async fn shut_down(
+    idle: &tokio::task::JoinHandle<()>,
+    tasks: &mut JoinSet<()>,
+    stop: [StopOnDrop; 2],
+) {
     // Each recognition dropped where it is (its CLI's group killed, its copy of the
     // recording removed), and waited for: aborted tasks are dropped on the runtime's
     // threads, which a process exiting now would not wait for.
@@ -428,7 +450,56 @@ fn trim(line: &[u8]) -> &[u8] {
     line.trim_ascii()
 }
 
-async fn answer<F>(warm: &Arc<Warm>, load: &F, request: Value) -> Value
+fn manual_model(setup: &Setup, name: &str) -> anyhow::Result<Setup> {
+    let spec = engine::MODELS
+        .iter()
+        .find(|m| m.name == name)
+        .context("Unknown manual model")?;
+    let mut selected = setup.clone();
+    selected.voice.model = selected
+        .data_dir
+        .join(spec.path)
+        .to_string_lossy()
+        .into_owned();
+    selected.voice.language = "auto".to_string();
+    Ok(selected)
+}
+
+async fn adaptive(
+    warm: &Arc<Warm>,
+    turbo: &Arc<Warm>,
+    setup: &Setup,
+    wav: &[u8],
+    hint: &[String],
+    preview: bool,
+) -> anyhow::Result<(String, &'static str)> {
+    use crate::adaptive::{choose, retry, Choice};
+    // Respect a changed engine even between the preview and the final.
+    engine::require_local(&engine::resolve(
+        &setup.voice,
+        &setup.data_dir,
+        setup.path.as_deref(),
+    )?)?;
+    let small = manual_model(setup, "small")?;
+    let large = manual_model(setup, "large-v3-turbo-q5_0")?;
+    for config in [&small, &large] {
+        if !Path::new(&config.voice.model).is_file() {
+            bail!("Install Small and Turbo before enabling adaptive recognition.")
+        }
+    }
+    let (first, _) = warm.transcribe(&small, wav, hint, true).await?;
+    if preview || !retry(&first) {
+        return Ok((first, "small"));
+    }
+    let (second, _) = turbo.transcribe(&large, wav, hint, true).await?;
+    Ok(match choose(&first, &second) {
+        Choice::Small => (first, "checked-small"),
+        Choice::Turbo => (second, "checked-turbo"),
+        Choice::Withhold => (String::new(), "withheld"),
+    })
+}
+
+async fn answer<F>(warm: &Arc<Warm>, turbo: &Arc<Warm>, load: &F, request: Value) -> Value
 where
     F: Fn() -> anyhow::Result<Setup>,
 {
@@ -450,7 +521,20 @@ where
                     _ => Vec::new(),
                 };
                 let local_only = request.get("local_only").and_then(Value::as_bool) == Some(true);
-                warm.transcribe(&load()?, &wav, &hint, local_only).await
+                let setup = load()?;
+                if request.get("adaptive") == Some(&Value::Bool(true)) {
+                    if !local_only {
+                        bail!("Adaptive recognition requires local_only")
+                    }
+                    let preview = request.get("preview") == Some(&Value::Bool(true));
+                    return tokio::time::timeout(
+                        Duration::from_secs(setup.voice.timeout_secs),
+                        adaptive(warm, turbo, &setup, &wav, &hint, preview),
+                    )
+                    .await
+                    .context("Adaptive recognition timed out")?;
+                }
+                warm.transcribe(&setup, &wav, &hint, local_only).await
             }
             .await;
             match result {
@@ -902,7 +986,7 @@ impl Warm {
         if !self.options.server {
             return Err("no server (--no-server)".into());
         }
-        if language != "auto" {
+        if language != "auto" && !self.options.warm_fixed {
             return Err(format!(
                 "with [voice] language = {language:?}, whisper-cli's window fitted to each \
                  recording is used (docs/voice.md)"
@@ -1343,7 +1427,7 @@ impl Warm {
         let mut missed: Option<Duration> = None;
         if let (Kind::Whisper { language, .. }, Ok(key)) = (&kind, self.key(&kind)) {
             self.touch();
-            let server = if whole(language) {
+            let server = if self.options.warm_fixed || whole(language) {
                 paced = Some(key.clone());
                 // Only when the time can be shared: else the CLI has it all, as `transcribe`.
                 split_fits(rec.seconds, timeout, self.pace(&key))
@@ -2196,7 +2280,7 @@ mod tests {
         let mut c = Client::start(move || r.setup(), Options::default());
         assert_eq!(
             c.next().await,
-            json!({"type": "ready", "protocol": 1, "features": ["local_only"]})
+            json!({"type": "ready", "protocol": 1, "features": ["local_only", "adaptive"]})
         );
         c.send(json!({"id": "w", "op": "warm"})).await;
         let args = rig.wait_server_args().await;
@@ -3113,6 +3197,37 @@ mod tests {
         assert!(gone(first).await, "the old model's server is stopped");
         let args = rig.wait_server_args().await;
         assert_eq!(arg(&args, "-m"), other.to_str().unwrap());
+        drop(c.tx);
+        c.done.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn fixed_language_experiment_keeps_one_whole_window() {
+        let rig = Arc::new(Rig::new(true));
+        let r = rig.clone();
+        let mut c = Client::start(
+            move || {
+                let mut setup = r.setup();
+                setup.voice.language = "es".into();
+                setup
+            },
+            Options {
+                warm_fixed: true,
+                ..Default::default()
+            },
+        );
+        c.next().await;
+        c.send(json!({"id": 0, "op": "warm"})).await;
+        let args = rig.wait_server_args().await;
+        let mut got = fake_server(&args, |_| (200, r#"{"text":"hola"}"#.into())).await;
+        assert_eq!(c.next().await["warm"], true);
+        assert_eq!(
+            c.transcribe(1, &speech(), json!([])).await["via"],
+            "whisper-server"
+        );
+        let request = got.recv().await.unwrap();
+        assert_eq!(field(&request, "language"), "es");
+        assert_eq!(field(&request, "audio_ctx"), "0");
         drop(c.tx);
         c.done.await.unwrap().unwrap();
     }

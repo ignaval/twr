@@ -4,6 +4,8 @@
 // voice mode can pause it the moment the user talks. The renderer records; no audio leaves
 // this computer unless `[voice] engine = "command"` sends it somewhere.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { corrections } from "./voiceMemory";
+import { manualWords, isVoiceWord } from "../shared/voiceWords";
 import { hostname } from "node:os";
 import { z } from "zod";
 import type { DesktopEvent } from "../shared/types";
@@ -47,9 +49,7 @@ export const recordingSchema = z
   .refine((b) => b.byteLength > 44 && b.byteLength <= MAX_RECORDING, {
     message: "The recording is empty or longer than two minutes",
   });
-export const hintSchema = z
-  .array(z.string().regex(/^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$/))
-  .max(64);
+export const hintSchema = z.array(z.string().refine(isVoiceWord)).max(64);
 /**
  * `DesktopVoice.transcribe`'s options. `localOnly`: recognized only by a recognizer that keeps
  * the audio on this computer, as `[voice]` names it when `twr` takes the recording (not as
@@ -58,7 +58,10 @@ export const hintSchema = z
  * finished saying: `createWebCapture`'s `{ speculative: true }`.
  */
 export const transcribeOptionsSchema = z
-  .object({ localOnly: z.boolean().optional() })
+  .object({
+    localOnly: z.boolean().optional(),
+    manual: z.enum(["local", "adaptive", "preview"]).optional(),
+  })
   .optional();
 export type TranscribeHostOptions = z.infer<typeof transcribeOptionsSchema>;
 
@@ -275,6 +278,7 @@ interface ServeAnswer {
   id?: unknown;
   type?: unknown;
   features?: unknown;
+  via?: unknown;
   text?: unknown;
   error?: unknown;
   warm?: unknown;
@@ -396,6 +400,25 @@ export class DesktopVoice {
     };
   }
 
+  private pairSetup?: Promise<void>;
+  async installPair() {
+    this.pairSetup ??= (async () => {
+      for (const name of ["small", "large-v3-turbo-q5_0"]) {
+        const run = await runWithInput(
+          this.twr(),
+          ["voice", "setup", "--model", name],
+          undefined,
+          this.env(),
+          SETUP_TIMEOUT,
+        );
+        if (run.code !== 0) throw new Error(cliError(run));
+      }
+    })().finally(() => {
+      this.pairSetup = undefined;
+    });
+    return this.pairSetup;
+  }
+
   /** Downloads the default model (`twr voice setup`), then says what is there now. */
   async setup() {
     this.setupRun ??= runWithInput(
@@ -437,21 +460,36 @@ export class DesktopVoice {
    */
   async transcribe(recording: unknown, hint: unknown, options?: unknown) {
     const wav = recordingSchema.parse(recording);
-    const words = hintSchema.parse(hint);
-    const localOnly =
-      transcribeOptionsSchema.parse(options)?.localOnly === true;
+    let words = hintSchema.parse(hint);
+    const opts = transcribeOptionsSchema.parse(options);
+    const localOnly = !!opts?.manual || opts?.localOnly === true;
+    const adaptive = opts?.manual === "adaptive" || opts?.manual === "preview";
+    if (opts?.manual) {
+      // Manual capture only. A corrupt preference must not disable dictation.
+      try {
+        const learned = corrections();
+        if (learned.length) words = manualWords([...learned, ...words], 34);
+      } catch {
+        /* the editor reports read errors */
+      }
+    }
     const serve = this.startServe();
     if (
       serve &&
       (await this.waitReady(serve)) &&
       (!localOnly || serve.features.includes("local_only"))
     ) {
+      if (adaptive && !serve.features.includes("adaptive"))
+        throw new Error("Update TWR to enable adaptive recognition.");
       const answer = await this.request(
         serve,
         {
           op: "transcribe",
           wav: Buffer.from(wav).toString("base64"),
           hint: words,
+          ...(adaptive
+            ? { adaptive: true, preview: opts?.manual === "preview" }
+            : {}),
           ...(localOnly ? { local_only: true } : {}),
         },
         this.options.transcribeTimeout ?? TRANSCRIBE_TIMEOUT,
@@ -462,9 +500,17 @@ export class DesktopVoice {
       // is the CLI's (or the recording's).
       if (answer) {
         if (typeof answer.error === "string") throw new Error(answer.error);
+        if (answer.via === "withheld")
+          throw new Error(
+            "The local recognizers disagreed about the command. Nothing sent. Please repeat.",
+          );
         return { text: typeof answer.text === "string" ? answer.text : "" };
       }
     }
+    if (adaptive)
+      throw new Error(
+        "Adaptive recognition is unavailable. Check the local TWR engine.",
+      );
     return this.transcribeOnce(wav, words, localOnly);
   }
 

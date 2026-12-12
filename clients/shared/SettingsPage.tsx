@@ -33,9 +33,16 @@ import {
   type SettingsTab,
 } from "./settingsModel";
 import { ThreadDefaults, type SaveContext } from "./ThreadDefaults";
+import { CloudDictation } from "./CloudDictation";
+import { SpeechCorrections } from "./SpeechCorrections";
 import { Toggle } from "./Toggle";
 import type { Json } from "./types";
-import type { NativePhone, PhoneCapabilities } from "./voice";
+import {
+  dictationPreferences,
+  vocabularySummary,
+  type NativePhone,
+  type PhoneCapabilities,
+} from "./voice";
 import { DataView, Spinner } from "./ui";
 import "./settings.css";
 
@@ -213,6 +220,9 @@ export function Settings({
         {hostApi.readAloudVoices && (
           <ReadAloudVoiceOptions voices={hostApi.readAloudVoices} />
         )}
+        {hostApi.voiceStatus && !hostApi.nativeVoice && (
+          <DictationOptions fail={fail} />
+        )}
         {hostApi.voiceStatus && <HandsFreeOptions fail={fail} />}
         {hostApi.nativeVoice?.phone && (
           <BackgroundVoiceOptions
@@ -341,6 +351,108 @@ function AccessibilityOptions() {
           setReader(on);
           setTerminalScreenReader(on);
         }}
+      />
+    </section>
+  );
+}
+
+function DictationOptions({ fail }: { fail: (error: unknown) => void }) {
+  const [prefs, setPrefs] = useState(dictationPreferences);
+  const host = useHostAPI();
+  const [local, setLocal] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void host.voiceStatus?.().then(
+      (s) => {
+        if (live) setLocal(s.local === true);
+      },
+      () => {
+        if (live) setLocal(false);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [host]);
+  const [preparing, setPreparing] = useState(false);
+  const [installed, setInstalled] = useState(false);
+  function save(key: keyof typeof prefs, value: string | boolean) {
+    try {
+      window.localStorage.setItem(
+        "speech." + key,
+        typeof value === "string" ? value : value ? "1" : "0",
+      );
+      setPrefs({ ...prefs, [key]: value });
+    } catch (error) {
+      fail(error);
+    }
+  }
+  return (
+    <section className="settings-section">
+      {host.voiceCloud && (
+        <CloudDictation api={host.voiceCloud} local={local} />
+      )}
+      <h2>Local recognition</h2>
+      {host.voicePair && (
+        <>
+          <Toggle
+            label="Check manual dictation with Small and Turbo"
+            checked={prefs.adaptive}
+            detail="Experimental. Detect English and Spanish automatically. A second pass can add delay. If the models disagree about a protected term, repeat the command."
+            onChange={(on) => save("adaptive", on)}
+          />
+          <button
+            type="button"
+            disabled={preparing || installed}
+            onClick={async () => {
+              setPreparing(true);
+              try {
+                await host.voicePair!();
+                setInstalled(true);
+              } catch (err) {
+                fail(err instanceof Error ? err.message : String(err));
+              } finally {
+                setPreparing(false);
+              }
+            }}
+          >
+            {preparing
+              ? "Preparing models…"
+              : installed
+                ? "Models ready"
+                : "Install Small and Turbo · up to 1.06 GB"}
+          </button>
+          <p className="muted">
+            Install both before enabling. Your current model still handles
+            hands-free speech.
+          </p>
+        </>
+      )}
+      {host.voiceCorrections && (
+        <SpeechCorrections edit={host.voiceCorrections} />
+      )}
+      <label>
+        Words for push-to-talk
+        <input
+          maxLength={512}
+          spellCheck={false}
+          value={prefs.vocabulary}
+          placeholder="TWR, Dilo, audio.ts"
+          onChange={(event) => save("vocabulary", event.target.value)}
+        />
+      </label>
+      <p className="muted">
+        Add up to ten names or filenames, separated by commas. Accents like ñ
+        and é are supported. Stored on this computer.
+      </p>
+      <p className="muted" aria-live="polite">
+        {vocabularySummary(prefs.vocabulary)}
+      </p>
+      <Toggle
+        label="Adapt pauses to what I say"
+        checked={prefs.quick}
+        detail="Experimental. Hands-free can send short questions after 1.5 seconds of quiet and wait at least 3.2 seconds after unfinished phrases like “until”. Off during spoken approvals."
+        onChange={(value) => save("quick", value)}
       />
     </section>
   );

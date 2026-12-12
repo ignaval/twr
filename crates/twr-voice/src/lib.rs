@@ -17,6 +17,7 @@
 //! (whisper.cpp) or the program's stdin (`command`), never an argument a user's words reach.
 //! Each runs in a process group of its own, killed whole on a timeout.
 
+mod adaptive;
 pub mod engine;
 pub mod serve;
 pub mod text;

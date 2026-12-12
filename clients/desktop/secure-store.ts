@@ -1,6 +1,6 @@
 import { safeStorage } from "electron";
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 
@@ -41,6 +41,9 @@ export class SecureStore {
       throw new Error(
         "Encrypted storage needs an unlocked system keychain. Enable a keyring to save hubs or offline history.",
       );
+  }
+  has(key: string) {
+    return existsSync(this.location(key));
   }
   private location(key: string) {
     if (!key || Buffer.byteLength(key) > 512 || /[\x00-\x1f]/.test(key))

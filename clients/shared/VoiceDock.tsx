@@ -1,3 +1,4 @@
+import { cloudLabels, type CloudNotice } from "./cloudSpeech";
 // The voice dock (docs/voice.md, docs/read-aloud.md), for talking to the orchestrator and
 // hearing it, folded into the message box (Composer's places, `slots`): its orb, right before
 // Send, is push to talk (click to talk and click again, or hold it and let go); its tools
@@ -5,7 +6,7 @@
 // and the voice settings; a row at the box's foot says what voice does while it does
 // something. While this device reads a reply aloud the row and the orb are Quiet (and so is
 // Space, outside fields and controls).
-// Recognition and playback stay on this device; hands-free sends through `say` with
+// Cloud dictation is opt-in and push-only. Hands-free sends through `say` with
 // `voice: true`, dictation fills the message box.
 import {
   useCallback,
@@ -52,6 +53,9 @@ import {
   VoiceSession,
   createNativeCapture,
   createWebCapture,
+  commandHints,
+  dictationPreferences,
+  vocabularyWords,
   type VoiceCapture,
   type VoiceCaptureStatus,
   type VoiceSessionState,
@@ -99,13 +103,18 @@ const quietly = (call: Promise<unknown> | undefined) => {
 export const voiceAvailable = (host: DesktopAPI) =>
   !!host.nativeVoice || (!!host.voiceTranscribe && !!host.voiceStatus);
 
-function voiceCapture(host: DesktopAPI): VoiceCapture | undefined {
+function voiceCapture(
+  host: DesktopAPI,
+  notice: (value: CloudNotice) => void,
+): VoiceCapture | undefined {
   if (host.nativeVoice) return createNativeCapture(host.nativeVoice);
   if (host.voiceTranscribe && host.voiceStatus && navigator.mediaDevices)
     return createWebCapture(
       async (wav, hint, options) =>
         (await host.voiceTranscribe!(wav, hint, options)).text,
       () => host.voiceStatus!(),
+      host.voiceCloud,
+      notice,
     );
   return undefined;
 }
@@ -172,6 +181,10 @@ export interface VoiceDockProps {
   /** Dictation fills the current composer without sending. */
   draft(text: string): void;
   hint: string[];
+  manualContext?: {
+    threads: Parameters<typeof commandHints>[0];
+    workspace: string;
+  };
   /** The orchestrator's last messages: what this device may have read aloud. */
   spoken(): string[];
   /** Puts a transcript in the message box, to send as typed. */
@@ -214,7 +227,8 @@ export interface VoiceDockProps {
 
 export function VoiceDock(props: VoiceDockProps) {
   const { host, rpc } = props;
-  const capture = useMemo(() => voiceCapture(host), [host]);
+  const [cloudState, setCloudState] = useState<CloudNotice>({});
+  const capture = useMemo(() => voiceCapture(host, setCloudState), [host]);
   const mounted = useRef(true);
   const [state, setState] = useState<VoiceSessionState>({
     phase: "off",
@@ -241,7 +255,9 @@ export function VoiceDock(props: VoiceDockProps) {
   /** Resumes for the hub's speaker paused while a spoken approval is under way. */
   const afterApproval = useRef<(() => void)[]>([]);
   const pressedAt = useRef(0);
-  const readyRef = useRef<() => Promise<boolean>>(async () => false);
+  const readyRef = useRef<(mode: "push" | "hands-free") => Promise<boolean>>(
+    async () => false,
+  );
   const wasRecording = useRef(false);
   const screenReader = useScreenReader(host);
   const screenReaderRef = useRef(screenReader);
@@ -354,12 +370,22 @@ export function VoiceDock(props: VoiceDockProps) {
               });
             },
             hint: () => latest.current.hint,
+            manualHints: () => {
+              const context = latest.current.manualContext;
+              return commandHints(context?.threads ?? [], [
+                ...vocabularyWords(dictationPreferences().vocabulary),
+                context?.workspace ?? "",
+              ]);
+            },
+            quickTurns: () =>
+              !latest.current.spokenApprovals?.on &&
+              dictationPreferences().quick,
             // What may come back as an echo: the replies (also from a speaker of this
             // computer it can't see), and this device's own words, only of what was said
             // while they were (a read-back says the confirmation phrase itself).
             spoken: () => latest.current.spoken(),
             ownSpoken: () => ownSaid.current,
-            prepare: () => readyRef.current(),
+            prepare: (mode) => readyRef.current(mode),
             onChange: setState,
             handBack: (result, text, how) =>
               latest.current.approvals?.handBack(result as Json, text, how) ===
@@ -502,44 +528,49 @@ export function VoiceDock(props: VoiceDockProps) {
     };
   }, [props.context, session, host]);
 
-  const ready = useCallback(async () => {
-    if (!capture) return false;
-    const context = latest.current.context;
-    const s = await capture.status().catch((error): VoiceCaptureStatus => ({
-      available: false,
-      local: false,
-      problem: String(error),
-    }));
-    if (
-      context !== latest.current.context ||
-      !mounted.current ||
-      !latest.current.connected ||
-      !latest.current.allowed
-    )
-      return false;
-    setStatus(s);
-    // Spoken approvals take a confirmation only from a capture that vouches for when each
-    // utterance began.
-    latest.current.approvals?.setCapture({ utterances: s.utterances === true });
-    if (!s.available) return false;
-    if (desktopVoice) setListenWhileSpeaking(Boolean(s.listenWhileSpeaking));
-    session?.setOptions({
-      listenWhileSpeaking: Boolean(s.listenWhileSpeaking),
-    });
-    await host.voiceArm?.(true);
-    if (
-      context !== latest.current.context ||
-      !mounted.current ||
-      !latest.current.connected ||
-      !latest.current.allowed
-    ) {
-      await host.voiceArm?.(false);
-      return false;
-    }
-    // Armed, the browser names the devices: headphones can be told now.
-    rereadHeadphones();
-    return true;
-  }, [capture, host, session, desktopVoice, rereadHeadphones]);
+  const ready = useCallback(
+    async (mode: "push" | "hands-free") => {
+      if (!capture) return false;
+      const context = latest.current.context;
+      const s = await capture.status().catch((error): VoiceCaptureStatus => ({
+        available: false,
+        local: false,
+        problem: String(error),
+      }));
+      if (
+        context !== latest.current.context ||
+        !mounted.current ||
+        !latest.current.connected ||
+        !latest.current.allowed
+      )
+        return false;
+      setStatus(s);
+      // Spoken approvals take a confirmation only from a capture that vouches for when each
+      // utterance began.
+      latest.current.approvals?.setCapture({
+        utterances: s.utterances === true,
+      });
+      if (!s.available) return false;
+      if (desktopVoice) setListenWhileSpeaking(Boolean(s.listenWhileSpeaking));
+      session?.setOptions({
+        listenWhileSpeaking: Boolean(s.listenWhileSpeaking),
+      });
+      await host.voiceArm?.(true, mode);
+      if (
+        context !== latest.current.context ||
+        !mounted.current ||
+        !latest.current.connected ||
+        !latest.current.allowed
+      ) {
+        await host.voiceArm?.(false);
+        return false;
+      }
+      // Armed, the browser names the devices: headphones can be told now.
+      rereadHeadphones();
+      return true;
+    },
+    [capture, host, session, desktopVoice, rereadHeadphones],
+  );
   readyRef.current = ready;
 
   // Listen while speaking, as the config says, for the dock's Voice settings and its
@@ -1124,6 +1155,11 @@ export function VoiceDock(props: VoiceDockProps) {
       {model.detail && (
         <span className="voice-dock-detail">{model.detail}</span>
       )}
+      {active && !handsFree && cloudState.provider && (
+        <small className="voice-dock-leaves">
+          Audio to {cloudLabels[cloudState.provider]}
+        </small>
+      )}
       {status && !status.local && active && (
         <small
           className="voice-dock-leaves"
@@ -1478,6 +1514,14 @@ export function VoiceDock(props: VoiceDockProps) {
       aria-label="Voice"
       data-hands-free={handsFree || undefined}
     >
+      {!sheet && cloudState.problem && (
+        <div className="voice-bar" role="status">
+          <span>{cloudState.problem}</span>
+          <button type="button" onClick={() => setCloudState({})}>
+            Dismiss
+          </button>
+        </div>
+      )}
       {!sheet && problem}
       {!sheet && review}
       {/* Kept mounted, and quiet while the hands-free sheet announces the same words. */}

@@ -76,6 +76,9 @@ export function remoteHubApi(
     // Recording and recognition on this computer, with its own speech model.
     voiceStatus: local.voiceStatus,
     voiceSetup: local.voiceSetup,
+    voiceCloud: local.voiceCloud,
+    voiceCorrections: local.voiceCorrections,
+    voicePair: local.voicePair,
     voiceArm: local.voiceArm,
     voiceTranscribe: local.voiceTranscribe,
     // Said on this computer, with its read-aloud voice: twr's own words through the speaker,

@@ -51,7 +51,30 @@ and the orb at its end.
   with the dock's read-aloud control during a session leaves listening and automatic sending
   active; the next session turns reading on again.
 
-The audio stays on your device. The hub gets the text, never a recording.
+Desktop speech uses a local recognizer by default. The hub receives text only.
+
+### Optional cloud dictation on desktop
+
+For higher push-to-talk accuracy, open **Settings → Voice → Cloud dictation**.
+Choose a provider, paste its API key and click **Save key and enable**. We recommend
+**ElevenLabs Scribe v2**. In a test with 78 synthetic English, Spanish and mixed commands
+and the same 13 public vocabulary terms, Scribe matched 69 normalized transcripts exactly.
+Gemini Transcribe 1 matched 66, Grok Voice Transcribe 2.0 matched 64 and local Whisper
+Turbo matched 62. Your voice, microphone and vocabulary can change these results.
+
+The setting is off by default. TWR encrypts one key on this computer using the system
+keychain. The first dictation checks provider access. A new key replaces the previous
+one. **Turn off and delete key** removes it from this app. Dilo has a separate setting.
+
+After you finish a push-to-talk recording, TWR sends the whole recording and fixed public
+vocabulary directly to the provider. Usage charges and provider data policies apply.
+Cancel before release to prevent upload. After upload, cancellation drops the result
+but cannot recall the audio. TWR never attaches private hints, saved spellings or thread
+names to the request. Cloud dictation leaves live previews, hands-free conversations
+and spoken approvals on the local recognizer. Keep Whisper installed for these and
+for fallback if the service fails or takes more than eight seconds. The result still
+goes into your editable draft. A custom `command` recognizer handles its own audio
+separately and disables this option.
 
 ## What you hear and say
 
@@ -417,8 +440,23 @@ wake-word detection.
 `start(mode, events, hint, options?)` takes, for that capture only:
 
 - `endSilenceMs`: the silence that ends an utterance, instead of `[voice] pause_ms`, kept
-  within 500-10000 ms. A click-to-talk one-shot capture can end sooner (1300 ms) while
-  hands-free keeps the configured pause. Push ignores it (it ends at `stop`).
+  within 500-10000 ms. Push ends at `stop`.
+- `manualHints` replaces the regular hints for local push and one-shot recordings. In
+  **Settings → Voice → Local recognition** you can add ten spellings on this device.
+  The preview lists accepted spellings, including Latin-1 accents, and counts skipped entries.
+  The desktop app prioritizes the selected thread and related project or repository labels
+  over other threads. The 24-word limit includes aliases, repository basenames and developer
+  vocabulary. These hints guide recognition without rewriting the transcript.
+- `quickTurns` controls **Adapt pauses to what I say** for local hands-free capture.
+  A few complete English or Spanish questions can finish after 1.5 seconds of sustained
+  quiet. If a draft ends in an unfinished phrase like “do not” or “hasta que”, the detector
+  waits for the longer of 3.2 seconds and the configured pause. Resuming speech resets
+  that decision. While waiting for a draft, the detector uses the longer pause. A conflicting
+  earlier draft prevents early completion. A failed draft restores the configured pause. The switch
+  defaults to off and has no effect with spoken approvals enabled. Push-to-talk still
+  ends on release.
+  A recording that hits the time limit before finishing (30 seconds automatic, two minutes
+  push-to-talk) stops with an error and sends nothing from that turn.
 - `speculate`: see below. By default only with a local recognizer (the last `status()`
   says `local: true`): with `[voice] engine = "command"`, which may send the audio to a
   hosted service, the audio of an utterance you then cancel or talk on through would
@@ -427,12 +465,39 @@ wake-word detection.
 The end of each utterance is cut to 300 ms of silence after the last speech (the pre-roll
 before it is kept), so the recognizer works on the speech, not on the pause that ended it.
 
+**Live drafts.** Local push and one-shot capture request a display-only transcript after
+950 ms of audio and update at most once per 900 ms. This is rolling recognition of the
+last 12 seconds, with an ellipsis once the window slides. The final uses the full recording.
+There is one pending preview at most. Slow previews reduce the update rate and a preview
+over one second disables further periodic drafts for this recording. Cancellation and
+release discard late updates. Set `speculate: false` to disable drafts and pause recognition.
+
+**Shared corrections.** Under **Settings → Voice → Local recognition**, enter a spelling
+and click **Remember spelling**. Click an existing entry to remove it. TWR and Dilo share
+up to ten explicitly saved spellings in `~/.config/twr/speech-spellings.json` under the
+same OS account. The desktop host prepends these to the local manual hints and removes
+duplicates. Avoid secrets. The list never rewrites recognized text. It is independent
+of the per-app glossary, the hub, ambient audio, spoken approvals and remote recognition.
+
+**Optional second pass.** Once local voice is working, choose **Install Small and Turbo**
+(up to 1.06 GB), then enable **Check manual dictation with Small and Turbo**. A matching
+`twr voice serve` with the `adaptive` feature is required. Push dictation uses automatic
+language detection even when the configured language is fixed. Hands-free keeps its
+configured recognizer. Both models can remain loaded for five minutes after use.
+
+Small runs first. Spanish words or accents, a lack of English cues and some signs of
+recognition trouble trigger a Turbo pass. These are text heuristics. The server selects
+one full answer, or returns an empty answer with `via=withheld` if the models disagree
+on checks such as negation, digits, known assistant names or a large length difference.
+These checks are incomplete. Review dictated text before sending. An error or disagreement
+in adaptive mode never falls back to another engine or retries the same paused recording.
+
 **Speculative recognition.** In hands-free and one-shot captures, once 600 ms of silence
 follow speech, the utterance so far is recognized right away, through the capture's own
 queue (so recognitions never overlap, and come out in order). If the utterance then ends
 with no speech since, that result is its `final`, without recognizing it again: the audio is
 the same, since the pause is cut to 300 ms either way. If the user goes on talking, the
-speculative result is dropped (never delivered) and the whole utterance is recognized when
+speculative result is discarded as a final and the whole utterance is recognized when
 it ends. There is at most one per pause, none for pauses shorter than 800 ms, none in
 push to talk, and by default none unless the recognizer is local. With a recognizer as fast as the pause, the transcript is ready when the
 utterance ends.
@@ -450,8 +515,10 @@ must never send what the user has not finished saying to a recognizer elsewhere 
 `speculative: true` to `localOnly` (`DesktopVoice.transcribe(wav, hint, { localOnly: true })`,
 desktop/voice.ts): `twr` then checks the recognizer as it takes the recording, and with one
 that is not local fails ("... not local ...") without running it. The capture takes that as a
-declined speculation, and the utterance is recognized when it ends, by the recognizer
-configured then. TWR's desktop app does this.
+declined speculation. For sessions started locally, the desktop host passes
+`localOnly` on the final too. If the recognizer changed to a hosted command the final
+fails without sending it audio. Sessions started with a command recognizer retain its
+usual behavior and receive neither the private glossary nor periodic drafts.
 
 ### Desktop recognizer setup
 
@@ -498,7 +565,13 @@ times the size and twice the time (a two-second message takes about 0.4 s instea
 an Apple M6). A recording's language is always surer when `language` names it (`"es"`) than
 with `"auto"`.
 
-Naming the language is also faster, on slow machines most of all. With `"auto"`, whisper runs
+To try multilingual quantized Large v3 Turbo (574 MB), run
+`twr voice setup --model large-v3-turbo-q5_0` and set `[voice] model` to the absolute path
+of `voice/ggml-large-v3-turbo-q5_0.bin` in the data directory. Use `language = "auto"`
+for multilingual commands. Restore the previous path and language to switch back. Setup
+checks the pinned size and digest and leaves your configuration unchanged.
+
+Naming the language can also be faster, on slow machines most of all. With `"auto"`, whisper runs
 its encoder twice: once to guess the language, once to recognize. And with a language named,
 twr shows whisper only the recording and five seconds after it (`-ac`) instead of its whole
 30-second window. Together, a five-second command took about 1.7 s on four CPU threads with
@@ -507,6 +580,11 @@ and Spanish the words were the same. With `"auto"` the window stays whole, since
 one made whisper mishear how commands begin. (It was three seconds after the recording while
 recordings ended with the whole pause; with the pause cut to 0.3 s, three seconds made
 whisper repeat and make up words in Spanish, and five seconds cost no time.)
+
+For comparisons on Metal, start the app or `twr voice serve --stdio` with
+`TWR_VOICE_WARM_FIXED=1`. This keeps a full, fixed recognition window on the server even
+for a named language. Unset it to restore the default fitted CLI window for named
+languages. `--no-server` takes precedence. Check accuracy and speed on your machine.
 
 `twr voice status --json` includes `setup_model` when a missing canonical model can be
 provisioned with `setup --model <name>`. Its existing `setup` flag still means setup without

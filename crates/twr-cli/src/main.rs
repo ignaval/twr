@@ -974,9 +974,9 @@ enum VoiceCmd {
     },
     /// Download a pinned whisper.cpp model to the data directory (no config changes).
     Setup {
-        /// Catalogue model: base.en, base (multilingual), or small.en and small (more accurate,
-        /// 488 MB, slower). Omit for base.en; explicit selection ignores [voice] model.
-        #[arg(long, value_parser = ["base.en", "base", "small.en", "small"])]
+        /// English or multilingual Base (148 MB), Small (488 MB), or quantized multilingual
+        /// Turbo (574 MB). Omit for base.en. Explicit selection ignores [voice] model.
+        #[arg(long, value_parser = ["base.en", "base", "small.en", "small", "large-v3-turbo-q5_0"])]
         model: Option<String>,
     },
     /// The text of one recording: a 16 kHz mono 16-bit WAV on stdin (at most two minutes),
@@ -986,7 +986,7 @@ enum VoiceCmd {
         #[arg(long)]
         json: bool,
         /// Words to expect (thread names), space- or comma-separated: plain words of
-        /// `[A-Za-z0-9._-]` only, the rest left out.
+        /// Latin letters, digits, dots, underscores and dashes, at most 64 UTF-8 bytes each.
         #[arg(long = "expect", value_name = "WORDS")]
         hint: Vec<String>,
         /// Only with a recognizer that keeps the audio on this machine (whisper): with
@@ -8881,6 +8881,7 @@ async fn voice(cmd: VoiceCmd, paths: &Paths) -> anyhow::Result<()> {
                 no_server || std::env::var_os("TWR_VOICE_NO_SERVER").is_some_and(|v| v == "1");
             let options = twr_voice::serve::Options {
                 server: !no_server,
+                warm_fixed: std::env::var_os("TWR_VOICE_WARM_FIXED").is_some_and(|v| v == "1"),
                 ..Default::default()
             };
             let mut term =
@@ -10913,7 +10914,7 @@ mod tests {
         use twr_core::config::VoiceConfig;
         let mut cfg = VoiceConfig::default();
         assert_eq!(setup_model(&cfg, None).unwrap().name, "base.en");
-        for name in ["base", "base.en"] {
+        for name in twr_voice::engine::MODELS.map(|m| m.name) {
             assert_eq!(setup_model(&cfg, Some(name)).unwrap().name, name);
             assert!(Cli::try_parse_from(["twr", "voice", "setup", "--model", name]).is_ok());
             let args = ["voice", "setup", "--model", name].map(String::from);

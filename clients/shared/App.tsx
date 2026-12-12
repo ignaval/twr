@@ -4295,6 +4295,12 @@ export default function App({
                     submit={submitVoice}
                     draft={dictate}
                     hint={voiceHintWords}
+                    manualContext={{
+                      threads: selectedThread
+                        ? [selectedThread, ...view.threads]
+                        : view.threads,
+                      workspace,
+                    }}
                     spoken={spokenLately}
                     edit={reviewSpoken}
                     onError={fail}
