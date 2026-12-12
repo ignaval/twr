@@ -696,6 +696,7 @@ select {
 :root[data-mobile="true"].short-content .conversation-scroll {
   min-height: 0;
 }
+:root[data-mobile="true"].short-content .away-recap,
 :root[data-mobile="true"].short-content .queue,
 :root[data-mobile="true"].short-content .shell-runs,
 :root[data-mobile="true"].short-content .status-strip,
@@ -1478,14 +1479,23 @@ select {
   border-radius: 10px;
   font-size: 0.961538rem;
 }
-[data-mobile="true"] .worker-drawer[data-sheet] .worker-reply {
-  margin-inline: 16px;
-}
-[data-mobile="true"] .worker-drawer[data-sheet] .worker-reply > .send-button {
-  width: 44px;
-  height: 44px;
-  min-width: 44px;
+[data-mobile="true"] .destination-chip > select {
   min-height: 44px;
+  font-size: max(16px, 1.230769rem);
+}
+[data-mobile="true"] .away-recap {
+  width: calc(100% - 24px);
+}
+@container (width > 540px) {
+  [data-mobile="true"] .thread-message {
+    padding-right: 44px;
+  }
+  [data-mobile="true"] .thread-message:has(> .worker-steps-toggle) {
+    padding-right: 88px;
+  }
+  [data-mobile="true"] .thread-message > .worker-steps-toggle {
+    right: 44px;
+  }
 }
 
 /* Hands-free on a phone (shared/HandsFreeSheet.tsx): the whole screen, large type, one

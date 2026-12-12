@@ -8,7 +8,6 @@ import {
   type RefObject,
 } from "react";
 import {
-  ArrowUp,
   Check,
   GitBranch,
   Maximize2,
@@ -18,16 +17,8 @@ import {
 } from "lucide-react";
 import { useModal } from "./a11y";
 import type { MenuItem } from "./ActionsMenu";
-import type {
-  Act,
-  Confirmation,
-  HostApi,
-  Permitted,
-  Rpc,
-  Setter,
-} from "./appHelpers";
+import type { Act, HostApi, Permitted, Rpc, Setter } from "./appHelpers";
 import { AttentionCard } from "./AttentionViews";
-import { sendsOnEnter, useDraft, type Drafts } from "./Composer";
 import { QueuedText } from "./ComposerAttachments";
 import { QueuedMessages } from "./Conversation";
 import { errorMessage } from "./errors";
@@ -91,14 +82,10 @@ export function tailEvents(events: HubEvent[]): HubEvent[] {
  * screen has the hub's one live subscription (a second would replace it), so the tail reads
  * the latest turn (`thread.transcript`), then everything after it (`thread.events`, the text
  * as it is written too), every few seconds while the worker works and at once when it starts
- * working or is sent a message (`wake`). Nothing while the page is hidden.
+ * working. Nothing while the page is hidden.
  */
-function useThreadTail(
-  thread: Thread,
-  rpc: Rpc,
-  connected: boolean,
-  wake: RefObject<() => void>,
-) {
+function useThreadTail(thread: Thread, rpc: Rpc, connected: boolean) {
+  const wake = useRef<() => void>(() => {});
   const [events, setEvents] = useState<HubEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -243,19 +230,15 @@ function WorkerTail({
   thread,
   rpc,
   connected,
-  wake,
 }: {
   thread: Thread;
   rpc: Rpc;
   connected: boolean;
-  /** Reads what it says now, at once (after a direct message). */
-  wake: RefObject<() => void>;
 }) {
   const { events, loading, error, working } = useThreadTail(
     thread,
     rpc,
     connected,
-    wake,
   );
   const blocks = blocksOf(events)
     .filter((block) => block.kind !== "thinking")
@@ -331,75 +314,8 @@ function WorkerTail({
   );
 }
 
-/** The drawer's direct reply: a message to the worker, as the message box sends one when it
- * is aimed at that worker (its draft is that conversation's draft). */
-function DirectReply({
-  thread,
-  drafts,
-  draftKey,
-  send,
-  disabled,
-  sending,
-  outcome,
-}: {
-  thread: Thread;
-  drafts: Drafts;
-  draftKey: string;
-  send: (field: HTMLTextAreaElement | null) => Promise<void>;
-  disabled: boolean;
-  sending: boolean;
-  /** What became of the last message sent from here: queued behind its turn, say. */
-  outcome?: string;
-}) {
-  const draft = useDraft(drafts, draftKey);
-  const field = useRef<HTMLTextAreaElement>(null);
-  const label = `Message ${thread.name} directly`;
-  return (
-    <>
-      {outcome && (
-        <p className="worker-reply-outcome" role="status">
-          {outcome}
-        </p>
-      )}
-      <form
-        className="worker-reply"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void send(field.current);
-        }}
-      >
-        <textarea
-          ref={field}
-          rows={1}
-          value={draft}
-          aria-label={label}
-          placeholder={`${label}…`}
-          disabled={disabled}
-          onChange={(event) => drafts.set(draftKey, event.target.value)}
-          onKeyDown={(event) => {
-            // As the message box: Enter sends on a computer, a phone's Enter is a new line.
-            if (sendsOnEnter(event)) {
-              event.preventDefault();
-              void send(field.current);
-            }
-          }}
-        />
-        <button
-          type="submit"
-          className="send-button"
-          aria-label={`Send to ${thread.name}`}
-          title={`Send to ${thread.name}`}
-          disabled={disabled || sending || !draft.trim()}
-        >
-          {sending ? <Spinner /> : <ArrowUp size={16} />}
-        </button>
-      </form>
-    </>
-  );
-}
-
 /** The messages waiting for this worker (queued behind its turn, or while it is parked),
- * each with Take back and Send now, read while the drawer shows it. */
+ * read while the drawer shows it. Queue actions live in the full conversation. */
 function useWorkerQueue(
   thread: string,
   rpc: Rpc,
@@ -437,8 +353,8 @@ function useWorkerQueue(
 /**
  * A worker's drawer (`#twr-inspector`), beside the orchestrator's conversation, which stays
  * on screen: its colour, name, state and branch; ⤢ opens its whole conversation and ✕ (or
- * Esc) closes it, giving focus back to what opened it. Transcript shows what it says now and
- * takes a direct message; Details & loops holds its details, actions, requests and loops. On
+ * Esc) closes it, giving focus back to what opened it. Transcript previews what it says now.
+ * Details & loops holds its details, actions, requests and loops. On
  * a phone (and in a window 640 px wide or less) it is a modal sheet from the bottom, over a
  * scrim (App's, which a tap closes it on): its grab handle or header pulled down closes it as
  * ✕ does.
@@ -470,18 +386,10 @@ export function Inspector({
   setLoopFocus,
   tab,
   setTab,
-  drafts,
-  draftKey,
-  sendDirect,
-  sending,
   openFull,
   onClose,
   sheet = false,
   queueRefresh,
-  queueBusy,
-  takeBack,
-  sendNow,
-  setConfirmation,
 }: {
   selectedThread: Thread;
   destination?: string;
@@ -511,19 +419,8 @@ export function Inspector({
   setLoopFocus: Setter<string | undefined>;
   tab: DrawerTab;
   setTab: (tab: DrawerTab) => void;
-  drafts: Drafts;
-  /** The worker's conversation's draft: the direct reply's text. */
-  draftKey: string;
-  /** Sends the worker's draft to it, as the message box would (App's `send`), and says
-   * what became of it: sent, queued behind the worker's turn, saved for later. */
-  sendDirect: (
-    thread: Thread,
-    field: HTMLTextAreaElement | null,
-    outcome: (words: string) => void,
-  ) => Promise<void>;
-  sending: boolean;
   /** Opens the thread's whole conversation (a dive), closing the drawer: ⤢, Open full,
-   * Talk to this thread, and a crew chip's double click (App's `openThread`). */
+   * or Talk to this thread (App's `openThread`). */
   openFull: (id: string) => void;
   /** Closes the drawer, giving focus back to what opened it (App's `closeDrawer`, which Esc
    * from anywhere goes through too). */
@@ -532,10 +429,6 @@ export function Inspector({
   sheet?: boolean;
   /** Changes as a message is sent or taken back: the worker's queue is read again. */
   queueRefresh: number;
-  queueBusy: unknown[];
-  takeBack: (message: Json, thread: string) => Promise<void>;
-  sendNow: (message: Json, thread: string) => Promise<void>;
-  setConfirmation: Setter<Confirmation | undefined>;
 }) {
   const thread = selectedThread;
   const drawer = useRef<HTMLElement>(null);
@@ -562,10 +455,6 @@ export function Inspector({
     escape: false,
     keepPlace: true,
   });
-  // A direct message wakes the tail (what the worker does with it shows at once), and its
-  // fate stays in words above the field until the next one or another worker.
-  const wakeTail = useRef<() => void>(() => {});
-  const [outcome, setOutcome] = useState<{ thread: string; words: string }>();
   const queue = useWorkerQueue(thread.id, rpc, connected, queueRefresh);
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -622,7 +511,6 @@ export function Inspector({
     { id: "transcript", label: "Transcript" },
     { id: "details", label: "Details & loops" },
   ];
-  const canSend = connected && permitted("operate") && !thread.is_orchestrator;
   return (
     <aside
       ref={drawer}
@@ -731,41 +619,9 @@ export function Inspector({
           id="twr-drawer-panel-transcript"
           aria-labelledby="twr-drawer-tab-transcript"
         >
-          <WorkerTail
-            thread={thread}
-            rpc={rpc}
-            connected={connected}
-            wake={wakeTail}
-          />
+          <WorkerTail thread={thread} rpc={rpc} connected={connected} />
           {!thread.is_orchestrator && queue.items.length > 0 && (
-            <QueuedMessages
-              queued={queue.items}
-              queueInfo={queue.info}
-              queueBusy={queueBusy}
-              takeBack={(message) => takeBack(message, thread.id)}
-              sendNow={(message) => sendNow(message, thread.id)}
-              setConfirmation={setConfirmation}
-            />
-          )}
-          {!thread.is_orchestrator && (
-            <DirectReply
-              thread={thread}
-              drafts={drafts}
-              draftKey={draftKey}
-              send={async (field) => {
-                const id = thread.id;
-                setOutcome(undefined);
-                await sendDirect(thread, field, (words) =>
-                  setOutcome({ thread: id, words }),
-                );
-                wakeTail.current();
-              }}
-              disabled={!canSend}
-              sending={sending}
-              outcome={
-                outcome?.thread === thread.id ? outcome.words : undefined
-              }
-            />
+            <QueuedMessages queued={queue.items} queueInfo={queue.info} />
           )}
           <div className="worker-drawer-actions">
             {!thread.is_orchestrator && !thread.loop && (
@@ -777,7 +633,7 @@ export function Inspector({
                 className="worker-drawer-action"
                 onClick={() => openFull(thread.id)}
               >
-                <Maximize2 size={13} aria-hidden="true" /> Open full
+                <Maximize2 size={13} aria-hidden="true" /> Open full · Message
               </button>
             )}
             <button

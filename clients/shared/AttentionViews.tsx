@@ -13,6 +13,7 @@ import { LoopSetupCard } from "./LoopViews";
 import type { OfflineJournal } from "./offline";
 import { mayAnswer, pressAllows, type Press } from "./arming";
 import { approvalShortcut, canRespond } from "./attention";
+import { threadStyle } from "./threadColor";
 import { attentionKindLabel } from "./connectivity";
 import { errorMessage } from "./errors";
 import { Markdown, Spinner } from "./ui";
@@ -212,6 +213,10 @@ export function AttentionCard({
   const [sent, setSent] = useState(false);
   const [requestError, setRequestError] = useState("");
   const options = item.options || [];
+  // Only the hub can describe the actual grant. Screen-only requests may
+  // have no structured read-back; always retain the original summary/input.
+  const grant = item.reason === "permission" ? item.spoken : undefined;
+  const cwd = item.context?.cwd || grant?.path;
   const ids = useId();
   // The decision buttons: what the guard watches, and what a click or key must reach.
   const decisions = useRef<HTMLDivElement>(null);
@@ -358,8 +363,15 @@ export function AttentionCard({
         <span className="attention-kind" id={`${ids}-kind`}>
           <AlertCircle size={14} />
           {attentionKindLabel(item)}
+          {grant?.tool && ` · ${grant.tool}`}
         </span>
-        <span id={`${ids}-thread`}>{thread?.name || "twr"}</span>
+        <span
+          className={thread ? "request-worker thread-ink" : undefined}
+          style={threadStyle(thread?.accent)}
+          id={`${ids}-thread`}
+        >
+          {thread?.name || (item.thread === "hub" ? "twr" : item.thread)}
+        </span>
         {item.screen_only && <ScreenOnlyBadge reason={item.screen_only} />}
       </header>
       <div className="attention-body">
@@ -397,9 +409,20 @@ export function AttentionCard({
           </details>
         )}
         {item.context?.why && <p>{item.context.why}</p>}
-        {item.context?.cwd && (
-          <code className="request-cwd">{item.context.cwd}</code>
+        {grant?.target &&
+          grant.target !== item.summary &&
+          grant.target !== item.context?.input && (
+            <pre className="full-request">{grant.target}</pre>
+          )}
+        {cwd && <code className="request-cwd">In {cwd}</code>}
+        {item.reason === "permission" && item.screen_only && (
+          <p className="grant-warning">Screen only · {item.screen_only}</p>
         )}
+        {item.reason === "permission" &&
+          !grant?.target &&
+          !item.context?.input && (
+            <p>Scope not reported separately. Review the request above.</p>
+          )}
         {item.context?.input && (
           <pre className="full-request">{item.context.input}</pre>
         )}

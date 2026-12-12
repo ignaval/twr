@@ -510,6 +510,9 @@ describe("the stylesheet draws only checked pairs", () => {
     "currentColor",
   ]);
   const fills = new Set([
+    // Branch glyph uses the label's tested ink; backgrounds() covers this tint.
+    "currentColor",
+    "color-mix(in srgb, var(--thread-color, var(--muted)) 12%, var(--panel))",
     ...SURFACES.map((t) => `var(--${t})`),
     "none",
     "transparent",

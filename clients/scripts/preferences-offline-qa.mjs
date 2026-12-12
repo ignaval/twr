@@ -918,14 +918,18 @@ try {
       .locator(".block-assistant")
       .filter({ hasText: "CACHED_HISTORY_MARKER" })
       .waitFor();
-    await expect
-      .poll(() =>
-        page
-          .locator(".block-assistant .markdown")
-          .first()
-          .evaluate((node) => parseFloat(getComputedStyle(node).fontSize)),
-      )
-      .toBe(22);
+    // Extra large sets the interface size. Both sides of the conversation
+    // use the larger reading scale (16 px at the default 13 px setting).
+    await expect(page.locator("html")).toHaveCSS("font-size", "22px");
+    for (const role of ["user", "assistant"])
+      await expect
+        .poll(() =>
+          page
+            .locator(`.block-${role} .markdown`)
+            .first()
+            .evaluate((node) => parseFloat(getComputedStyle(node).fontSize)),
+        )
+        .toBeCloseTo(22 * 1.23, 1);
     await expect
       .poll(() =>
         page
@@ -934,6 +938,34 @@ try {
           .evaluate((node) => parseFloat(getComputedStyle(node).fontSize)),
       )
       .toBe(24);
+    for (const width of [420, 600, 800, 900, 1101, 1360]) {
+      await page.setViewportSize({ width, height: 900 });
+      const bounds = await page.locator(".topbar-left").evaluate((bar) => {
+        const title = bar.querySelector(".topbar-title");
+        const details = bar.querySelector('[aria-controls="twr-inspector"]');
+        const range = document.createRange();
+        range.selectNodeContents(title);
+        return {
+          width: title.clientWidth,
+          text: range.getBoundingClientRect().right,
+          button: details.getBoundingClientRect().left,
+          end: details.getBoundingClientRect().right,
+          limit: bar.getBoundingClientRect().right,
+          overflow: getComputedStyle(title).overflow,
+        };
+      });
+      assert(
+        bounds.width > 0 && bounds.end <= bounds.limit + 1,
+        JSON.stringify({ width, bounds }),
+      );
+      assert(
+        bounds.text <= bounds.button || bounds.overflow === "hidden",
+        JSON.stringify({ width, bounds }),
+      );
+      if (width >= 900)
+        assert(bounds.text <= bounds.button, JSON.stringify({ width, bounds }));
+    }
+    await page.setViewportSize({ width: 900, height: 900 });
     await drawer(page);
     metrics.typography = await page.evaluate(() => {
       const reading = document.querySelector(".block-assistant .markdown");

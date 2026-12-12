@@ -636,7 +636,7 @@ const markdownComponents = {
     "aria-label"?: string;
     children?: ReactNode;
   }) =>
-    thread ? (
+    props.className === "thread-message" ? (
       <ThreadSection thread={thread} last={last === "true"} {...props} />
     ) : (
       <section {...props} />

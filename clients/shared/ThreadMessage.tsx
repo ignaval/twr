@@ -8,6 +8,7 @@ import {
   WorkerBoxContext,
   WorkerBoxStatus,
   WorkerOpenButton,
+  WorkerSteps,
   openFromBox,
 } from "./WorkerBox";
 import { threadStyle } from "./threadColor";
@@ -372,6 +373,7 @@ export function ThreadBox({
       {boxes && <WorkerOpenButton thread={thread} open={boxes.open} />}
       <div className="thread-message-name thread-ink">{thread.name}</div>
       {children}
+      <WorkerSteps thread={thread} />
       {live && <WorkerBoxStatus thread={thread} />}
     </section>
   );

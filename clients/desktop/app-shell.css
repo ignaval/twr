@@ -48,7 +48,7 @@
 }
 /* A narrow window: the switcher is its computer icon alone (its aria-label names it and
  * the computer it shows). */
-@media (max-width: 600px) {
+@media (max-width: 800px) {
   .hub-switcher > span,
   .hub-switcher > svg:last-child {
     display: none;

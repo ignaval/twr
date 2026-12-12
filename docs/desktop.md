@@ -121,7 +121,7 @@ needs you as a badge.
 
 ## Crew and attention dock
 
-**The crew strip**, under the header in every conversation, has a chip for each
+**The crew** has a chip for each
 worker thread of the workspace: its colour's dot, its name and a few words of what it is
 doing (`needs you: permission`, `working`, `review round 2` with a `↻` while a loop runs on
 it, `failed`). Each chip's accessible name says the same in words; the state is never
@@ -130,10 +130,17 @@ first, then what works, then what failed, then what finished in the last 30 minu
 parked and long-finished threads fold into a `+N` chip that opens the sidebar's thread
 list; while fewer than three chips would show, the most recently active of them fill the
 row first. A click on a chip opens (or closes) that worker's drawer beside the
-conversation ([below](#the-worker-drawer)); a double click opens its whole conversation (where the drawer is a sheet from the bottom, too), as
-**Talk to this thread** does. The row scrolls sideways when the chips don't fit. **Pin crew as a rail**
-(Settings › General › Layout & text) shows the chips as a column at the conversation's
-left instead, in a window wider than 800 px.
+conversation ([below](#the-worker-drawer)). Choose **Open full** to talk to that worker.
+Under Settings › General › Layout & text, **Worker navigation** defaults to a rail on desktop
+windows wider than 1100 px and a scrolling row elsewhere. You can keep the row or choose
+the rail whenever the window is wider than 800 px.
+
+**While you were away** shows a silent recap in the orchestrator conversation if worker
+activity or requests changed while the app was hidden. After five minutes away it starts
+folded, after 20 minutes it shows a summary, and after an hour it shows worker details.
+The recap is a snapshot of the workspace on return. **Review** opens the pending requests
+and **Peek** opens a worker's drawer. Dismissing the recap leaves requests open.
+Turn it off in Settings › General › Layout & text.
 
 **The attention dock**, between the conversation and the message box, shows every open
 request of the workspace (the orchestrator's and every worker's, whichever conversation you
@@ -168,13 +175,17 @@ request as **Confirm by voice**, with the read-back, the countdown, **Confirm al
 carries a 🔒 **Screen only** badge ([confirming a spoken
 answer](voice.md#confirming-a-spoken-answer)).
 
-**A worker in the conversation.** A hub update about a worker (a report, a request, a run of
-routine updates) and an orchestrator reply's section about one are drawn in the worker's
-box, in its colour. Each box has **⤢**, and a click on the box (not on a link or a control,
-nor when you select text) does the same: it opens the worker's drawer. The worker's latest
-box ends with what it is doing now and for how long ("working · 4m", "done · 12m ago"); the
-time a worker has been in its state is counted from when this window first saw it in it,
-since the hub doesn't say when a turn started, so it restarts with the app.
+**A worker in the conversation.** A branch symbol and a name identify each worker's
+reports and the sections about it in orchestrator replies. Click the report or **⤢**
+to open its drawer. Links, controls and text selection still work inside the report.
+When a worker has several replies in the loaded history, use the chevron beside its
+name to move between them with **Previous** and **Next**. The latest report shows
+the worker's current activity. Every user instruction scrolls with the conversation.
+The shortcut above the transcript brings earlier instructions to the top in turn.
+
+**To** switches the conversation and restores the draft for that destination, including
+any attachments. An @mention in the orchestrator conversation leaves the recipient
+unchanged. Press Escape to return from a worker to the orchestrator.
 
 ### The worker drawer
 
@@ -184,9 +195,8 @@ Its header has the worker's colour, name, state and branch, **⤢** (open its wh
 conversation) and **✕**. Two tabs:
 
 - **Transcript**: the end of the worker's conversation, kept up to date (every 2 s while it
-  works, every 10 s otherwise), then **Message <name> directly…**, which sends to the worker
-  as the message box does (Enter sends; the orchestrator's message box keeps its draft), and
-  **Review loop** (when no loop runs on it), **Open full** and **Attach**.
+  works, every 10 s otherwise). Queued messages appear here for reference. Choose
+  **Open full · Message** to type, take back a queued message or send it immediately. **Review loop** (when no loop runs on it) and **Attach** are also available.
 - **Details & loops**: what the inspector showed: runtime, mode, model, git, its loops, its
   requests and its actions.
 
@@ -409,10 +419,9 @@ it has been on screen 300 ms, so a key pressed as it appears isn't taken for it)
 types over it, and it is sent only when you press Enter. Only visible routine-update groups receive summaries; permission/question
 updates remain visible and summaries are bound to their conversation and covered update.
 In the orchestrator's conversation, an update the hub wrote about one worker (a report, a
-request, a run of routine updates) is drawn in that worker's box, as the orchestrator's own
-`<thread>` sections are: framed in its color and titled with its name. The thread is the one
-the hub names by id (`about_thread`), never by name; an update about no thread, or about one
-this client doesn't list, stays unboxed.
+request, a run of routine updates) carries the same worker label as the orchestrator's own
+`<thread>` sections. The hub identifies the worker by id (`about_thread`). An update about
+a thread this client doesn't list appears without a worker label.
 
 Settings › Agents › Orchestrator shows the orchestrator's runtime, model and effort as
 lists. On the runtime it runs, **Apply** changes the model and effort in place, as the
@@ -1157,7 +1166,7 @@ it was last moved, resized or closed (saved in the app's `desktop.json`). It is 
 shrunk to fit the display that shows most of it; if that display is gone, it keeps its size
 and opens in the default place.
 
-Settings › General › Layout & text has a **Compact layout** switch, **Pin crew as a rail** (the [crew](#crew-and-attention-dock) as a column at the conversation's left rather than a row under the header) and the interface and code text sizes (Small, Default, Large, Extra large; a size an earlier version saved shows as Custom). Drag the sidebar's right edge or the inspector's header edge, or focus the separator and use Left/Right, Home or End. Widths are constrained to fit a tiled window and saved on this device. Ctrl/⌘ with + or = makes both text sizes a pixel larger, Ctrl/⌘ with - a pixel smaller and Ctrl/⌘+0 resets them (also the View menu's **Larger Text**, **Smaller Text** and **Actual Text Size**, which replace page zoom), within the same bounds and saved the same way. Mobile conversation text follows the system text-size setting; chrome and terminal sizes use a bounded scale so their controls remain usable.
+Settings › General › Layout & text has a **Compact layout** switch, **[Worker navigation](#crew-and-attention-dock)**, **While you were away** and the interface and code text sizes (Small, Default, Large, Extra large; a size an earlier version saved shows as Custom). Drag the sidebar's right edge or the inspector's header edge, or focus the separator and use Left/Right, Home or End. Widths are constrained to fit a tiled window and saved on this device. Ctrl/⌘ with + or = makes both text sizes a pixel larger, Ctrl/⌘ with - a pixel smaller and Ctrl/⌘+0 resets them (also the View menu's **Larger Text**, **Smaller Text** and **Actual Text Size**, which replace page zoom), within the same bounds and saved the same way. Mobile conversation text follows the system text-size setting; chrome and terminal sizes use a bounded scale so their controls remain usable.
 
 Recent conversations and message drafts are encrypted locally using the macOS keychain, a Linux secret service, iOS Keychain or Android Keystore. Linux sessions without an unlocked keyring keep live operation available and report that encrypted persistence is unavailable; no plaintext fallback is used. History is bounded, retained for up to seven days and can be cleared in Settings › Advanced. Configuration/editor drafts stay in memory because they may contain credentials.
 

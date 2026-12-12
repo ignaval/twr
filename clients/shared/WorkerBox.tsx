@@ -10,7 +10,7 @@ import {
   useState,
   type MouseEvent,
 } from "react";
-import { Maximize2 } from "lucide-react";
+import { ChevronDown, Maximize2 } from "lucide-react";
 import { crewState, elapsedWords, stateSince } from "./crew";
 import { crewIcon } from "./threadStatus";
 import type { Attention, Thread } from "./types";
@@ -38,7 +38,9 @@ export function openFromBox(
     const target = event.target as Element | null;
     if (
       event.defaultPrevented ||
-      target?.closest?.("a, button, summary, details, input, textarea, select")
+      target?.closest?.(
+        "a, button, summary, details, input, textarea, select, .worker-steps",
+      )
     )
       return;
     if (String(window.getSelection?.() ?? "").trim()) return;
@@ -50,6 +52,64 @@ export function openFromBox(
       ),
     );
   };
+}
+
+// Navigation uses stable transcript block IDs, including across virtual list prepends.
+// A reply may quote the same worker twice; count the reply only once.
+export const WorkerTrail = createContext<{
+  block: string;
+  paths: Map<string, string[]>;
+  active?: { block: string; thread: string };
+  visit: (thread: string, block?: string, jump?: boolean) => void;
+} | null>(null);
+
+export function WorkerSteps({ thread }: { thread: Thread }) {
+  const trail = useContext(WorkerTrail);
+  if (!trail) return null;
+  const { block, paths, active, visit } = trail;
+  const path = paths.get(thread.id);
+  if (!path || path.length < 2) return null;
+  const open = active?.block === block && active.thread === thread.id;
+  const at = open ? path.indexOf(block) : -1;
+  return (
+    <>
+      <button
+        type="button"
+        className="icon-button worker-steps-toggle"
+        data-worker={thread.id}
+        aria-label={`Navigate replies from ${thread.name}`}
+        title={`Navigate replies from ${thread.name}`}
+        aria-expanded={open}
+        onClick={() => visit(thread.id, open ? undefined : block)}
+      >
+        <ChevronDown size={15} aria-hidden="true" />
+      </button>
+      {open && at >= 0 && (
+        <nav
+          className="worker-steps"
+          aria-label={`Loaded replies from ${thread.name}`}
+        >
+          <button
+            type="button"
+            disabled={!at}
+            onClick={() => visit(thread.id, path[at - 1], true)}
+          >
+            ↑ Previous
+          </button>
+          <span>
+            {at + 1} of {path.length}
+          </span>
+          <button
+            type="button"
+            disabled={at === path.length - 1}
+            onClick={() => visit(thread.id, path[at + 1], true)}
+          >
+            Next ↓
+          </button>
+        </nav>
+      )}
+    </>
+  );
 }
 
 /** ⤢: the worker's drawer, beside the conversation. */
@@ -79,7 +139,7 @@ export function WorkerOpenButton({
 }
 
 /** What a worker is doing and for how long, in the crew's words: "working · 4m",
- * "needs you: permission · now", "done · 12m ago". Its clock ticks on its own. */
+ * "needs you: permission · now", "done". Its clock ticks on its own. */
 export function WorkerStatus({
   thread,
   items,
@@ -92,12 +152,13 @@ export function WorkerStatus({
   const state = crewState(thread, items);
   const since = stateSince(thread, state.kind);
   const [now, setNow] = useState(() => Date.now());
+  const rest = ["done", "idle", "failed", "parked"].includes(state.kind);
   useEffect(() => {
+    if (rest) return;
     const timer = setInterval(() => setNow(Date.now()), 15_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [rest]);
   const age = elapsedWords(Math.max(0, now - since));
-  const rest = ["done", "idle", "failed", "parked"].includes(state.kind);
   return (
     <span
       className={`worker-status crew-${state.kind} ${className}`}
@@ -107,10 +168,12 @@ export function WorkerStatus({
         {crewIcon(state)}
       </span>
       <span className="worker-status-words">{state.short}</span>
-      <span aria-hidden="true">·</span>
-      <time dateTime={new Date(since).toISOString()}>
-        {rest && age !== "now" ? `${age} ago` : age}
-      </time>
+      {!rest && (
+        <>
+          <span aria-hidden="true">·</span>
+          <time dateTime={new Date(since).toISOString()}>{age}</time>
+        </>
+      )}
     </span>
   );
 }
@@ -163,6 +226,7 @@ export function ThreadSection({
         <WorkerOpenButton thread={thread} open={boxes.open} />
       )}
       {children}
+      {thread && last && <WorkerSteps thread={thread} />}
       {live && <WorkerBoxStatus thread={thread} />}
     </section>
   );

@@ -1077,7 +1077,7 @@ try {
       probe.remove();
       // The "To:" chip's thread name, in its colour's ink, on the chip's tint of that
       // colour over the composer.
-      const name = document.querySelector(".destination-chip b");
+      const name = document.querySelector(".destination-chip select");
       return {
         pairs,
         edge,
@@ -1086,6 +1086,7 @@ try {
           getComputedStyle(name).color,
           getComputedStyle(document.querySelector(".composer")).backgroundColor,
           getComputedStyle(name.closest(".destination-chip")).backgroundColor,
+          getComputedStyle(name).backgroundColor,
         ),
       };
     });

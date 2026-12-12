@@ -173,6 +173,7 @@ import {
 import { Sidebar } from "./Sidebar";
 import { AppHeader } from "./AppHeader";
 import { NeedsYouView } from "./AttentionViews";
+import { AwayRecap } from "./AwayRecap";
 import { AttentionDock } from "./AttentionDock";
 import { CrewStrip } from "./CrewStrip";
 import { Conversation, QueuedMessages, ShellRuns } from "./Conversation";
@@ -1811,47 +1812,16 @@ export default function App({
       },
     });
   };
-  const shownTarget = target;
-  const shownDestination = destination;
-  const shownDraftKey = draftKey;
-  /**
-   * Sends the message box's draft to the conversation on screen, or (`to`, the worker
-   * drawer's direct reply) a worker's own draft to that worker, the same way: the outbox, a
-   * spoken draft's review. A drawer reply is its text alone: files and `/` or `!` lines stay
-   * for the worker's whole conversation, whose message box shows them. Focus goes back to the
-   * field it was sent from; `to.outcome` hears what became of it.
-   */
-  const send = async (
-    event?: FormEvent,
-    to?: {
-      thread: Thread;
-      field: HTMLTextAreaElement | null;
-      outcome?: (words: string) => void;
-    },
-  ) => {
+  const send = async (event?: FormEvent) => {
     event?.preventDefault();
-    const target = to ? to.thread : shownTarget;
-    const destination = to ? to.thread.id : shownDestination;
-    const draftKey = to ? workspace + ":" + to.thread.id : shownDraftKey;
-    const field = to ? to.field : input.current;
+    const field = input.current;
     const draft = drafts.get(draftKey);
-    // The drawer has no file list and no shell output: it says why it sends nothing, where
-    // the message box would show it.
-    const refuse = (why: string) => {
-      if (to) fail(why);
-    };
-    if (to && isCommandDraft(draft)) {
-      refuse(
-        `Commands and shell lines go in the message box: open ${to.thread.name}'s whole conversation to run one.`,
-      );
-      return;
-    }
     // The conversation's uploaded files go with the message, named after its text
     // (`withAttachments`); a composer command and a shell line take none. A message waits
     // while a file is still on its way (Send is disabled, and says why).
     // Files another message on its way reserved are not this one's.
     const attached =
-      target && !to && !isCommandDraft(draft)
+      target && !isCommandDraft(draft)
         ? uploads.available(destination || "orchestrator", workspace)
         : [];
     if (attached.some(unfinished)) {
@@ -1865,7 +1835,7 @@ export default function App({
       return;
     const spoken = drafts.isSpoken(draftKey);
     if (spoken && !connected) {
-      refuse("A dictated message waits for the hub: reconnect to send it.");
+      fail("A dictated message waits for the hub: reconnect to send it.");
       return;
     }
     if (spoken && (draft.startsWith("/") || draft.startsWith("!"))) {
@@ -1873,7 +1843,7 @@ export default function App({
       return;
     }
     if (!connected && (!journal || isCommandDraft(draft))) {
-      refuse("Not connected: reconnect to send this message.");
+      fail("Not connected: reconnect to send this message.");
       return;
     }
     if (isSlashDraft(draft)) {
@@ -1893,10 +1863,7 @@ export default function App({
     setSending(true);
     // A message (not a `!` command) to a hub that is there starts a turn: its
     // conversation shows the working cursor from now on.
-    const turnTo =
-      connected && !isShellDraft(draft) && target.id === shownTarget?.id
-        ? target.id
-        : undefined;
+    const turnTo = connected && !isShellDraft(draft) ? target.id : undefined;
     const endedBefore = lastTurnEnd(events);
     setSendingTo(turnTo);
     const key = draftKey;
@@ -2047,8 +2014,6 @@ export default function App({
               : `Queued: ${target.name} gets it after its current turn.`
             : "Message sent";
       announce(words);
-      // The drawer keeps what is not plain sent in view: the message is not in the tail.
-      if (queued || response.saved_offline) to?.outcome?.(words);
       setQueueRefresh((n) => n + 1);
     } catch (e) {
       // Earlier saved messages the hub held went back to their drafts before this failed.
@@ -2675,14 +2640,13 @@ export default function App({
       setQueueBusy([...queueInFlight.current]);
     }
   }
-  // The conversation's queue, or (`thread`) a worker's in its drawer: Take back puts the
-  // message in that worker's own draft, the drawer's reply.
-  const takeBack = (message: Json, thread?: string) =>
-    queueAction(message, () => withdrawMessage(message, thread));
-  const sendNow = (message: Json, thread?: string) =>
-    queueAction(message, () => sendMessageNow(message, thread));
-  async function withdrawMessage(message: Json, thread = target?.id) {
-    const shown = thread === target?.id;
+  // Queue changes belong to the open conversation. Previews only list messages.
+  const takeBack = (message: Json) =>
+    queueAction(message, () => withdrawMessage(message));
+  const sendNow = (message: Json) =>
+    queueAction(message, () => sendMessageNow(message));
+  async function withdrawMessage(message: Json) {
+    const thread = target?.id;
     try {
       const response = await rpc("message.withdraw", {
         thread,
@@ -2693,18 +2657,15 @@ export default function App({
           response.message || "This message can no longer be taken back.",
         );
       // Its files go back on the conversation, its text into the draft: still a message.
-      restoreDraft(
-        shown ? draftKey : workspace + ":" + thread,
-        String(response.prompt ?? ""),
-        true,
-      );
+      restoreDraft(draftKey, String(response.prompt ?? ""), true);
       setQueueRefresh((n) => n + 1);
-      if (shown) input.current?.focus();
+      input.current?.focus();
     } catch (error) {
       fail(error);
     }
   }
-  async function sendMessageNow(message: Json, thread = target?.id) {
+  async function sendMessageNow(message: Json) {
+    const thread = target?.id;
     try {
       const response = await rpc("message.send_now", {
         thread,
@@ -3978,7 +3939,8 @@ export default function App({
   }
   // The crew pinned as a rail (Settings › Layout & text) in a wide window; a strip otherwise.
   const crewRail =
-    layout.crew === "rail" &&
+    (layout.crew === "rail" ||
+      (layout.crew === "auto" && !inspectorOverlays)) &&
     !narrow &&
     document.documentElement.dataset.mobile !== "true";
   /** Something lies over the conversation: a modal dialog, the sidebar drawer, the command
@@ -4164,7 +4126,6 @@ export default function App({
             selected={selected}
             destination={destination}
             onOpen={showWorker}
-            onTalk={openThread}
             onMore={showThreadList}
           />
         )}
@@ -4178,11 +4139,36 @@ export default function App({
               selected={selected}
               destination={destination}
               onOpen={showWorker}
-              onTalk={openThread}
               onMore={showThreadList}
             />
           )}
           <div className="content-column">
+            {layout.autoRecap && (
+              <AwayRecap
+                key={JSON.stringify([hostId, workspace])}
+                visible={section === "chat" && !destination && !needsYou}
+                loaded={hasLiveSnapshot.current}
+                view={view}
+                connected={connected}
+                rpc={rpc}
+                open={openWorker}
+                review={(id) => {
+                  const request = view.attention.find((a) => a.attn_id === id);
+                  if (!request) return;
+                  flushSync(() => setNeedsYou(true));
+                  const key = id + ":" + request.revision;
+                  const row = [
+                    ...document.querySelectorAll<HTMLElement>(
+                      ".attention-dock [data-inbox-key]",
+                    ),
+                  ].find((el) => el.dataset.inboxKey === key);
+                  row?.scrollIntoView({ block: "center" });
+                  row
+                    ?.querySelector<HTMLElement>(".attention-card")
+                    ?.focus({ preventScroll: true });
+                }}
+              />
+            )}
             {section === "chat" && (
               <>
                 <WorkerBoxContext.Provider value={workerBoxes}>
@@ -4250,10 +4236,7 @@ export default function App({
                   <QueuedMessages
                     queued={queued}
                     queueInfo={queueInfo}
-                    queueBusy={queueBusy}
-                    takeBack={takeBack}
-                    sendNow={sendNow}
-                    setConfirmation={setConfirmation}
+                    actions={{ queueBusy, takeBack, sendNow, setConfirmation }}
                   />
                 )}
                 <ShellRuns
@@ -4374,7 +4357,11 @@ export default function App({
                     workspace={workspace}
                     target={target}
                     destination={destination}
-                    setDestination={setDestination}
+                    setDestination={(id) => {
+                      setSelected(undefined);
+                      setDestination(id);
+                      if (phoneTalk) setPhoneInputState("type");
+                    }}
                     orchestrator={orchestrator}
                     workers={workers}
                     slashCommands={composerCommands}
@@ -4498,16 +4485,6 @@ export default function App({
                 if (event.detail > 1) return;
                 closeDrawer();
               }}
-              onDoubleClick={() => {
-                // A crew chip's double click: its whole conversation, as on a wider window
-                // (CrewStrip's `onTalk`), focus back on the chip.
-                const opener = drawerOpener.current;
-                if (!selected || !opener?.chip || opener.thread !== selected)
-                  return;
-                const chip = drawerReturn(selected);
-                flushSync(() => openThread(selected));
-                if (chip?.isConnected) chip.focus({ preventScroll: true });
-              }}
             />
           )}
           {selectedThread && (
@@ -4542,20 +4519,16 @@ export default function App({
                   : "details"
               }
               setTab={(tab) => setDrawerTab({ thread: selectedThread.id, tab })}
-              drafts={drafts}
-              draftKey={workspace + ":" + selectedThread.id}
-              sendDirect={(thread, field, outcome) =>
-                send(undefined, { thread, field, outcome })
-              }
-              sending={sending}
-              openFull={openThread}
+              openFull={(id) => {
+                flushSync(() => {
+                  openThread(id);
+                  if (phoneTalk) setPhoneInputState("type");
+                });
+                input.current?.focus();
+              }}
               onClose={closeDrawer}
               sheet={drawerSheet}
               queueRefresh={queueRefresh}
-              queueBusy={queueBusy}
-              takeBack={takeBack}
-              sendNow={sendNow}
-              setConfirmation={setConfirmation}
             />
           )}
         </div>

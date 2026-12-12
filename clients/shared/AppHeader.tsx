@@ -266,7 +266,19 @@ export function AppHeader({
           </>
         ) : (
           <>
-            <span className="orchestrator-mark" aria-hidden="true" />
+            <svg
+              className="orchestrator-mark"
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+            >
+              <path
+                d="M4 21H20M7 21V4H17V21"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                fill="none"
+              />
+              <path fill="var(--warning)" d="M11 7h2v4h-2z" />
+            </svg>
             <h1 className="topbar-title topbar-orchestrator">Orchestrator</h1>
             {model && (
               <span className="topbar-model">
