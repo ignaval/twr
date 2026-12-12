@@ -16,11 +16,11 @@ The repositories:
 Read the real code first. Then write the plan in your final message. It states:
 - the goal and your interpretation (what "done" means);
 - the affected repositories and files;
-- ordered, concrete steps naming the functions, endpoints and migrations;
-- data and migration changes (backfills, reversibility);
+- the approach and any dependencies that constrain the order of work;
+- data and migration changes where relevant (backfills, reversibility);
 - edge cases, failure modes, security and data-integrity considerations;
 - verification per part (the tests and gates that prove it);
-- cross-repository contracts and their consumers.
+- any cross-repository contracts and their consumers.
 Write it for a reviewer who can read the repositories but wasn't in this conversation. The hub
 writes it to {{plan_path}}, and every later step of the loop works from that file.
 {{workers}}

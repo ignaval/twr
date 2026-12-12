@@ -69,7 +69,7 @@
 //!   between that round and the verification v1 would have been: no loop turn runs between
 //!   them (an empty round has no triage), and the hub's check covers anything else (a turn
 //!   you start yourself during the round, a job of the thread's). An all-duplicate round does
-//!   not qualify: its triage is a turn of the thread's, which runs the gates and can edit
+//!   not qualify: its triage is a turn of the thread's, which can run checks and edit
 //!   files even when it fixes nothing, so the verification runs after it. Every other end of
 //!   the ladder (`no_new_class`, `backstop`, `max_rounds`, `skipped`), a sweep, or another
 //!   effort runs the verification as usual.
@@ -482,8 +482,8 @@ pub enum Action {
         /// Its findings, numbered.
         findings: Vec<Finding>,
     },
-    /// Send an implementation loop's implement prompt: execute `plan.md`, delegate as the
-    /// skill says, run the gates, and a `twr-implement` block.
+    /// Ask the thread to implement `plan.md`, optionally delegate independent work,
+    /// run the checks and return a `twr-implement` block.
     AskImplement,
     /// Send round `round`'s findings for triage, wrapped as data.
     AskTriage {

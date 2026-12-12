@@ -95,7 +95,7 @@ const worker: Thread = {
 async function mount(
   answer: LoopReport | Error,
   detail: Json = {},
-  { inApp = false }: { inApp?: boolean } = {},
+  { inApp = false, thread = worker }: { inApp?: boolean; thread?: Thread } = {},
 ) {
   vi.resetModules();
   const document = installFakeDOM();
@@ -162,7 +162,7 @@ async function mount(
             settingsChanged: () => {},
           },
         },
-        createElement(LoopsSection, { thread: worker, connected: true }),
+        createElement(LoopsSection, { thread, connected: true }),
       ),
     ),
   );
@@ -188,6 +188,46 @@ async function mount(
     unmount: () => act(async () => root.unmount()),
   };
 }
+
+it("distinguishes reused checks from new commands in the round details", async () => {
+  const rounds = [
+    { id: "m1", gates: { ran: ["make test"], result: "pass" } },
+    { id: "m2", gates: { ran: [], result: "pass", reused: true } },
+  ];
+  const m = await mount(
+    report(),
+    {
+      running: true,
+      kind: "review",
+      rounds: rounds.map(({ id, gates }) => ({
+        id,
+        triage: { items: [{ id: id + ".1", verdict: "dismissed" }], gates },
+      })),
+    },
+    {
+      thread: {
+        ...worker,
+        loop: {
+          id: "l1",
+          kind: "review",
+          profile: "medium",
+          phase: "report",
+          rounds: rounds.map(({ id }) => ({ id, findings: 1, new_class: 0 })),
+          ledger: 2,
+          verify: { done: 0, cap: 2 },
+          paused: false,
+          reviewer: { runtime: "codex", model: "gpt-6.1-sol" },
+        },
+      },
+    },
+  );
+  try {
+    expect(m.find("p", "Gates pass: make test")).toBeDefined();
+    expect(m.find("p", "Gates pass (reused previous checks)")).toBeDefined();
+  } finally {
+    await m.unmount();
+  }
+});
 
 describe("Open report", () => {
   it("shows the report's text in a dialog, read through the hub, with only the read scope", async () => {

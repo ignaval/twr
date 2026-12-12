@@ -2014,7 +2014,11 @@ fn show_text(d: &Value) -> String {
             out.push(format!(
                 "    gates: {} ({})",
                 g.get("result").and_then(Value::as_str).unwrap_or("-"),
-                ran.join(", ")
+                if g.get("reused") == Some(&Value::Bool(true)) {
+                    "reused previous checks".to_string()
+                } else {
+                    ran.join(", ")
+                }
             ));
         }
     }
@@ -2929,6 +2933,9 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want:?} missing:\n{text}");
         }
+        let mut reused = detail.clone();
+        reused["rounds"][0]["triage"]["gates"] = json!({"result":"pass","ran":[],"reused":true});
+        assert!(show_text(&reused).contains("gates: pass (reused previous checks)"));
         let mut skipped = detail.clone();
         skipped["transition"] =
             json!({"reason": "converged", "round": "x1", "verify_skipped": true});

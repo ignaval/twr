@@ -1644,6 +1644,7 @@ async fn loops_are_controlled_and_shown() {
 #[tokio::test]
 async fn clean_loops_run_to_their_report() {
     let mut env = Env::drive();
+    env.config.loops.round_timeout_span = "2m".into();
     env.config.orchestrator.runtime = Some("claude-code".into());
     env.config.orchestrator.cwd = Some(env.path().to_path_buf());
     let hub = env.hub().await;
@@ -1760,6 +1761,7 @@ async fn clean_loops_run_to_their_report() {
         );
         let prompt = std::fs::read_to_string(r0["prompt"].as_str().unwrap()).unwrap();
         assert!(prompt.contains("You are a rigorous staff engineer reviewing a code DIFF."));
+        assert!(prompt.contains("120 seconds from launch"), "{prompt}");
         assert!(prompt.contains(r0["diffs"][0].as_str().unwrap()));
         assert!(prompt
             .contains("Report an\nEMPTY `findings` list if and only if you found zero issues."));
@@ -1923,7 +1925,13 @@ async fn findings_are_triaged_until_the_ladder_converges() {
         ));
         b.replies.push((
             "triage m2]".into(),
-            triage_reply(&[("m2.1", "dup:L1")], "pass"),
+            format!(
+                "Reusing m1.\n```twr-triage\n{}\n```",
+                json!({
+                    "items":[{"id":"m2.1","verdict":"duplicate","of":"L1"}],
+                    "gates":{"ran":[],"result":"pass","reused":true}
+                })
+            ),
         ));
         b.replies.push((
             "sweep]".into(),
@@ -1946,6 +1954,7 @@ async fn findings_are_triaged_until_the_ladder_converges() {
         .collect();
     assert_eq!(ids, ["m1", "m2", "x1", "v1"]);
     assert_eq!(g["rounds"][1]["triage"]["items"][0]["of"], "L1");
+    assert_eq!(g["rounds"][1]["triage"]["gates"]["reused"], true);
     let ledger: Vec<&str> = g["ledger"]
         .as_array()
         .unwrap()
@@ -1990,6 +1999,12 @@ async fn findings_are_triaged_until_the_ladder_converges() {
         "{triage}"
     );
     assert!(triage.contains("(m1.1, m1.2)"));
+    assert!(triage.contains("If unsure, run the gates"));
+    assert!(triage.contains("fully passing run") && triage.contains("Never reuse a run with"));
+    assert!(triage.contains("reproduced on the baseline") && !triage.contains("{{gate_rule}}"));
+    let goal = seen.iter().find(|p| p.contains(" scope]")).unwrap();
+    assert!(goal.contains("review loop") && goal.contains("in rounds"));
+    assert!(!goal.contains("single review pass"));
     // The thread had not been committing its work (no commits of its own, changes in its
     // worktree): `match` commits nothing, and the prompt says so.
     assert!(
@@ -2002,6 +2017,10 @@ async fn findings_are_triaged_until_the_ladder_converges() {
         "{report}"
     );
     assert!(report.contains("- m1: `cargo test` (pass)"), "{report}");
+    assert!(
+        report.contains("- m2: reused previous checks (pass)"),
+        "{report}"
+    );
     assert!(
         report.contains("  - m1: 2 findings (1 fixed, 1 dismissed, 0 duplicate)"),
         "{report}"

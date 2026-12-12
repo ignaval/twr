@@ -710,7 +710,9 @@ pub(in crate::hub) fn report(
                 out,
                 "- {}: {} ({})",
                 r.id,
-                if g.ran.is_empty() {
+                if g.reused {
+                    "reused previous checks".to_string()
+                } else if g.ran.is_empty() {
                     "no command named".to_string()
                 } else {
                     g.ran

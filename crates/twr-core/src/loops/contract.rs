@@ -518,7 +518,7 @@ pub enum GateResult {
     Fail,
 }
 
-/// The gates a turn ran: `{"ran": [commands], "result": "pass" | "fail"}`.
+/// The gates a turn ran, or a previous pass the worker reports reusing during triage.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Gates {
@@ -526,10 +526,16 @@ pub struct Gates {
     pub ran: Vec<String>,
     /// Whether they passed.
     pub result: GateResult,
+    /// The worker attests that inputs are unchanged since a green run in this loop.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reused: bool,
 }
 
 /// `m["gates"]`, read: `Ok(None)` when absent.
-fn parse_gates(m: &serde_json::Map<String, Value>) -> Result<Option<Gates>, BlockProblem> {
+fn parse_gates(
+    m: &serde_json::Map<String, Value>,
+    allow_reuse: bool,
+) -> Result<Option<Gates>, BlockProblem> {
     let Some(g) = m.get("gates").filter(|g| !g.is_null()) else {
         return Ok(None);
     };
@@ -568,7 +574,18 @@ fn parse_gates(m: &serde_json::Map<String, Value>) -> Result<Option<Gates>, Bloc
             ))
         }
     };
-    Ok(Some(Gates { ran, result }))
+    let reused = match g.get("reused") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) if allow_reuse && ran.is_empty() && result == GateResult::Pass => true,
+        Some(_) => return Err(BlockProblem::Field(
+            "`gates.reused` may be true only for a previous pass with no commands run in a review triage that fixed nothing".into(),
+        )),
+    };
+    Ok(Some(Gates {
+        ran,
+        result,
+        reused,
+    }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -769,7 +786,12 @@ fn triage_with(
             problems.push(BlockProblem::NoItem(id.clone()));
         }
     }
-    let gates = match parse_gates(&m) {
+    let allow_reuse = review
+        && by_id
+            .iter()
+            .flatten()
+            .all(|item| item.verdict != Verdict::Fixed);
+    let gates = match parse_gates(&m, allow_reuse) {
         Ok(Some(g)) => {
             if g.result == GateResult::Fail {
                 problems.push(BlockProblem::GatesFailed);
@@ -940,7 +962,7 @@ pub fn parse_sweep(text: &str) -> Result<Sweep, Vec<BlockProblem>> {
             "`rules` is not a list of at most {MAX_SWEEP_RULES} rules"
         ))),
     }
-    let gates = match parse_gates(&m) {
+    let gates = match parse_gates(&m, false) {
         Ok(g) => {
             if g.as_ref().is_some_and(|g| g.result == GateResult::Fail) {
                 problems.push(BlockProblem::GatesFailed);
@@ -1336,7 +1358,7 @@ pub fn parse_implement(text: &str) -> Result<Implemented, Vec<BlockProblem>> {
             ImplementStatus::Partial
         }
     };
-    let gates = match parse_gates(&m) {
+    let gates = match parse_gates(&m, false) {
         Ok(Some(g)) => g,
         Ok(None) => {
             problems.push(BlockProblem::Field(
@@ -1830,6 +1852,43 @@ mod tests {
         );
         assert_eq!(t.items[2].of.as_deref(), Some("L4"));
         assert_eq!(t.gates.ran, ["cargo test --workspace"]);
+    }
+
+    #[test]
+    fn only_unchanged_review_triage_can_report_reusing_green_checks() {
+        let round = ids(&["m1.1"]);
+        let item = serde_json::json!({"id":"m1.1", "verdict":"dismissed", "reason":"intended"});
+        let gates = serde_json::json!({"ran":[], "result":"pass", "reused":true});
+        let reply = |item: Value, gates: Value| {
+            triage(&serde_json::json!({"items":[item], "gates":gates}).to_string())
+        };
+        let good = reply(item.clone(), gates.clone());
+        let t = parse_triage(&good, &round, &[]).unwrap();
+        assert!(t.gates.reused && t.gates.ran.is_empty());
+        let old = serde_json::json!({"ran":[],"result":"pass"});
+        let parsed: Gates = serde_json::from_value(old.clone()).unwrap();
+        assert!(!parsed.reused);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), old);
+        for invalid in [
+            serde_json::json!({"ran":["make"],"result":"pass","reused":true}),
+            serde_json::json!({"ran":[],"result":"fail","reused":true}),
+            serde_json::json!({"result":"pass","reused":"yes"}),
+        ] {
+            assert!(parse_triage(&reply(item.clone(), invalid), &round, &[]).is_err());
+        }
+        let fixed = serde_json::json!({"id":"m1.1","verdict":"fixed","class":"new-class"});
+        assert!(parse_triage(&reply(fixed, gates.clone()), &round, &[]).is_err());
+        assert!(parse_plan_triage(&good, &round, &[]).is_err());
+        assert!(parse_implement(&format!(
+            "```twr-implement\n{}\n```",
+            serde_json::json!({"status":"done","gates":gates})
+        ))
+        .is_err());
+        assert!(parse_sweep(&format!(
+            "```twr-sweep\n{}\n```",
+            serde_json::json!({"rules":[],"gates":gates})
+        ))
+        .is_err());
     }
 
     #[test]

@@ -3742,6 +3742,7 @@ mod tests {
                 gates: Some(crate::loops::contract::Gates {
                     ran: vec!["cargo test".into()],
                     result: crate::loops::contract::GateResult::Pass,
+                    reused: false,
                 }),
                 problems: vec!["m3.2 has no item".into()],
                 ..Default::default()
@@ -3798,6 +3799,7 @@ mod tests {
                 gates: crate::loops::contract::Gates {
                     ran: vec!["cargo test".into()],
                     result: crate::loops::contract::GateResult::Fail,
+                    reused: false,
                 },
                 ..Default::default()
             }),

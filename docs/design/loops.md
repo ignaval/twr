@@ -290,7 +290,7 @@ Each round:
 1. **Diff.** The hub builds `diff-<slug>-<round>.patch` per repository from the loop's base. A fix always leads back here.
 2. **Prompt.** The impl-review template (implement) or the review template (review), referring to the plan, diffs and ledger by absolute path. The prompt stays the same across rounds; only the files change.
 3. **Review run.** One reviewer call at the tier's effort, constrained to `findings.schema.json`. The hub numbers each finding (`m3.2`: medium tier, round 3, second finding) and records `loop.findings`.
-4. **Triage.** If findings came back, the hub starts a turn in the thread with them, as data ([Contracts](#contracts)). The thread verifies each one, fixes or dismisses it, tags it, re-runs the gates and ends with a triage block.
+4. **Triage.** If findings came back, the hub starts a turn in the thread with them, as data ([Contracts](#contracts)). The thread verifies each one, fixes or dismisses it, tags it, and reports the checks in a triage block. Any fix requires fresh checks. A triage with only dismissals and duplicates can report a previous pass with `gates.reused = true` and an empty `ran` list if the worker establishes that the inputs are unchanged.
 5. **Count.** The hub appends dismissals to `ledger.md` and applies the rules below.
 
 Rules, all in hub code:
@@ -316,7 +316,7 @@ A verification that could only repeat the round before it does not run. When the
 
 ### A single pass (review)
 
-A review loop can run as a **single pass**: `setup → scope → ladder (one round) → report`. The reviewer reviews once, at the profile's strongest ladder tier; if it found anything, the thread triages the findings in one turn, exactly as in a ladder round (verify, fix or dismiss, gates, triage block); then the report, and the loop ends. There is no second round, no transition, no sweep and no verification, so no review checks the fixes, and the report says so. It ends `clean` when the round found nothing and `triaged` once the triage is accepted ([implementation notes](#single-pass-implementation-notes)). It is what the orchestrator runs when you ask it to review a thread's work without asking for a loop. Its settings are checked for the pass alone (`settings::validate_run` with `once`): the reviewer must take the effort of the tier the pass runs, not the profile's other efforts.
+A review loop can run as a **single pass**: `setup → scope → ladder (one round) → report`. The scope prompt leaves the work unchanged for the reviewer and identifies pre-existing failures. The reviewer reviews once, at the profile's strongest ladder tier; if it found anything, the thread triages the findings in one turn, exactly as in a ladder round (verify, fix or dismiss, gates, triage block); then the report, and the loop ends. There is no second round, no transition, no sweep and no verification, so no review checks the fixes, and the report says so. It ends `clean` when the round found nothing and `triaged` once the triage is accepted ([implementation notes](#single-pass-implementation-notes)). It is what the orchestrator runs when you ask it to review a thread's work without asking for a loop. Its settings are checked for the pass alone (`settings::validate_run` with `once`): the reviewer must take the effort of the tier the pass runs, not the profile's other efforts.
 
 ### Report
 

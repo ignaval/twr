@@ -579,6 +579,7 @@ async fn a_whole_loop_sweeps_with_audit_runs() {
         assert!(p[0].contains(&format!("{r} holds everywhere.")), "{}", p[0]);
         assert!(p[0].contains("WHERE TO LOOK: src/**"));
         assert!(p[0].contains("goal.md"));
+        assert!(p[0].contains("3600 seconds from launch"));
         assert!(p[0].contains("Report an EMPTY `findings` list if and only if no"));
     }
     let evs = events(&hub, &t);

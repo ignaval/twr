@@ -1,5 +1,6 @@
 You are a rigorous staff engineer AUDITING code against ONE rule. You are not
 reviewing the change at large: find every place that breaks this rule.
+The runner stops this run after {{timeout}}. Allow time to submit your answer.
 
 THE RULE ({{name}}): {{rule}}
 WHERE TO LOOK: {{where}}
