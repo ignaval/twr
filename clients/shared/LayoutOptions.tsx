@@ -45,11 +45,27 @@ export function LayoutOptions() {
           updateLayout({ density: on ? "compact" : "comfortable" })
         }
       />
+      {document.documentElement.dataset.mobile !== "true" && (
+        <div className="layout-size">
+          <label htmlFor={ids + "-crew"}>Worker navigation</label>
+          <select
+            id={ids + "-crew"}
+            value={prefs.crew}
+            onChange={(e) =>
+              updateLayout({ crew: e.target.value as typeof prefs.crew })
+            }
+          >
+            <option value="auto">Automatic · rail on wide screens</option>
+            <option value="strip">Row</option>
+            <option value="rail">Rail when space permits</option>
+          </select>
+        </div>
+      )}
       <Toggle
-        label="Pin crew as a rail"
-        detail="Show your threads as a narrow column at the left of the conversation instead of a row under the header. Wide windows only."
-        checked={prefs.crew === "rail"}
-        onChange={(on) => updateLayout({ crew: on ? "rail" : "strip" })}
+        label="While you were away"
+        detail="Show a silent recap when work changes after five minutes away. Longer absences show more detail."
+        checked={prefs.autoRecap}
+        onChange={(autoRecap) => updateLayout({ autoRecap })}
       />
       {size("textSize", "Interface text")}
       {size("codeSize", "Code & terminal text")}

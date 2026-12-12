@@ -1280,6 +1280,24 @@ describe("the orchestrator-first shell", () => {
       press(app().document.body as unknown as FakeElement, key, init);
     });
 
+  it("shows the actual screen-only reason and the full input on permission cards", async () => {
+    await app().live("default", views.default, [
+      request({
+        attn_id: "req",
+        thread: "w1",
+        screen_only: "it asks for settings beyond the command",
+        context: { input: "npm test -- --coverage", cwd: "/repo" },
+      }),
+    ]);
+    expect(app().find(".grant-warning").textContent).toContain(
+      "settings beyond the command",
+    );
+    expect(app().find(".request-cwd").textContent).toContain("/repo");
+    expect(app().find(".full-request").textContent).toContain(
+      "npm test -- --coverage",
+    );
+  });
+
   it("starts with the sidebar closed and opens it as a drawer: ≡, Ctrl B and Esc", async () => {
     const shell = app().find(".app");
     const toggle = app().find('.topbar [aria-label="Show sidebar"]');
@@ -1763,7 +1781,7 @@ describe("the worker drawer", () => {
     ).toBe(true);
   });
 
-  it("opens a worker full screen on a crew chip's double click, as Talk to this thread does", async () => {
+  it("keeps double clicks in preview until Talk to this thread is chosen", async () => {
     const chip = () => app().find(".crew .crew-chip", "tester");
     const doubleClick = async () => {
       // As a browser sends it: two clicks, counted, then the double click.
@@ -1785,36 +1803,8 @@ describe("the worker drawer", () => {
       await app().settle();
     };
     await doubleClick();
-    // The drawer its first click opened is gone, not toggled shut and open again.
-    expect(app().all("#twr-inspector")).toHaveLength(0);
-    expect(app().box().getAttribute("aria-label")).toBe(
-      "Message tester directly",
-    );
-    expect(chip().getAttribute("aria-current")).toBe("location");
-    expect(app().document.activeElement === chip(), "focus on the chip").toBe(
-      true,
-    );
-    const orchestrator = async () => {
-      await app().drawer();
-      await app().click(
-        app().find("[data-workspace=default] .workspace-orchestrator"),
-      );
-      expect(app().box().getAttribute("aria-label")).toBe(
-        "Message orchestrator",
-      );
-    };
-    // Its drawer open beforehand: the same.
-    await orchestrator();
-    await app().click(chip());
     expect(app().all("#twr-inspector")).toHaveLength(1);
-    await doubleClick();
-    expect(app().all("#twr-inspector")).toHaveLength(0);
-    expect(app().box().getAttribute("aria-label")).toBe(
-      "Message tester directly",
-    );
-    // Talk to this thread, in its details, goes the same way.
-    await orchestrator();
-    await app().click(chip());
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
     await app().click(app().find('#twr-inspector [role="tab"]', "Details"));
     await app().click(
       app().find("#twr-inspector button", "Talk to this thread"),
@@ -1826,7 +1816,7 @@ describe("the worker drawer", () => {
     expect(chip().getAttribute("aria-current")).toBe("location");
   });
 
-  it("opens a worker full screen on a crew chip's double click where the drawer is a sheet", async () => {
+  it("keeps a double click on a preview sheet from redirecting the composer", async () => {
     await mounted.unmount();
     vi.resetModules();
     mounted = await mount({ phone: true });
@@ -1849,13 +1839,8 @@ describe("the worker drawer", () => {
       );
     });
     await app().settle();
-    expect(app().all("#twr-inspector")).toHaveLength(0);
-    expect(chip().getAttribute("aria-current")).toBe("location");
-    expect(app().document.activeElement === chip(), "focus on the chip").toBe(
-      true,
-    );
-    // A tap on the scrim still closes the sheet, and opens nothing.
-    await app().click(chip(), { detail: 1 });
+    expect(app().all("#twr-inspector")).toHaveLength(1);
+    expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
     await app().click(scrim(), { detail: 1 });
     expect(app().all("#twr-inspector")).toHaveLength(0);
   });
@@ -1907,9 +1892,9 @@ describe("the worker drawer", () => {
     ).toBe("true");
     expect(app().all("#twr-inspector .worker-tail")).toHaveLength(0);
     await app().click(app().find('#twr-inspector [role="tab"]', "Transcript"));
-    const reply = app().find(
-      '#twr-inspector textarea[aria-label="Message tester directly"]',
-    ) as FakeTextArea;
+    expect(app().all("#twr-inspector textarea")).toHaveLength(0);
+    await app().click(app().find("#twr-inspector button", "Open full"));
+    const reply = app().box();
     await app().act(async () => typeInto(reply, "Run it again"));
     await app().act(async () => void press(reply, "Enter"));
     await app().settle();
@@ -1918,7 +1903,7 @@ describe("the worker drawer", () => {
       params: expect.objectContaining({ thread: "w2", prompt: "Run it again" }),
     });
     expect(reply.value).toBe("");
-    // The orchestrator's message box is untouched.
+    await app().press("Escape");
     expect(app().box().value).toBe("");
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
   });
@@ -2067,10 +2052,12 @@ describe("the worker drawer, at its edges", () => {
   const drawer = () => app().find("#twr-inspector");
   const open = (name = "tester") =>
     app().click(app().find(".crew .crew-chip", name));
-  const reply = () =>
-    app().find(
-      '#twr-inspector textarea[aria-label="Message tester directly"]',
-    ) as FakeTextArea;
+  const reply = () => app().box();
+  const messageWorker = async () => {
+    await open();
+    expect(app().all("#twr-inspector textarea")).toHaveLength(0);
+    await app().click(app().find("#twr-inspector button", "Open full"));
+  };
   const write = async (text: string) => {
     await app().act(async () => typeInto(reply(), text));
   };
@@ -2081,7 +2068,7 @@ describe("the worker drawer, at its edges", () => {
   const sends = () => calls.filter((c) => c.method === "thread.send");
   const of = (method: string) => calls.filter((c) => c.method === method);
 
-  it("sends the reply's text alone, leaving files staged in the worker's message box", async () => {
+  it("preserves attachments when previewing and returning to the worker", async () => {
     await start({ uploads: true });
     await app().talkTo("tester");
     const input = app().find(".attachment-button input") as FakeElement & {
@@ -2102,20 +2089,8 @@ describe("the worker drawer, at its edges", () => {
     // Back to the orchestrator, then tester's drawer.
     await app().press("Escape");
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
-    await open();
-    await write("Run it again");
-    await enter();
-    expect(app().host.sent).toEqual([
-      {
-        method: "thread.send",
-        params: expect.objectContaining({
-          thread: "w2",
-          prompt: "Run it again",
-        }),
-      },
-    ]);
-    // The file is still in tester's message box, for a message from there.
-    await app().talkTo("tester");
+    await messageWorker();
+    expect(sends()).toEqual([]);
     expect(
       app()
         .all(".composer-attachments li")
@@ -2124,23 +2099,19 @@ describe("the worker drawer, at its edges", () => {
     ).toContain("notes.txt");
   });
 
-  it("refuses / and ! lines in so many words, and never runs them there", async () => {
+  it("preview never redirects a draft or executes its commands", async () => {
     await start();
+    await write("!echo example");
     await open();
-    await write("!rm -rf build");
-    await enter();
+    expect(app().all("#twr-inspector textarea")).toHaveLength(0);
     expect(of("shell.run")).toEqual([]);
     expect(sends()).toEqual([]);
-    expect(app().document.body.textContent).toContain(
-      "Commands and shell lines go in the message box",
-    );
-    // Still in the reply, to move or change.
-    expect(reply().value).toBe("!rm -rf build");
+    expect(reply().value).toBe("!echo example");
   });
 
   it("sends on Enter as the message box does: not while an input method composes", async () => {
     await start();
-    await open();
+    await messageWorker();
     await write("Run it again");
     await enter({ keyCode: 229 });
     expect(sends()).toEqual([]);
@@ -2152,38 +2123,38 @@ describe("the worker drawer, at its edges", () => {
 
   it("makes a new line of Enter on a phone, as the message box does", async () => {
     await start({ mobile: true });
-    await open();
+    await messageWorker();
     await write("Run it again");
     await enter();
     expect(sends()).toEqual([]);
     expect(reply().value).toBe("Run it again");
   });
 
-  it("says a reply to a busy worker is queued, and takes it back from the drawer", async () => {
+  it("previews queued replies and takes them back only in the worker conversation", async () => {
     await start();
     answer = (method, params) => {
       if (method !== "thread.send") return undefined;
       app().host.queues.w2 = [{ ref: 7, prompt: params.prompt, mine: true }];
       return { thread: "w2", queued: 7, ref: 7, turn: null, pending: 1 };
     };
-    await open();
+    await messageWorker();
     await write("Run it again");
     await enter();
     expect(reply().value).toBe("");
-    expect(app().find("#twr-inspector .worker-reply-outcome").textContent).toBe(
-      "Queued: tester gets it after its current turn.",
-    );
-    // Its queue, with Take back: the words go back into the reply.
+    await app().press("Escape");
+    await open();
     const queue = app().find("#twr-inspector .queue");
     expect(queue.textContent).toContain("Run it again");
-    await app().click(app().find("#twr-inspector .queue button", "Take back"));
+    expect(app().all("#twr-inspector .queue button")).toHaveLength(0);
+    expect(app().box().value).toBe("");
+    await app().click(app().find("#twr-inspector button", "Open full"));
+    await app().settle();
+    await app().click(app().find(".queue button", "Take back"));
     expect(of("message.withdraw").at(-1)!.params).toEqual({
       thread: "w2",
       ref: 7,
     });
     expect(reply().value).toBe("Run it again");
-    // The orchestrator's message box is untouched.
-    expect(app().box().value).toBe("");
   });
 
   it("reads on past what it read, the text as it is written, and at once when the worker starts", async () => {
@@ -2237,12 +2208,6 @@ describe("the worker drawer, at its edges", () => {
     expect(app().find("#twr-inspector .worker-tail").textContent).toContain(
       "Rerunning the suite",
     );
-    // A direct reply reads again at once, from past every row read.
-    await write("And the docs");
-    await enter();
-    expect(of("thread.events").map((c) => c.params.since_seq)).toEqual([
-      6, 9, 11,
-    ]);
   });
 
   it("tries a failed first read again, never from the thread's first turn", async () => {
@@ -4897,6 +4862,41 @@ describe("the phone's single screen", () => {
     expect(app().host.sent).toEqual([]);
   });
 
+  it("reveals and focuses the worker composer from a voice-first phone preview", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().live("default");
+    await app().click(app().find(".crew-chip", "tester"));
+    await app().click(app().find("#twr-inspector button", "Open full"));
+    expect(app().find(".app").getAttribute("data-composer")).toBeNull();
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message tester directly",
+    );
+    expect(app().document.activeElement).toBe(app().box());
+  });
+  it("keeps the composer visible after selecting a recipient without a draft on a phone", async () => {
+    mounted = await mount({ phone: true, voice: true });
+    await app().live(
+      "default",
+      views.default.map((t) =>
+        t.is_orchestrator ? t : { ...t, name: "same" },
+      ),
+    );
+    await app().type("Keep this here");
+    const picker = app().find('select[aria-label="Message recipient"]');
+    expect(picker.textContent).toContain("same · w2");
+    await app().act(async () => {
+      Object.assign(picker, { value: "w2" });
+      picker.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+    });
+    expect(app().box().getAttribute("aria-label")).toBe(
+      "Message same directly",
+    );
+    expect(app().box().value).toBe("");
+    expect(app().find(".app").getAttribute("data-composer")).toBeNull();
+    await app().press("Escape");
+    expect(app().box().value).toBe("Keep this here");
+  });
+
   it("shows the message box at ⌨ Type, and keeps that choice on this device", async () => {
     mounted = await mount({ phone: true, voice: true });
     await app().click(app().find(".phone-voice button", "Type"));
@@ -5028,6 +5028,75 @@ describe("the phone's single screen", () => {
     await app().settle();
     expect(app().all(".attention-dock.expanded")).toHaveLength(0);
     expect(app().box().getAttribute("aria-label")).toBe("Message orchestrator");
+  });
+
+  it("silently recaps a changed workspace on return and keeps the draft", async () => {
+    const said: string[] = [];
+    const briefing = vi.fn(() =>
+      Promise.resolve({
+        workspace: "default",
+        kind: "catch_up",
+        generated_at: new Date().toISOString(),
+        summary: "Builder is working.",
+        lines: [
+          {
+            thread: "w1",
+            thread_name: "builder",
+            state: "working",
+            text: "builder is working.",
+          },
+        ],
+      }),
+    );
+    mounted = await mount({
+      voice: true,
+      nativeSay: async (text) => {
+        said.push(text);
+        return "completed";
+      },
+      rpc: (method) => (method === "briefing" ? briefing() : undefined),
+    });
+    await app().live("default");
+    await app().type("Keep this draft");
+    const visibility = async (state: "hidden" | "visible") =>
+      app().act(async () => {
+        app().document.visibilityState = state;
+        app().document.dispatchEvent(new FakeEvent("visibilitychange"));
+      });
+    const hide = async () => {
+      const clock = vi
+        .spyOn(Date, "now")
+        .mockReturnValue(Date.now() - 38 * 60000);
+      try {
+        await visibility("hidden");
+      } finally {
+        clock.mockRestore();
+      }
+    };
+    await hide();
+    await visibility("visible");
+    expect(briefing).not.toHaveBeenCalled();
+    await hide();
+    await visibility("visible");
+    // A suspended socket can deliver the first live update after the UI resumes.
+    await app().live(
+      "default",
+      views.default.map((t) =>
+        t.id === "w1" ? { ...t, status: "running" } : t,
+      ),
+    );
+
+    await app().settle();
+    expect(briefing).toHaveBeenCalledTimes(1);
+    expect(app().find(".away-recap").textContent).toContain(
+      "Builder is working.",
+    );
+    await app().click(app().find(".away-recap button", "Show details"));
+    expect(app().find(".away-update").textContent).toContain("Peek");
+    await app().click(app().find(".away-recap button", "Dismiss"));
+    expect(app().all(".away-recap")).toHaveLength(0);
+    expect(app().box().value).toBe("Keep this draft");
+    expect(said).toEqual([]);
   });
 
   it("clears briefings when a reset or switch starts a new orchestrator conversation", async () => {

@@ -463,6 +463,7 @@ export function QueuedText({ text }: { text: string }) {
 /** Your sent message: its text, and the files it named as chips (the exact
  * `Uploaded file:` pairs only). */
 export function SentMessage({
+  clamp = true,
   text,
   sentImage,
   expanded,
@@ -470,6 +471,7 @@ export function SentMessage({
 }: {
   text: string;
   sentImage?: (path: string) => string | undefined;
+  clamp?: boolean;
   expanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
 }) {
@@ -479,7 +481,7 @@ export function SentMessage({
       {(body || !files.length) && (
         <MessageBody
           text={body}
-          clamp
+          clamp={clamp}
           expanded={expanded}
           onExpandedChange={onExpandedChange}
         />

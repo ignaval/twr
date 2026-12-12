@@ -81,12 +81,17 @@ describe("layout preferences", () => {
       codeSize: 24,
       density: "compact",
       crew: "rail",
+      autoRecap: true,
     });
   });
 
-  it("keeps the crew a strip unless the rail was chosen", () => {
-    expect(defaultLayout.crew).toBe("strip");
-    expect(validateLayout({ crew: "sidebar" }).crew).toBe("strip");
+  it("defaults to responsive navigation and keeps explicit choices", () => {
+    expect(defaultLayout.crew).toBe("auto");
+    expect(validateLayout({ crew: "strip", autoRecap: false })).toMatchObject({
+      crew: "strip",
+      autoRecap: false,
+    });
+    expect(validateLayout({ crew: "sidebar" }).crew).toBe("auto");
     expect(validateLayout({ crew: "rail" }).crew).toBe("rail");
     // No layout setting brings back a sidebar open by default: the drawer starts closed.
     expect(Object.keys(defaultLayout)).not.toContain("sidebarOpen");

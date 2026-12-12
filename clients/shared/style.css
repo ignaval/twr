@@ -55,8 +55,7 @@
   --content-width: 760px;
   --header-height: 48px;
   --font-ui:
-    -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "Noto Sans",
-    system-ui, sans-serif;
+    -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-mono:
     "SF Mono", "JetBrains Mono", "Cascadia Code", ui-monospace, Menlo,
     "DejaVu Sans Mono", monospace;
@@ -1052,6 +1051,9 @@ kbd {
   min-width: 0;
 }
 .topbar-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   margin: 0;
   font-size: 1rem;
   font-weight: 600;
@@ -1065,13 +1067,12 @@ kbd {
 .topbar-drawer {
   box-shadow: inset 0 0 0 1px var(--border);
 }
-/* The orchestrator's mark: the accent, ringed. */
+/* Keep: one lit window in the orchestrator mark. */
 .orchestrator-mark {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  color: var(--text);
 }
 .workspace-menu > summary.actions-menu-labelled {
   gap: 6px;
@@ -1132,6 +1133,31 @@ kbd {
   min-height: 28px;
   font-size: 0.923077rem;
   border-color: var(--field-border);
+}
+/* Leave room for the recipient and Details even when the computer
+ * switcher, waiting count and enlarged text share this row. */
+.app:not(.phone) .topbar-left {
+  container: header-left / inline-size;
+}
+@container header-left (max-width: 32em) {
+  .topbar-back-text,
+  .topbar-back > kbd,
+  .topbar-model {
+    display: none;
+  }
+  .workspace-menu-name {
+    max-width: 25cqi;
+  }
+}
+@container header-left (max-width: 330px) {
+  .workspace-menu-name,
+  .live-indicator,
+  .thread-color-dot {
+    display: none;
+  }
+  .workspace-menu > summary.actions-menu-labelled {
+    padding-inline: 4px;
+  }
 }
 .topbar kbd,
 .attention-dock kbd {
@@ -1212,6 +1238,24 @@ kbd {
   background: var(--raised);
   white-space: nowrap;
   font-size: 0.961538rem;
+}
+.crew-chip:is(.crew-done, .crew-idle, .crew-parked):not(
+    .current,
+    .selected,
+    :hover
+  ) {
+  background: transparent;
+  border-color: transparent;
+}
+.app
+  .crew
+  .crew-chip:is(.crew-done, .crew-idle, .crew-parked):not(
+    .current,
+    .selected,
+    :hover
+  )
+  .crew-name {
+  color: var(--muted);
 }
 .crew-chip:hover {
   background: color-mix(in srgb, var(--thread-color) 8%, var(--panel));
@@ -1662,11 +1706,42 @@ kbd {
   font-size: 1.230769rem;
   letter-spacing: 0;
 }
-.block-user .markdown {
-  background: var(--bubble);
-  border: 0;
-  border-radius: 8px;
-  padding: 10px 14px;
+.conversation-scroll .block-user .markdown {
+  font-size: calc(var(--reading-size, 1rem) * 1.23);
+  font-weight: 500;
+  line-height: 1.45;
+}
+.conversation-scroll {
+  container-type: inline-size;
+}
+.conversation-scroll .transcript-block {
+  padding: 10px 0 14px;
+}
+.conversation-scroll .message-avatar {
+  display: none;
+}
+.conversation-scroll .message-meta {
+  font-size: 1.077rem;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.conversation-scroll .block-user .message-meta b {
+  color: var(--text);
+  font-weight: 600;
+}
+.conversation-scroll .message-meta time {
+  margin-left: auto;
+  font-size: 1em;
+}
+.conversation-scroll .copy-message {
+  margin-left: 0;
+}
+.conversation-scroll :is(.block-assistant, .block-notice) .markdown {
+  font-size: calc(var(--reading-size, 1rem) * 1.23);
+  line-height: 1.55;
+}
+.conversation-scroll .block-notice:has(.thread-message) {
+  color: var(--text);
 }
 .block-notice {
   color: var(--muted);
@@ -1700,16 +1775,115 @@ kbd {
 .thread-sections > * + * {
   margin-top: 12px;
 }
+/* Each report owns its label. No connector crosses a wrap or a user turn. */
 .thread-message {
-  border: 1px solid var(--thread-color, var(--border));
-  border-radius: 8px;
-  padding: 12px 16px;
+  display: grid;
+  grid-template-columns: min(9rem, 30%) minmax(0, 1fr);
+  column-gap: 12px;
+  align-items: baseline;
+  border-width: 0;
+  min-width: 0;
+  padding-right: 32px;
+}
+.thread-message > * {
+  grid-column: 2;
   min-width: 0;
 }
-.thread-message-name {
-  font-weight: 600;
+.thread-message:has(> .worker-steps-toggle) {
+  padding-right: 64px;
+}
+.thread-message-name,
+.request-worker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font: 600 1.15rem/1.45 var(--font-mono);
+  background: color-mix(
+    in srgb,
+    var(--thread-color, var(--muted)) 12%,
+    var(--panel)
+  );
   overflow-wrap: anywhere;
-  margin-bottom: 8px;
+}
+.thread-message-name {
+  grid-column: 1;
+  grid-row: 1;
+  max-width: 100%;
+  justify-self: start;
+}
+.thread-message-name::before,
+.request-worker::before {
+  content: "";
+  flex: none;
+  width: 15px;
+  height: 17px;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 18' fill='none' stroke='black' stroke-width='1.5'%3E%3Ccircle cx='4' cy='3.5' r='2'/%3E%3Ccircle cx='4' cy='14.5' r='2'/%3E%3Ccircle cx='12' cy='5.5' r='2'/%3E%3Cpath d='M4 5.5v7M12 7.5c0 4-8 1-8 5'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+.thread-message > p {
+  margin: 0;
+}
+.thread-message > .worker-open,
+.thread-message > .worker-steps-toggle {
+  position: absolute;
+  grid-column: auto;
+  top: 0;
+  right: 0;
+  color: var(--muted);
+}
+.thread-message > .worker-steps-toggle {
+  right: 32px;
+}
+.worker-steps-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.worker-steps {
+  grid-row: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  color: var(--muted);
+  font-size: 1.077rem;
+  margin-top: 6px;
+}
+.worker-steps button {
+  font-size: inherit;
+}
+@container (max-width: 540px) {
+  .thread-message,
+  .thread-message:has(> .worker-steps-toggle) {
+    grid-template-columns: minmax(0, 1fr);
+    padding-right: 0;
+  }
+  .thread-message > * {
+    grid-column: 1;
+  }
+  .thread-message > .worker-steps {
+    grid-row: 2;
+  }
+  .worker-steps button {
+    min-height: 44px;
+  }
+  .thread-message:has(> .worker-steps-toggle) > .thread-message-name {
+    max-width: calc(100% - 92px);
+  }
+  .thread-message-name {
+    max-width: calc(100% - 48px);
+    margin-bottom: 6px;
+  }
+  .thread-message > .worker-open,
+  .thread-message > .worker-steps-toggle {
+    min-width: 44px;
+    min-height: 44px;
+    top: -5px;
+  }
+  .thread-message > .worker-steps-toggle {
+    right: 44px;
+  }
 }
 .markdown {
   overflow-wrap: anywhere;
@@ -1966,6 +2140,7 @@ kbd {
   font-weight: 500;
 }
 .destination-dot {
+  flex: none;
   border-radius: 50%;
   background: var(--destination);
   width: 6px;
@@ -3903,6 +4078,22 @@ kbd {
   border-radius: 6px;
 }
 
+.destination-chip select {
+  min-width: 0;
+  width: auto;
+  min-height: 24px;
+  max-width: min(60vw, 22rem);
+  padding: 2px 4px;
+  background: transparent;
+  color: var(--destination-ink);
+  font-size: 1.077rem;
+  border: 0;
+  cursor: pointer;
+}
+.destination-chip option {
+  background: var(--overlay);
+  color: var(--text);
+}
 .destination-chip b {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4166,43 +4357,6 @@ kbd {
   margin: 0;
   color: var(--muted);
 }
-.worker-reply {
-  display: flex;
-  align-items: flex-end;
-  gap: 6px;
-  margin: 0 12px 8px;
-  padding: 4px 4px 4px 10px;
-  border: 1px solid var(--field-border);
-  border-radius: 9px;
-  background: var(--bg);
-}
-.worker-reply:focus-within {
-  border-color: color-mix(
-    in srgb,
-    var(--thread-color, var(--accent)) 55%,
-    var(--field-border)
-  );
-}
-.worker-reply > textarea {
-  flex: 1;
-  min-width: 0;
-  max-height: 120px;
-  padding: 5px 0;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  resize: none;
-  field-sizing: content;
-}
-.worker-reply > textarea:focus {
-  box-shadow: none;
-}
-.worker-reply > .send-button {
-  width: 30px;
-  height: 30px;
-  min-width: 30px;
-  min-height: 30px;
-}
 .worker-drawer-actions {
   display: flex;
   flex-wrap: wrap;
@@ -4233,21 +4387,13 @@ kbd {
 .thread-message[data-opens="drawer"] :is(p, li, code, pre, td) {
   cursor: text;
 }
-.thread-message > .worker-open {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  color: var(--muted);
-}
-.thread-message[data-opens="drawer"] > .thread-message-name {
-  padding-right: 28px;
+.worker-box-status:has(.crew-idle, .crew-parked) {
+  display: none;
 }
 .worker-box-status {
   display: flex;
-  margin: 10px -16px -12px;
-  padding: 6px 16px;
-  border-top: 1px solid var(--border);
-  font-size: 0.846154rem;
+  margin-top: 4px;
+  font-size: 1.077rem;
 }
 .worker-status {
   display: inline-flex;
@@ -5629,4 +5775,71 @@ button.briefing-open:focus-visible {
 .hub-key ul {
   margin: 4px 0;
   padding-left: 20px;
+}
+
+.away-recap {
+  flex: none;
+  width: calc(100% - 48px);
+  max-width: var(--content-width);
+  margin: 0 auto;
+  padding: 6px 0;
+  max-height: min(25vh, 240px);
+  overflow: auto;
+  border-bottom: 1px solid var(--border);
+  font-size: 1.077rem;
+}
+.away-heading,
+.away-update {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.away-heading strong,
+.away-update span {
+  margin-right: auto;
+}
+.away-recap p {
+  margin: 4px 0;
+  color: var(--muted);
+}
+.away-update {
+  margin-top: 5px;
+  width: 100%;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  justify-content: space-between;
+}
+.away-update span {
+  color: var(--accent);
+  margin-left: auto;
+  margin-right: 0;
+}
+.attention-card > header {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.attention-card .request-worker {
+  min-width: 0;
+  max-width: 100%;
+}
+.attention-body .grant-warning {
+  color: var(--warning);
+}
+.attention-body :is(.request-cwd, .full-request) {
+  font: 1.077rem/1.55 var(--font-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.attention-summary {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 800px) {
+  .away-recap {
+    width: calc(100% - 32px);
+  }
+  .away-recap button {
+    min-height: 44px;
+  }
 }

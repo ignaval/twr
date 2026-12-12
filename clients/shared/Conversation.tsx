@@ -33,7 +33,7 @@ import { useHostAPI } from "./host";
 import { ReviewLoopOffer } from "./LoopViews";
 import { MessageBody } from "./MessageBody";
 import { ThreadBox, aboutThread, sectionThreadIds } from "./ThreadMessage";
-import { LatestBoxes } from "./WorkerBox";
+import { LatestBoxes, WorkerTrail } from "./WorkerBox";
 import {
   blocksOf,
   foldRoutineBlocks,
@@ -231,30 +231,50 @@ export const Conversation = memo(function Conversation({
   // Each worker's latest box in the conversation: its status line shows there only. A box
   // is a hub update about it, or an orchestrator reply's `<thread>` section naming it.
   const sectioned = !!target?.is_orchestrator;
-  const { latestBox, latestIn } = useMemo(() => {
+  const [activeReply, setActiveReply] = useState<{
+    block: string;
+    thread: string;
+  }>();
+  const visit = useCallback((thread: string, block?: string, jump = false) => {
+    setActiveReply(block ? { thread, block } : undefined);
+    if (!block || !jump) return;
+    follow.current = false;
+    setFollowing(false);
+    setSteppedFrom(undefined);
+    setJumpTarget(block);
+  }, []);
+  const { latestBox, latestIn, paths } = useMemo(() => {
+    const paths = new Map<string, string[]>();
+    const record = (thread: string, block: string) => {
+      const path = paths.get(thread);
+      if (!path) paths.set(thread, [block]);
+      else if (path.at(-1) !== block) path.push(block);
+      latest.set(thread, block);
+    };
     const latest = new Map<string, string>();
     for (const block of blocks) {
       if (block.about && (block.children || block.kind === "notice"))
-        latest.set(block.about, block.id);
+        record(block.about, block.id);
       else if (sectioned && block.kind === "assistant")
         for (const id of sectionThreadIds(
           block.text,
           threads,
           block.turnStartedAt,
         ))
-          latest.set(id, block.id);
+          record(id, block.id);
     }
     // The workers whose latest box is in each reply.
     const latestIn = new Map<string, string[]>();
     for (const [thread, block] of latest)
       latestIn.set(block, [...(latestIn.get(block) || []), thread]);
-    return { latestBox: latest, latestIn };
+    return { latestBox: latest, latestIn, paths };
   }, [blocks, sectioned, threads]);
   const virtual = useVirtualizer({
     count: blocks.length,
     getScrollElement: () => parent.current,
     estimateSize: () => 120,
     overscan: 8,
+    useAnimationFrameWithResizeObserver: true,
     getItemKey: (index) => blocks[index].id,
     scrollMargin,
     // Preserve the current message and pixel offset on every prepend, including
@@ -307,7 +327,38 @@ export const Conversation = memo(function Conversation({
     // Retire that numeric command before a fast predecessor lookup prepends
     // rows under it. Subsequent measurements use normal prepend anchoring.
     virtual.cancelScroll();
-    message.focus({ preventScroll: true });
+    const control =
+      activeReply?.block === jumpTarget
+        ? Array.from(
+            message.querySelectorAll<HTMLElement>(".worker-steps-toggle"),
+          ).find((button) => button.dataset.worker === activeReply.thread)
+        : undefined;
+    if (
+      activeReply?.block === jumpTarget &&
+      (!control ||
+        (control.closest(".clamped")?.getBoundingClientRect().bottom ??
+          Infinity) < control.getBoundingClientRect().bottom) &&
+      !opened.get(jumpTarget) &&
+      message.classList.contains("block-assistant")
+    ) {
+      // Only unfold when the requested section is beyond the preview.
+      setOpen(jumpTarget, true);
+      return;
+    }
+    (
+      control ||
+      (message.classList.contains("block-user") ? message : parent.current)
+    )?.focus({ preventScroll: true });
+    const section = control?.closest(".thread-message");
+    if (section && parent.current) {
+      parent.current.scrollBy({
+        top:
+          section.getBoundingClientRect().top -
+          parent.current.getBoundingClientRect().top -
+          10,
+        behavior: "instant",
+      });
+    }
     setJumpTarget(undefined);
   });
   const userIndexes = useMemo(
@@ -616,164 +667,171 @@ export const Conversation = memo(function Conversation({
               </div>
             );
           return (
-            <article
+            <WorkerTrail.Provider
               key={block.id}
-              data-index={row.index}
-              ref={virtual.measureElement}
-              className={`transcript-block block-${block.kind}`}
-              tabIndex={block.kind === "user" ? -1 : undefined}
-              aria-label={block.kind === "user" ? "Your message" : undefined}
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                width: "100%",
-                transform: `translateY(${row.start - scrollMargin}px)`,
-              }}
+              value={{ block: block.id, paths, active: activeReply, visit }}
             >
-              <div className="message-meta">
-                <span className="message-avatar" aria-hidden="true">
-                  {block.kind === "user" ? (
-                    <span aria-hidden="true">›</span>
-                  ) : block.kind === "tool" ? (
-                    <Wrench size={15} />
-                  ) : block.kind === "thinking" ? (
-                    <Circle size={14} />
-                  ) : (
-                    <Asterisk size={16} />
+              <article
+                data-index={row.index}
+                ref={virtual.measureElement}
+                className={`transcript-block block-${block.kind}`}
+                tabIndex={block.kind === "user" ? -1 : undefined}
+                aria-label={block.kind === "user" ? "Your message" : undefined}
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  transform: `translateY(${row.start - scrollMargin}px)`,
+                }}
+              >
+                <div className="message-meta">
+                  <span className="message-avatar" aria-hidden="true">
+                    {block.kind === "user" ? (
+                      <span aria-hidden="true">›</span>
+                    ) : block.kind === "tool" ? (
+                      <Wrench size={15} />
+                    ) : block.kind === "thinking" ? (
+                      <Circle size={14} />
+                    ) : (
+                      <Asterisk size={16} />
+                    )}
+                  </span>
+                  <b>
+                    {block.kind === "user"
+                      ? "You"
+                      : block.kind === "tool"
+                        ? block.text
+                        : block.kind === "thinking"
+                          ? "Reasoning"
+                          : block.kind === "notice"
+                            ? "twr"
+                            : target?.name || "Agent"}
+                  </b>
+                  <time
+                    dateTime={block.ts}
+                    title={new Date(block.ts).toLocaleString()}
+                  >
+                    {messageTime(block.ts)}
+                  </time>
+                  {block.pending && <Spinner />}
+                  {block.kind === "assistant" && !block.pending && target && (
+                    <ReadAloudButton
+                      id={block.id}
+                      play={() =>
+                        void readMessageAloud(
+                          hostApi,
+                          target.id,
+                          block.seq,
+                        ).catch(onError)
+                      }
+                      stop={onStopReading}
+                    />
                   )}
-                </span>
-                <b>
-                  {block.kind === "user"
-                    ? "You"
-                    : block.kind === "tool"
-                      ? block.text
-                      : block.kind === "thinking"
-                        ? "Reasoning"
-                        : block.kind === "notice"
-                          ? "twr"
-                          : target?.name || "Agent"}
-                </b>
-                <time
-                  dateTime={block.ts}
-                  title={new Date(block.ts).toLocaleString()}
-                >
-                  {messageTime(block.ts)}
-                </time>
-                {block.pending && <Spinner />}
-                {block.kind === "assistant" && !block.pending && target && (
-                  <ReadAloudButton
-                    id={block.id}
-                    play={() =>
-                      void readMessageAloud(
-                        hostApi,
-                        target.id,
-                        block.seq,
-                      ).catch(onError)
-                    }
-                    stop={onStopReading}
+                  <CopyButton
+                    className="icon-button copy-message"
+                    label="Copy message"
+                    size={13}
+                    text={() => block.detail || block.text}
+                    onError={onError}
                   />
-                )}
-                <CopyButton
-                  className="icon-button copy-message"
-                  label="Copy message"
-                  size={13}
-                  text={() => block.detail || block.text}
-                  onError={onError}
-                />
-              </div>
-              {block.children ? (
-                <ThreadBox
-                  thread={aboutThread(threads, block.about)}
-                  live={
-                    !!block.about && latestBox.get(block.about) === block.id
-                  }
-                >
+                </div>
+                {block.children ? (
+                  <ThreadBox
+                    thread={aboutThread(threads, block.about)}
+                    live={
+                      !!block.about && latestBox.get(block.about) === block.id
+                    }
+                  >
+                    <details
+                      className="routine-updates"
+                      open={opened.get("details:" + block.id) ?? false}
+                      onToggle={(event) =>
+                        setOpen("details:" + block.id, event.currentTarget.open)
+                      }
+                    >
+                      <summary>
+                        {block.text}
+                        <span>
+                          {" "}
+                          · {block.children.length} update
+                          {block.children.length === 1 ? "" : "s"}
+                        </span>
+                      </summary>
+                      {block.children.map((entry) => (
+                        <div key={entry.id}>
+                          <time dateTime={entry.ts}>
+                            {messageTime(entry.ts)}
+                          </time>
+                          <Markdown text={entry.text} />
+                        </div>
+                      ))}
+                    </details>
+                  </ThreadBox>
+                ) : block.kind === "tool" ? (
                   <details
-                    className="routine-updates"
                     open={opened.get("details:" + block.id) ?? false}
                     onToggle={(event) =>
                       setOpen("details:" + block.id, event.currentTarget.open)
                     }
                   >
                     <summary>
-                      {block.text}
-                      <span>
-                        {" "}
-                        · {block.children.length} update
-                        {block.children.length === 1 ? "" : "s"}
-                      </span>
+                      {block.detail?.split("\n")[0] || "Tool call"}
                     </summary>
-                    {block.children.map((entry) => (
-                      <div key={entry.id}>
-                        <time dateTime={entry.ts}>{messageTime(entry.ts)}</time>
-                        <Markdown text={entry.text} />
-                      </div>
-                    ))}
+                    <MessageBody
+                      text={block.detail || ""}
+                      mono
+                      expanded={opened.get(block.id) ?? false}
+                      onExpandedChange={(open) => setOpen(block.id, open)}
+                    />
                   </details>
-                </ThreadBox>
-              ) : block.kind === "tool" ? (
-                <details
-                  open={opened.get("details:" + block.id) ?? false}
-                  onToggle={(event) =>
-                    setOpen("details:" + block.id, event.currentTarget.open)
-                  }
-                >
-                  <summary>
-                    {block.detail?.split("\n")[0] || "Tool call"}
-                  </summary>
-                  <MessageBody
-                    text={block.detail || ""}
-                    mono
-                    expanded={opened.get(block.id) ?? false}
-                    onExpandedChange={(open) => setOpen(block.id, open)}
-                  />
-                </details>
-              ) : block.kind === "user" || block.kind === "notice" ? (
-                // A prompt the orchestrator forwarded is a notice: the files it names show as
-                // chips too, never their paths.
-                // A hub update about a worker sits in that worker's box.
-                <ThreadBox
-                  thread={
-                    block.kind === "notice"
-                      ? aboutThread(threads, block.about)
-                      : undefined
-                  }
-                  live={
-                    block.kind === "notice" &&
-                    !!block.about &&
-                    latestBox.get(block.about) === block.id
-                  }
-                >
-                  <SentMessage
-                    text={block.text}
-                    sentImage={sentImage}
-                    expanded={opened.get(block.id) ?? false}
-                    onExpandedChange={(open) => setOpen(block.id, open)}
-                  />
-                </ThreadBox>
-              ) : (
-                <LatestBoxes.Provider
-                  value={latestIn.get(block.id) || noLatest}
-                >
-                  <MessageBody
-                    text={block.text}
-                    streaming={block.kind === "assistant" && !!block.pending}
-                    working={cursor === "inline" && block === last}
-                    threadTags={
-                      block.kind === "assistant" && !!target?.is_orchestrator
+                ) : block.kind === "user" || block.kind === "notice" ? (
+                  // A prompt the orchestrator forwarded is a notice: the files it names show as
+                  // chips too, never their paths.
+                  // A hub update about a worker sits in that worker's box.
+                  <ThreadBox
+                    thread={
+                      block.kind === "notice"
+                        ? aboutThread(threads, block.about)
+                        : undefined
                     }
-                    threads={threads}
-                    turnStartedAt={block.turnStartedAt}
-                    expanded={opened.get(block.id) ?? false}
-                    onExpandedChange={(open) => setOpen(block.id, open)}
-                    readingId={
-                      block.kind === "assistant" ? block.id : undefined
+                    live={
+                      block.kind === "notice" &&
+                      !!block.about &&
+                      latestBox.get(block.about) === block.id
                     }
-                  />
-                </LatestBoxes.Provider>
-              )}
-            </article>
+                  >
+                    <SentMessage
+                      clamp={block.kind !== "user"}
+                      text={block.text}
+                      sentImage={sentImage}
+                      expanded={opened.get(block.id) ?? false}
+                      onExpandedChange={(open) => setOpen(block.id, open)}
+                    />
+                  </ThreadBox>
+                ) : (
+                  <LatestBoxes.Provider
+                    value={latestIn.get(block.id) || noLatest}
+                  >
+                    <MessageBody
+                      text={block.text}
+                      streaming={block.kind === "assistant" && !!block.pending}
+                      working={cursor === "inline" && block === last}
+                      threadTags={
+                        block.kind === "assistant" && !!target?.is_orchestrator
+                      }
+                      threads={threads}
+                      turnStartedAt={block.turnStartedAt}
+                      expanded={opened.get(block.id) ?? false}
+                      onExpandedChange={(open) => setOpen(block.id, open)}
+                      readingId={
+                        block.kind === "assistant" ? block.id : undefined
+                      }
+                    />
+                  </LatestBoxes.Provider>
+                )}
+              </article>
+            </WorkerTrail.Provider>
           );
         })}
       </div>
@@ -849,21 +907,20 @@ export const Conversation = memo(function Conversation({
   );
 });
 
-/** The messages queued for the conversation shown, each with Take back and Send now. */
+/** The drawer previews the queue. Only the full conversation supplies actions. */
 export function QueuedMessages({
   queued,
   queueInfo,
-  queueBusy,
-  takeBack,
-  sendNow,
-  setConfirmation,
+  actions,
 }: {
   queued: Json[];
   queueInfo: Json;
-  queueBusy: unknown[];
-  takeBack: (message: Json) => Promise<void>;
-  sendNow: (message: Json) => Promise<void>;
-  setConfirmation: Setter<Confirmation | undefined>;
+  actions?: {
+    queueBusy: unknown[];
+    takeBack: (message: Json) => Promise<void>;
+    sendNow: (message: Json) => Promise<void>;
+    setConfirmation: Setter<Confirmation | undefined>;
+  };
 }) {
   return (
     <section className="queue" aria-label="Queued messages">
@@ -876,27 +933,33 @@ export function QueuedMessages({
           <QueuedText
             text={message.prompt || message.message || JSON.stringify(message)}
           />
-          <button
-            disabled={!message.mine || queueBusy.includes(message.ref)}
-            onClick={() => void takeBack(message)}
-          >
-            Take back
-          </button>
-          <button
-            disabled={i !== 0 || queueBusy.includes(message.ref)}
-            onClick={() => {
-              setConfirmation({
-                title: "Send this message now?",
-                detail:
-                  "The running turn will be interrupted so this message can start.",
-                action: "Send now",
-                destructive: true,
-                run: () => void sendNow(message),
-              });
-            }}
-          >
-            Send now
-          </button>
+          {actions && (
+            <>
+              <button
+                disabled={
+                  !message.mine || actions.queueBusy.includes(message.ref)
+                }
+                onClick={() => void actions.takeBack(message)}
+              >
+                Take back
+              </button>
+              <button
+                disabled={i !== 0 || actions.queueBusy.includes(message.ref)}
+                onClick={() => {
+                  actions.setConfirmation({
+                    title: "Send this message now?",
+                    detail:
+                      "The running turn will be interrupted so this message can start.",
+                    action: "Send now",
+                    destructive: true,
+                    run: () => void actions.sendNow(message),
+                  });
+                }}
+              >
+                Send now
+              </button>
+            </>
+          )}
         </div>
       ))}
     </section>

@@ -10,6 +10,7 @@
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -296,6 +297,13 @@ export function Composer({
       item.conversation === conversation &&
       item.workspace === workspace,
   );
+  const counts = useMemo(() => {
+    const names = new Map<string, number>();
+    for (const { name } of workers) names.set(name, (names.get(name) ?? 0) + 1);
+    return names;
+  }, [workers]);
+  const draftHint = (id: string) =>
+    id !== conversation && drafts.get(workspace + ":" + id) ? " · draft" : "";
   const carriesFiles = !isCommandDraft(draft);
   const filesWait = carriesFiles && attached.some(unfinished);
   const filesReady =
@@ -403,17 +411,38 @@ export function Composer({
           <span className="destination-chip">
             <span className="destination-dot" aria-hidden="true" />
             To:{" "}
-            <b>
-              {isShellDraft(draft)
-                ? "Shell · " +
-                  (destination
-                    ? target?.name
-                    : shellCwd || "workspace folder") +
-                  (draft.startsWith("!!") ? " · share result" : "")
-                : destination
-                  ? target?.name
-                  : "Orchestrator"}
-            </b>
+            {isShellDraft(draft) ? (
+              <b>
+                Shell ·{" "}
+                {destination ? target?.name : shellCwd || "workspace folder"}
+                {draft.startsWith("!!") ? " · share result" : ""}
+              </b>
+            ) : (
+              <select
+                aria-label="Message recipient"
+                value={destination || ""}
+                disabled={sending}
+                onChange={(e) => setDestination(e.target.value || undefined)}
+              >
+                <option value="">
+                  Orchestrator{draftHint("orchestrator")}
+                </option>
+                {destination && !workers.some((w) => w.id === destination) && (
+                  <option value={destination} disabled>
+                    {target?.name || destination}
+                  </option>
+                )}
+                {workers.map((worker) => (
+                  <option key={worker.id} value={worker.id}>
+                    {worker.name}
+                    {(counts.get(worker.name) ?? 0) > 1
+                      ? " · " + worker.id
+                      : ""}
+                    {draftHint(worker.id)}
+                  </option>
+                ))}
+              </select>
+            )}
           </span>
           {onVoiceSlots && (
             <div className="composer-voice-status" ref={voiceStatus} />

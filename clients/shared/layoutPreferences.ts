@@ -8,7 +8,8 @@ export interface LayoutPreferences {
   codeSize: number;
   /** Where the crew shows (CrewStrip.tsx): a row of chips under the header, or pinned as a
    * narrow rail at the left of the conversation (wide windows only). */
-  crew: "strip" | "rail";
+  crew: "auto" | "strip" | "rail";
+  autoRecap: boolean;
 }
 export const defaultLayout: LayoutPreferences = {
   sidebar: 260,
@@ -16,7 +17,8 @@ export const defaultLayout: LayoutPreferences = {
   density: "comfortable",
   textSize: 13,
   codeSize: 13,
-  crew: "strip",
+  crew: "auto",
+  autoRecap: true,
 };
 const storageKey = "twr.layout.v1";
 /** The narrowest the conversation gets beside the worker panel (the inspector), which can
@@ -95,7 +97,8 @@ export function validateLayout(value: unknown): LayoutPreferences {
     density: v.density === "compact" ? "compact" : "comfortable",
     textSize: clamp(v.textSize, 13, 12, 22),
     codeSize: clamp(v.codeSize, 13, 11, 24),
-    crew: v.crew === "rail" ? "rail" : "strip",
+    crew: v.crew === "rail" || v.crew === "strip" ? v.crew : "auto",
+    autoRecap: v.autoRecap !== false,
   };
 }
 function load() {

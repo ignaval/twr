@@ -545,6 +545,13 @@ try {
     await expect(page.locator(".latest-user-preview")).toHaveText(
       "Task orch:4",
     );
+    // A fresh virtual list can be at its estimated bottom before it measures
+    // the last reply. Establish the real baseline before releasing the old
+    // worker request, then check the same one-pixel tolerance as other jumps.
+    await expect(
+      page.getByText("Unknown worker update.", { exact: true }),
+    ).toBeInViewport();
+    await frames(page);
     await atBottom(page);
     const switchedPosition = await read(page);
     await page.evaluate(() =>
@@ -661,13 +668,27 @@ try {
         document.documentElement.dataset.theme = theme;
       }, theme);
       for (const [name, color] of [
-        ["builder", "rgb(0, 135, 175)"],
-        ["reviewer", "rgb(255, 0, 255)"],
+        ["builder", "#0087af"],
+        ["reviewer", "#ff00ff"],
       ]) {
         const section = page.locator(
           `section.thread-message[aria-label="${name}"]`,
         );
-        await expect(section).toHaveCSS("border-top-color", color);
+        await expect(section).toHaveCSS("border-top-width", "0px");
+        const label = section.locator(".thread-message-name");
+        expect(
+          await label.evaluate(
+            (el) => getComputedStyle(el, "::before").maskImage,
+          ),
+        ).toContain("svg");
+        expect(
+          await label.evaluate((el) => getComputedStyle(el).backgroundColor),
+        ).not.toBe("rgba(0, 0, 0, 0)");
+        expect(
+          await label.evaluate((el) =>
+            getComputedStyle(el).getPropertyValue("--thread-color").trim(),
+          ),
+        ).toBe(color);
         const card = page
           .locator(".sidebar .thread-card")
           .filter({ hasText: name });
@@ -687,30 +708,16 @@ try {
       const unknown = page.locator(
         'section.thread-message[aria-label="missing"]',
       );
-      const neutral = await page
-        .locator(".app")
-        .evaluate((node) =>
-          getComputedStyle(node).getPropertyValue("--border").trim(),
-        );
-      // Compare computed colors so CSS hex/rgb/color-mix serialization is irrelevant.
-      expect(
-        await unknown.evaluate((node, neutral) => {
-          const probe = document.createElement("span");
-          probe.style.color = neutral;
-          node.append(probe);
-          const matches =
-            getComputedStyle(node).borderTopColor ===
-            getComputedStyle(probe).color;
-          probe.remove();
-          return matches;
-        }, neutral),
-      ).toBe(true);
+      await expect(unknown.locator(".worker-open")).toHaveCount(0);
+      await expect(unknown.locator(".thread-message-name")).toHaveText(
+        "missing",
+      );
       await page.screenshot({
         path: `test-results/thread-box-colors-${theme}.png`,
       });
     }
     console.log(
-      "PASS thread box colors: distinct assigned palette colors, readable theme inks, and neutral unknown-thread borders in light and dark",
+      "PASS thread box colors: distinct assigned palette colors, readable theme inks, and neutral unknown-thread labels in light and dark",
     );
     await page
       .getByRole("textbox", { name: "Message orchestrator", exact: true })
@@ -765,6 +772,61 @@ try {
     );
     expect(errors).toEqual([]);
     await page.screenshot({ path: "test-results/combined-ui-jump.png" });
+    const recipient = page.getByRole("combobox", { name: "Message recipient" });
+    await recipient.focus();
+    await recipient.selectOption("builder");
+    await expect(recipient).toBeFocused();
+    await expect(recipient.locator('option[value=""]')).toHaveText(
+      "Orchestrator · draft",
+    );
+    await expect(composer).toHaveValue("Builder draft");
+    await recipient.selectOption("");
+    await expect(
+      page.getByRole("textbox", { name: "Message orchestrator", exact: true }),
+    ).toHaveValue("Orchestrator draft");
+    await page.evaluate(() =>
+      window.conversationScrollQA.reply(
+        '<thread name="builder">\nFollow-up.\n</thread>',
+        "2026-11-17T12:00:02Z",
+      ),
+    );
+    await scrollTo(page, 1);
+    const steps = page.locator(".worker-steps-toggle[data-worker=builder]");
+    await steps.last().click();
+    const nav = page.getByRole("navigation", {
+      name: "Loaded replies from builder",
+    });
+    await expect(nav).toContainText("2 of 2");
+    await nav.getByText("Previous", { exact: false }).click();
+    await expect(nav).toContainText("1 of 2");
+    await expect(steps.first()).toBeFocused();
+    await nav.getByText("Next", { exact: false }).click();
+    await expect(steps.last()).toBeFocused();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(steps.last()).toHaveCSS("min-height", "44px");
+    await expect(nav).toBeVisible();
+    await nav.getByText("Previous", { exact: false }).click();
+    await expect(steps.first()).toBeFocused();
+    await expect(nav).toBeInViewport();
+    await nav.locator("span").click();
+    await expect(page.locator("#twr-inspector")).toHaveCount(0);
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.evaluate(() => {
+      document.documentElement.dataset.mobile = "true";
+    });
+    await expect(steps.first()).toHaveCSS("right", "44px");
+    expect(
+      await steps
+        .first()
+        .evaluate(
+          (el) =>
+            el.getBoundingClientRect().right <=
+            el.parentElement
+              .querySelector(".worker-open")
+              .getBoundingClientRect().left,
+        ),
+    ).toBe(true);
+    expect(errors).toEqual([]);
     console.log(
       "PASS combined UI: named Markdown boxes and shared references, single-click destination changes, per-thread drafts and jump targets, details toggle/focus, and orchestrator-only tag parsing",
     );
@@ -790,7 +852,7 @@ try {
     const box = page
       .locator('section.thread-message[aria-label="builder"]')
       .first();
-    await expect(box).toHaveCSS("border-top-color", "rgb(0, 135, 175)");
+    await expect(box).toHaveAttribute("style", /--thread-color:\s*#0087af/);
     await box.evaluate((node) => {
       node.dataset.mounted = "original";
     });
@@ -819,7 +881,7 @@ try {
     await update([
       { ...original, name: "renamed-builder", former_names: ["builder"] },
     ]);
-    await expect(box).toHaveCSS("border-top-color", "rgb(0, 135, 175)");
+    await expect(box).toHaveAttribute("style", /--thread-color:\s*#0087af/);
     await expect(box).toHaveAttribute("data-mounted", "original");
     await update([]);
     await neutral();
@@ -863,9 +925,9 @@ try {
     const boxes = page.locator('section.thread-message[aria-label="builder"]');
     await expect(boxes).toHaveCount(2);
     await expect(boxes.first()).not.toHaveAttribute("style", /--thread-color:/);
-    await expect(boxes.last()).toHaveCSS(
-      "border-top-color",
-      "rgb(255, 0, 255)",
+    await expect(boxes.last()).toHaveAttribute(
+      "style",
+      /--thread-color:\s*#ff00ff/,
     );
     expect(errors).toEqual([]);
     console.log(
@@ -921,7 +983,7 @@ try {
       .filter({ hasText: /Streaming (name|alias) update/ });
     await expect(boxes).toHaveCount(2);
     for (const box of await boxes.all()) {
-      await expect(box).toHaveCSS("border-top-color", "rgb(0, 135, 175)");
+      await expect(box).toHaveAttribute("style", /--thread-color:\s*#0087af/);
       await box.evaluate((node) => {
         node.dataset.mounted = "streaming";
       });
@@ -1010,7 +1072,7 @@ try {
       .filter({ hasText: /New turn (name|alias) update/ });
     await expect(newBoxes).toHaveCount(2);
     for (const box of await newBoxes.all())
-      await expect(box).toHaveCSS("border-top-color", "rgb(255, 0, 255)");
+      await expect(box).toHaveAttribute("style", /--thread-color:\s*#ff00ff/);
     expect(errors).toEqual([]);
     console.log(
       `PASS ${theme}: replacement between first delta and final stays neutral after final-only RPC history reload for both name and alias; a later turn uses the replacement color`,
