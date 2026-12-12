@@ -1093,6 +1093,8 @@ function LoopProgress({
                     {full?.triage?.gates && (
                       <p className="muted">
                         Gates {full.triage.gates.result}
+                        {full.triage.gates.reused &&
+                          " (reused previous checks)"}
                         {full.triage.gates.ran?.length
                           ? `: ${full.triage.gates.ran.join(", ")}`
                           : ""}

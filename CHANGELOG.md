@@ -19,6 +19,8 @@ All notable changes to twr are recorded here. The format is based on [Keep a Cha
 
 ### Changed
 
+- The orchestrator can investigate read-only questions across many files and give detailed explanations. Routine updates stay brief.
+- Implementation loops can work alone or delegate independent changes. Reviewers see their time limit, and **Review once** leaves the work unchanged until triage. When every finding is dismissed or a duplicate and inputs are unchanged, workers can reuse passing checks from the same loop. The report and loop details identify reused checks.
 - On a computer, the voice dock's state row (Listening, Thinking, Speaking with **Quiet**, Waiting for confirmation) sits in the message box's top line, beside **To:**, instead of at the box's foot: the box no longer grows and moves up while voice listens or reads aloud. Phones and tablets keep it at the foot.
 - The desktop app's worker drawer, beside the orchestrator's conversation, is resized by dragging its whole left edge, which shows a grip, or with the arrow keys on the focused edge (Shift for 50 px). It can be as wide as the window allows while the conversation keeps 360 px (when the window has room for that and the drawer's 280 px), instead of at most 600 px and 38% of the window; the width is saved per device and fits a window made narrower ([desktop.md](docs/desktop.md#the-worker-drawer)).
 - A double click on a crew chip opens that worker's whole conversation, as **Talk to this thread** does, and its second click no longer closes the drawer its first click opened.
