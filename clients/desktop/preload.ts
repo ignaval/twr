@@ -17,8 +17,11 @@ const api: DesktopAPI = {
   setAppearance: (appearance) =>
     ipcRenderer.invoke("twr:set-appearance", appearance),
   voiceStatus: () => ipcRenderer.invoke("twr:voice-status"),
+  voiceCloud: (request) => ipcRenderer.invoke("twr:voice-cloud", request),
+  voiceCorrections: (edit) => ipcRenderer.invoke("twr:voice-corrections", edit),
+  voicePair: () => ipcRenderer.invoke("twr:voice-pair"),
   voiceSetup: () => ipcRenderer.invoke("twr:voice-setup"),
-  voiceArm: (on) => ipcRenderer.invoke("twr:voice-arm", on),
+  voiceArm: (on, mode) => ipcRenderer.invoke("twr:voice-arm", on, mode),
   voiceTranscribe: (recording, hint, options) =>
     ipcRenderer.invoke("twr:voice-transcribe", recording, hint, options),
   voiceSpeaker: (op) => ipcRenderer.invoke("twr:voice-speaker", op),

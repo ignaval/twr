@@ -1,7 +1,8 @@
+import type { CloudAPI, CloudNotice, CloudReply } from "./cloudSpeech";
 // Voice mode (docs/voice.md): the user talks to the orchestrator and hears its replies.
 //
 // The device with the microphone owns the audio. It records, recognizes speech (the desktop
-// through `twr voice transcribe`, mobile through the platform's own recognizer) and sends
+// through local speech or opt-in cloud dictation, mobile through the platform recognizer) and sends
 // hands-free text through `say`, marked `voice: true`; push-to-talk fills a draft. The hub never
 // receives audio. Replies come back through the existing read-aloud speaker.
 //
@@ -11,6 +12,8 @@
 //   voice-activity detector for hands-free sessions;
 // - `localCommand`, `isLikelyEcho`: deterministic readings of a transcript;
 // - `VoiceSession`: the state machine the composer drives.
+
+import { manualWords } from "./voiceWords";
 
 export type VoiceMode = "push" | "hands-free" | "one-shot";
 export type VoicePhase =
@@ -28,7 +31,7 @@ export interface VoiceCaptureEvents {
    * which its `final` names too (a capture with `VoiceCaptureStatus.utterances`).
    */
   speechStart(utterance?: number): void;
-  /** A transcript in progress (native recognizers only). */
+  /** Display-only text for the recording under way. Never a command. */
   partial?(text: string): void;
   /** One utterance, recognized. Empty: nothing was said. `utterance`: the id its
    * `speechStart` gave. */
@@ -48,7 +51,7 @@ export interface VoiceCaptureEvents {
 
 export interface VoiceCaptureStatus {
   available: boolean;
-  /** Whether the audio stays on this device. */
+  /** Whether the base recognizer is local. Manual cloud finals use a separate opt-in. */
   local: boolean;
   engine?: string;
   problem?: string;
@@ -86,6 +89,12 @@ export interface VoiceStartOptions {
    * already have been sent to it. True asks for it anyway; false never.
    */
   speculate?: boolean;
+  /** Adapt the pause to complete questions and unfinished phrases on a local recognizer. */
+  quickTurns?: boolean | (() => boolean);
+  /** Additional vocabulary only for manual capture on this machine. */
+  manualHints?: string[];
+  /** Override the manual device preference, e.g. during offline replay. */
+  adaptive?: boolean;
 }
 
 /** The third argument of `createWebCapture`'s `transcribe`. */
@@ -105,6 +114,10 @@ export interface TranscribeOptions {
    * utterance is recognized again when it ends. TWR's desktop app does (desktop/main.ts).
    */
   speculative: boolean;
+  /** Only issued for manual, local recordings. A preview never runs a second pass. */
+  manual?: "local" | "adaptive" | "preview";
+  /** Pin a local session even if the engine changes while recording. */
+  localOnly?: boolean;
 }
 
 export interface VoiceCapture {
@@ -458,6 +471,129 @@ export function voiceHint(
 // ---------------------------------------------------------------------------
 // Voice activity
 
+/** User-entered local spellings. Reading preferences must never prevent capture. */
+export function dictationPreferences() {
+  try {
+    return {
+      adaptive: window.localStorage.getItem("speech.adaptive") === "1",
+      vocabulary: window.localStorage.getItem("speech.vocabulary") ?? "",
+      quick: window.localStorage.getItem("speech.quick") === "1",
+    };
+  } catch {
+    return { vocabulary: "", quick: false, adaptive: false };
+  }
+}
+
+export function vocabularyWords(raw: string) {
+  return manualWords(raw.split(/[,\s]+/), 10);
+}
+
+/** Expose the exact accepted spelling list without echoing rejected text. */
+export function vocabularySummary(raw: string) {
+  const words = vocabularyWords(raw);
+  const skipped = raw.split(/[,\s]+/).filter(Boolean).length - words.length;
+  const accepted = words.length ? words.join(", ") : "No words added";
+  return skipped
+    ? `${accepted} · ${skipped} skipped (invalid, repeated or over the limit)`
+    : accepted;
+}
+
+/** Local spelling preferences come first, then the selected thread, matching
+ * project/repository and finally other threads. Only include a repo basename. */
+export function commandHints(
+  threads: {
+    name: string;
+    aliases?: string[];
+    project?: string;
+    repo?: string;
+  }[],
+  vocabulary: string[] = [],
+) {
+  const active = threads[0];
+  const labels = (thread: typeof active) => [
+    thread.name,
+    thread.project,
+    thread.repo
+      ?.replace(/[\\/]+$/, "")
+      .split(/[\\/]/)
+      .pop(),
+    ...(thread.aliases ?? []).slice(0, 4),
+  ];
+  const nearby: string[] = [];
+  const remaining: string[] = [];
+  for (const thread of threads) {
+    if (thread === active) continue;
+    const related =
+      (active.project && thread.project === active.project) ||
+      (active.repo && thread.repo === active.repo);
+    const bucket = related ? nearby : remaining;
+    if (bucket.length < 96)
+      bucket.push(...labels(thread).filter((s): s is string => !!s));
+    if (nearby.length >= 96 && remaining.length >= 96) break;
+  }
+  return manualWords(
+    [
+      ...manualWords(vocabulary, 16),
+      ...(active ? labels(active) : []),
+      ...nearby.slice(0, 3),
+      "API",
+      "GitHub",
+      "TypeScript",
+      "Omarchy",
+      "diff",
+      "merge",
+      "Build",
+      ...nearby.slice(3),
+      ...remaining,
+    ],
+    24,
+  );
+}
+
+/** Only pause timing uses these comparisons. Never change what the recognizer said. */
+export function pauseTiming(text: string): "quick" | "normal" | "unfinished" {
+  const clean = text
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(/’/g, "'")
+    .replace(/\s+/g, " ");
+  if (!clean) return "normal";
+  // Keep the accented question distinct from a trailing conjunction ("hasta que").
+  if (/(?:^|[\s¿])por\s+qué[?!.]?$/iu.test(text.trim().normalize("NFC")))
+    return "normal";
+  // Whisper often adds a full stop after a preposition, even mid-sentence.
+  if (/(?:\.{2,}|…|[,;:—-])$/.test(clean)) return "unfinished";
+  const words = clean.replace(/^[¿¡]|[?!.]+$/gu, "").trim();
+  // Repairs and incomplete constraints are particularly easy to mistake for a
+  // complete instruction on a breath. Match the end only.
+  if (
+    /(?:^| )(?:except|except for|as long as|without|only if|wait|actually|i mean|let me think|make sure|going to|hold on|less than|more than|salvo|excepto|a menos que|siempre que|solo si|espera|mejor dicho|o sea|quiero decir|dejame pensar|menos de|mas de|antes|despues)$/.test(
+      words,
+    )
+  )
+    return "unfinished";
+  if (
+    /(?:^| )(?:and|or|but|until|unless|because|if|when|before|after|then|the|of|for|to|with|from|in|not|don't|never|uh|um|y|o|pero|hasta|que|porque|cuando|antes de|despues de|de|del|en|para|con|sin|no|nunca|eh|em)$/.test(
+      words,
+    )
+  )
+    return "unfinished";
+
+  // Only full, read-only questions get an earlier endpoint. No prefix match.
+  if (
+    /^(?:show (?:me )?the (?:diff|status|changes)|what time is it|what (?:changed|happened|failed)|what(?:'s| is) the (?:current )?status)$/.test(
+      words,
+    ) ||
+    /^(?:mostra(?:me)? (?:el (?:diff|estado)|los cambios)|que (?:hora es|cambio|paso|fallo)|cual es el estado(?: actual)?)$/.test(
+      words,
+    )
+  )
+    return "quick";
+  return "normal";
+}
+
 export interface VadOptions {
   /** Frame length in samples at 16 kHz (20 ms). */
   frame: number;
@@ -492,6 +628,8 @@ export interface VoiceActivityEvent {
   pause?: Float32Array;
   /** Speech again after a `pause` was reported: that snapshot is not the utterance. */
   resume?: true;
+  /** No silence boundary before the maximum. Do not send a fragment. */
+  limit?: true;
   /** The utterance ended (its trailing silence cut to `trailMs`). */
   utterance?: Float32Array;
 }
@@ -501,6 +639,10 @@ export interface VoiceActivityEvent {
  * a pause to think mid-sentence; 900 ms cut messages off at a comma.
  */
 export const PAUSE_MS = 2000;
+// Even a complete phrase can be followed by a condition. At 900 ms synthetic
+// English and Spanish commands lost that clause after a one-second breath.
+const QUICK_PAUSE_MS = 1500;
+const UNFINISHED_PAUSE_MS = 3200;
 /** `[voice] pause_ms`'s bounds. */
 export const PAUSE_MS_MIN = 500;
 export const PAUSE_MS_MAX = 10_000;
@@ -548,6 +690,36 @@ export class VoiceActivity {
   private spoken = 0;
   /** A `pause` was reported in this pause. */
   private paused = false;
+  private timing: ReturnType<typeof pauseTiming> = "normal";
+  // A quiet consonant can fall below the usual energy threshold. Count only
+  // sustained quiet toward an early endpoint. Noise gets the normal pause.
+  private quietMs = 0;
+  /** Called only for a still-current pause. Resuming cancels the early endpoint. */
+  awaitPauseDraft() {
+    // Until we know that a pause is safe, use the bounded continuation wait.
+    // A delayed decoder should not cut off the rest of an instruction.
+    if (this.paused) this.timing = "unfinished";
+  }
+  adaptPause(text: string, previous = "") {
+    if (!this.paused) return;
+    this.timing = pauseTiming(text);
+    // If the pause changed the decoder's reading of earlier words, wait for
+    // the configured silence. Even matching drafts can precede a qualification.
+    const key = (s: string) =>
+      s
+        .trim()
+        .toLowerCase()
+        .replace(/[¿?!.]/gu, "");
+    if (
+      this.timing === "quick" &&
+      previous &&
+      !key(text).startsWith(key(previous))
+    )
+      this.timing = "normal";
+  }
+  snapshot() {
+    return this.active && !this.paused ? this.joined() : undefined;
+  }
   private pending = new Float32Array(0);
   guard = false;
   constructor(private options: VadOptions = VAD_DEFAULTS) {}
@@ -586,6 +758,7 @@ export class VoiceActivity {
         this.run = speech ? this.run + 1 : 0;
         if (this.run >= this.options.startFrames) {
           this.active = true;
+          this.quietMs = 0;
           this.silent = 0;
           this.paused = false;
           this.utterance = [...this.pre];
@@ -596,6 +769,7 @@ export class VoiceActivity {
         }
         continue;
       }
+      this.quietMs = rms < 0.006 ? this.quietMs + frameMs : 0;
       this.utterance.push(f);
       this.length += frame;
       if (speech) {
@@ -603,15 +777,23 @@ export class VoiceActivity {
         this.spoken = this.length;
         if (this.paused) {
           this.paused = false;
+          this.timing = "normal";
           out.push({ resume: true });
         }
       } else this.silent += frameMs;
+      const endMs =
+        this.timing === "unfinished"
+          ? Math.max(this.options.endSilenceMs, UNFINISHED_PAUSE_MS)
+          : this.options.endSilenceMs;
       if (
-        this.silent >= this.options.endSilenceMs ||
-        (this.length / 16000) * 1000 >= this.options.maxMs
+        this.silent >= endMs ||
+        (this.timing === "quick" && this.quietMs >= QUICK_PAUSE_MS)
       )
         out.push({ utterance: this.finish() });
-      else if (
+      else if ((this.length / 16000) * 1000 >= this.options.maxMs) {
+        this.finish();
+        out.push({ limit: true });
+      } else if (
         !speech &&
         !this.paused &&
         this.options.speculateMs &&
@@ -634,6 +816,9 @@ export class VoiceActivity {
     this.pre = [];
     this.pending = new Float32Array(0);
   }
+  get sampleCount() {
+    return this.length;
+  }
   /** The utterance so far, its silence after the last speech frame cut to `trailMs`. */
   private joined() {
     const keep = Math.min(
@@ -653,6 +838,7 @@ export class VoiceActivity {
   private finish() {
     const all = this.joined();
     this.active = false;
+    this.timing = "normal";
     this.run = 0;
     this.paused = false;
     this.utterance = [];
@@ -728,6 +914,8 @@ export function createWebCapture(
     options: TranscribeOptions,
   ) => Promise<string>,
   status: () => Promise<VoiceCaptureStatus>,
+  cloud?: CloudAPI,
+  notice?: (value: CloudNotice) => void,
 ): VoiceCapture {
   /** A recognition of an utterance so far, for when it ends without more speech. */
   interface Speculation {
@@ -737,6 +925,7 @@ export function createWebCapture(
     stale: boolean;
     /** Its transcript; undefined: not run (stale by its turn) or it failed. */
     text: Promise<string | undefined>;
+    failed?: { error: unknown };
   }
   interface Run {
     mode: VoiceMode;
@@ -745,6 +934,7 @@ export function createWebCapture(
     vad: VoiceActivity;
     recorded: Float32Array[];
     recordedLength: number;
+    cloudId?: string;
     listening: boolean;
     lastLevel: number;
     stream?: MediaStream;
@@ -755,12 +945,27 @@ export function createWebCapture(
     chain: Promise<void>;
     finished?: Promise<void>;
     speculation?: Speculation;
+    localOnly: boolean;
+    manual?: "local" | "adaptive";
+    quickTurns: () => boolean;
+    draftAt: number;
+    draftVersion: number;
+    drafting?: boolean;
+    recentDraft?: string;
     /** The utterance under way (its `speechStart`'s id). */
     utterance?: number;
   }
+  const offline = (): CloudReply => ({
+    problem: "Cloud speech unavailable. Using local recognition.",
+  });
+  function cancelCloud(run: Run) {
+    if (!run.cloudId) return;
+    void cloud?.({ action: "cancel", id: run.cloudId }).catch(() => {});
+    run.cloudId = undefined;
+  }
   let current: Run | undefined;
   let pauseMs = PAUSE_MS;
-  /** The last `status()` said the audio stays on this device: speculation by default. */
+  /** A local base recognizer permits local speculation. */
   let local = false;
   let deaf = false;
   let guard = false;
@@ -787,13 +992,81 @@ export function createWebCapture(
     error instanceof Error ? error.message : String(error);
   /** Drops the speculation under way: the user talked again, or the utterance is gone. */
   const discard = (run: Run) => {
+    run.draftVersion++;
+    run.recentDraft = undefined;
     if (run.speculation) run.speculation.stale = true;
     run.speculation = undefined;
   };
+  // One preview at a time, never a backlog. A preview is never reused as a final.
+  // Bound the cost on long recordings and leave the lane for pause recognition.
+  const draft = (run: Run, count: number) => {
+    if (
+      !run.localOnly ||
+      !run.events.partial ||
+      run.mode === "hands-free" ||
+      run.drafting ||
+      run.speculation ||
+      count < run.draftAt
+    )
+      return;
+    // Sliding window for ongoing speech. Bound both copying and decoder cost
+    // on a two-minute hold. The final always gets the original full recording.
+    const windowSamples = 16_000 * 12;
+    const samples =
+      run.mode === "push"
+        ? new Float32Array(Math.min(windowSamples, run.recordedLength))
+        : run.vad.snapshot()?.subarray(-windowSamples);
+    if (!samples) return;
+    if (run.mode === "push") {
+      let end = samples.length;
+      for (let i = run.recorded.length - 1; end > 0; i--) {
+        const chunk = run.recorded[i];
+        const n = Math.min(end, chunk.length);
+        end -= n;
+        samples.set(chunk.subarray(chunk.length - n), end);
+      }
+    }
+    run.drafting = true;
+    run.draftAt = count + 16_000 * 0.9;
+    const version = run.draftVersion;
+    const live = () =>
+      current === run && run.listening && version === run.draftVersion;
+    run.chain = run.chain.then(async () => {
+      try {
+        if (!live()) return;
+        const started = performance.now();
+        const text = await transcribe(encodeWav(samples), run.hints, {
+          speculative: true,
+          ...(run.manual
+            ? {
+                manual:
+                  run.manual === "adaptive" ? ("preview" as const) : run.manual,
+              }
+            : {}),
+        });
+        const elapsed = performance.now() - started;
+        // Back off on slower machines. Never queue a second preview behind one.
+        if (elapsed > 1000) run.draftAt = Infinity;
+        else
+          run.draftAt = Math.max(run.draftAt, count + Math.ceil(elapsed * 32));
+        if (live()) {
+          const draft = count > windowSamples && text ? "… " + text : text;
+          if (draft !== run.recentDraft) run.events.partial?.(draft);
+          run.recentDraft = draft;
+        }
+      } catch {
+        /* A preview is optional. */
+      } finally {
+        run.drafting = false;
+      }
+    });
+  };
   /** Queues recognition of the utterance so far (`VoiceActivity`'s `pause`). */
   const speculate = (run: Run, samples: Float32Array) => {
+    const previous = run.recentDraft;
     discard(run);
     if (samples.length < MIN_RECOGNIZED) return;
+    if (run.quickTurns()) run.vad.awaitPauseDraft();
     const speculation: Speculation = {
       length: samples.length,
       stale: false,
@@ -804,11 +1077,27 @@ export function createWebCapture(
       if (current !== run || speculation.stale || epoch !== deafEpoch)
         return undefined;
       try {
-        return await transcribe(encodeWav(samples), run.hints, {
+        const text = await transcribe(encodeWav(samples), run.hints, {
           speculative: true,
+          ...(run.manual ? { manual: run.manual } : {}),
         });
-      } catch {
-        // Recognized again when the utterance ends, where a failure is reported.
+        if (
+          current === run &&
+          run.listening &&
+          run.speculation === speculation &&
+          !speculation.stale &&
+          epoch === deafEpoch
+        ) {
+          run.vad.adaptPause(run.quickTurns() ? text : "", previous);
+          if (run.mode === "one-shot") run.events.partial?.(text);
+        }
+        return text;
+      } catch (error) {
+        if (run.speculation === speculation && !speculation.stale)
+          run.vad.adaptPause("");
+        // A rejected second pass must not get another attempt on identical audio.
+        if (run.manual === "adaptive") speculation.failed = { error };
+        // The ordinary recognizer may retry once at the end of the pause.
         return undefined;
       }
     });
@@ -834,12 +1123,31 @@ export function createWebCapture(
       if (!live()) return;
       try {
         let text = reuse ? await reuse.text : undefined;
+        if (reuse?.failed) throw reuse.failed.error;
         if (!live()) return;
+        // A speculative local result can serve as fallback, never as a second final.
+        if (
+          cloud &&
+          run.cloudId &&
+          run.manual &&
+          samples.length >= MIN_RECOGNIZED
+        ) {
+          const result = await cloud({
+            action: "finish",
+            id: run.cloudId,
+            wav: encodeWav(samples),
+          }).catch(offline);
+          if (!live()) return;
+          if (result.text) text = result.text;
+          else if (result.problem) notice?.({ problem: result.problem });
+        }
         text ??=
           samples.length < MIN_RECOGNIZED
             ? ""
             : await transcribe(encodeWav(samples), run.hints, {
                 speculative: false,
+                ...(run.manual ? { manual: run.manual } : {}),
+                ...(run.localOnly ? { localOnly: true } : {}),
               });
         if (live()) run.events.final(text, utterance);
       } catch (error) {
@@ -851,13 +1159,15 @@ export function createWebCapture(
   const finish = (run: Run, samples?: Float32Array) => {
     if (run.finished) return run.finished;
     // Release before inference and before final, including the automatically ended path.
-    run.finished = release(run).then(async () => {
-      if (samples && current === run && run.mode === "one-shot")
-        run.events.ended?.();
-      if (samples) recognize(run, samples);
-      else discard(run);
-      await run.chain;
-    });
+    run.finished = release(run)
+      .then(async () => {
+        if (samples && current === run && run.mode === "one-shot")
+          run.events.ended?.();
+        if (samples) recognize(run, samples);
+        else discard(run);
+        await run.chain;
+      })
+      .finally(() => cancelCloud(run));
     return run.finished;
   };
   return {
@@ -887,7 +1197,24 @@ export function createWebCapture(
       const run: Run = {
         mode,
         events,
-        hints: [...hint],
+        hints:
+          local && mode !== "hands-free" && options.manualHints
+            ? manualWords(options.manualHints, 24)
+            : [...hint],
+        localOnly: local,
+        manual:
+          local && mode !== "hands-free" && options.manualHints
+            ? (options.adaptive ?? dictationPreferences().adaptive)
+              ? "adaptive"
+              : "local"
+            : undefined,
+        quickTurns: () =>
+          run.localOnly &&
+          (typeof options.quickTurns === "function"
+            ? options.quickTurns()
+            : !!options.quickTurns),
+        draftAt: options.speculate === false ? Infinity : 16_000 * 0.95,
+        draftVersion: 0,
         vad,
         recorded: [],
         recordedLength: 0,
@@ -896,9 +1223,22 @@ export function createWebCapture(
         chain: Promise.resolve(),
       };
       current = run;
-      if (previous) await release(previous);
+      notice?.({});
+      if (previous) {
+        cancelCloud(previous);
+        await release(previous);
+      }
       if (current !== run || !run.listening) return;
       try {
+        if (run.manual && cloud) {
+          const reply = await cloud({ action: "begin" }).catch(offline);
+          run.cloudId = reply.id;
+          if (current !== run || !run.listening) {
+            cancelCloud(run);
+            return;
+          }
+          notice?.({ provider: reply.provider, problem: reply.problem });
+        }
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             channelCount: 1,
@@ -930,10 +1270,21 @@ export function createWebCapture(
           }
           if (current !== run || !run.listening) return;
           if (mode === "push") {
-            if (run.recordedLength / 16000 < PUSH_MAX_SECONDS) {
-              run.recorded.push(samples);
-              run.recordedLength += samples.length;
+            if (
+              run.recordedLength + samples.length >
+              16000 * PUSH_MAX_SECONDS
+            ) {
+              cancelCloud(run);
+              void release(run);
+              events.error(
+                "Dictation limit reached. Try a shorter recording.",
+                { terminal: true },
+              );
+              return;
             }
+            run.recorded.push(samples);
+            run.recordedLength += samples.length;
+            draft(run, run.recordedLength);
             return;
           }
           // The device's own voice never reaches the detector, including its floor.
@@ -946,7 +1297,20 @@ export function createWebCapture(
               events.speechStart(run.utterance);
             }
             if (current !== run || !run.listening) break;
-            if (happened.resume) discard(run);
+            if (happened.limit) {
+              discard(run);
+              cancelCloud(run);
+              void release(run);
+              events.error(
+                "Speech exceeded 30 seconds without a pause. Nothing from this turn was sent.",
+                { terminal: true },
+              );
+              break;
+            }
+            if (happened.resume) {
+              discard(run);
+              if (mode === "one-shot") events.partial?.("");
+            }
             if (happened.pause) speculate(run, happened.pause);
             if (happened.utterance) {
               if (mode === "one-shot") {
@@ -956,6 +1320,7 @@ export function createWebCapture(
               recognize(run, happened.utterance);
             }
           }
+          if (run.listening) draft(run, vad.sampleCount);
         };
         source.connect(node);
         // A processor only runs connected to an output; it writes silence there.
@@ -965,6 +1330,7 @@ export function createWebCapture(
           events.speechStart(run.utterance);
         }
       } catch (error) {
+        cancelCloud(run);
         const live = current === run && run.listening;
         await release(run);
         if (live && current === run) throw error;
@@ -991,6 +1357,7 @@ export function createWebCapture(
       const run = current;
       current = undefined;
       if (run) {
+        cancelCloud(run);
         discard(run);
         await release(run);
       }
@@ -1063,8 +1430,10 @@ export interface VoiceSessionDeps {
   /** Reads the last orchestrator message aloud again. */
   repeat?(): Promise<void>;
   /** Readies the microphone (recognizer set up, access granted); false: not now. */
-  prepare?(): Promise<boolean>;
+  prepare?(mode: "push" | "hands-free"): Promise<boolean>;
   hint(): string[];
+  manualHints?(): string[];
+  quickTurns?(): boolean;
   /** What was read aloud lately (the orchestrator's last messages), for echo checks. */
   spoken(): string[];
   /** What this device said lately in twr's own words (read-backs, briefings): echoes only
@@ -1666,7 +2035,7 @@ export class VoiceSession {
     const previous = this.s.phase;
     this.set({ mode: "push", phase: "hearing", error: undefined, partial: "" });
     try {
-      if (this.deps.prepare && !(await this.deps.prepare())) {
+      if (this.deps.prepare && !(await this.deps.prepare("push"))) {
         if (generation !== this.generation) {
           this.starting = false;
           this.set({});
@@ -1681,7 +2050,14 @@ export class VoiceSession {
         this.set({});
         return;
       }
-      await this.deps.capture.start("push", this.events(), this.deps.hint());
+      await this.deps.capture.start(
+        "push",
+        this.events(),
+        this.deps.hint(),
+        this.deps.manualHints
+          ? { manualHints: this.deps.manualHints() }
+          : undefined,
+      );
       if (generation !== this.generation) {
         await this.deps.capture.cancel();
         this.starting = false;
@@ -1739,7 +2115,7 @@ export class VoiceSession {
     this.droppedIds.clear();
     this.listenAgain();
     try {
-      if (this.deps.prepare && !(await this.deps.prepare())) {
+      if (this.deps.prepare && !(await this.deps.prepare("hands-free"))) {
         if (generation !== this.generation) return;
         this.set({ phase: "off" });
         return;
@@ -1751,6 +2127,7 @@ export class VoiceSession {
         "hands-free",
         this.events(),
         this.deps.hint(),
+        this.deps.quickTurns ? { quickTurns: this.deps.quickTurns } : undefined,
       );
       if (generation !== this.generation) {
         await this.deps.capture.cancel();

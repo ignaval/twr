@@ -5843,3 +5843,21 @@ button.briefing-open:focus-visible {
     min-height: 44px;
   }
 }
+
+.cloud-dictation label {
+  display: grid;
+  gap: 5px;
+  width: min(100%, 340px);
+}
+.cloud-dictation summary {
+  cursor: pointer;
+}
+.cloud-dictation {
+  display: grid;
+  gap: 10px;
+  line-height: 1.5;
+  margin-bottom: 24px;
+}
+.cloud-dictation strong.row-title {
+  font-size: 1.153846rem;
+}

@@ -226,7 +226,7 @@ pub struct ModelSpec {
 /// English remains the default, including for existing callers of setup without flags.
 /// `small` and `small.en` recognize noticeably better than `base` (fewer wrong words, the
 /// language told apart better in short clips) at about three times the size and time.
-pub const MODELS: [ModelSpec; 4] = [
+pub const MODELS: [ModelSpec; 5] = [
     ModelSpec { name: "base.en", path: DEFAULT_MODEL, url: MODEL_URL,
         sha256: MODEL_SHA256, bytes: MODEL_BYTES, size: MODEL_SIZE },
     // Authoritative pointers (not hashes inferred from a filename):
@@ -243,6 +243,10 @@ pub const MODELS: [ModelSpec; 4] = [
         url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.bin",
         sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
         bytes: 487_601_967, size: "488 MB" },
+    ModelSpec { name: "large-v3-turbo-q5_0", path: "voice/ggml-large-v3-turbo-q5_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin",
+        sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        bytes: 574_041_195, size: "574 MB" },
 ];
 
 /// Only catalogue names are accepted; never arbitrary URLs or paths.
@@ -280,21 +284,34 @@ fn expand_home(p: &str) -> PathBuf {
 pub const HINT_WORDS: usize = 64;
 
 /// The words of `hint` a recognizer is told to expect (the names of the threads: "api" is
-/// heard as "appy" without it): each 1 to 64 of `[A-Za-z0-9._-]`, at most [`HINT_WORDS`],
+/// heard as "appy" without it): each 1 to 64 UTF-8 bytes of Latin letters, digits or `._-`, at most [`HINT_WORDS`],
 /// anything else left out. They reach whisper as one argument after `--prompt`, and a
 /// command as `TWR_VOICE_HINT`, never through a shell.
 pub fn hint_words(hint: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in hint.iter().flat_map(|h| h.split([' ', ','])) {
         let ok = (1..=64).contains(&w.len())
-            && w.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && w.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ' | '.' | '_' | '-')
+            })
             && !w.starts_with('-');
         if ok && !out.iter().any(|o| o == w) && out.len() < HINT_WORDS {
             out.push(w.to_string());
         }
     }
     out
+}
+
+#[test]
+fn accented_voice_hints_keep_the_existing_byte_and_argument_limits() {
+    let words = hint_words(&[
+        "Muñoz,Lucía Córdoba.ts -op bad/path × ÷".into(),
+        "ñ".repeat(32),
+        "é".repeat(33),
+    ]);
+    assert_eq!(words, ["Muñoz", "Lucía", "Córdoba.ts", &"ñ".repeat(32)]);
+    assert_eq!(prompt(&words[..2]).as_deref(), Some("Muñoz, Lucía."));
 }
 
 /// Audio after the end of a recording whisper is shown: whisper was trained on its whole
@@ -556,6 +573,7 @@ mod tests {
             include_str!("../tests/fixtures/ggml-base.bin.lfs"),
             include_str!("../tests/fixtures/ggml-small.en.bin.lfs"),
             include_str!("../tests/fixtures/ggml-small.bin.lfs"),
+            include_str!("../tests/fixtures/ggml-large-v3-turbo-q5_0.bin.lfs"),
         ]) {
             assert!(pointer
                 .lines()

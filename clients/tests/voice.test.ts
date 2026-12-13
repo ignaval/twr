@@ -9,6 +9,10 @@ import {
   encodeWav,
   isLikelyEcho,
   localCommand,
+  commandHints,
+  vocabularyWords,
+  vocabularySummary,
+  pauseTiming,
   voiceHint,
   type VoiceCapture,
   type VoiceCaptureEvents,
@@ -42,6 +46,93 @@ describe("transcript readings", () => {
     );
     expect(isLikelyEcho("Tell the api worker to stop", said)).toBe(false);
     expect(isLikelyEcho("yes", said)).toBe(false);
+  });
+  it("limits manual vocabulary to labels and basenames", () => {
+    const words = vocabularyWords(
+      "One, Two.ts " +
+        Array.from({ length: 12 }, (_, i) => "extra" + i).join(" "),
+    );
+    expect(words).toHaveLength(10);
+    const hints = commandHints(
+      [
+        { name: "api", repo: "/private/checkout/worker", aliases: ["db"] },
+        ...Array.from({ length: 30 }, (_, i) => ({ name: "test" + i })),
+      ],
+      ["sk-secret", ".env", "ghp_key", "private/path", ...words],
+    );
+    expect(hints).toHaveLength(24);
+    expect(hints).toEqual(
+      expect.arrayContaining(["One", "Two.ts", "worker", "db"]),
+    );
+    expect(hints.join(" ")).not.toMatch(/secret|private|env|ghp_key/);
+  });
+  it("keeps the first spelling, handles decomposed accents and omits unsafe labels", () => {
+    const raw =
+      "Ámbar, a\u0301mbar, Muñoz.ts, foo/bar, .env, ghp_test, 123456, xai-token, -flag";
+    expect(vocabularyWords(raw)).toEqual(["Ámbar", "Muñoz.ts"]);
+    expect(vocabularySummary(raw)).toContain("7 skipped");
+    expect(vocabularySummary(raw)).not.toContain("token");
+    expect(vocabularyWords("ñ".repeat(33))).toEqual([]);
+  });
+  it("prioritizes the active repo and related threads past the first page", () => {
+    const selected = {
+      name: "Búsqueda",
+      project: "Ámbar",
+      repo: "/private/Núñez/",
+      aliases: ["index"],
+    };
+    const hints = commandHints(
+      [
+        selected,
+        selected,
+        ...Array.from({ length: 40 }, (_, i) => ({ name: "other" + i })),
+        { name: "sameProject", project: "Ámbar" },
+        { name: "sameRepo", repo: selected.repo },
+      ],
+      ["Índice", "índice"],
+    );
+    expect(hints.slice(0, 5)).toEqual([
+      "Índice",
+      "Búsqueda",
+      "Ámbar",
+      "Núñez",
+      "index",
+    ]);
+    expect(hints).toContain("sameProject");
+    expect(hints).toContain("sameRepo");
+    expect(hints).not.toContain("other39");
+    expect(hints.join(" ")).not.toContain("private");
+    expect(hints).toHaveLength(24);
+  });
+  it("only accelerates full questions and allows time for trailing clauses", () => {
+    for (const t of [
+      "Don’t.",
+      "No hagas eso hasta que...",
+      "Check the status of.",
+      "and",
+      "El estado de",
+      "Run the job except.",
+      "Abrí el proyecto, mejor dicho...",
+      "Send it without",
+      "No lo hagas hasta que.",
+      "¿Qué pasó…",
+    ])
+      expect(pauseTiming(t)).toBe("unfinished");
+    for (const t of [
+      "What's the current status?",
+      "¿Qué pasó?",
+      "Mostrá los cambios.",
+    ])
+      expect(pauseTiming(t)).toBe("quick");
+    for (const t of [
+      "Confirm allow",
+      "Show the diff for main",
+      "No lo apruebes",
+      "Explicame por qué.",
+      "¿Por qué?",
+      "",
+    ])
+      expect(pauseTiming(t)).toBe("normal");
   });
   it("hints only plain thread names, once each", () => {
     expect(
@@ -514,6 +605,10 @@ describe("desktop voice host", async () => {
       recordingSchema.safeParse(new Uint8Array(16000 * 2 * 121)).success,
     ).toBe(false);
     expect(hintSchema.safeParse(["api", "docs-2"]).success).toBe(true);
+    expect(
+      hintSchema.safeParse(["Muñoz.ts", "Núñez", "é".repeat(32)]).success,
+    ).toBe(true);
+    expect(hintSchema.safeParse(["é".repeat(33)]).success).toBe(false);
     expect(hintSchema.safeParse(["-rf"]).success).toBe(false);
     expect(hintSchema.safeParse(["a b"]).success).toBe(false);
   });
@@ -719,7 +814,7 @@ if (cmd === "speech" && sub === "silence") {
   else { log("silence done"); process.exit(0); }
 } else if (cmd === "voice" && sub === "serve") {
   if (mode === "old" || mode === "command-old") { process.stderr.write("error: unrecognized subcommand 'serve'\\n"); process.exit(2); }
-  process.stdout.write(JSON.stringify(mode === "unfeatured" ? { type: "ready", protocol: 1 } : { type: "ready", protocol: 1, features: ["local_only"] }) + "\\n");
+  process.stdout.write(JSON.stringify(mode === "unfeatured" ? { type: "ready", protocol: 1 } : { type: "ready", protocol: 1, features: mode==="pair"?["local_only","adaptive"]:["local_only"] }) + "\\n");
   let buf = "";
   process.stdin.on("data", (d) => {
     buf += d;
@@ -731,6 +826,7 @@ if (cmd === "speech" && sub === "silence") {
       if (mode === "crash") process.exit(1);
       if (mode === "hang") continue;
       const answer = req.op === "warm" ? { id: req.id, warm: true }
+        : req.adaptive && req.local_only ? {id:req.id,text:req.preview?"draft":"",via:req.preview?"small":"withheld"}
         : mode === "error" ? { id: req.id, error: "whisper-cli: no text after 60 seconds" }
         : mode === "command" && req.local_only ? { id: req.id, error: "the recognizer is not local" }
         : mode === "split" ? { id: req.id, text: "hasta mañana", via: "whisper-server" }
@@ -855,6 +951,25 @@ if (cmd === "speech" && sub === "silence") {
     expect(runs.some((r) => r.startsWith("voice transcribe"))).toBe(false);
     f.voice.dispose();
     await until(() => f.runs().includes("eof"));
+  });
+  it("never falls back to a command after a disagreement or on an old engine", async () => {
+    for (const mode of ["pair", "ok"]) {
+      const f = fake(mode);
+      try {
+        if (mode === "pair")
+          expect(
+            await f.voice.transcribe(wav, [], { manual: "preview" }),
+          ).toEqual({ text: "draft" });
+        await expect(
+          f.voice.transcribe(wav, [], { manual: "adaptive" }),
+        ).rejects.toThrow(mode === "pair" ? "disagreed" : "Update TWR");
+        expect(f.runs().some((r) => r.startsWith("voice transcribe"))).toBe(
+          false,
+        );
+      } finally {
+        f.voice.dispose();
+      }
+    }
   });
   it("asks for a local recognizer only when told, on either path", async () => {
     const f = fake("command");

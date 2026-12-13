@@ -28,6 +28,7 @@ import { randomUUID } from "node:crypto";
 import * as pty from "node-pty";
 import { z } from "zod";
 import { Bridge } from "./bridge";
+import { CloudRecognizer } from "./cloudRecognizer";
 import { SecureStore } from "./secure-store";
 import { DesktopTransport } from "./remote-transport";
 import { GatewaySetup } from "./gateway-setup";
@@ -60,6 +61,7 @@ import { buildIdOf, engineDifference, type Engine } from "../shared/engineHubs";
 import { parseLoginEnvironment, runLoginShell } from "./login-env";
 import { discoverCatalog } from "./catalog";
 import { AppServices } from "./app-services";
+import { corrections } from "./voiceMemory";
 import { DesktopVoice } from "./voice";
 import { DesktopVoices } from "./voices";
 import { RendererRecovery } from "./crash-recovery";
@@ -740,9 +742,27 @@ function register() {
   });
   voice = new DesktopVoice(() => binaries.twr, env, emit);
   handleWithEnvironment("voice-status", () => voice!.status());
+  handle("voice-corrections", (change) => corrections(change));
+  handleWithEnvironment("voice-pair", () => voice!.installPair());
   handleWithEnvironment("voice-setup", () => voice!.setup());
-  handle("voice-arm", async (on) => {
+  const cloud = new CloudRecognizer(
+    new SecureStore(join(app.getPath("userData"), "secure", "speech")),
+  );
+  app.once("before-quit", () => cloud.cancel());
+  let manualArmed = false;
+  // Push release can disarm the microphone before its final transcription returns.
+  handle("voice-cloud", (input) =>
+    cloud.handle(
+      input,
+      () => manualArmed && (microphoneArmed || input?.action === "finish"),
+    ),
+  );
+  handle("voice-arm", async (on, mode) => {
     microphoneArmed = z.boolean().parse(on);
+    if (microphoneArmed) {
+      cloud.cancel();
+      manualArmed = mode === "push";
+    }
     // Voice QA (scripts/voice-qa.mjs) plays a recording as the microphone in a development
     // build: no system access is asked for. A packaged build always asks.
     const voiceQa =
@@ -755,6 +775,7 @@ function register() {
         (access === "not-determined" &&
           (await systemPreferences.askForMediaAccess("microphone")));
       if (!granted) {
+        manualArmed = false;
         microphoneArmed = false;
         throw new Error(
           "Microphone access is off for twr. Turn it on in System Settings > Privacy & Security > Microphone.",
@@ -770,10 +791,12 @@ function register() {
   // since capture started never gets it.
   handleWithEnvironment("voice-transcribe", (recording, hint, options) =>
     voice!.transcribe(recording, hint, {
+      manual: (options as { manual?: unknown } | undefined)?.manual,
       localOnly:
         typeof options === "object" &&
         options !== null &&
-        (options as { speculative?: unknown }).speculative === true,
+        ((options as { speculative?: unknown }).speculative === true ||
+          (options as { localOnly?: unknown }).localOnly === true),
     }),
   );
   handleWithEnvironment("voice-speaker", (op) => voice!.speakerControl(op));

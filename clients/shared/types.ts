@@ -355,7 +355,10 @@ export interface DesktopAPI {
   voiceStatus?(): Promise<import("./voice").VoiceCaptureStatus>;
   /** Downloads the speech model (`twr voice setup`), when the status says it is `setup`. */
   voiceSetup?(): Promise<import("./voice").VoiceCaptureStatus>;
-  voiceArm?(on: boolean): Promise<void>;
+  voiceCloud?: import("./cloudSpeech").CloudAPI;
+  voiceCorrections?: import("./SpeechCorrections").SpellingAPI;
+  voicePair?(): Promise<void>;
+  voiceArm?(on: boolean, mode?: "push" | "hands-free"): Promise<void>;
   /**
    * `options`: `createWebCapture`'s (`speculative`); the desktop app recognizes a speculative
    * recording only with a recognizer of this computer (`localOnly`, desktop/voice.ts).

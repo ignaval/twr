@@ -5300,13 +5300,14 @@
         "key": "model",
         "label": "model",
         "type": "select",
-        "description": "Catalogue model: base.en, base (multilingual), or small.en and small (more accurate, 488 MB, slower). Omit for base.en; explicit selection ignores [voice] model [possible values: base.en, base, small.en, small]",
+        "description": "English or multilingual Base (148 MB), Small (488 MB), or quantized multilingual Turbo (574 MB). Omit for base.en. Explicit selection ignores [voice] model [possible values: base.en, base, small.en, small, large-v3-turbo-q5_0]",
         "advanced": false,
         "options": [
           "base.en",
           "base",
           "small.en",
-          "small"
+          "small",
+          "large-v3-turbo-q5_0"
         ]
       }
     ],
