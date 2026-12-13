@@ -442,6 +442,69 @@ fn twr_speak_reads_a_live_reply_to_its_engine() {
     assert!(status.success(), "{status}");
 }
 
+/// A desktop requests one reply, rejects it, and the local engine speaks it once.
+/// A second reply cancelled while waiting for PCM must never reach the engine.
+#[cfg(feature = "neural")]
+#[test]
+fn desktop_reply_fallback_and_stop() {
+    let bin = tempfile::tempdir().unwrap();
+    let said = bin.path().join("said.txt");
+    let recorder = script(bin.path(), "recorder", "cat >> \"$1\"\n");
+    let home = home_with(&format!(
+        "[speech]\nengine = \"command\"\ncommand = [{:?}, {:?}]\n",
+        recorder.to_str().unwrap(),
+        said.to_str().unwrap()
+    ));
+    let home = home.path();
+    // Live reading on for this machine's default workspace, as `/read on` would leave it.
+    twr_speech::StateStore::in_data_dir(&Paths::with_home(home).root().data_dir)
+        .update(|s| {
+            s.live
+                .insert(twr_speech::state::live_key("local", "default"), true);
+        })
+        .unwrap();
+    let _hub = start_hub(home);
+    let mut speak = Proc(
+        command(home, &["speak", "--name", "desktop", "--control", "stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let out = lines(speak.0.stdout.take().unwrap());
+    let mut input = speak.0.stdin.take().unwrap();
+    writeln!(input, "replies on").unwrap();
+    wait_for_speaker(home, "desktop");
+    ok(home, &["say", "A synthetic greeting."]);
+    let request: Value = serde_json::from_str(&line_with(&out, r#""type":"reply""#)).unwrap();
+    assert!(request["text"]
+        .as_str()
+        .unwrap()
+        .contains("A synthetic greeting."));
+    writeln!(input, "pause").unwrap();
+    line_with(&out, r#""paused":true"#);
+    writeln!(input, "replies {} fail", request["id"]).unwrap();
+    line_with(&out, r#""type":"reply-cancel""#);
+    assert!(!said.exists());
+    writeln!(input, "resume").unwrap();
+    poll("fallback", || {
+        std::fs::read_to_string(&said)
+            .ok()
+            .filter(|s| s.contains("A synthetic greeting."))
+    });
+    ok(home, &["say", "Do not play this."]);
+    let second: Value = serde_json::from_str(&line_with(&out, r#""type":"reply""#)).unwrap();
+    writeln!(input, "stop").unwrap();
+    let cancel: Value = serde_json::from_str(&line_with(&out, r#""type":"reply-cancel""#)).unwrap();
+    assert_eq!(cancel["id"], second["id"]);
+    writeln!(input, "quit").unwrap();
+    assert!(poll("speaker exit", || speak.0.try_wait().unwrap()).success());
+    let played = std::fs::read_to_string(said).unwrap();
+    assert_eq!(played.matches("A synthetic greeting.").count(), 1);
+    assert!(!played.contains("Do not play this."));
+}
+
 /// `twr speak` killed (SIGKILL, as the desktop app's last resort) while its `command` engine
 /// says an utterance that would go on for minutes, ignoring SIGTERM: the engine's process
 /// group, in which it started a child of its own, is gone within half a second. The engine

@@ -307,16 +307,34 @@ export class DesktopVoices {
   }
 
   /** Says a sample sentence with `voice`; resolves once it was said or stopped. */
-  preview(voice: unknown, lang: unknown): Promise<void> {
+  preview(
+    voice: unknown,
+    lang: unknown,
+    render?: (signal: AbortSignal) => Promise<Buffer>,
+  ): Promise<void> {
     const name = voiceNameSchema.parse(voice);
     const language = voiceLanguageSchema.parse(lang);
     this.stopPreview();
     return new Promise((resolve, reject) => {
       const child = spawn(
         this.twr(),
-        ["voices", "try", name, previewText[language]],
-        { env: this.env(), stdio: ["ignore", "ignore", "pipe"] },
+        render
+          ? ["voices", "play-pcm"]
+          : ["voices", "try", name, previewText[language]],
+        {
+          env: this.env(),
+          stdio: [render ? "pipe" : "ignore", "ignore", "pipe"],
+        },
       );
+      if (render) {
+        const controller = new AbortController();
+        child.once("close", () => controller.abort());
+        child.stdin!.on("error", () => {});
+        void render(controller.signal).then(
+          (data) => child.stdin?.end(data),
+          () => child.stdin?.end(),
+        );
+      }
       this.previewing = child;
       this.children.add(child);
       this.emit({ type: "voice-preview", preview: { voice: name } });

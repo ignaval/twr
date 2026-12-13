@@ -76,6 +76,7 @@ export function remoteHubApi(
     // Recording and recognition on this computer, with its own speech model.
     voiceStatus: local.voiceStatus,
     voiceSetup: local.voiceSetup,
+    voiceReplies: local.voiceReplies,
     voiceCloud: local.voiceCloud,
     voiceCorrections: local.voiceCorrections,
     voicePair: local.voicePair,

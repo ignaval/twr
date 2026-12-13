@@ -863,7 +863,15 @@ pub async fn speak(args: Speak, paths: &Paths) -> anyhow::Result<()> {
         )?;
         out.flush()?;
     }
-    let keys = args.control_stdio.then(stdio_keys);
+    // The desktop driver can offer streamed PCM over these same private pipes.
+    #[cfg(feature = "neural")]
+    let (engine, audio) = crate::desktop_audio::wrap(engine, args.control_stdio);
+    let keys = args.control_stdio.then(|| {
+        stdio_keys(
+            #[cfg(feature = "neural")]
+            audio,
+        )
+    });
     // Once a workspace's hub registered this speaker (again after each reconnect), a driver
     // may aim a request at it through that hub.
     let request_only = args.request_only;
@@ -995,12 +1003,16 @@ fn detached_line(workspace: &str) -> String {
 
 /// `--control stdio`'s controls: one per line on stdin. The end of stdin (the program that
 /// drives the speaker is gone) quits; an unknown line is ignored (a newer program's).
-fn stdio_keys() -> twr_speech::KeyInput {
+fn stdio_keys(
+    #[cfg(feature = "neural")] audio: crate::desktop_audio::Input,
+) -> twr_speech::KeyInput {
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
         let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
         loop {
             let key = match lines.next_line().await {
+                #[cfg(feature = "neural")]
+                Ok(Some(line)) if audio.accept(&line) => continue,
                 Ok(Some(line)) => match stdio_key(&line) {
                     Some(k) => k,
                     None => continue,

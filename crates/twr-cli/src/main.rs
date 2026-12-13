@@ -4,6 +4,8 @@
 mod term;
 mod accounts;
 mod boxes;
+#[cfg(feature = "neural")]
+mod desktop_audio;
 mod dial_in;
 mod loops;
 mod phone;
