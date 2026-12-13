@@ -322,6 +322,7 @@ export interface DesktopVoiceOptions {
    * and announcements as the user set them).
    */
   requestOnly?: boolean;
+  cloudSpeaker?: import("./cloudSpeaker").CloudSpeaker;
 }
 
 export class DesktopVoice {
@@ -841,6 +842,9 @@ export class DesktopVoice {
     this.gone.clear();
     // A control written as the speaker exits fails with EPIPE: its close says what happened.
     child.stdin.on("error", () => {});
+    const replies = this.options.cloudSpeaker?.attach((line) => {
+      if (child.stdin.writable) child.stdin.write(line + "\n");
+    });
     /** It says each disconnect on stdout (`detached`): its notes are not read for them. */
     let saysDetached = false;
     /** Why it could not be started (`error` before it ran), said once it closed. */
@@ -878,6 +882,10 @@ export class DesktopVoice {
         out = out.slice(end + 1);
         try {
           const v = JSON.parse(line);
+          if (v.type === "reply" || v.type === "reply-cancel") {
+            replies?.message(v);
+            continue;
+          }
           if (v.type === "speaker") {
             saysDetached =
               Array.isArray(v.features) && v.features.includes("detached");
@@ -994,6 +1002,7 @@ export class DesktopVoice {
       if (child.pid === undefined) spawnError = error.message;
     });
     child.on("close", (code, signal) => {
+      replies?.close();
       if (this.speaker === child) this.speaker = undefined;
       else if (this.speaker) return;
       const last = stderrError(err, /^.*twr speak:\s*/, code);

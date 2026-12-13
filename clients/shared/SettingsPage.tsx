@@ -33,6 +33,7 @@ import {
   type SettingsTab,
 } from "./settingsModel";
 import { ThreadDefaults, type SaveContext } from "./ThreadDefaults";
+import { CloudReplies } from "./CloudReplies";
 import { CloudDictation } from "./CloudDictation";
 import { SpeechCorrections } from "./SpeechCorrections";
 import { Toggle } from "./Toggle";
@@ -217,6 +218,11 @@ export function Settings({
   else if (shown === "voice")
     panel = (
       <>
+        {hostApi.voiceReplies && (
+          <section className="settings-section">
+            <CloudReplies api={hostApi.voiceReplies} />
+          </section>
+        )}
         {hostApi.readAloudVoices && (
           <ReadAloudVoiceOptions voices={hostApi.readAloudVoices} />
         )}

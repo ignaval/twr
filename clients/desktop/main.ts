@@ -28,6 +28,7 @@ import { randomUUID } from "node:crypto";
 import * as pty from "node-pty";
 import { z } from "zod";
 import { Bridge } from "./bridge";
+import { CloudSpeaker } from "./cloudSpeaker";
 import { CloudRecognizer } from "./cloudRecognizer";
 import { SecureStore } from "./secure-store";
 import { DesktopTransport } from "./remote-transport";
@@ -740,14 +741,16 @@ function register() {
   handle("quit", () => {
     app.quit();
   });
-  voice = new DesktopVoice(() => binaries.twr, env, emit);
+  const speechStore = new SecureStore(
+    join(app.getPath("userData"), "secure", "speech"),
+  );
+  const cloudSpeaker = new CloudSpeaker(speechStore);
+  voice = new DesktopVoice(() => binaries.twr, env, emit, { cloudSpeaker });
   handleWithEnvironment("voice-status", () => voice!.status());
   handle("voice-corrections", (change) => corrections(change));
   handleWithEnvironment("voice-pair", () => voice!.installPair());
   handleWithEnvironment("voice-setup", () => voice!.setup());
-  const cloud = new CloudRecognizer(
-    new SecureStore(join(app.getPath("userData"), "secure", "speech")),
-  );
+  const cloud = new CloudRecognizer(speechStore);
   app.once("before-quit", () => cloud.cancel());
   let manualArmed = false;
   // Push release can disarm the microphone before its final transcription returns.
@@ -760,6 +763,8 @@ function register() {
   handle("voice-arm", async (on, mode) => {
     microphoneArmed = z.boolean().parse(on);
     if (microphoneArmed) {
+      cloudSpeaker.stopPreview();
+      voices?.stopPreview();
       cloud.cancel();
       manualArmed = mode === "push";
     }
@@ -828,7 +833,22 @@ function register() {
   handleWithEnvironment("voices-preview", (voice, lang) =>
     voices!.preview(voice, lang),
   );
-  handle("voices-preview-stop", () => voices?.stopPreview());
+  handleWithEnvironment("voice-replies", (request) =>
+    cloudSpeaker.handle(
+      request,
+      microphoneArmed
+        ? undefined
+        : (lang, render) => {
+            if (microphoneArmed) throw new Error("Microphone active");
+            return voices!.preview("cloud", lang, render);
+          },
+      () => voices?.stopPreview(),
+    ),
+  );
+  handle("voices-preview-stop", () => {
+    cloudSpeaker.stopPreview();
+    voices?.stopPreview();
+  });
   // twr's own words on this computer (a spoken approval's read-back, a briefing), with the
   // read-aloud voice (shared/localSpeech.ts).
   handleWithEnvironment("voice-say", (text) => voices!.say(text));

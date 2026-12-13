@@ -237,7 +237,7 @@ export function ReadAloudVoiceOptions({ voices }: { voices: ReadAloudVoices }) {
         Each reply is read with the voice of its language.{" "}
         {listing?.naturalWhere === "hub"
           ? "The phone's own voices speak on the phone. Natural voices are made on the hub's computer and sent here as audio, over the same encrypted connection as your messages."
-          : "Natural voices are downloaded once from GitHub and run on this computer; nothing you hear is sent anywhere."}
+          : "These local voices also serve as the fallback for cloud replies. Downloaded voices run on this computer."}
       </p>
       {problem ? (
         <p role="status">{problem}</p>

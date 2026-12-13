@@ -71,6 +71,7 @@ export function CloudDictation({
       else {
         setEnabled(result.provider);
         setUnknown(false);
+        window.dispatchEvent(new Event("cloud-dictation-changed"));
       }
     } catch {
       setProblem(

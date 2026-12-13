@@ -55,6 +55,10 @@ pub enum VoicesCmd {
     /// JSON lines on stdin, audio as JSON lines on stdout. Nothing plays here.
     #[command(hide = true)]
     Render,
+    /// Play a desktop voice preview from stdin (24 kHz mono PCM16).
+    #[cfg(feature = "neural")]
+    #[command(hide = true)]
+    PlayPcm,
     /// Say a sentence with a voice, as a speaker would (`kokoro/af_heart`, `Ava (Premium)`).
     Try {
         /// The voice.
@@ -379,6 +383,8 @@ pub async fn run(cmd: VoicesCmd, paths: &Paths) -> anyhow::Result<ExitCode> {
         VoicesCmd::Install { .. } | VoicesCmd::Remove { .. } | VoicesCmd::Render => {
             bail!(NO_NEURAL)
         }
+        #[cfg(feature = "neural")]
+        VoicesCmd::PlayPcm => crate::desktop_audio::preview().await?,
         #[cfg(feature = "neural")]
         VoicesCmd::Render => {
             let espeak = twr_neural::phonemes::find_espeak(&config.speech.espeak, path.as_deref());

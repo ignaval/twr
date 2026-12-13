@@ -93,6 +93,12 @@ pub trait Engine: Send {
     /// program missing, failing, killed by someone else). Dropping it stops the voice now.
     fn speak(&mut self, chunk: &str, prefs: &Prefs) -> SpeakFuture;
 
+    /// Only the body of an assistant message. Announcements, workspace names and
+    /// player notices always use the ordinary local path.
+    fn speak_reply(&mut self, chunk: &str, prefs: &Prefs) -> SpeakFuture {
+        self.speak(chunk, prefs)
+    }
+
     /// Pauses what it says, in place; whether it could (false: the player stops the chunk and
     /// says it again on resume).
     fn pause(&mut self) -> bool {

@@ -189,6 +189,7 @@ struct Current {
     play: u64,
     entry: Entry,
     utterances: Vec<String>,
+    body_start: usize,
     /// Each utterance's language: the message's for its chunks, none for twr's own words
     /// around them ("Reading 3 messages.").
     langs: Vec<Option<&'static str>>,
@@ -199,6 +200,13 @@ struct Current {
     lang: Option<&'static str>,
     /// Ticks since its last part (an open message).
     idle: u32,
+}
+
+impl Current {
+    fn is_reply(&self) -> bool {
+        matches!(&self.entry, Entry::Msg(m) if self.chunk >= self.body_start
+            && self.chunk - self.body_start < m.chunks.len())
+    }
 }
 
 /// The `/read N` batch being read.
@@ -1198,6 +1206,7 @@ impl Machine {
         if several_live {
             utterances.push(format!("{}:", entry.ws()));
         }
+        let mut body_start = 0;
         let mut lang = None;
         match &entry {
             Entry::Msg(m) => {
@@ -1211,6 +1220,7 @@ impl Machine {
                 }
                 lang = twr_core::speech::language(&m.chunks.join(" "));
                 langs.resize(utterances.len(), None);
+                body_start = utterances.len();
                 utterances.extend(m.chunks.iter().cloned());
                 langs.resize(utterances.len(), lang);
                 if m.truncated && !m.open {
@@ -1231,6 +1241,7 @@ impl Machine {
             play,
             entry,
             utterances,
+            body_start,
             langs,
             chunk: 0,
             batch,
@@ -1387,7 +1398,12 @@ impl Player {
         }
         if self.active.is_none() && !paused {
             if let Some((key, text)) = self.machine.current() {
-                let future = self.engine.speak(text, &self.machine.current_prefs());
+                let prefs = self.machine.current_prefs();
+                let future = if self.machine.current.as_ref().is_some_and(Current::is_reply) {
+                    self.engine.speak_reply(text, &prefs)
+                } else {
+                    self.engine.speak(text, &prefs)
+                };
                 self.quiet = false;
                 self.active = Some(Active {
                     key,
@@ -1481,6 +1497,25 @@ mod tests {
             m.chunk_done(k, Ok(()));
         }
         out
+    }
+
+    #[test]
+    fn only_message_bodies_can_request_desktop_audio() {
+        let mut m = Machine::new(Prefs::default());
+        m.set_live("private", true);
+        m.set_live("other", true);
+        let mut message = live("private", 3, &["first", "second"]);
+        message.truncated = true;
+        m.push(message);
+        m.announce("other", "review", "needs approval".into());
+        let mut body = Vec::new();
+        while let Some((k, text)) = m.current() {
+            if m.current.as_ref().unwrap().is_reply() {
+                body.push(text.to_owned());
+            }
+            m.chunk_done(k, Ok(()));
+        }
+        assert_eq!(body, ["first", "second"]);
     }
 
     #[test]

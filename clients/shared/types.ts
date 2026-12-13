@@ -355,6 +355,7 @@ export interface DesktopAPI {
   voiceStatus?(): Promise<import("./voice").VoiceCaptureStatus>;
   /** Downloads the speech model (`twr voice setup`), when the status says it is `setup`. */
   voiceSetup?(): Promise<import("./voice").VoiceCaptureStatus>;
+  voiceReplies?: import("./replySpeech").ReplyAPI;
   voiceCloud?: import("./cloudSpeech").CloudAPI;
   voiceCorrections?: import("./SpeechCorrections").SpellingAPI;
   voicePair?(): Promise<void>;

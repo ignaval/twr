@@ -8,7 +8,7 @@ import {
 } from "../shared/cloudSpeech";
 import type { SecureStore } from "./secure-store";
 
-const settings = z
+export const dictationSettings = z
   .object({
     provider: z.enum(providers),
     key: z
@@ -19,12 +19,12 @@ const settings = z
       .regex(/^[!-~]+$/),
   })
   .strict();
-type Settings = z.infer<typeof settings>;
+type Settings = z.infer<typeof dictationSettings>;
 const id = z.string().uuid();
 const MAX_SAMPLES = 16000 * 120;
 export const cloudRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("status") }).strict(),
-  settings.extend({ action: z.literal("enable") }).strict(),
+  dictationSettings.extend({ action: z.literal("enable") }).strict(),
   z.object({ action: z.literal("forget") }).strict(),
   z.object({ action: z.literal("begin") }).strict(),
   z.object({ action: z.literal("cancel"), id }).strict(),
@@ -150,7 +150,7 @@ function transcript(provider: SpeechProvider, data: unknown) {
   return text.trim().replace(/\s+/g, " ") || undefined;
 }
 
-const slot = "manual-transcription";
+export const dictationSlot = "manual-transcription";
 const locked = "Unlock your system keychain to manage cloud dictation.";
 const unavailable = "Cloud speech unavailable. Using local recognition.";
 const changed = "Cloud dictation changed. Using local recognition.";
@@ -237,13 +237,13 @@ export class CloudRecognizer {
     try {
       if (req.action === "forget") {
         this.cancel();
-        await this.store.delete(slot);
+        await this.store.delete(dictationSlot);
         return {};
       }
       if (req.action === "enable") {
         this.cancel();
         await this.store.write(
-          slot,
+          dictationSlot,
           JSON.stringify({ provider: req.provider, key: req.key }),
         );
         return { provider: req.provider };
@@ -253,10 +253,10 @@ export class CloudRecognizer {
         this.cancel();
       }
       const generation = this.generation;
-      if (this.store.has && !this.store.has(slot)) return {};
-      const raw = await this.store.read(slot);
+      if (this.store.has && !this.store.has(dictationSlot)) return {};
+      const raw = await this.store.read(dictationSlot);
       if (!raw) return {};
-      const config = settings.parse(JSON.parse(raw));
+      const config = dictationSettings.parse(JSON.parse(raw));
       if (req.action === "status") return { provider: config.provider };
       if (generation !== this.generation || !allowed()) return {};
       const id = randomUUID();

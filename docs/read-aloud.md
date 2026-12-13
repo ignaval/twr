@@ -13,6 +13,24 @@ language if you like ([below](#a-voice-per-language)). When the TUI runs on a se
 does the speaking: the text reaches it over an SSH connection of its own, and nothing plays on
 the server.
 
+## Optional cloud voices on desktop
+
+In **Settings → Voice → Cloud replies**, choose ElevenLabs Flash v2.5, Gemini
+3.8 Flash TTS or Grok Voice. Pick an English and a Spanish voice. Enter a
+text-to-speech API key or choose the matching dictation key saved in this app.
+**Preview** sends a fixed sample sentence. **Enable cloud replies** saves the
+choice using the device’s encrypted storage. Both operations may incur API charges.
+
+With this option on, the desktop speaker sends the text of messages it reads,
+including live reading, commentary and requested history, to that provider in
+short chunks. The text may contain private information. Announcements, workspace
+labels, approval read-backs and briefings keep their existing playback path.
+The TUI, standalone speakers and phones keep their own settings. Stop cancels a
+pending request but cannot recall text the provider received. A failure before
+playback starts uses the local voice. An interrupted chunk is never replayed
+automatically. Returning to local voices removes the reply settings and any
+separate reply key while retaining the dictation key.
+
 ## What is read
 
 A message is one finished text of the current orchestrator: a reply, or a text it wrote before
