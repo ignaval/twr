@@ -14,6 +14,14 @@ export const replyVoices: Record<SpeechProvider, Record<string, string>> = {
   gemini: { Kore: "Kore", Puck: "Puck", Aoede: "Aoede" },
   grok: { ara: "Ara", eve: "Eve", rex: "Rex" },
 };
+// ElevenLabs IDs copied from My Voices are single alphanumeric path segments.
+// A custom ID avoids a Voices Read permission and an extra account lookup.
+export function validReplyVoice(provider: SpeechProvider, id: string) {
+  return (
+    Object.hasOwn(replyVoices[provider], id) ||
+    (provider === "scribe" && /^[A-Za-z0-9]{20}$/.test(id))
+  );
+}
 export type ReplyLanguage = "en" | "es";
 export interface ReplyChoice {
   provider: SpeechProvider;

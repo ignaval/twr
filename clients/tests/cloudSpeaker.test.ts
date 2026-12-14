@@ -253,6 +253,86 @@ describe("desktop cloud replies", () => {
     expect(preview).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
   });
+  it.each([
+    [
+      402,
+      { code: "paid_plan_required", status: "payment_required" },
+      "paid plan",
+    ],
+    [401, { status: "quota_exceeded" }, "credits"],
+    [403, { code: "missing_permissions" }, "permission"],
+    [404, { code: "voice_not_found" }, "voice is unavailable"],
+    [429, { code: "concurrent_limit_exceeded" }, "rate limiting"],
+    [503, { code: key }, "temporarily unavailable"],
+  ] as const)(
+    "preserves a safe HTTP %i diagnosis across native preview errors and playback fallback",
+    async (status, detail, expected) => {
+      const { speaker, send, session, lines } = fixture();
+      send.mockImplementation(async () =>
+        Response.json({ detail: { ...detail, message: key } }, { status }),
+      );
+      const result = await speaker.handle(
+        { ...setup(), action: "preview", lang: "en" },
+        async (_lang, render) => {
+          await render(new AbortController().signal).catch(() => {});
+          throw new Error("empty audio: " + key);
+        },
+      );
+      expect(result.problem).toContain(expected);
+      expect(result.problem).toContain("HTTP " + status);
+      expect(result.problem).not.toContain(key);
+      await speaker.handle(setup());
+      session.message(reply);
+      await vi.waitFor(() => expect(lines).toContain("replies 1 fail"));
+      expect((await speaker.handle({ action: "status" })).problem).toEqual(
+        result.problem,
+      );
+    },
+  );
+  it("distinguishes local playback errors from provider errors", async () => {
+    const { speaker } = fixture();
+    const result = await speaker.handle(
+      { ...setup(), action: "preview", lang: "es" },
+      async (_lang, render) => {
+        await render(new AbortController().signal);
+        throw new Error(key);
+      },
+    );
+    expect(result.problem).toContain("audio output");
+    expect(result.problem).not.toContain(key);
+  });
+  it("accepts a My Voices ID only for ElevenLabs and only as one path segment", async () => {
+    const { speaker, send } = fixture();
+    const id = "aB345678901234567890";
+    const request = { ...setup(), es: id };
+    for (const invalid of [
+      "../" + id,
+      id + "?",
+      id + " ",
+      id.slice(1),
+      "a".repeat(19) + "/",
+    ]) {
+      expect(replyRequest.safeParse({ ...request, es: invalid }).success).toBe(
+        false,
+      );
+    }
+    expect(replyRequest.safeParse({ ...setup("gemini"), es: id }).success).toBe(
+      false,
+    );
+    expect((await speaker.handle(request)).enabled?.es).toBe(id);
+    expect((await speaker.handle({ action: "status" })).enabled?.es).toBe(id);
+    await speaker.handle(
+      { ...request, action: "preview", lang: "es" },
+      async (_lang, render) => {
+        await render(new AbortController().signal);
+      },
+    );
+    expect(send.mock.calls[0][0]).toBe(
+      "https://api.elevenlabs.io/v1/text-to-speech/" +
+        id +
+        "/stream?output_format=pcm_24000",
+    );
+  });
   it("bounds the wait for a provider", async () => {
     const send: typeof fetch = async (_url, init) =>
       new Promise((_resolve, reject) =>
@@ -270,6 +350,6 @@ describe("desktop cloud replies", () => {
         () => {},
         5,
       ),
-    ).rejects.toThrow("timeout");
+    ).rejects.toThrow("timed out");
   });
 });

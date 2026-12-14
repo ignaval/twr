@@ -21,6 +21,13 @@ text-to-speech API key or choose the matching dictation key saved in this app.
 **Preview** sends a fixed sample sentence. **Enable cloud replies** saves the
 choice using the device’s encrypted storage. Both operations may incur API charges.
 
+For ElevenLabs, **My Voices ID** accepts a 20-character voice ID from
+**My Voices → ⋯ → Copy voice ID**. Choose a voice your account can use through the API.
+The built-in presets are [Voice Library voices](https://elevenlabs.io/docs/overview/capabilities/voices).
+If a preview reports **HTTP 402** and a paid plan requirement, check the plan for
+that voice or choose a different provider. Changing key permissions alone will not
+grant paid features. A preview can test access before you save a key.
+
 With this option on, the desktop speaker sends the text of messages it reads,
 including live reading, commentary and requested history, to that provider in
 short chunks. The text may contain private information. Announcements, workspace
