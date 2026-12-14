@@ -3,6 +3,7 @@ import { providers, type SpeechProvider } from "./cloudSpeech";
 import {
   replyProviders,
   replyVoices,
+  validReplyVoice,
   type ReplyAPI,
   type ReplyLanguage,
   type ReplyChoice,
@@ -85,6 +86,15 @@ export function CloudReplies({
       return;
     }
     setProblem("");
+    if (
+      action !== "forget" &&
+      ![choice.en, choice.es].every((id) => validReplyVoice(provider, id))
+    ) {
+      setProblem(
+        "Enter a 20-character voice ID from ElevenLabs My Voices for each custom voice.",
+      );
+      return;
+    }
     if (lang) setPreview(lang);
     else setPending(true);
     const setup: ReplySetup =
@@ -207,22 +217,56 @@ export function CloudReplies({
         saves your choice in this app’s encrypted storage. Dictation stays
         independent.
       </div>
+      {provider === "scribe" && (
+        <div className="row-detail muted">
+          Voice Library access depends on your API plan. To use a voice you have
+          access to, choose My Voices ID and paste its ID from ElevenLabs → My
+          Voices → ⋯ → Copy voice ID.
+        </div>
+      )}
       {(["en", "es"] as const).map((lang) => (
         <div key={lang} style={{ display: "flex", alignItems: "end", gap: 8 }}>
-          <label>
-            {lang === "en" ? "English" : "Spanish"} voice
-            <select
-              disabled={blocked}
-              value={choice[lang]}
-              onChange={(e) => choose({ ...choice, [lang]: e.target.value })}
-            >
-              {Object.entries(replyVoices[provider]).map(([v, label]) => (
-                <option value={v} key={v}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div style={{ display: "grid", gap: 5, minWidth: 0 }}>
+            <label>
+              {lang === "en" ? "English" : "Spanish"} voice
+              <select
+                disabled={blocked}
+                value={
+                  Object.hasOwn(replyVoices[provider], choice[lang])
+                    ? choice[lang]
+                    : ""
+                }
+                onChange={(e) => choose({ ...choice, [lang]: e.target.value })}
+              >
+                {Object.entries(replyVoices[provider]).map(([v, label]) => (
+                  <option value={v} key={v}>
+                    {label}
+                  </option>
+                ))}
+                {provider === "scribe" && (
+                  <option value="">My Voices ID…</option>
+                )}
+              </select>
+            </label>
+            {provider === "scribe" &&
+              !Object.hasOwn(replyVoices[provider], choice[lang]) && (
+                <input
+                  aria-label={
+                    (lang === "en" ? "English" : "Spanish") +
+                    " ElevenLabs voice ID"
+                  }
+                  disabled={blocked}
+                  value={choice[lang]}
+                  placeholder="20-character voice ID"
+                  spellCheck={false}
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  onChange={(e) =>
+                    choose({ ...choice, [lang]: e.target.value.trim() })
+                  }
+                />
+              )}
+          </div>
           {preview === lang ? (
             <button
               type="button"

@@ -1,14 +1,14 @@
 import { z } from "zod";
 import { providers } from "../shared/cloudSpeech";
 import {
-  replyVoices,
+  validReplyVoice,
   type ReplyLanguage,
   type ReplyStatus,
   type ReplySetup,
 } from "../shared/replySpeech";
 import type { SecureStore } from "./secure-store";
 import { dictationSettings, dictationSlot } from "./cloudRecognizer";
-import { streamAudio } from "./replyAudio";
+import { audioProblem, streamAudio } from "./replyAudio";
 
 const slot = "spoken-replies";
 const fields = {
@@ -17,7 +17,7 @@ const fields = {
   es: z.string().max(64),
 };
 function validVoices({ provider, en, es }: z.infer<typeof choice>) {
-  return [en, es].every((v) => Object.hasOwn(replyVoices[provider], v));
+  return [en, es].every((v) => validReplyVoice(provider, v));
 }
 const choice = z.object(fields);
 const stored = choice
@@ -47,8 +47,8 @@ const sample = {
   en: "The tests passed. Your changes are ready for review.",
   es: "Las pruebas pasaron. Ya puedes revisar los cambios.",
 };
-const unavailable =
-  "Cloud voice unavailable. Check your key, text-to-speech permissions, voice access and quota.";
+const playbackProblem =
+  "Could not play the voice preview on this device. Check audio output and update the bundled TWR engine.";
 type Preview = (
   lang: ReplyLanguage,
   render: (signal: AbortSignal) => Promise<Buffer>,
@@ -143,6 +143,9 @@ export class CloudSpeaker {
         if (generation !== this.previewGeneration) return {};
         if (!preview)
           return { problem: "Stop listening before previewing a voice." };
+        // The preview player can consume a rejected render and close its
+        // input, then report an unrelated empty-audio error. Keep the cause.
+        let problem: string | undefined;
         try {
           await preview(req.lang, async (signal) => {
             const chunks: Buffer[] = [];
@@ -153,22 +156,26 @@ export class CloudSpeaker {
             if (generation !== this.previewGeneration)
               throw new Error("Stopped");
             signal.throwIfAborted();
-            await streamAudio(
-              this.send,
-              { provider, en, es, key },
-              sample[req.lang],
-              req.lang,
-              abort,
-              (chunk) => chunks.push(chunk),
-            );
+            try {
+              await streamAudio(
+                this.send,
+                { provider, en, es, key },
+                sample[req.lang],
+                req.lang,
+                abort,
+                (chunk) => chunks.push(chunk),
+              );
+            } catch (error) {
+              if (!signal.aborted) problem = audioProblem(error);
+              throw error;
+            }
             return Buffer.concat(chunks);
           });
-          return {};
         } catch {
-          return generation === this.previewGeneration
-            ? { problem: unavailable }
-            : {};
+          problem ??= playbackProblem;
         }
+        if (generation !== this.previewGeneration) return {};
+        return problem ? { problem } : {};
       }
       const linked = source === "dictation";
       await this.store.write(
@@ -274,9 +281,9 @@ export class CloudSpeaker {
       );
       if (this.active === active) this.lastProblem = undefined;
       frame("end");
-    } catch {
+    } catch (error) {
       if (this.active === active) {
-        this.lastProblem = unavailable;
+        this.lastProblem = audioProblem(error);
         this.retryAfter = Date.now() + 30_000;
       }
       frame("fail");
