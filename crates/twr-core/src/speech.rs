@@ -4,8 +4,9 @@
 //! `twr speech feed` proxy share.
 //!
 //! - **Faithful reading.** [`utterances`] keeps a message's own words in order and only
-//!   drops or replaces markup: emphasis, heading marks and quotes go; a link reads as its
-//!   text, a bare URL as `link to <host>`; a code block is announced ([`CodeMode`]); a long
+//!   drops or replaces markup: emphasis, heading marks and quotes go; a link in the prose
+//!   reads as its text, a link that is only a reference is not read ([`drop_references`]),
+//!   nor is a bare URL (`https://…`, `www.…`); a code block is announced ([`CodeMode`]); a long
 //!   path reads as its last two parts ([`PathMode`]); a separator standing alone (`·`, `•`,
 //!   `|`, `/`, a dash) is a pause, never named; control, bidirectional and zero-width
 //!   characters, emoji and box drawing are dropped. No model rewrites anything.
@@ -154,6 +155,8 @@ fn invisible(c: char) -> bool {
         || u == 0xFEFF
         || u == 0x061C
         || (0xE0000..=0xE007F).contains(&u)
+        || c == LINK_OPEN
+        || c == LINK_CLOSE
 }
 
 /// A symbol dropped from speech: box drawing, block elements, geometric shapes, dingbats,
@@ -269,14 +272,19 @@ pub fn sentences(markdown: &str, opts: &SpeakOpts) -> Vec<String> {
             Md::End(TagEnd::Link) => {
                 if let Some((url, text)) = link.take() {
                     let text = squash(&text);
-                    // Only a label that is no more than a URL (`<https://...>`, or the URL
-                    // written out) reads as the destination's host; any other is read as words,
-                    // a URL in it as its own host.
+                    // A label that is no more than a URL (`<https://...>`, or the URL written
+                    // out) is not read; any other is read as words, a URL in it left out.
                     let bare = !text.contains(' ') && text.contains("://");
                     let said = if text.is_empty() || text == url || bare {
-                        url_words(&url)
+                        String::new()
                     } else {
-                        squash(&r.words(&text))
+                        squash(&unmark(&r.words(&text)))
+                    };
+                    // Marked as a link, for [`drop_references`] (a cell's are read as words).
+                    let said = if in_cell {
+                        said
+                    } else {
+                        format!("{LINK_OPEN}{said}{LINK_CLOSE}")
                     };
                     r.inline(&said, &mut cell, in_cell);
                 }
@@ -456,13 +464,13 @@ impl Reader {
     /// Ends the sentence being built.
     fn flush(&mut self) {
         let s = std::mem::take(&mut self.buf);
-        self.push_sentence(&s);
+        self.push_sentence(&drop_references(&s));
     }
 
     /// Adds `s` as a sentence, its spaces collapsed and a full stop added when it ends in no
     /// punctuation. Nothing for one without a letter or digit.
     fn push_sentence(&mut self, s: &str) {
-        let s = pauses(s);
+        let s = pauses(&unmark(s));
         if !s.chars().any(char::is_alphanumeric) {
             return;
         }
@@ -502,7 +510,7 @@ impl Reader {
         }
     }
 
-    /// Plain text as words to say: control characters out, URLs and paths read short,
+    /// Plain text as words to say: control characters out, URLs dropped, paths read short,
     /// arrows as "to", pictographs dropped.
     fn words(&self, text: &str) -> String {
         let text = clean(text);
@@ -560,9 +568,16 @@ impl Reader {
             })
             .len();
         let (core, post) = rest.split_at(core_end);
-        let said = if core.starts_with("http://") || core.starts_with("https://") {
-            url_words(core)
-        } else if self.opts.paths == PathMode::Short && is_path(core) {
+        if is_url(core) {
+            // Not read, but marked as a link ([`drop_references`]); a sentence's own
+            // punctuation after it stays (`see https://x.dev.`).
+            let post: String = post
+                .chars()
+                .filter(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
+                .collect();
+            return format!("{LINK_OPEN}{LINK_CLOSE}{post}");
+        }
+        let said = if self.opts.paths == PathMode::Short && is_path(core) {
             short_path(core)
         } else {
             core.replace(['→', '⇒', '⟶'], " to ")
@@ -575,23 +590,232 @@ impl Reader {
     }
 }
 
-/// A URL as `link to <host>`.
-fn url_words(url: &str) -> String {
-    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit('@')
-        .next()
-        .unwrap_or("");
-    let host = host.strip_prefix("www.").unwrap_or(host);
-    let host: String = clean(host).chars().filter(|c| !pictograph(*c)).collect();
-    if host.is_empty() {
-        "a link".to_string()
-    } else {
-        format!("link to {host}")
+/// Around a link's words in a sentence being built, so [`drop_references`] can tell links from
+/// prose; [`clean`] drops both from a message's own text.
+const LINK_OPEN: char = '\u{E000}';
+const LINK_CLOSE: char = '\u{E001}';
+
+/// `s` without its link marks.
+fn unmark(s: &str) -> String {
+    s.replace([LINK_OPEN, LINK_CLOSE], "")
+}
+
+/// Words that introduce a reference (`Source:`, `see`), alone or before `:`.
+const REFERENCE_LEADS: &[&str] = &[
+    "see",
+    "see also",
+    "source",
+    "sources",
+    "ref",
+    "refs",
+    "reference",
+    "references",
+    "via",
+    "cf",
+    "cf.",
+    "more",
+    "more info",
+    "read more",
+    "docs",
+    "link",
+    "links",
+    "ver",
+    "véase",
+    "ver también",
+    "fuente",
+    "fuentes",
+    "referencia",
+    "referencias",
+    "más info",
+    "más información",
+    "enlace",
+    "enlaces",
+];
+
+/// A sentence being built (its links marked) without the links that are only references, as
+/// they would be read as a list of names that says nothing: a link in the prose ("I checked
+/// [Longvie](…) and it's open") stays. A reference is
+/// - a parenthesis of links and at most a lead word: `(see [docs](…))`, `([X](…), [Y](…))`;
+/// - the links that end a paragraph or list item after its last sentence, with a lead word
+///   before them if there is one: `Done. [PR](…)`, `Source: [X](…)`, a list item or paragraph
+///   that is only links.
+fn drop_references(s: &str) -> String {
+    if !s.contains(LINK_OPEN) {
+        return s.to_string();
     }
+    // Parentheses first: a sentence that ends in one may then end in links.
+    let mut s = s.to_string();
+    let toks = tokens(&s);
+    let mut cuts = Vec::new();
+    let mut open = None;
+    for (i, t) in toks.iter().enumerate() {
+        match t.text(&s) {
+            "(" => open = Some(i),
+            ")" => {
+                if let Some(o) = open.take() {
+                    let inner = &toks[o + 1..i];
+                    if inner.iter().any(|t| t.link) && reference_words(inner, &s) {
+                        cuts.push((toks[o].start, toks[i].end));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (start, end) in cuts.into_iter().rev() {
+        let start = s[..start].trim_end().len();
+        s.replace_range(start..end, "");
+    }
+
+    let toks = tokens(&s);
+    // The trailing links: back from the end, past its final punctuation, over links and
+    // what stands between them.
+    let mut k = toks.len();
+    while k > 0 && !toks[k - 1].link && filler(toks[k - 1].text(&s)) {
+        k -= 1;
+    }
+    let end = k;
+    let mut start = None;
+    while k > 0 {
+        let t = &toks[k - 1];
+        let text = t.text(&s);
+        if t.link || (filler(text) && !ends_sentence(text)) {
+            k -= 1;
+            continue;
+        }
+        if filler(text) || ends_sentence(text) {
+            // The sentence before ends here (`Done. [PR](…)`).
+            start = Some(k);
+            break;
+        }
+        // A lead word (`Source: [X](…)`) at the sentence's start.
+        start = (1..=3.min(k)).find_map(|n| {
+            let lead = &toks[k - n..k];
+            let at_start = k - n == 0 || ends_sentence(toks[k - n - 1].text(&s));
+            (at_start && reference_words(lead, &s)).then_some(k - n)
+        });
+        break;
+    }
+    if k == 0 {
+        start = Some(0);
+    }
+    let Some(start) = start.filter(|&i| toks[i..end].iter().any(|t| t.link)) else {
+        return s;
+    };
+    let from = if start == 0 {
+        0
+    } else {
+        s[..toks[start].start].trim_end().len()
+    };
+    let mut kept = s[..from].to_string();
+    // What a list item's number or task mark would say alone.
+    let bare = kept.trim();
+    if bare == "Done:" || bare == "To do:" || bare.trim_end_matches('.').parse::<u64>().is_ok() {
+        kept.clear();
+    }
+    kept
+}
+
+/// A word, punctuation or parenthesis, or a link, of a sentence being built: its byte range.
+struct Tok {
+    start: usize,
+    end: usize,
+    link: bool,
+}
+
+impl Tok {
+    fn text<'a>(&self, s: &'a str) -> &'a str {
+        &s[self.start..self.end]
+    }
+}
+
+/// `s`'s words (parentheses apart) and marked links.
+fn tokens(s: &str) -> Vec<Tok> {
+    let mut out = Vec::new();
+    let mut word: Option<usize> = None;
+    let mut link: Option<usize> = None;
+    for (i, c) in s.char_indices() {
+        if let Some(l) = link {
+            if c == LINK_CLOSE {
+                out.push(Tok {
+                    start: l,
+                    end: i + c.len_utf8(),
+                    link: true,
+                });
+                link = None;
+            }
+            continue;
+        }
+        let ends_word = c.is_whitespace() || matches!(c, '(' | ')' | LINK_OPEN);
+        if ends_word {
+            if let Some(w) = word.take() {
+                out.push(Tok {
+                    start: w,
+                    end: i,
+                    link: false,
+                });
+            }
+        }
+        match c {
+            LINK_OPEN => link = Some(i),
+            '(' | ')' => out.push(Tok {
+                start: i,
+                end: i + 1,
+                link: false,
+            }),
+            c if c.is_whitespace() => {}
+            _ => {
+                word.get_or_insert(i);
+            }
+        }
+    }
+    if let Some(w) = word {
+        out.push(Tok {
+            start: w,
+            end: s.len(),
+            link: false,
+        });
+    }
+    out
+}
+
+/// Punctuation or a joining word between links (`·`, `,`, `and`, `y`).
+fn filler(word: &str) -> bool {
+    word.chars()
+        .all(|c| !c.is_alphanumeric() && !matches!(c, '(' | ')'))
+        || matches!(
+            word.to_lowercase().as_str(),
+            "and" | "or" | "y" | "o" | "e" | "u"
+        )
+}
+
+/// A word that ends a sentence (`Done.`, `really?`).
+fn ends_sentence(word: &str) -> bool {
+    word.ends_with(['.', '!', '?', '…'])
+}
+
+/// Whether the words in `toks` (links aside) are only fillers and at most one lead.
+fn reference_words(toks: &[Tok], s: &str) -> bool {
+    let words: Vec<&str> = toks
+        .iter()
+        .filter(|t| !t.link)
+        .map(|t| t.text(s))
+        .filter(|w| !filler(w))
+        .collect();
+    if words.is_empty() {
+        return true;
+    }
+    let lead = words.join(" ").to_lowercase();
+    let lead = lead.trim_end_matches(':');
+    REFERENCE_LEADS.contains(&lead)
+}
+
+/// Whether a token is a web address, never read: `http://…`, `https://…` or `www.…`.
+fn is_url(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || (lower.starts_with("www.") && lower.len() > 4)
 }
 
 /// Whether a token looks like a file path of three parts or more.
@@ -648,6 +872,19 @@ fn pauses(s: &str) -> String {
         if word == "," {
             if !out.is_empty() && !out.ends_with([',', '.', '!', '?', ':', ';', '…']) {
                 out.push(',');
+            }
+            continue;
+        }
+        // Punctuation left standing alone (after a URL that is not read) ends the word before.
+        if word
+            .chars()
+            .all(|c| matches!(c, '.' | ';' | ':' | '!' | '?'))
+        {
+            if !out.is_empty() {
+                out = out.trim_end_matches(',').to_string();
+                if !out.ends_with(['.', '!', '?', ':', ';', '…']) {
+                    out.push_str(word);
+                }
             }
             continue;
         }
@@ -2278,11 +2515,8 @@ mod tests {
     #[test]
     fn separators_are_pauses_not_words() {
         assert_eq!(
-            says(
-                "Miraría **Bosch**. [Longvie](https://www.longvie.com/hornos/) · \
-                 [Domec](https://domec.com.ar/) · [Bosch](https://www.bosch-home.com/ar/)"
-            ),
-            vec!["Miraría Bosch. Longvie, Domec, Bosch."]
+            says("Miraría **Bosch**: Longvie · Domec · Bosch"),
+            vec!["Miraría Bosch: Longvie, Domec, Bosch."]
         );
         assert_eq!(
             says("api | web • docs / tests — done"),
@@ -2303,12 +2537,119 @@ mod tests {
     }
 
     #[test]
-    fn links_urls_and_paths_read_short() {
+    fn a_link_in_the_prose_reads_as_its_text() {
         assert_eq!(
-            says("See [the docs](https://example.com/a/b) or https://www.github.com/x/y?q=1."),
-            vec!["See the docs or link to github.com."]
+            says("I checked [Longvie](https://www.longvie.com/hornos/) and it's open."),
+            vec!["I checked Longvie and it's open."]
         );
-        assert_eq!(says("<https://mosh.org/#faq>"), vec!["link to mosh.org."]);
+        // Even when it ends the sentence, or more follows: it is part of what is said.
+        assert_eq!(
+            says("Mejor [Longvie](https://longvie.com) o [Domec](https://domec.com.ar). ¿Cuál?"),
+            vec!["Mejor Longvie o Domec. ¿Cuál?"]
+        );
+        assert_eq!(
+            says("Here are the stores: [A](https://a.dev), [B](https://b.dev)."),
+            vec!["Here are the stores: A, B."]
+        );
+        // A list item that says more than its link.
+        assert_eq!(
+            says("- [Longvie](https://longvie.com): hornos\n- [Domec](https://domec.com.ar) is cheaper"),
+            vec!["Longvie: hornos.", "Domec is cheaper."]
+        );
+        // A parenthesis that says more than a reference.
+        assert_eq!(
+            says("Buy one (I like [Bosch](https://bosch.com)) today."),
+            vec!["Buy one (I like Bosch) today."]
+        );
+        // A label with words and a URL keeps its words; an image reads as "image" and its alt.
+        assert_eq!(
+            says("Then [Retry https://api.example first](https://docs.example) now."),
+            vec!["Then Retry first now."]
+        );
+        assert_eq!(
+            says("The [![CI](b.svg)](https://u.dev) badge"),
+            vec!["The image CI badge."]
+        );
+        assert_eq!(says("![logo](x.png) Done"), vec!["image logo Done."]);
+        // A link's label is cleaned like any text: no controls, invisibles or pictographs.
+        let s = says("Say [ok\u{202E}evil\u{200B} 🚀 \u{7}go](https://x.dev) now");
+        assert_eq!(s, vec!["Say okevil go now."]);
+        // A table cell's link reads as its text.
+        assert_eq!(
+            says("| a |\n|---|\n| [X](https://x.dev) |"),
+            vec!["Table, 1 row.", "a.", "X."]
+        );
+    }
+
+    #[test]
+    fn a_trailing_reference_link_is_not_read() {
+        // A parenthesis of links, with a lead word or none.
+        assert_eq!(
+            says("The oven is open on Sundays (see [docs](https://x.dev/a))."),
+            vec!["The oven is open on Sundays."]
+        );
+        assert_eq!(
+            says("Prices rose ([Clarín](https://c.ar), [La Nación](https://ln.ar)) this year."),
+            vec!["Prices rose this year."]
+        );
+        // After the last sentence, with or without a lead word.
+        assert_eq!(
+            says("Longvie is open. Source: [Longvie](https://longvie.com)"),
+            vec!["Longvie is open."]
+        );
+        assert_eq!(
+            says("Done. [PR #12](https://github.com/x/y/pull/12)"),
+            vec!["Done."]
+        );
+        assert_eq!(
+            says(
+                "Miraría **Bosch**. [Longvie](https://www.longvie.com/hornos/) · \
+                 [Domec](https://domec.com.ar/) · [Bosch](https://www.bosch-home.com/ar/)"
+            ),
+            vec!["Miraría Bosch."]
+        );
+        assert_eq!(
+            says("It works.\n\nSee also: [docs](https://a.dev) and [FAQ](https://b.dev)."),
+            vec!["It works."]
+        );
+        assert_eq!(
+            says("Fuentes: [Clarín](https://c.ar)"),
+            Vec::<String>::new()
+        );
+        // A list of links, bulleted or numbered.
+        assert_eq!(
+            says("Options are below.\n\n- [Longvie](https://a.dev)\n- [Domec](https://b.dev)"),
+            vec!["Options are below."]
+        );
+        assert_eq!(
+            says("Read:\n\n1. [One](https://a.dev)\n2. [Two](https://b.dev)"),
+            vec!["Read:"]
+        );
+    }
+
+    #[test]
+    fn links_urls_and_paths_read_short() {
+        // A bare URL, an autolink or a link labelled with its own URL is not read; a
+        // sentence's punctuation after it stays.
+        assert_eq!(
+            says("Go to https://www.github.com/x/y?q=1 for it."),
+            vec!["Go to for it."]
+        );
+        assert_eq!(says("<https://mosh.org/#faq>"), Vec::<String>::new());
+        assert_eq!(
+            says("Docs: https://x.dev/a, then (www.longvie.com/hornos). Done"),
+            vec!["Docs: then. Done."]
+        );
+        assert_eq!(
+            says("Mira [Longvie](https://www.longvie.com/hornos/) en <https://longvie.com> hoy."),
+            vec!["Mira Longvie en hoy."]
+        );
+        assert_eq!(
+            says("Ok. [https://a.dev/x](https://a.dev/x) and [www.b.dev](https://www.b.dev) HTTPS://C.DEV"),
+            vec!["Ok."]
+        );
+        // Not URLs: a bare `www`, a domain without `www.`.
+        assert_eq!(says("www and longvie.com"), vec!["www and longvie.com."]);
         assert_eq!(
             says("Edited /home/me/code/twr/crates/twr-tui/src/app.rs:1301 and src/lib.rs."),
             vec!["Edited src/app.rs, line 1301 and src/lib.rs."]
@@ -2323,20 +2664,6 @@ mod tests {
         };
         assert_eq!(sentences("in /a/b/c/d.rs", &full), vec!["in /a/b/c/d.rs."]);
         assert_eq!(says("api → web"), vec!["api to web."]);
-        // An image reads as "image" and its alt text, in a link too.
-        assert_eq!(says("![logo](x.png) Done"), vec!["image logo Done."]);
-        assert_eq!(
-            says("see [![CI](b.svg)](https://u.dev)"),
-            vec!["see image CI."]
-        );
-        // A label with words and a URL keeps its words.
-        assert_eq!(
-            says("[Retry https://api.example first](https://docs.example)"),
-            vec!["Retry link to api.example first."]
-        );
-        // A link's label is cleaned like any text: no controls, invisibles or pictographs.
-        let s = says("[ok\u{202E}evil\u{200B} 🚀 \u{7}go](https://x.dev)");
-        assert_eq!(s, vec!["okevil go."]);
     }
 
     #[test]
