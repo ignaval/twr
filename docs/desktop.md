@@ -164,10 +164,11 @@ full. A spoken approval
 waiting for its confirmation always shows its card. On a phone, the **Needs you** tab is the same expanded
 view.
 
-**The voice dock** is in the message box: the microphone right before **Send**; **Catch me
-up**, **What needs me**, hands-free, read aloud and the voice settings (with **Spoken
-approvals**) after Upload; and, while voice does something, a row in the box's top line,
-beside **To:**, so the box doesn't grow or move, that says what (Listening, Thinking, Speaking, Waiting for confirmation). See [voice.md](voice.md). A briefing shows in the
+**The voice dock** sits at the top right of the message box, just before the status.
+After Upload come **Catch me up**, **What needs me**, hands-free, read aloud
+and **Voice settings** (including **Spoken approvals**). The microphone sits just left of **Send**.
+The header shows when voice is listening, thinking, speaking or waiting for confirmation.
+See [voice.md](voice.md). A briefing shows in the
 conversation as a block of its own, a row per worker that opens its drawer, until a new
 orchestrator conversation starts (`/clear`, a reset or a switch) ([briefings](voice.md#briefings)). While a spoken approval waits, the attention dock shows its
 request as **Confirm by voice**, with the read-back, the countdown, **Confirm allow** and

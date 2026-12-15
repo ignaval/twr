@@ -172,7 +172,7 @@ export function useHasDraft(drafts: Drafts, key: string) {
 }
 
 /** Where the voice dock (VoiceDock.tsx) puts itself in the message box: its state, notices
- * and live region (a row of the box), its tools (in the bottom row, after Upload) and push to
+ * and live region (a row of the box), its tools (in the header, after Upload) and push to
  * talk (beside Send). */
 export interface ComposerVoiceSlots {
   top: HTMLElement;
@@ -447,23 +447,54 @@ export function Composer({
           {onVoiceSlots && (
             <div className="composer-voice-status" ref={voiceStatus} />
           )}
-          <span>
-            {!connected
-              ? "Disconnected"
-              : target
-                ? target.status_label || target.status
-                : "Choose an orchestrator"}
-          </span>
-          {onDismissKeyboard && (
-            <button
-              type="button"
-              className="keyboard-dismiss"
-              aria-label="Dismiss keyboard"
-              onClick={onDismissKeyboard}
-            >
-              <ChevronDown size={18} />
-            </button>
-          )}
+          <div className="composer-utilities">
+            {hostApi.uploadFile && operate && (
+              <label
+                className="attachment-button"
+                title="Upload files to this thread"
+              >
+                <Paperclip size={18} />
+                <span className="sr-only">Upload files</span>
+                <input
+                  type="file"
+                  aria-label="Upload files"
+                  multiple
+                  disabled={!connected || !target || sending}
+                  onChange={(event) => {
+                    const files = Array.from(event.target.files || []);
+                    event.target.value = "";
+                    if (target) {
+                      try {
+                        uploads.add(files, target.id, workspace, conversation);
+                      } catch (error) {
+                        fail(error);
+                      }
+                    }
+                  }}
+                />
+              </label>
+            )}
+            {onVoiceSlots && (
+              <div className="composer-voice-tools" ref={voiceTools} />
+            )}
+            <span className="composer-state">
+              {!connected
+                ? "Disconnected"
+                : target
+                  ? target.status_label || target.status
+                  : "Choose an orchestrator"}
+            </span>
+            {onDismissKeyboard && (
+              <button
+                type="button"
+                className="keyboard-dismiss"
+                aria-label="Dismiss keyboard"
+                onClick={onDismissKeyboard}
+              >
+                <ChevronDown size={18} />
+              </button>
+            )}
+          </div>
         </div>
         <ComposerAttachments
           controller={uploads}
@@ -516,7 +547,7 @@ export function Composer({
                   : "Ask your orchestrator to build something…"
           }
           // The empty field's height; fitToText grows it with the text.
-          rows={document.documentElement.dataset.mobile === "true" ? 1 : 2}
+          rows={1}
           disabled={(!connected && !journal) || !operate}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -600,35 +631,6 @@ export function Composer({
           }}
         />
         <div className="composer-bottom">
-          {hostApi.uploadFile && operate && (
-            <label
-              className="attachment-button"
-              title="Upload files to this thread"
-            >
-              <Paperclip size={18} />
-              <span className="sr-only">Upload files</span>
-              <input
-                type="file"
-                aria-label="Upload files"
-                multiple
-                disabled={!connected || !target || sending}
-                onChange={(event) => {
-                  const files = Array.from(event.target.files || []);
-                  event.target.value = "";
-                  if (target) {
-                    try {
-                      uploads.add(files, target.id, workspace, conversation);
-                    } catch (error) {
-                      fail(error);
-                    }
-                  }
-                }}
-              />
-            </label>
-          )}
-          {onVoiceSlots && (
-            <div className="composer-voice-tools" ref={voiceTools} />
-          )}
           {/* The hints show while the box is empty (they describe what typing can do), and
               once it starts with `!`, what the shell prefixes do. */}
           <span id="twr-composer-hints">

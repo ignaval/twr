@@ -766,11 +766,12 @@ kbd {
  * which reads at 4.5:1 wherever a name sits (shared/threadColor.ts, threadStyle). The
  * colour itself stays on the dots, bands and tints. */
 .thread-ink {
-  color: color-mix(
+  --name-ink: color-mix(
     in srgb,
     var(--thread-ink-light, var(--text)) var(--light-share),
     var(--thread-ink-dark, var(--text))
   );
+  color: var(--name-ink);
 }
 .thread-color-dot {
   border-radius: 50%;
@@ -1778,12 +1779,28 @@ kbd {
 /* Each report owns its label. No connector crosses a wrap or a user turn. */
 .thread-message {
   display: grid;
-  grid-template-columns: min(9rem, 30%) minmax(0, 1fr);
+  grid-template-columns: fit-content(43%) minmax(0, 1fr);
   column-gap: 12px;
-  align-items: baseline;
+  align-items: start;
   border-width: 0;
   min-width: 0;
   padding-right: 32px;
+}
+/* Align neighbouring replies to their longest name, within the reading column.
+   Standalone hub reports use the same intrinsic sizing without a parent grid. */
+@container (width > 540px) {
+  .thread-sections:has(> .thread-message) {
+    display: grid;
+    grid-template-columns: fit-content(38%) minmax(0, 1fr);
+    column-gap: 12px;
+  }
+  .thread-sections > * {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+  .thread-sections > .thread-message {
+    grid-template-columns: subgrid;
+  }
 }
 .thread-message > * {
   grid-column: 2;
@@ -1802,16 +1819,22 @@ kbd {
   font: 600 1.15rem/1.45 var(--font-mono);
   background: color-mix(
     in srgb,
-    var(--thread-color, var(--muted)) 12%,
+    var(--thread-color, var(--muted)) 3%,
     var(--panel)
   );
   overflow-wrap: anywhere;
 }
 .thread-message-name {
+  padding: 2px 7px;
+  line-height: 1.45;
   grid-column: 1;
   grid-row: 1;
   max-width: 100%;
   justify-self: start;
+}
+/* Preserve the assigned hue, but let the words carry the emphasis. */
+.app .thread-ink:is(.thread-message-name, .request-worker, .crew-name) {
+  color: color-mix(in srgb, var(--name-ink) 34%, var(--text));
 }
 .thread-message-name::before,
 .request-worker::before {
@@ -2121,6 +2144,7 @@ kbd {
 }
 .composer-label {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   color: var(--muted);
@@ -2128,6 +2152,18 @@ kbd {
   font-size: 0.923077rem;
   gap: 8px;
   min-height: 34px;
+}
+.composer-utilities {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-left: auto;
+  max-width: 100%;
+  gap: 2px;
+}
+.composer-state {
+  margin-left: 6px;
+  overflow-wrap: anywhere;
 }
 .composer-label > span:first-child {
   display: flex;
@@ -2146,7 +2182,7 @@ kbd {
   width: 6px;
   height: 6px;
 }
-.composer-label button {
+.composer-utilities .keyboard-dismiss {
   border: 0;
   background: none;
   color: var(--muted);
@@ -2159,7 +2195,7 @@ kbd {
   box-shadow: none;
   background: none;
   resize: none;
-  min-height: 64px;
+  min-height: 44px;
   max-height: min(240px, 40vh);
   padding: 10px 14px;
   font-size: 1.076923rem;
@@ -2177,16 +2213,13 @@ kbd {
   gap: 6px 8px;
 }
 .composer-bottom > span {
-  color: var(--faint);
-  font-size: 0.923077rem;
-  min-width: 0;
-}
-/* Beside the voice tools the hints take the room left, and keep to a line. */
-.composer-voice-tools:not(:empty) + span {
   flex: 1 1 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--faint);
+  font-size: 0.923077rem;
+  min-width: 0;
 }
 .composer-bottom > span > span {
   padding: 0 4px;
@@ -3762,7 +3795,7 @@ kbd {
  * hub's colours); the orchestrator's "To:" is the accent. */
 :root[data-platform="linux"][data-theme="system"][data-omarchy="true"]
   .thread-ink {
-  color: var(--thread-ink-omarchy, var(--text));
+  --name-ink: var(--thread-ink-omarchy, var(--text));
 }
 :root[data-platform="linux"][data-theme="system"][data-omarchy="true"] .app {
   --destination-ink: var(--destination-ink-omarchy, var(--accent));
@@ -3998,7 +4031,7 @@ kbd {
   white-space: nowrap;
 }
 .routine-updates {
-  font-size: 0.923077rem;
+  font-size: 1.077rem;
   color: var(--muted);
 }
 .routine-updates summary {
@@ -5077,7 +5110,7 @@ button.voice-orb:hover:not(:disabled) {
   gap: 4px;
 }
 /* In the message box: no bar of its own. Its section is the box's foot, empty (but for its
-   live region) while nothing goes on; the orb is Send's size, beside it. */
+   live region) while nothing goes on; the tools sit before the status. */
 /* A box squeezed narrow (a wide worker drawer beside a pinned crew rail) wraps its tools
    rather than letting them run past its edge. */
 .composer-voice-tools {
@@ -5112,16 +5145,15 @@ button.voice-orb:hover:not(:disabled) {
   background: var(--accent-soft);
   color: var(--text);
 }
-/* Over the message box, at its start edge and never wider than it: the menu sits at the
-   row's left, and a narrow window (or a phone) has no room for it to open from there. */
+/* Align the menu with the tools and keep it inside the composer width. */
 .composer-voice-tools .voice-dock-menu {
   position: static;
 }
 .composer-voice-tools .voice-dock-menu > div {
   top: auto;
   bottom: calc(100% + 6px);
-  right: auto;
-  left: 8px;
+  right: 8px;
+  left: auto;
   max-width: calc(100% - 16px);
   /* A phone's keyboard leaves little above the box: the actions scroll. */
   max-height: min(60vh, 480px, calc(var(--viewport-height, 100dvh) * 0.6));
@@ -5180,6 +5212,12 @@ button.voice-orb:hover:not(:disabled) {
 /* The state row in the box's top line (Composer's status slot), between the destination and
    its status: it takes that line's free room, so the box keeps its size and place while voice
    listens, thinks or reads aloud. */
+.composer-voice-status:empty {
+  display: none;
+}
+.composer-voice-status:has(.voice-dock-status) {
+  flex-basis: min(200px, 100%);
+}
 .composer-voice-status {
   display: flex;
   flex: 1;

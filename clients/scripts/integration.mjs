@@ -876,7 +876,7 @@ try {
       const style = getComputedStyle(field);
       const controls = [
         ...document.querySelectorAll(
-          ".composer-bottom button, .composer-bottom label",
+          ".composer-bottom button, .composer-utilities button, .composer-utilities label",
         ),
       ]
         // A closed menu's actions (the voice settings') have boxes but are not shown.

@@ -6,9 +6,9 @@ for you to edit and send; hands-free conversation sends each utterance automatic
 orchestrator and reads its replies aloud ([read-aloud.md](read-aloud.md)) on that same device.
 
 Voice lives in the **voice dock**, folded into the message box on the desktop and on a
-tablet: its microphone (the orb) sits right before **Send**, its tools after Upload, and a
+tablet. Upload and the voice tools sit before the status. The microphone sits just left of **Send**. A
 row in the box's top line, beside **To:**, says what voice is doing while something goes on
-(on a tablet, at the box's foot), so the box keeps its size and place. A phone shows it as
+(on a tablet, at the box's foot). A phone shows it as
 the **Talk row** in place of the message box until you pick **⌨ Type** ([on a
 phone](#on-a-phone)). Each state has a shape of its own on the orb, so it reads without
 colour (and without motion, under reduced motion), and its words in the row:
@@ -28,8 +28,7 @@ Voice settings), which it is not by default. The tools after Upload are **Catch 
 **What needs me** ([briefings](#briefings)), **Hands-free**, on the local desktop app the
 [read-aloud](read-aloud.md) control, and **Voice settings** (Voice and speed…, and on a
 computer Listen while speaking), as icons, each named for a screen reader and in its tooltip.
-Every one is a button and has a key path; in a narrow window the box's bottom row wraps, Send
-and the orb at its end.
+Each button has a keyboard shortcut or can be reached with Tab. In narrow windows the tools wrap below the recipient.
 
 - **Dictation (push to talk):** click the dock's microphone, talk, and click again to
   transcribe. Or hold it down while you talk and let go. Text is appended to the current
