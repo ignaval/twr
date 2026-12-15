@@ -333,11 +333,25 @@ export class FakeElement extends FakeNode {
     this.namespaceURI = namespace;
     // An option's value is its attribute, else its text (what react-dom reads of a select's
     // options to mark the selected one).
-    if (this.localName === "option")
+    if (this.localName === "option") {
       Object.defineProperty(this, "value", {
         get: () => this.getAttribute("value") ?? this.textContent,
         set: (value: string) => this.setAttribute("value", value),
       });
+      // Selecting one option of a single select unselects the others, as in a browser
+      // (react-dom only marks the new one).
+      let selected = false;
+      Object.defineProperty(this, "selected", {
+        get: () => selected,
+        set: (on: boolean) => {
+          const select = this.closest("select");
+          if (on && select && !select.hasAttribute("multiple"))
+            for (const other of select.options ?? [])
+              if (other !== this) (other as any).selected = false;
+          selected = !!on;
+        },
+      });
+    }
   }
   /** A select's options, in order (react-dom marks the selected one). */
   get options(): FakeElement[] | undefined {

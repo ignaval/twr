@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { providers, type SpeechProvider } from "./cloudSpeech";
 import {
   replyProviders,
@@ -32,6 +32,10 @@ export function CloudReplies({
   const [preview, setPreview] = useState<ReplyLanguage>();
   const [problem, setProblem] = useState("");
   const [unknown, setUnknown] = useState(false);
+  // Hosts may hand out a new `api` function on each render (the desktop's `window.twr`
+  // proxy does). Status is loaded once; the saved choice never overrides one being made.
+  const host = useRef(api);
+  host.current = api;
   const { provider } = choice;
   const saved = enabled?.provider === provider && enabled.source === "saved";
   const linked = dictation === provider;
@@ -43,7 +47,7 @@ export function CloudReplies({
     let live = true;
     const refresh = async (initial = false) => {
       try {
-        const result = await api({ action: "status" });
+        const result = await host.current({ action: "status" });
         if (!live) return;
         setDictation(result.dictation);
         setEnabled(result.enabled);
@@ -70,7 +74,7 @@ export function CloudReplies({
       live = false;
       window.removeEventListener("cloud-dictation-changed", update);
     };
-  }, [api]);
+  }, []);
 
   async function submit(
     action: "enable" | "forget" | "preview",
