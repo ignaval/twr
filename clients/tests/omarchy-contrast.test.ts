@@ -302,7 +302,7 @@ function pairs(properties: Record<string, string>): Pair[] {
     active: [token("active"), 1] as [RGB, number],
   };
   const inkRule = declarations(block(css, `${OMARCHY}\n  .thread-ink`)).get(
-    "color",
+    "--name-ink",
   )!;
   const appRule = declarations(block(css, `${OMARCHY} .app`)).get(
     "--destination-ink",
@@ -311,6 +311,21 @@ function pairs(properties: Record<string, string>): Pair[] {
     const element = new Map(scope);
     for (const [k, v] of Object.entries(threadStyle(color)))
       element.set(k, String(v));
+    element.set("--name-ink", inkRule);
+    const reportInk = decl(
+      ".app .thread-ink:is(.thread-message-name, .request-worker, .crew-name)",
+      "color",
+    );
+    const reportFill = decl(
+      ".thread-message-name,\n.request-worker",
+      "background",
+    );
+    check(
+      `${color} report name`,
+      opaque(resolve(reportInk, element), "report ink"),
+      opaque(resolve(reportFill, element), "report surface"),
+      TEXT_CONTRAST,
+    );
     const ink = opaque(resolve(inkRule, element), `${color} ink`);
     for (const [on, bg] of backgrounds(inkSurfaces, parseHex(color)!))
       check(`${color} name on ${on}`, ink, bg, TEXT_CONTRAST);
@@ -500,7 +515,8 @@ describe("the stylesheet draws only checked pairs", () => {
     "var(--accent-fg)",
     "var(--danger-fg)",
     "var(--destination-ink)",
-    "var(--thread-ink-omarchy, var(--text))",
+    "var(--name-ink)",
+    "color-mix(in srgb, var(--name-ink) 34%, var(--text))",
     "var(--accent-fg, var(--bg))",
     "var(--danger, #d66)",
     // The terminal keeps its own dark palette in every theme.
@@ -512,7 +528,7 @@ describe("the stylesheet draws only checked pairs", () => {
   const fills = new Set([
     // Branch glyph uses the label's tested ink; backgrounds() covers this tint.
     "currentColor",
-    "color-mix(in srgb, var(--thread-color, var(--muted)) 12%, var(--panel))",
+    "color-mix(in srgb, var(--thread-color, var(--muted)) 3%, var(--panel))",
     ...SURFACES.map((t) => `var(--${t})`),
     "none",
     "transparent",

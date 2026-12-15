@@ -196,8 +196,7 @@ select {
   padding: 0 8px;
   max-width: 100%;
 }
-[data-mobile="true"] .composer-label > span:last-of-type {
-  margin-left: auto;
+[data-mobile="true"] .composer-state {
   flex-shrink: 0;
   max-width: 88px;
   overflow: hidden;
@@ -207,7 +206,7 @@ select {
 [data-mobile="true"] .destination-chip > button {
   margin-block: -6px;
 }
-[data-mobile="true"] .composer-label button {
+[data-mobile="true"] .composer-label .keyboard-dismiss {
   min-width: 44px;
   min-height: 44px;
 }
@@ -220,11 +219,7 @@ select {
   font-size: 1.230769rem;
   line-height: 1.5;
 }
-/* Every control of the message is a 44-point target: Upload, the voice dock's tools, the
- * model, Send as implementation loop, push to talk and Send. They have their own row under
- * the message on every phone and tablet, Upload and the voice tools at its start and the rest
- * at its end, and the message the composer's whole width: beside it they would leave the
- * text a narrow column (a phone sideways, a tablet's voice tools). */
+/* Keep the text full width between the header tools and the model and send controls. */
 [data-mobile="true"] .composer-bottom {
   grid-column: 1 / -1;
   grid-row: 3;

@@ -639,6 +639,76 @@ try {
     await page.close();
   }
 
+  // Exercise the real markdown and navigation controls with multi-word names.
+  for (const width of [1440, 390]) {
+    const page = await browser.newPage({
+      viewport: { width, height: 840 },
+      colorScheme: "dark",
+    });
+    await page.goto(url + "?combined&with-user&long-names");
+    const tools = page.locator(".composer-label .composer-utilities");
+    for (const selector of [
+      ".attachment-button",
+      "[data-voice-catch-up]",
+      "[data-voice-needs-me]",
+      "[data-voice-hands-free]",
+      '[aria-label^="Automatically read"][aria-pressed="true"]',
+      ".voice-dock-menu",
+    ]) {
+      await expect(tools.locator(selector)).toBeVisible();
+    }
+    const actions = page.locator(".composer-bottom .composer-actions");
+    const talk = actions.locator("[data-voice-push]");
+    await expect(talk).toBeVisible();
+    const mic = await talk.boundingBox();
+    const send = await actions.locator(".send-button").boundingBox();
+    const gap = send.x - mic.x - mic.width;
+    expect(gap).toBeGreaterThanOrEqual(0);
+    expect(gap).toBeLessThanOrEqual(12);
+    expect(
+      Math.abs(mic.y + mic.height / 2 - send.y - send.height / 2),
+    ).toBeLessThan(2);
+    const replies = page.locator(".thread-sections").last();
+    await expect(replies.locator(".thread-message-name")).toHaveText([
+      "voice-cutoff-fix",
+      "tts-skip-links",
+    ]);
+    const positions = await replies
+      .locator(".thread-message")
+      .evaluateAll((sections) =>
+        sections.map((section) => {
+          const label = section.querySelector(".thread-message-name");
+          const range = document.createRange();
+          range.selectNodeContents(label);
+          const body = section
+            .querySelector(".markdown")
+            .getBoundingClientRect();
+          return {
+            lines: range.getClientRects().length,
+            x: body.left,
+            stacked: body.top >= label.getBoundingClientRect().bottom,
+            fits: section.scrollWidth <= section.clientWidth,
+          };
+        }),
+      );
+    expect(positions[0].x).toBe(positions[1].x);
+    for (const row of positions) {
+      expect(row.lines).toBe(1);
+      expect(row.stacked).toBe(width === 390);
+      expect(row.fits).toBe(true);
+    }
+    await page.screenshot({
+      path: `test-results/long-worker-names-${width}.png`,
+    });
+    await tools.locator(".voice-dock-menu > summary").click();
+    await expect(tools.locator(".actions-menu-items")).toBeInViewport({
+      ratio: 0.99,
+    });
+    await page.keyboard.press("Escape");
+    await page.close();
+    console.log(`PASS ${width}px: long worker names fit and reply text aligns`);
+  }
+
   // All three reviewed features together, with the real DOM and virtualizer.
   {
     const page = await browser.newPage({
@@ -695,6 +765,8 @@ try {
         const ink = await card.evaluate((node) => {
           const probe = document.createElement("span");
           probe.className = "thread-ink";
+          probe.style.color =
+            "color-mix(in srgb, var(--name-ink) 34%, var(--text))";
           node.append(probe);
           const color = getComputedStyle(probe).color;
           probe.remove();

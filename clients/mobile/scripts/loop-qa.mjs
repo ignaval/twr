@@ -1861,7 +1861,7 @@ export async function surfacesQA(driver, fixture, options) {
           input.dispatchEvent(new Event('input', { bubbles: true }));
           await lq.settle();
           const style = getComputedStyle(input);
-          const controls = lq.all('button, label.attachment-button', lq.need('.composer-bottom')).filter((e) => e.checkVisibility()).map((e) => e.getBoundingClientRect());
+          const controls = lq.all('.composer-bottom button, .composer-utilities button, .attachment-button', lq.need('.composer')).filter((e) => e.checkVisibility()).map((e) => e.getBoundingClientRect());
           return {
             height: Math.round(input.getBoundingClientRect().height * 10) / 10,
             min: parseFloat(style.minHeight),

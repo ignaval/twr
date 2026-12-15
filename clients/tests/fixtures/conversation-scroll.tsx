@@ -30,6 +30,7 @@ let subscribeAttempts = 0;
 let firstSubscribeAck: (() => void) | undefined;
 let sequence = 500;
 const withUser = new URLSearchParams(location.search).has("with-user");
+const longNames = new URLSearchParams(location.search).has("long-names");
 const combined = new URLSearchParams(location.search).has("combined");
 const short = new URLSearchParams(location.search).has("short");
 const sparse = new URLSearchParams(location.search).has("sparse");
@@ -60,6 +61,27 @@ const event = (
   ts: "2026-11-17T12:00:00Z",
 });
 function history(thread: string, turn: number) {
+  if (longNames) {
+    const merging = turn === 4;
+    const prompt = merging
+      ? "Merge each change to dev in its own project."
+      : "Check both fixes before merging.";
+    const intro = merging
+      ? "Each worker will merge its own change and rerun the checks."
+      : "Both workers have reported back.";
+    const voice = merging
+      ? "I’m merging the voice cutoff fix into Dilo’s dev branch."
+      : "Playback now finishes the last sentence.";
+    const links = merging
+      ? "I’m merging the link change into twr. Dilo will stay on its pinned version until that pin is updated."
+      : "The reader skips link destinations and keeps the visible text.";
+    return [
+      event(thread, turn, turn * 100, "turn.started", { from: "user", prompt }),
+      event(thread, turn, turn * 100 + 1, "agent.text", {
+        text: `${intro}\n\n<thread name="voice-cutoff-fix">\n${voice}\n</thread>\n\n<thread name="tts-skip-links">\n${links}\n</thread>`,
+      }),
+    ];
+  }
   return [
     event(thread, turn, turn * 100, "turn.started", {
       from:
@@ -179,6 +201,22 @@ window.conversationScrollQA = {
     }),
 };
 window.twr = {
+  ...(longNames
+    ? {
+        uploadFile: async () => ({ path: "/tmp/fixture" }),
+        voiceStatus: async () => ({ available: true, local: true }),
+        voiceTranscribe: async () => ({ text: "" }),
+        voiceSpeaker: async () => ({
+          device: "computer",
+          running: true,
+          active: false,
+          name: "desktop",
+          playing: false,
+          paused: false,
+          queued: 0,
+        }),
+      }
+    : {}),
   bootstrap: async () => ({
     workspace: "default",
     hostId: "scroll-qa",
@@ -210,7 +248,7 @@ window.twr = {
               ? [
                   {
                     id: "builder",
-                    name: "builder",
+                    name: longNames ? "voice-cutoff-fix" : "builder",
                     created_at: "2026-11-16T12:00:00Z",
                     is_orchestrator: false,
                     runtime: "fake",
@@ -221,7 +259,7 @@ window.twr = {
                   },
                   {
                     id: "reviewer",
-                    name: "reviewer",
+                    name: longNames ? "tts-skip-links" : "reviewer",
                     created_at: "2026-11-16T12:00:00Z",
                     is_orchestrator: false,
                     runtime: "fake",
@@ -252,6 +290,8 @@ window.twr = {
       : {};
   },
   rpc: async (method: string, params: Json = {}) => {
+    if (longNames && method === "speech.status")
+      return { speakers: [{ device: "computer", live: true }] };
     if (method === "desktop.subscribe") {
       subscription = params.subscription;
       subscribeAttempts++;
@@ -312,10 +352,12 @@ window.twr = {
           pending.set(`${params.thread}:${params.turn}`, resolve);
         });
       return {
-        events: short
-          ? [1, 2, 3, 4].flatMap((turn) => history(params.thread, turn))
-          : history(params.thread, 4),
-        turn: short ? 1 : 4,
+        events: longNames
+          ? [3, 4].flatMap((turn) => history(params.thread, turn))
+          : short
+            ? [1, 2, 3, 4].flatMap((turn) => history(params.thread, turn))
+            : history(params.thread, 4),
+        turn: short || longNames ? 1 : 4,
         next: 460,
         more: false,
       };

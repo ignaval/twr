@@ -220,7 +220,7 @@ export interface VoiceDockProps {
    * Activity count them. */
   waiting?: number;
   /** The message box's places for the dock (Composer's `onVoiceSlots`): its state and
-   * notices in the box, its tools in the box's bottom row, push to talk beside Send. `null`
+   * notices in the box, tools before the status, push to talk beside Send. `null`
    * while the box is not on screen yet; absent, the dock is a bar of its own. */
   slots?: ComposerVoiceSlots | null;
 }
@@ -1170,7 +1170,7 @@ export function VoiceDock(props: VoiceDockProps) {
       )}
     </span>
   );
-  // The orb, beside Send: push to talk while idle and while dictating; Stop hands-free while
+  // The microphone button: push to talk while idle and while dictating; Stop hands-free while
   // it listens; Quiet while this device reads aloud; the state's sign otherwise.
   const pushes =
     !!session &&
@@ -1538,7 +1538,7 @@ export function VoiceDock(props: VoiceDockProps) {
     </section>
   );
   // In the message box (Composer's slots): the state and its notices in the box, the tools
-  // in its bottom row, the orb beside Send. Not yet mounted: nothing, for a moment.
+  // in the header and the microphone beside Send. Not yet mounted: nothing, for a moment.
   const slots = props.slots;
   if (slots === null) return sheet;
   if (slots)
