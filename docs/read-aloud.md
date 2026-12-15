@@ -106,7 +106,7 @@ without them until twr is updated there.
 The words are read as written. Only markup changes:
 
 - emphasis, heading marks and quotes go;
-- a link in the prose reads as its text ("I checked [Longvie](…) and it's open" → "I checked Longvie and it's open"); a link that is only a reference is not read: a parenthesis of links (`(see [docs](…))`), or the links that end a paragraph or list item after its last sentence, with a lead word if any (`Done. [PR](…)`, `Source: [X](…)`, a list of links); a bare URL (`https://…`, `www.…`) is never read;
+- a link in the prose reads as its text ("I checked Longvie and it's open" for `I checked [Longvie](https://…) and it's open`); a link that is only a reference is not read: a parenthesis of links (`(see [docs](https://…))`), or the links that end a paragraph or list item after its last sentence, with a lead word if any (`Done. [PR](https://…)`, `Source: [X](https://…)`, a list of links); a bare URL (`https://…`, `www.…`) is never read;
 - inline code reads as itself when it is short, else as "code";
 - a code block is announced ("code block, 12 lines, rust");
 - a table is read row by row;
