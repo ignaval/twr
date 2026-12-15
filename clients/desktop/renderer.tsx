@@ -54,34 +54,47 @@ const local = withInboxCache(
 );
 let hostEpoch = 0;
 function fenced(api: DesktopAPI, epoch: number): DesktopAPI {
+  // One wrapper per method: components key effects on these functions (Settings ›
+  // Cloud replies reloaded its saved choice whenever a new one arrived).
+  const wrappers = new Map<
+    PropertyKey,
+    { value: Function; wrapper: unknown }
+  >();
   return new Proxy(api, {
     get(target, key) {
       const value = Reflect.get(target, key);
       if (typeof value !== "function") return value;
-      if (key === "rpc")
-        return routeRunnerControls(
-          local.rpc,
-          value.bind(target),
-          () => epoch === hostEpoch,
-        );
-      return (...args: unknown[]) => {
-        if (epoch !== hostEpoch) {
-          if (
-            [
-              "terminalWrite",
-              "terminalResize",
-              "terminalFocus",
-              "terminalAck",
-            ].includes(String(key))
-          )
-            return;
-          if (key === "onEvent") return () => {};
-          return Promise.reject(new Error("This hub connection was closed"));
-        }
-        return value.apply(target, args);
-      };
+      const cached = wrappers.get(key);
+      if (cached && cached.value === value) return cached.wrapper;
+      const wrapper = wrap(target, key, value);
+      wrappers.set(key, { value, wrapper });
+      return wrapper;
     },
   });
+  function wrap(target: DesktopAPI, key: PropertyKey, value: Function) {
+    if (key === "rpc")
+      return routeRunnerControls(
+        local.rpc,
+        value.bind(target),
+        () => epoch === hostEpoch,
+      );
+    return (...args: unknown[]) => {
+      if (epoch !== hostEpoch) {
+        if (
+          [
+            "terminalWrite",
+            "terminalResize",
+            "terminalFocus",
+            "terminalAck",
+          ].includes(String(key))
+        )
+          return;
+        if (key === "onEvent") return () => {};
+        return Promise.reject(new Error("This hub connection was closed"));
+      }
+      return value.apply(target, args);
+    };
+  }
 }
 window.twr = fenced(local, 0);
 document.documentElement.dataset.hub = "local";
