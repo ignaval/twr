@@ -87,7 +87,7 @@ twr say "on api, also bump the version"
 twr say "create a thread for ~/code/web and make the footer links relative"
 ```
 
-`say` routes a message in this order. `@api ...` or `on api, ...` goes to that thread. If there is only one worker, it goes there. `new <project>: ...` starts a thread. Anything else goes to the orchestrator. With no orchestrator runtime, the hub asks you which thread should get it, on a `twr asks` card.
+`say` routes a message in this order. `@api ...` or `on api, ...` goes to that thread. `new <project>: ...` starts a thread. Anything else goes to the orchestrator, however many threads you have. With no orchestrator runtime, it goes to your only thread, and with several the hub asks you which one should get it, on a `twr asks` card.
 
 The TUI doesn't route what you type: a line goes to the orchestrator, or, while you talk to a thread (`Enter` twice on its card, or `/open <thread>`), to that thread ([tui.md](tui.md#talking-to-a-worker-directly)).
 
@@ -307,7 +307,7 @@ After the commit the hub checks each repository with git: where the loop left wo
 
 ### The first run: the settings card
 
-A loop runs only on settings you chose. The first loop, of either kind, shows a settings card that names the models: the profile, the scope, the implementer (the thread's own model by default), its workers, the reviewer, and where an answer saves them (all projects, or this thread's project). It also says when a runtime is missing and what it shows instead (`codex isn't installed: reviewing with claude-code · claude-opus-5-5 instead`), and when the reviewer and the implementer are the same model family.
+A loop runs only on settings you chose. The first loop, of either kind, shows a settings card that names the models: the profile, the scope, the implementer (the thread's own model by default), its workers, the reviewer, and where an answer saves them (all projects, or this thread's project). The reviewer it shows is of another model family than the implementer, since a model tends to miss in review what it missed when it wrote the code: Codex for a Claude thread, Claude Code for a Codex thread, and for any other (Grok Build, most ACP agents) whichever of the two is installed and logged in, Claude Code first. It is one of the implementer's own family only when no other family's runtime is there. A `reviewer` in `[loops]` or a `--reviewer` replaces that pick, and settings you saved are used as they are. The card also says when a runtime is missing and what it shows instead (`codex isn't installed: reviewing with claude-code · claude-opus-5-6 instead`), and when the reviewer and the implementer are the same model family.
 
 On a terminal, `twr loop review` and `twr loop implement` show the card and ask:
 
@@ -340,7 +340,7 @@ twr loop settings --reset --project api      # api uses the workspace's again
 twr loop settings --reset                    # forget every saved set: the next loop shows the card
 ```
 
-`--edit` opens the TOML document of the card's `2 change…` (without the card's own `save_for` and `scope`), on a private temporary copy: if saving fails, the copy is kept and its path printed. `set` takes `--profile`, `--implementer`, `--workers`, `--reviewer`, `--commit` (a review loop's), `--implementation-commit`, `--plan-check` (`profile` for the profile's) and `--preset` (`claude-codex`: Claude Code implements and Codex reviews, the default; `claude`, `codex`, `grok`: all on one runtime), and saves the others as they apply now. `set` checks the settings against the agent CLIs of the hub's own machine, or of the project's box for `--project` with `[projects.<name>] box`; `--box <box>` checks them against that box's instead. So when your loops run on a box and the hub's machine lacks their reviewer, save them with `--box` (a loop always checks its thread's box, and brings the card back when they don't hold there). `--reset` asks y/N on a terminal; without one, pass `--yes`. Only you save settings, from a client of yours: the orchestrator and the threads' agents cannot, and `[loops]` in the config file only sets what the first card shows ([configuration.md](configuration.md#notes-on-some-keys)).
+`--edit` opens the TOML document of the card's `2 change…` (without the card's own `save_for` and `scope`), on a private temporary copy: if saving fails, the copy is kept and its path printed. `set` takes `--profile`, `--implementer`, `--workers`, `--reviewer`, `--commit` (a review loop's), `--implementation-commit`, `--plan-check` (`profile` for the profile's) and `--preset` (`claude-codex`: Claude Code implements and Codex reviews; `codex-claude`: Codex implements and Claude Code reviews; `claude`, `codex`, `grok`: all on one runtime), and saves the others as they apply now. `set` checks the settings against the agent CLIs of the hub's own machine, or of the project's box for `--project` with `[projects.<name>] box`; `--box <box>` checks them against that box's instead. So when your loops run on a box and the hub's machine lacks their reviewer, save them with `--box` (a loop always checks its thread's box, and brings the card back when they don't hold there). `--reset` asks y/N on a terminal; without one, pass `--yes`. Only you save settings, from a client of yours: the orchestrator and the threads' agents cannot, and `[loops]` in the config file only sets what the first card shows ([configuration.md](configuration.md#notes-on-some-keys)).
 
 ### Pause, stop, skip
 
@@ -361,6 +361,8 @@ The start line in the conversation says the orchestrator asked for it ("api star
 ### The report
 
 When the loop ends, the hub writes `report.md` in the loop's folder (`<data dir>/loops/<id>/`, with the round diffs, prompts, the reviewer's output and answers, the GOAL or the task and plan, the baseline and the ledger): rounds per tier, the class breakdown, why the ladder ended, the sweep, how the loop ended, the ledger and the gates, then the thread's own summary of what was reviewed and what is left. An implementation loop's adds the plan check (whether it ran and why, its findings, whether the plan changed, what it ledgered), the implement turn and the commits; one that commits writes it once the commit is checked. That is the thread's report for its last turn, so the card, the conversation and `twr wait` show it. `twr loop report <thread>` prints it as the hub reads it (`loop.report`), so it works from any machine that reaches the hub, a paired device with the `read` scope included; a report over 256 KiB is cut, with a line naming where the whole of it is. While the loop runs, it says the report is not written yet.
+
+A loop can end `clean` and still leave a real defect unfixed: one the thread confirmed and dismissed as out of scope, pre-existing or for later, or a site the sweep accepted as it is. Those are its open risks, and every place that says how the loop ended names them: `review loop clean after 6 rounds, 1 open risk: login() accepts unknown users (auth.py:12)`. That covers the report's first line and its **Open risks** section, the conversation, the thread's card, `/loop`, `twr loop show` and the orchestrator, which tells you about them. The thread marks them in its triage (`"open_risk": true` on a dismissed finding); when it leaves the mark out, the hub goes by the reason it gave. A finding dismissed as no defect is not one. Open risks change neither the outcome nor when the loop ends. A list holds at most 20.
 
 `twr wait <thread>` waits through a running loop and returns when its report is written (exit 0), when the loop is stuck or paused waiting on you, or the thread waits on you, its settings card included (exit 2), or when the thread failed or was stopped (exit 3).
 
@@ -433,6 +435,17 @@ When a Claude Code worker's prompt cache has expired and its context is large, t
 `park` refuses while a turn or background work runs, unless you pass `--force`. Prompts sent to a parked thread wait for `resume`. [worktrees.md](worktrees.md) has the rules for what parking removes.
 
 A thread's runtime can also end without you: it crashes, or it stops with its box. A crash (the agent exits with an error code, is killed by a signal, or exits with code 0 on its own where twr didn't expect it to) shows `crashed`, and an error card says how it ended (`api crashed (exit code 3): …`, `api crashed (killed by a signal)`, `api: its agent exited on its own (exit code 0)`). A thread on a remote box whose runner was stopped (`twr runner stop`, `twr box restart`, a service or the machine shutting down) did not crash: its runner stopped the agent as it went, and the thread shows `stopped with its box's runner: the next message resumes it once the box is back`, with no card to answer. A message sent meanwhile waits for the box, and a loop on the thread waits on its box. [runners.md](runners.md#when-the-runner-stops) says what each case looks like, a runner that was killed included.
+
+## Land threads
+
+```sh
+twr land api           # shows what lands, asks y/N, then merges twr/api into its base
+twr land api web       # several at once (up to 8), in this order
+```
+
+Landing merges a thread's branch into its base, the local branch its worktree was made from or its project's `base`. The hub checks the branch and raises a land card on the `hub` thread, such as `Land api on main? 3 commits, 5 files (+120 -4)`, followed by the newest commits. `twr land` prints that and asks `Land api? [y/N]`. `y` lands, `n` answers Cancel, and an empty reply leaves the card open for `twr respond <id>@<revision> Land` or the TUI. Without a terminal the card stays open; there's no `--yes`. `twr land` then prints what landed, such as `landed api on main: 3 commits (1a2b3c4)`, and fails if a thread didn't land, saying why.
+
+Only clean merges land: a fast-forward, or a merge commit without conflicts. Nothing is pushed, and the thread keeps its worktree and branch. If a thread can't land (it's working, it has uncommitted files, it conflicts with its base), no card is raised and the error says what to do. [worktrees.md](worktrees.md#land) has the details.
 
 ## Delete threads
 

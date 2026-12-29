@@ -121,6 +121,31 @@ idle_trim_disposable = ["node_modules/", ".next/", "dist/"]  # dist/ is safe to 
 
 An entry still has to be in `park_disposable` to go: `idle_trim_disposable` only narrows it.
 
+## Land
+
+```sh
+twr land api           # after a y/N: merge twr/api into its base
+twr land api web       # several threads (up to 8), in this order, on one card
+```
+
+Landing merges a thread's branch into [its base](#merge-readiness), a local branch such as `main`, in the repository on the thread's box. Nothing is merged until you confirm the land card, which says for each thread what lands where: the commits, the files and lines they change, and what a review of the work left open. Nothing is pushed, and the thread keeps its worktree and branch, so it can go on working and land again. To give up the thread afterwards, [delete it](#delete).
+
+twr only makes clean merges:
+
+- When the base has nothing the branch lacks, the base moves to the branch's commit (a fast-forward).
+- Otherwise twr makes a merge commit, `Merge twr/api into main`, with `Landed by twr from thread api.` below. Its author is the `user.name` and `user.email` of your git config on that box; without them twr refuses to make it. It is never signed.
+- When the two conflict, nothing lands. The refusal names the files, and the thread is the one to fix it: ask it to merge the base into its branch and resolve that.
+
+When the base is checked out somewhere (usually your own checkout), its files move along. twr refuses if that checkout has uncommitted changes, is in the middle of a merge or a rebase, or has an untracked file, ignored ones included, where the landing would put one. Other untracked files stay as they are. It also refuses while another thread works in that checkout. Submodules there aren't updated: run `git submodule update` if the landing changed one.
+
+twr also refuses a thread that is working, runs a loop, has queued messages, is attached or parked, or has uncommitted files. The refusal says what to do next. A thread whose base is a remote branch (`origin/dev`) can't land: push its branch and open a pull request instead, or set the project's `base` to a local branch.
+
+twr checks all of this when you ask, and again when you confirm. The card lands the commits it showed and no others: if the thread committed more, or the base moved, twr says so and you ask again. With several threads, each is checked on the base as the one before left it, and one that can't land doesn't stop the others.
+
+Hooks don't run, nor do the filters and merge drivers the repository's config defines ([What twr's git runs](#what-twrs-git-runs)). So a file that needs such a merge driver counts as a conflict, and a landing that would write a file through such a filter into your checkout is refused: merge that branch yourself.
+
+If twr is stopped in the middle of a landing, nothing is merged twice. A merge that was made is found in the base's reflog, which names the card, and recorded when the hub starts again or the box reconnects; the card closes, and the threads that hadn't landed can be asked for again. If twr was stopped after it updated the base's checkout but before it moved the branch, that checkout shows the landed changes as staged, and the card is still open. Confirm it again to finish the landing. If you'd rather not land it, cancel the card and drop the staged changes yourself.
+
 ## Delete
 
 ```sh
