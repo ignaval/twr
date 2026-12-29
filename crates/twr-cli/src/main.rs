@@ -9604,7 +9604,7 @@ async fn remove_workspace_deferring(
         let w = twr_core::paths::sh_word(&name);
         anyhow!("the hub of workspace {name} is running: stop it first with `twr -w {w} hub stop`")
     };
-    if probe_hub(&socket).await? != Probe::Absent {
+    if probe_hub_settled(&socket).await? != Probe::Absent {
         return Err(running());
     }
     // The rest blocks (locks, the log read, the deletion): off the async workers. The
@@ -10260,6 +10260,8 @@ async fn probe_hub(socket: &Path) -> anyhow::Result<Probe> {
         Ok(c) => c,
         Err(e) if nothing_listens(&e) => return Ok(Probe::Absent),
         Err(e) if backlog_full(&e) => return Ok(Probe::Busy),
+        // Closed on us before its owner could be read.
+        Err(e) if e.is::<twr_core::client::HubClosed>() => return Ok(Probe::Busy),
         Err(e) => return Err(e),
     };
     Ok(
@@ -10269,6 +10271,23 @@ async fn probe_hub(socket: &Path) -> anyhow::Result<Probe> {
             Ok(Err(_)) | Err(_) => Probe::Busy,
         },
     )
+}
+
+/// How long [`probe_hub_settled`] looks again at a hub that is [`Probe::Busy`].
+const PROBE_SETTLE: Duration = Duration::from_secs(2);
+
+/// [`probe_hub`], looking again for up to [`PROBE_SETTLE`] while something takes the connection
+/// and doesn't answer. A hub that was just killed leaves such a socket for a moment: a program it
+/// was starting has its files open until it runs.
+async fn probe_hub_settled(socket: &Path) -> anyhow::Result<Probe> {
+    let deadline = tokio::time::Instant::now() + PROBE_SETTLE;
+    loop {
+        let probe = probe_hub(socket).await?;
+        if probe != Probe::Busy || tokio::time::Instant::now() >= deadline {
+            return Ok(probe);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Why workspace `paths` (by id, which does not exist) can't be used, `from` saying where
@@ -14679,6 +14698,24 @@ mod tests {
         let sock2 = dir.path().join("hub2.sock");
         slow_hub(&sock2, Duration::ZERO);
         assert_eq!(probe_hub(&sock2).await.unwrap(), Probe::Answers);
+    }
+
+    /// What a killed hub leaves for a moment (its socket, open in a program it was starting) is
+    /// looked at again; a hub that stays busy is one.
+    #[tokio::test]
+    async fn a_socket_that_goes_away_is_no_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hub.sock");
+        let left = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let gone = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(left);
+        });
+        assert_eq!(probe_hub_settled(&sock).await.unwrap(), Probe::Absent);
+        gone.join().unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        slow_hub(&sock, Duration::from_secs(60));
+        assert_eq!(probe_hub_settled(&sock).await.unwrap(), Probe::Busy);
     }
 
     /// Only a socket nothing listens on counts as no hub. One that can't be used for another

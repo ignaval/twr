@@ -59,6 +59,7 @@ Upgrading: the runner and client protocols (8 and 2) and the database schema (9)
 - `claude` and `grok` work as runtime names, in the config and on the command line, and one twr doesn't know is refused when a setting is saved. One already in the config file is a warning in `twr info` and the hub's log. Before, it failed only when a thread started on it.
 - A stopped thread's card shows its branch as it is now, also after a hub restart: whether it is merged and how many files are uncommitted. Before, it kept what the hub read when the thread last ran.
 - `twr hub stop --all` no longer fails when a hub closes its socket while twr checks who listens on it.
+- `twr ws rm` no longer says a workspace's hub is running just after that hub was killed.
 - `serde_bencode` is updated past an advisory (RUSTSEC-2026-0715: deeply nested input overflowed the stack).
 - On a phone, a request's answers are always in view and at least 44 points tall, also with the keyboard up, a file attached, the largest text or the phone on its side. The rest of the screen gives way first, and only the request's text scrolls.
 - A question with more answers than fit on the screen at once can be answered on a phone: each counts once it has been in view for 600 ms. Before, none did, since they were never all in view.
