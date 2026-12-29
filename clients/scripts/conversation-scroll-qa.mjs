@@ -246,9 +246,8 @@ try {
     await release(page, 1);
     await unchanged(page, finalPosition);
     await expect(page.locator(".load-earlier")).toHaveCount(0);
-    await expect(page.locator(".latest-user-empty")).toHaveText(
-      "No messages from you yet",
-    );
+    // The whole history is here and none of it is yours: no row says so over it.
+    await expect(page.locator(".latest-user-message")).toHaveCount(0);
     console.log(
       `PASS ${mobile ? "phone" : "desktop"}: repeated background prepends preserve message and pixel offset after scrolling during pending requests and live append`,
     );

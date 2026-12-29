@@ -298,7 +298,7 @@ export function Sidebar({
                                 ? "Connecting…"
                                 : workers.length
                                   ? "No threads match your filters."
-                                  : "Threads appear here as your agents start working."}
+                                  : "Threads appear here as they start."}
                             </p>
                           )}
                         </div>

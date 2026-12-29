@@ -8,13 +8,15 @@ import {
 } from "react";
 import { AlertCircle, Check } from "lucide-react";
 import { DeleteBriefView } from "./DeleteBrief";
+import { landOf } from "./land";
+import { LandBriefView } from "./LandBrief";
 import { NeedsYouInbox } from "./InboxSearch";
 import { LoopSetupCard } from "./LoopViews";
 import type { OfflineJournal } from "./offline";
 import { mayAnswer, pressAllows, type Press } from "./arming";
 import { approvalShortcut, canRespond } from "./attention";
 import { threadStyle } from "./threadColor";
-import { attentionKindLabel } from "./connectivity";
+import { attentionKindLabel, HUB_THREAD } from "./connectivity";
 import { errorMessage } from "./errors";
 import { Markdown, Spinner } from "./ui";
 import { uncovered, useArming } from "./useArming";
@@ -315,6 +317,7 @@ export function AttentionCard({
     window.addEventListener("keydown", listener);
     return () => window.removeEventListener("keydown", listener);
   }, [globalKeys]);
+  const land = landOf(item);
   if (item.loop_setup)
     return (
       <LoopSetupCard
@@ -362,8 +365,10 @@ export function AttentionCard({
       <header>
         <span className="attention-kind" id={`${ids}-kind`}>
           <AlertCircle size={14} />
-          {attentionKindLabel(item)}
-          {grant?.tool && ` · ${grant.tool}`}
+          <span className="attention-kind-words">
+            {attentionKindLabel(item)}
+            {grant?.tool && ` · ${grant.tool}`}
+          </span>
         </span>
         <span
           className={thread ? "request-worker thread-ink" : undefined}
@@ -397,6 +402,22 @@ export function AttentionCard({
             summary={item.summary}
             id={`${ids}-summary`}
           />
+        ) : land ? (
+          <LandBriefView
+            // Another revision is another card: its folds start closed.
+            key={item.revision}
+            brief={land}
+            summary={item.summary}
+            id={`${ids}-summary`}
+          />
+        ) : item.reason === "question" && item.thread !== HUB_THREAD ? (
+          // A thread's own words, as its replies are drawn; a permission's request stays exact.
+          <div
+            className="attention-summary attention-question-text"
+            id={`${ids}-summary`}
+          >
+            <Markdown text={item.summary} />
+          </div>
         ) : (
           <pre className="attention-summary" id={`${ids}-summary`}>
             {item.summary}
@@ -444,6 +465,12 @@ export function AttentionCard({
           onChange={(e) => setMessage(e.target.value)}
           disabled={readOnly || busy || sent}
         />
+        {/* Above the answers, which stay last: the attention dock pins them to its bottom. */}
+        {requestError && (
+          <p role="alert" className="error-text" id={`${ids}-error`}>
+            {requestError} Review the current request before trying again.
+          </p>
+        )}
         <div
           ref={decisions}
           className={`attention-options ${waiting ? "arming" : ""}`}
@@ -540,11 +567,6 @@ export function AttentionCard({
             </span>
           )}
         </div>
-        {requestError && (
-          <p role="alert" className="error-text" id={`${ids}-error`}>
-            {requestError} Review the current request before trying again.
-          </p>
-        )}
       </div>
     </article>
   );

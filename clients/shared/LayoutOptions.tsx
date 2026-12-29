@@ -47,7 +47,7 @@ export function LayoutOptions() {
       />
       {document.documentElement.dataset.mobile !== "true" && (
         <div className="layout-size">
-          <label htmlFor={ids + "-crew"}>Worker navigation</label>
+          <label htmlFor={ids + "-crew"}>Thread strip</label>
           <select
             id={ids + "-crew"}
             value={prefs.crew}

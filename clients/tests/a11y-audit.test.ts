@@ -416,8 +416,8 @@ describe("styles that keep controls usable", () => {
     );
   });
   it("cues a request that goes on below the attention dock's fold", () => {
-    // The dock holds part of the column at most and scrolls its one request; the answers
-    // below the fold are cued.
+    // The dock holds part of the column at most and scrolls its one request under its
+    // answers; what is below the fold is cued.
     const dock = rule(css, ".attention-dock");
     expect(dock).toContain("max-height: 45%");
     expect(dock).toContain("min-height: 0");
@@ -427,7 +427,21 @@ describe("styles that keep controls usable", () => {
     expect(cue).toContain("position: sticky");
     expect(cue).toContain("pointer-events: none");
     const app = readFileSync(join(root, "shared/AttentionDock.tsx"), "utf8");
-    expect(app).toMatch(/className="attention-dock-item"\s+ref=\{scrollCue\}/);
+    expect(app).toMatch(/className="attention-dock-item"\s+ref=\{dockArea\}/);
+  });
+  it("keeps a request's answers at the dock's bottom edge, opaque, over the request", () => {
+    const pinned =
+      /\[data-pin="all"\], \[data-pin="answers"\]\)\s*:is\([^{]*\.attention-options[^{]*\{([^}]*)\}/.exec(
+        css,
+      )?.[1];
+    expect(pinned).toContain("position: sticky");
+    expect(pinned).toContain("bottom: 0");
+    expect(pinned).toContain("background: var(--panel)");
+    // The error line comes before the answers, which stay the card's last row.
+    const card = readFileSync(join(root, "shared/AttentionViews.tsx"), "utf8");
+    expect(
+      card.indexOf('className="error-text" id={`${ids}-error`}'),
+    ).toBeLessThan(card.indexOf("ref={decisions}"));
   });
   it("mounts the loop dialogs opened in the inspector in the work area", () => {
     const views = readFileSync(join(root, "shared/LoopViews.tsx"), "utf8");

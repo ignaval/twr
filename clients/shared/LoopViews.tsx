@@ -42,7 +42,7 @@ import {
   endedWords,
   hasSubagents,
   implementedWords,
-  outcomeWords,
+  outcomeWithRisks,
   kindWords,
   reportView,
   matchingPreset,
@@ -552,7 +552,7 @@ export function LoopsSection({
             <div className="loop-last">
               <p className="muted">
                 Last {kindWords(last.kind, last.once)}:{" "}
-                {outcomeWords(last.outcome)}
+                {outcomeWithRisks(last.outcome, last.open_risks)}
               </p>
               {last.kind === "implement" || last.commits?.length ? (
                 <Commits
@@ -1080,7 +1080,9 @@ function LoopProgress({
                           <p>{f.problem}</p>
                           {verdict && (
                             <p className="loop-verdict">
-                              {verdict.verdict}
+                              {verdict.open_risk
+                                ? "left open"
+                                : verdict.verdict}
                               {verdict.class ? ` · ${verdict.class}` : ""}
                               {verdict.rule ? ` · ${verdict.rule}` : ""}
                               {verdict.of ? ` · of ${verdict.of}` : ""}

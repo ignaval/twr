@@ -653,6 +653,20 @@ export function Composer({
               </>
             ) : null}
           </span>
+          {/* Where a request on a phone takes the rows above (mobile.css): who the message
+              goes to, and that files go with it. */}
+          <span className="composer-compact">
+            To{" "}
+            <b>
+              {isShellDraft(draft)
+                ? "Shell"
+                : destination
+                  ? target?.name || destination
+                  : "Orchestrator"}
+            </b>
+            {attached.length > 0 &&
+              ` · ${attached.length} ${attached.length === 1 ? "file" : "files"}`}
+          </span>
           {modelPicker}
           <div className="composer-actions">
             {sendAsLoop && target && !target.is_orchestrator && (

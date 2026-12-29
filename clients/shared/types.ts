@@ -63,6 +63,10 @@ export interface Attention {
   offline_since?: string;
   /** A delete card in short (twr-core `DeleteBrief`): shown before its whole summary. */
   delete?: DeleteBrief;
+  /** A land card in short: what landing would merge (`landOf`, land.ts reads it). */
+  land?: LandBrief;
+  /** The raise event's extras, from an engine that passes them on whole. */
+  ext?: Json;
   /** Why it is answered on screen only, never by a spoken confirmation (twr-core
    * `AttentionItem::screen_only`): "it deletes or overwrites something". */
   screen_only?: string;
@@ -209,7 +213,56 @@ export interface DeleteBrief {
   /** What goes for good, and how long the trash keeps the rest. */
   total?: string;
 }
+/** One thread of a land card: the branch, and what merging it into its base brings. */
+export interface LandItem {
+  thread: string;
+  name: string;
+  project?: string | null;
+  branch: string;
+  base: string;
+  /** Newest first, at most 20 of `commit_count`. */
+  commits?: { id: string; subject: string }[];
+  commit_count: number;
+  files?: number;
+  insertions?: number;
+  deletions?: number;
+  /** What its last loop left open. */
+  open_risks?: string[];
+}
+/** The card `thread.land` raises (`ext.twr.land`): only the user answers it. */
+export interface LandBrief {
+  by?: "user" | "orchestrator";
+  threads: LandItem[];
+}
+/** What the hub found of a request's thread as the request closed. */
+export interface RequestFact {
+  thread: string;
+  name: string;
+  state: "landed" | "committed" | "uncommitted" | "no_changes" | "unknown";
+  /** "3 commits on main (1a2b3c4)", "2 uncommitted files". */
+  detail?: string;
+  /** "clean, 2 fixed by codex"; null: not reviewed. */
+  review?: string | null;
+  open_risks?: string[];
+}
+/** What the user asked for, tracked to one ending (`request.list`). */
+export interface HubRequest {
+  id: string;
+  title: string;
+  state: "open" | "done" | "open_points" | "dropped";
+  opened_at?: string;
+  closed_at?: string | null;
+  threads?: { thread: string; name: string; status?: string }[];
+  summary?: string;
+  changed?: string[];
+  checked?: string[];
+  open?: string[];
+  facts?: RequestFact[];
+}
 export interface ViewState {
+  /** The workspace's requests, from an engine whose view has them (none does yet: the app
+   * asks `request.list`, requests.ts). */
+  requests?: HubRequest[];
   threads: Thread[];
   attention: Attention[];
   decisions: [number, Json][];
@@ -230,6 +283,10 @@ export interface HubEvent {
   data: Json;
   /** Shared Rust classification; never inferred from attention text in the renderer. */
   routine?: boolean;
+  /** Activity (the hub's word, twr-app `present_event`): it neither needs the user nor says
+   * something finished, so the orchestrator's conversation folds it (activity.ts). An older
+   * engine sets only `routine`. */
+  activity?: boolean;
   stall?: string;
 }
 export interface DesktopEvent {
@@ -474,7 +531,8 @@ export interface AttentionSummaryItem {
    * `offline`, the hub's machine has no internet connection (its notice, or a thread's stall
    * while it is down).
    */
-  card?: "confirm" | "delete" | "loop_setup" | "loop_stuck" | "offline";
+  card?:
+    "confirm" | "delete" | "land" | "loop_setup" | "loop_stuck" | "offline";
   /** Still being raised: not notified until it is complete. */
   incomplete?: boolean;
 }

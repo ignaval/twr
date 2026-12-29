@@ -837,10 +837,12 @@ function Mobile() {
             </div>
           ) : (
             <>
-              <label>
-                Hub address
+              <div className="pair-address">
+                <label htmlFor="twr-pair-address">Hub address</label>
                 <input
+                  id="twr-pair-address"
                   name="address"
+                  aria-describedby="twr-pair-address-hint"
                   value={pairAddress}
                   onChange={(e) => {
                     const text = e.target.value;
@@ -863,11 +865,11 @@ function Mobile() {
                   inputMode="url"
                   placeholder="192.168.1.20 or workstation.local"
                 />
-                <small className="form-note">
+                <small className="form-note" id="twr-pair-address-hint">
                   A name or IP address, with :port if it isn't 47321. For a hub
                   with its own certificate, its https:// address.
                 </small>
-              </label>
+              </div>
               <label>
                 Pairing code
                 <input

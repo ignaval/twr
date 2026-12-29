@@ -1,3 +1,4 @@
+import { outcomeOf, quietStepOf, type Outcome } from "./activity";
 import type { HubEvent } from "./types";
 export interface Block {
   id: string;
@@ -13,7 +14,18 @@ export interface Block {
   pending?: boolean;
   about?: string;
   routine?: boolean;
+  /** The hub says it is activity (`HubEvent.activity`). */
+  activity?: boolean;
+  /** The request it is about (`ext.twr.attn_id`). */
+  attention?: string;
+  /** What finished, for a card of its own (OutcomeCard.tsx). */
+  outcome?: Outcome;
+  /** What a prompt of the hub's own is, which folds to that line (activity.ts, quietStepOf). */
+  step?: string;
   children?: Block[];
+  /** `children` are a run of activity about any threads (activity.ts), not one thread's
+   * routine updates. */
+  fold?: "activity";
 }
 /** Presentation only: collapse token deltas and pair tool results. Authority and thread
  * state are exclusively the Rust fold and hub. Never infer permission decisions here. */
@@ -40,6 +52,7 @@ export function blocksOf(events: HubEvent[]): Block[] {
             ...base,
             kind: data.from === "user" ? "user" : "notice",
             text: data.prompt,
+            step: data.from === "user" ? undefined : quietStepOf(data),
           });
         break;
       case "agent.text":
@@ -125,6 +138,9 @@ export function blocksOf(events: HubEvent[]): Block[] {
             text: data.text || data.summary || data.message,
             about: data.about_thread,
             routine: event.routine,
+            activity: event.activity,
+            attention: data.ext?.twr?.attn_id,
+            outcome: outcomeOf(data),
           });
         break;
       case "context.compacting":

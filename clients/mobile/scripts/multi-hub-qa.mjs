@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "@playwright/test";
 import assert from "node:assert/strict";
+import { closeHeaderActions, headerAction } from "./native-actions.mjs";
 export async function multiHubQA({
   page,
   fixture,
@@ -94,7 +95,7 @@ export async function multiHubQA({
       assert.equal(gateway.exitCode, null, err);
       await new Promise((r) => setTimeout(r, 100));
     }
-    const code = out.match(/Pairing code[^:]+: (\w+)/)?.[1];
+    const code = out.match(/Pairing code[^:]+: ([\w-]+)/)?.[1];
     assert(code, err);
     adbRun(["reverse", "tcp:47323", "tcp:47323"]);
     await page.evaluate(() => {
@@ -261,9 +262,6 @@ export async function multiHubQA({
     await expect(
       page.getByRole("button", { name: /^Remote hub settings:/ }),
     ).toHaveText("Second hub QA");
-    await expect(
-      page.getByRole("button", { name: "Search conversations", exact: true }),
-    ).toBeDisabled();
     assert.equal(await page.locator(".live-mark").count(), 0);
     const dismissError = page.getByRole("button", {
       name: "Dismiss error",
@@ -272,6 +270,10 @@ export async function multiHubQA({
     if (await dismissError.isVisible()) await dismissError.click();
     const dismissConnection = page.locator(".mobile-error button");
     if (await dismissConnection.isVisible()) await dismissConnection.click();
+    await expect(
+      await headerAction(page, "Search conversations"),
+    ).toBeDisabled();
+    await closeHeaderActions(page);
     await page.getByRole("button", { name: /^Remote hub settings:/ }).click();
     await page.getByRole("button", { name: "Switch hub", exact: true }).click();
     await expect(page.locator(".mobile-onboarding")).toBeVisible();

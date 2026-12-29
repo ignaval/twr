@@ -31,6 +31,9 @@ describe("the report's words", () => {
     expect(view.text).toContain("Clean after 3 rounds.");
     expect(view.note).toBeUndefined();
     expect(view.path).toBe("/hub/loops/l1/report.md");
+    expect(
+      reportView(report({ open_risks: ["it leaks (a.rs:1)"] })).subtitle,
+    ).toBe("clean, 1 open risk: it leaks (a.rs:1) · 2.0 KiB");
   });
 
   it("keeps the hub's marker line of a report cut at 256 KiB", () => {

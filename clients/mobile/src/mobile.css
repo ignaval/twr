@@ -109,15 +109,6 @@ select {
   > .attention-dock-bar.floating {
   min-height: 46px;
 }
-[data-mobile="true"] .attention-dock[data-bar="over"] .attention-card > header {
-  padding-inline-end: 100px;
-}
-[data-mobile="true"]
-  .attention-dock[data-bar="over"][data-stepper]
-  .attention-card
-  > header {
-  padding-inline-end: calc(176px + 4em + 24px);
-}
 [data-mobile="true"] .attention-dock-bar.attention-dock-mini {
   min-height: 46px;
 }
@@ -378,7 +369,7 @@ select {
   gap: 16px;
   margin-top: 24px;
 }
-.pair-form label,
+.pair-form :is(label, .pair-address),
 .mobile-folder label {
   display: grid;
   gap: 8px;
@@ -393,7 +384,7 @@ select {
   display: flex;
   gap: 12px;
 }
-.pair-form label > small {
+.pair-form .pair-address > small {
   font-weight: 400;
 }
 /* A scanned version 2 invitation, in place of the address and code fields. */
@@ -685,6 +676,7 @@ select {
   bottom: auto;
 }
 :root[data-mobile="true"].short-content .crew,
+:root[data-mobile="true"].short-content .request-strip,
 :root[data-mobile="true"].short-content .utility-nav {
   display: none;
 }
@@ -1344,6 +1336,135 @@ select {
 .app.phone .attention-dock .attention-options > button {
   flex: 1 1 0;
   justify-content: center;
+}
+/* While the keyboard is up, or in a short content area, a request on screen comes before what
+ * is around it: the thread and request strips go, and the message box keeps the message, Send and one
+ * line saying who it goes to and how many files go with it (Composer.tsx,
+ * `.composer-compact`). Minimizing or answering the request brings the rest back. */
+:root[data-keyboard="true"]
+  .app.phone:has(.attention-dock:not(.minimized))
+  :is(.crew, .request-strip),
+:is(
+    :root[data-keyboard="true"] .app.phone,
+    :root[data-mobile="true"].short-content
+  )
+  .content-column:has(.attention-dock:not(.minimized))
+  :is(
+    .composer-label,
+    .composer-attachments,
+    .composer-bottom > .model-picker
+  ) {
+  display: none;
+}
+:is(
+    :root[data-keyboard="true"] .app.phone,
+    :root[data-mobile="true"].short-content
+  )
+  .content-column:has(.attention-dock:not(.minimized))
+  .composer-bottom
+  > .composer-compact {
+  display: block;
+}
+:is(
+    :root[data-keyboard="true"] .app.phone,
+    :root[data-mobile="true"].short-content
+  )
+  .attention-dock:not(.expanded, .minimized) {
+  flex-shrink: 0;
+  max-height: 60%;
+}
+:is(
+    :root[data-keyboard="true"] .app.phone,
+    :root[data-mobile="true"].short-content
+  )
+  .content-column:has(.attention-dock)
+  .conversation-scroll {
+  min-height: 0;
+}
+:root[data-mobile="true"].short-content
+  .attention-dock-item
+  .attention-options {
+  padding-block: 6px 8px;
+}
+/* Sideways with the keyboard up there is no room for the conversation: the request has it. */
+:root[data-mobile="true"].tiny-content
+  .content-column:has(.attention-dock:not(.expanded, .minimized))
+  .conversation-scroll {
+  padding-block: 0;
+}
+:root[data-mobile="true"].tiny-content
+  .attention-dock:not(.expanded, .minimized) {
+  max-height: none;
+  flex: 0 1 auto;
+}
+/* The dock's controls sit in the middle of its one-line header, whatever the text size. */
+:is(
+    :root[data-keyboard="true"] .app.phone,
+    :root[data-mobile="true"].short-content
+  )
+  .attention-dock:has(> [data-pin="all"])
+  > .attention-dock-bar.floating {
+  height: var(--dock-header, 46px);
+}
+/* Its header is one line then, and on a phone with several requests: what kind of request it is, and the lock, as their icons (their
+ * words stay for a screen reader), and the thread's name, which the lock and the name's own
+ * mark leave the room to with several requests (the request says it is screen only). */
+:is(
+    :root[data-keyboard="true"] .app.phone,
+    :root[data-mobile="true"].short-content,
+    .app.phone .attention-dock[data-stepper]
+  )
+  .attention-dock-item
+  .attention-card
+  > header {
+  flex-wrap: nowrap;
+}
+:is(
+    :root[data-keyboard="true"] .app.phone,
+    :root[data-mobile="true"].short-content,
+    .app.phone .attention-dock[data-stepper]
+  )
+  .attention-dock-item
+  .attention-card
+  > header
+  > .request-worker {
+  display: inline-block;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:is(
+    :root[data-keyboard="true"] .app.phone,
+    :root[data-mobile="true"].short-content,
+    .app.phone .attention-dock[data-stepper]
+  )
+  .attention-dock-item
+  .attention-card
+  > header
+  > .request-worker::before {
+  display: none;
+}
+:is(
+    :root[data-keyboard="true"] .app.phone,
+    :root[data-mobile="true"].short-content,
+    .app.phone .attention-dock[data-stepper]
+  )
+  .attention-dock-item
+  .attention-card
+  > header
+  :is(.attention-kind-words, .screen-only-badge > span),
+.app.phone
+  .attention-dock[data-stepper]
+  .attention-card
+  > header
+  > .screen-only-badge {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 /* The ⋯ sheet: the sidebar from the bottom, the header menu's actions first; it scrolls as

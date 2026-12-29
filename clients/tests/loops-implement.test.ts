@@ -20,6 +20,7 @@ import {
   newThreadRequest,
   newThreadValues,
   offersReview,
+  openRisksWords,
   parseSetupSummary,
   planWords,
   sendAsLoop,
@@ -489,6 +490,33 @@ describe("how a loop ended", () => {
     ).toEqual([
       "api's implementation loop ended: clean; committed abc1234 · not committed: /w/web: 1 path is uncommitted beyond the baseline: a.rs",
     ]);
+  });
+
+  it("never says a loop that left open risks ended clean alone", () => {
+    const risk = "login() accepts unknown users (auth.py:12)";
+    const last = {
+      id: "l1",
+      kind: "review",
+      outcome: "clean",
+      open_risks: [risk],
+    };
+    expect(endedWords(last, 6)).toBe(
+      `review loop clean after 6 rounds, 1 open risk: ${risk}`,
+    );
+    expect(endedWords({ ...last, open_risks: [] })).toBe("review loop clean");
+    const first = endedLoops(undefined, [{ id: "t1", name: "api" }]);
+    expect(
+      endedLoops(first.known, [{ id: "t1", name: "api", last_loop: last }])
+        .said,
+    ).toEqual([`api's review loop ended: clean, 1 open risk: ${risk}`]);
+    // Two named, the rest counted; a hub from before them sends none.
+    expect(openRisksWords(["a", "b", "c", "d"])).toBe(
+      "4 open risks: a; b; and 2 more",
+    );
+    expect(openRisksWords(Array.from({ length: 20 }, (_, i) => `r${i}`))).toBe(
+      "20 or more open risks: r0; r1; and 18 more",
+    );
+    expect(openRisksWords(undefined)).toBe("");
   });
 
   it("reads the last commit check's notes, which are no problems", () => {

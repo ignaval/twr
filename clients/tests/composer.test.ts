@@ -836,12 +836,10 @@ describe("the latest user message above conversation history", () => {
     expect(preview()).toBe("Worker request");
   });
 
-  it("has no jump action when the complete history has no user message", async () => {
+  it("shows no row over a complete history without a message from you", async () => {
     await start({ events: [prompt(1, "Automatic", "orchestrator")] });
-    expect(app().all(".latest-user-message button")).toHaveLength(0);
-    expect(app().find(".latest-user-empty").textContent).toBe(
-      "No messages from you yet",
-    );
+    // It has a conversation: "No messages from you yet" over it would read as empty.
+    expect(app().all(".latest-user-message")).toHaveLength(0);
   });
 
   it("keeps a message with a blank first line reachable", async () => {
@@ -4474,22 +4472,25 @@ describe("the working cursor in the conversation", () => {
     await app().live("default", orchestrator("running"));
     expect(lineCursor()).toBe(1);
     const scroller = app().find(".conversation-scroll");
-    Object.assign(scroller, {
-      scrollHeight: 3000,
-      clientHeight: 500,
-      scrollTop: 200,
-    });
-    await app().act(async () => {
-      scroller.dispatchEvent(new FakeEvent("scroll"));
-    });
-    await app().settle();
-    expect(lineCursor()).toBe(0);
-    Object.assign(scroller, { scrollTop: 2500 });
-    await app().act(async () => {
-      scroller.dispatchEvent(new FakeEvent("scroll"));
-    });
-    await app().settle();
+    const scrolled = async (place: Record<string, number>) => {
+      Object.assign(scroller, place);
+      await app().act(async () => {
+        scroller.dispatchEvent(new FakeEvent("scroll"));
+      });
+      await app().settle();
+    };
+    // It opens at its end, as the app itself scrolls it there.
+    await scrolled({ scrollHeight: 3000, clientHeight: 500, scrollTop: 2500 });
     expect(lineCursor()).toBe(1);
+    await scrolled({ scrollTop: 200 });
+    expect(lineCursor()).toBe(0);
+    await scrolled({ scrollTop: 2500 });
+    expect(lineCursor()).toBe(1);
+    // Taller content under the same place is no scroll away from the end.
+    await scrolled({ scrollHeight: 3400 });
+    expect(lineCursor()).toBe(1);
+    await scrolled({ scrollTop: 1000 });
+    expect(lineCursor()).toBe(0);
   });
 
   it("keeps still with [tui] animate = false, and moves again once it is set back", async () => {

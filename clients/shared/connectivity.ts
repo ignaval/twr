@@ -1,7 +1,7 @@
 import type { Attention } from "./types";
 
 /** The thread of the hub's own items (twr-core `HUB_THREAD`). */
-const HUB_THREAD = "hub";
+export const HUB_THREAD = "hub";
 
 /**
  * Whether the hub raised `item` about its machine's internet connection (twr-hub `hub::net`,
@@ -65,7 +65,12 @@ export function offlineThreads(attention: readonly Attention[]): number {
 /** The heading of an attention card: what kind of item it is. */
 export function attentionKindLabel(
   item: Pick<Attention, "reason" | "loop_stuck" | "offline_since"> &
-    Partial<Pick<Attention, "thread" | "proposal" | "options" | "delete">>,
+    Partial<
+      Pick<
+        Attention,
+        "thread" | "proposal" | "options" | "delete" | "land" | "ext"
+      >
+    >,
 ): string {
   if (item.loop_stuck) return "Loop stuck";
   if (isOffline(item)) return "No internet";
@@ -75,6 +80,8 @@ export function attentionKindLabel(
     (item.thread === "hub" && item.proposal && item.options?.includes("Delete"))
   )
     return "Confirm deletion";
+  // As does a land card, for what is merged.
+  if (item.land || item.ext?.twr?.land) return "Confirm landing";
   if (item.reason === "permission") return "Permission requested";
   if (item.reason === "question") return "Question for you";
   return item.reason;

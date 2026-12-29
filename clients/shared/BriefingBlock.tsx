@@ -168,7 +168,7 @@ export function BriefingBlock({
                   thread?.name ||
                   line.thread_name ||
                   (line.thread
-                    ? "a worker"
+                    ? "a thread"
                     : `+${line.count ?? (/\d+/.exec(line.text)?.[0] || "")} more`);
                 const current = reading?.line === i;
                 const body = (
@@ -213,7 +213,7 @@ export function BriefingBlock({
           )}
           {!briefing.lines.length && (
             <p className="briefing-empty">
-              <CircleDashed size={13} aria-hidden="true" /> No workers yet.
+              <CircleDashed size={13} aria-hidden="true" /> No threads yet.
             </p>
           )}
         </>

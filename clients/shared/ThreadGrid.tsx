@@ -43,7 +43,7 @@ export function ThreadGrid({
     <div className="manager">
       <header className="section-heading">
         <div>
-          <span className="eyebrow">Your agents</span>
+          <span className="eyebrow">This workspace</span>
           <h1>Threads</h1>
           <p>Live work, clear outcomes, and the things waiting on you.</p>
         </div>

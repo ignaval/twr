@@ -1968,6 +1968,32 @@
     ]
   },
   {
+    "id": "cli:land",
+    "title": "twr land",
+    "description": "Land threads: merge each one's branch into its base, the local branch it was made from (or its project's `base`). The hub checks each branch, raises one land card for them, and nothing is merged until you confirm it: on a terminal this asks y/N (n answers Cancel; an empty reply leaves the card open); without one the card waits for `twr respond` or the TUI. Once confirmed, the threads land in the order given: a fast-forward where possible, else a merge commit, only ever without conflicts. The base's checkout moves along when it has no changes of its own. Nothing is pushed",
+    "group": "CLI · land",
+    "fields": [
+      {
+        "key": "threads",
+        "label": "threads",
+        "type": "words",
+        "required": true,
+        "description": "Thread ids, names, aliases or unique prefixes (1 to 8)"
+      }
+    ],
+    "cli": [
+      "land"
+    ],
+    "cliFields": [
+      {
+        "key": "threads",
+        "many": true,
+        "separator": false,
+        "literal": false
+      }
+    ]
+  },
+  {
     "id": "cli:log checkpoint",
     "title": "twr log checkpoint",
     "description": "Write a checkpoint of the hub's folded state for this build of twr, so that its hub's next start folds only what comes after it instead of the whole log. Run it after installing a new build while a hub of the old one still runs (`docs/tools/ dev-install.sh` does): checkpoints are kept per build, and a build uses only its own. Works whether or not the hub runs, never starts one, and leaves a database of another schema alone (the hub's start migrates it)",
@@ -2618,10 +2644,11 @@
         "key": "preset",
         "label": "preset",
         "type": "select",
-        "description": "A preset's implementer, workers and reviewer first: claude-codex (Claude Code implements, Codex reviews), claude, codex or grok [possible values: claude-codex, claude, codex, grok]",
+        "description": "A preset's implementer, workers and reviewer first: claude-codex (Claude Code implements, Codex reviews), codex-claude (Codex implements, Claude Code reviews), claude, codex or grok [possible values: claude-codex, codex-claude, claude, codex, grok]",
         "advanced": false,
         "options": [
           "claude-codex",
+          "codex-claude",
           "claude",
           "codex",
           "grok"
@@ -3766,6 +3793,100 @@
     ]
   },
   {
+    "id": "cli:request drop",
+    "title": "twr request drop",
+    "description": "Give up on an open request. Its threads keep running",
+    "group": "CLI · request",
+    "fields": [
+      {
+        "key": "id",
+        "label": "id",
+        "type": "text",
+        "required": true,
+        "description": "The request's id, as `twr request list` shows it (r3)"
+      }
+    ],
+    "cli": [
+      "request",
+      "drop"
+    ],
+    "cliFields": [
+      {
+        "key": "id",
+        "many": false,
+        "separator": false,
+        "literal": false
+      }
+    ]
+  },
+  {
+    "id": "cli:request list",
+    "title": "twr request list",
+    "description": "List what you asked the orchestrator for: what is still open, then how the latest ones ended",
+    "group": "CLI · request",
+    "fields": [
+      {
+        "key": "json",
+        "label": "json",
+        "type": "boolean",
+        "description": "Print the raw `request.list` JSON",
+        "advanced": true
+      }
+    ],
+    "cli": [
+      "request",
+      "list"
+    ],
+    "cliFields": [
+      {
+        "key": "json",
+        "flag": "--json",
+        "many": false,
+        "separator": false
+      }
+    ]
+  },
+  {
+    "id": "cli:request show",
+    "title": "twr request show",
+    "description": "Show one request: its threads and, once it ended, what changed, what was checked and what is still open",
+    "group": "CLI · request",
+    "fields": [
+      {
+        "key": "id",
+        "label": "id",
+        "type": "text",
+        "required": true,
+        "description": "The request's id, as `twr request list` shows it (r3)"
+      },
+      {
+        "key": "json",
+        "label": "json",
+        "type": "boolean",
+        "description": "Print the request's JSON",
+        "advanced": true
+      }
+    ],
+    "cli": [
+      "request",
+      "show"
+    ],
+    "cliFields": [
+      {
+        "key": "id",
+        "many": false,
+        "separator": false,
+        "literal": false
+      },
+      {
+        "key": "json",
+        "flag": "--json",
+        "many": false,
+        "separator": false
+      }
+    ]
+  },
+  {
     "id": "cli:respond",
     "title": "twr respond",
     "description": "Answer an attention item (a thread's top item when given a thread)",
@@ -4180,7 +4301,7 @@
   {
     "id": "cli:say",
     "title": "twr say",
-    "description": "Say something: the hub routes it (a thread named with `@thread` / `on thread,`, the only thread, `new <project>: ...`, else the orchestrator, else it asks you which thread). It never answers a permission or question (it cannot tell which ones you had seen): a message that looks like an answer while one is pending is not sent, and the pending items are listed; answer those with `twr respond`",
+    "description": "Say something: the hub routes it (a thread named with `@thread` / `on thread,`, `new <project>: ...`, else the orchestrator; with no orchestrator, your only thread, or it asks you which one). It never answers a permission or question (it cannot tell which ones you had seen): a message that looks like an answer while one is pending is not sent, and the pending items are listed; answer those with `twr respond`",
     "group": "CLI · say",
     "fields": [
       {

@@ -19,8 +19,10 @@ import {
 } from "lucide-react";
 import { AttentionCard, typingTarget } from "./AttentionViews";
 import { attentionKindLabel } from "./connectivity";
+import { plainText } from "./plainText";
 import { dockIndex, dockOrder } from "./crew";
-import { revealFirstAnswers, scrollCue } from "./scrollCue";
+import { dockArea } from "./dockLayout";
+import { revealFirstAnswers } from "./scrollCue";
 import type { Attention, Json, Thread } from "./types";
 import type { ApprovalState } from "./spokenApprovals";
 import { ScreenOnlyBadge, VoiceConfirmCard } from "./VoiceConfirmCard";
@@ -61,6 +63,12 @@ export function minimizedWords(count: number, fresh: number) {
   return `${count} ${count === 1 ? "request needs" : "requests need"} you${fresh ? `, ${fresh} new` : ""}`;
 }
 
+/** A request's first line: a permission's as it is, any other without its Markdown marks. */
+function firstLine(item: Pick<Attention, "summary" | "reason">) {
+  const line = (item.summary || "").trim().split("\n")[0];
+  return item.reason === "permission" ? line : plainText(line);
+}
+
 /** What the dock says as you step to a request: "Request 2 of 3: web, permission, git push". */
 export function stepWords(
   item: Attention,
@@ -69,7 +77,7 @@ export function stepWords(
   threads: readonly Thread[],
 ) {
   const name = threads.find((t) => t.id === item.thread)?.name || "twr";
-  const line = (item.summary || "").trim().split("\n")[0];
+  const line = firstLine(item);
   const summary = line.length > 80 ? line.slice(0, 79) + "…" : line;
   const kind = attentionKindLabel(item);
   return `Request ${position} of ${count}: ${[
@@ -298,7 +306,7 @@ export const AttentionDock = memo(function AttentionDock({
             threadName={
               approval.state.proposal.thread_name ||
               name(approval.state.proposal.thread) ||
-              "a worker"
+              "a thread"
             }
             readOnly={readOnly}
             obscured={obscured}
@@ -313,8 +321,7 @@ export const AttentionDock = memo(function AttentionDock({
               Next · {nextAt} of {count}
             </span>
             <span className="attention-dock-next-what">
-              <b>{name(next.thread) || "twr"}</b>{" "}
-              {(next.summary || "").trim().split("\n")[0]}
+              <b>{name(next.thread) || "twr"}</b> {firstLine(next)}
             </span>
             {next.screen_only && <ScreenOnlyBadge reason={next.screen_only} />}
           </p>
@@ -365,7 +372,7 @@ export const AttentionDock = memo(function AttentionDock({
               </span>
             )}
             <span className="attention-dock-mini-what">
-              <b>{name}</b> {(about.summary || "").trim().split("\n")[0]}
+              <b>{name}</b> {firstLine(about)}
             </span>
           </button>
           <button
@@ -498,7 +505,7 @@ export const AttentionDock = memo(function AttentionDock({
           {expandedView?.()}
         </div>
       ) : (
-        <div className="attention-dock-item" ref={scrollCue}>
+        <div className="attention-dock-item" ref={dockArea}>
           <AttentionCard
             key={cardKey(shown)}
             item={shown}
