@@ -443,7 +443,7 @@ export function Sidebar({
               : connecting
                 ? "Connecting…"
                 : "Disconnected"}
-            <span>v{version || "0.7.0"}</span>
+            <span>v{version || "0.8.0"}</span>
           </div>
         </div>
       </aside>

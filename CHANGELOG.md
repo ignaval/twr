@@ -4,6 +4,12 @@ All notable changes to twr are recorded here. The format is based on [Keep a Cha
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+What you ask the orchestrator for is now a request it takes to one ending: the hub links the threads that work on it, wakes the orchestrator when they finish, refuses "done" while one still works, and says what is not merged yet. Landing is new: `twr land`, `/land`, the apps and the orchestrator merge threads' branches into their base after you confirm one card, and only clean merges land. Loops are reviewed by another model family by default and name the defects they leave open. The desktop and phone apps' conversation became a decision feed, where what needs you and what finished keep their size and the rest folds away. Also spoken approvals and briefings, voice in the background on phones, workspaces with names in plain words, and an orchestrator with full access by default.
+
+Upgrading: the runner and client protocols (8 and 2) and the database schema (9) are those of 0.7.0, so 0.7.0 boxes and clients keep working with a 0.8.0 hub. The hub reads its event log again on its first start. A box's runner must be 0.8.0 to land the threads on it. The orchestrator now has full access by default, an existing hub's too once it restarts: it runs commands as you, with nothing asking first; set `[orchestrator] access = "limited"` to keep the old limits. `twr say` without a thread's name always goes to the orchestrator, also when only one thread is open. Loops' reviewer defaults to another model family than the implementer's; settings you saved keep theirs.
+
 ### Added
 
 - Requests: what you ask the orchestrator for is tracked from your message to one ending ([orchestrator.md](docs/orchestrator.md#requests)). It links the threads that work on it, is woken when they finish, and ends it with what changed, what was checked and what is still open. The hub refuses "done" while a linked thread is busy or waits for you, and adds uncommitted files and commits not on the base branch to the open points itself. `twr request list`, `show` and `drop`; `request.list`, `request.track`, `request.close` and `request.drop` on the socket; `track_request`, `close_request` and `list_requests` for the orchestrator, and `request` on `spawn_thread` and `send`.
