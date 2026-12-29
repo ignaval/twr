@@ -521,6 +521,7 @@ impl Core {
         let hub_card = item.thread == twr_core::event::HUB_THREAD
             || self.hub_cards.contains_key(id)
             || self.delete_cards.contains_key(id)
+            || self.land.cards.contains_key(id)
             || self.loops.cards.contains_key(id)
             || self.loops.stuck.contains_key(id)
             || self.disk.cards.contains_key(id)

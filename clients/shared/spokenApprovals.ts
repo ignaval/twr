@@ -192,7 +192,7 @@ export function neutralReadback(proposal: VoiceProposal) {
 
 /** What is said once the Confirm button answered: "Allowed web." */
 export function answeredWords(proposal: VoiceProposal) {
-  const name = proposal.thread_name || "the worker";
+  const name = proposal.thread_name || "the thread";
   if (proposal.verb === "allow") return `Allowed ${name}.`;
   if (proposal.verb === "deny") return `Denied ${name}.`;
   return `Answered ${proposal.verb} for ${name}.`;

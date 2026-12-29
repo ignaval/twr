@@ -1,7 +1,10 @@
 import { memo } from "react";
 import { AlertCircle, ArrowUpRight, Pin } from "lucide-react";
+import { landedOn } from "./land";
+import { LandedLine } from "./LandBrief";
 import { LoopChip, LoopEndedLine, ReviewLoopOffer } from "./LoopViews";
 import { auditingWords, endedLately, requestLine } from "./loops";
+import { plainText } from "./plainText";
 import { threadStyle } from "./threadColor";
 import { statusIcon } from "./threadStatus";
 import type { Attention, Thread } from "./types";
@@ -49,6 +52,8 @@ export const ThreadCard = memo(function ThreadCard({
       large={large}
     />
   );
+  // Landed: there is nothing of it left to review.
+  if (landedOn(thread)) offer = false;
   const item = offer ? (
     <>
       {card}
@@ -87,6 +92,10 @@ function ThreadCardButton({
   large: boolean;
 }) {
   const report = thread.last_report;
+  const landed = landedOn(thread);
+  // One short word ("done", "waiting") always shows whole; a longer status gives way.
+  const status = thread.status_label || thread.status;
+  const short = !status.includes(" ") && status.length <= 10;
   const mobile = document.documentElement.dataset.mobile === "true";
   return (
     <button
@@ -125,7 +134,10 @@ function ThreadCardButton({
         )}
         {pinned && <Pin size={11} role="img" aria-label="Pinned" />}
         <span className="visually-hidden">, </span>
-        <span className={`thread-status status-${thread.status}`}>
+        <span
+          className={`thread-status status-${thread.status}`}
+          data-short={short || undefined}
+        >
           {statusIcon(thread.status)}
           <span className="thread-status-label">
             {thread.status_label || thread.status}
@@ -150,10 +162,14 @@ function ThreadCardButton({
         <span className="thread-card-request">
           <AlertCircle size={12} />
           <span className="visually-hidden">Request: </span>
-          {requestLine(items[0])}
+          {items[0].reason === "permission"
+            ? requestLine(items[0])
+            : plainText(requestLine(items[0]))}
         </span>
       ) : report && ["done", "idle", "parked"].includes(thread.status) ? (
-        <span className="thread-card-summary">{report.summary}</span>
+        <span className="thread-card-summary">
+          {plainText(String(report.summary || ""))}
+        </span>
       ) : (
         <span className="thread-card-summary">
           {auditingWords(thread) ||
@@ -165,6 +181,12 @@ function ThreadCardButton({
             thread.project ||
             "Ready for a task"}
         </span>
+      )}
+      {landed && (
+        <>
+          <span className="visually-hidden">. </span>
+          <LandedLine base={landed} />
+        </>
       )}
       <span className="visually-hidden">. </span>
       {/* Its git state is the inspector's (Inspector.tsx): the card says what it runs. */}

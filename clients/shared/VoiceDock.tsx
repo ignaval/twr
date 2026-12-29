@@ -1401,7 +1401,7 @@ export function VoiceDock(props: VoiceDockProps) {
           {
             key: "catch-up",
             label: "Catch me up",
-            hint: "A line per worker, read aloud: what they did and what waits",
+            hint: "A line per thread, read aloud: what they did and what waits",
             onSelect: () => brief("catch_up"),
           },
           {
@@ -1438,7 +1438,7 @@ export function VoiceDock(props: VoiceDockProps) {
             type="button"
             className="voice-dock-button"
             aria-label="Catch me up"
-            title="Catch me up: a line per worker, read aloud: what they did and what waits"
+            title="Catch me up: a line per thread, read aloud: what they did and what waits"
             onClick={() => brief("catch_up")}
             data-voice-catch-up
           >

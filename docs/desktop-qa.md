@@ -76,6 +76,7 @@ build can skip the Rust part with `TWR_NOTICES_WITHOUT_RUST=1` ([desktop.md](des
 | CLI forms | Invalid-argument preflight keeps input, leading-dash values, subprocess arguments, remote workspace defaults |
 | Terminals | Native keyboard input, attach, login fixture, reload restoration, completed sessions do not consume active limit |
 | Loops | Review and implementation loops with a fake reviewer (`scripts/loops-integration.mjs`); on a dial-in runner box on the same machine: the card's warnings naming the box, a reviewer account the box does not use, the runner stopped during a review run (the wait said once, shown after a reload and a reconnect) and started again, an implementation loop that commits, no start while the box is away; an ACP preset as the reviewer (the scripted ACP agent of the hub's tests): the pickers, the card's warning, a loop to its end, the preset removed |
+| Landing | The land card, Cancel, Land and a refused conflict in a throwaway repository (`scripts/land-integration.mjs`) |
 
 ## Verification limits
 

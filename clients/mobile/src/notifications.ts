@@ -39,7 +39,7 @@ export async function refreshPush(host: RemoteHost, id: string) {
 /**
  * Removes the push and local notifications twr has delivered. Called when the app
  * becomes active and when a notification is tapped: Needs you shows what they were
- * about, so a stack of identical "Your agents have an update" helps no one.
+ * about, so a stack of identical "Your threads have an update" helps no one.
  */
 export async function clearDeliveredNotifications() {
   await Promise.all([
@@ -106,7 +106,7 @@ export async function notificationListeners(
               {
                 id: 734271,
                 title: "twr",
-                body: "Your agents have an update",
+                body: "Your threads have an update",
                 channelId: "twr-attention",
                 actionTypeId: ATTENTION_ACTIONS,
                 isExactNotification: false,

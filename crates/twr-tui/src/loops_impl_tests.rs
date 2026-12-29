@@ -1056,10 +1056,12 @@ fn a_loop_that_committed_some_repositories_says_both() {
         kind: LoopKind::Implement,
         outcome: twr_core::loops::Outcome::Clean,
         ended_turn: Some(4),
+        ended_at: None,
         commits: vec![commit("/w/api", "abc1234def")],
         commit_problem: Some("/w/web: 1 path is uncommitted beyond the baseline: a.rs".into()),
         requested_by: Default::default(),
         once: false,
+        open_risks: Vec::new(),
     };
     assert_eq!(
         crate::loops::commit_words(&last, true).as_deref(),
@@ -1144,5 +1146,36 @@ fn a_loop_that_committed_some_repositories_says_both() {
             "/w/api abc1234",
             "note: the thread wrote no twr-commit block"
         ]
+    );
+}
+
+/// A loop that left open risks never reads `clean` alone, on the card at any width that fits
+/// the count or in `/loop`'s status.
+#[test]
+fn a_loop_that_left_open_risks_says_so() {
+    let last = twr_core::reduce::LastLoop {
+        id: "l2".into(),
+        kind: LoopKind::Review,
+        outcome: twr_core::loops::Outcome::Clean,
+        open_risks: vec!["login() accepts unknown users (auth.py:12)".into()],
+        ..Default::default()
+    };
+    let at = |w: usize| flat(&[crate::loops::ended_line(&last, w)])[0].clone();
+    assert_eq!(
+        at(100),
+        " REVIEW LOOP  ended clean, 1 open risk: login() accepts unknown users (auth.py:12)"
+    );
+    assert_eq!(at(50), " REVIEW LOOP  ended clean, 1 open risk");
+    assert_eq!(at(33), " REVIEW LOOP  clean, 1 open risk");
+    for w in [8usize, 16, 24] {
+        assert!(crate::edit::width(&at(w)) <= w, "{w}");
+    }
+    let mut t = twr_core::reduce::ThreadView::new("t1");
+    t.name = "api".into();
+    t.last_loop = Some(last);
+    assert_eq!(
+        crate::loops::status_text(&t),
+        "api runs no loop; its last review loop ended clean, 1 open risk: login() accepts \
+         unknown users (auth.py:12)"
     );
 }

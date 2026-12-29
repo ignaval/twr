@@ -47,11 +47,11 @@ export const CrewStrip = memo(function CrewStrip({
   return (
     <nav
       className={rail ? "crew crew-rail" : "crew"}
-      aria-label="Crew"
+      aria-label="Threads"
       data-count={shown.length}
     >
       <span className="crew-label" aria-hidden="true">
-        Crew
+        Threads
       </span>
       <ul className="crew-chips">
         {shown.map((entry) => (

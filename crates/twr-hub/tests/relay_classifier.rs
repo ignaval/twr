@@ -652,7 +652,8 @@ fn forbidden(r: anyhow::Result<Value>, why: &str) {
 }
 
 /// `say {to: "orchestrator"}` skips the route ladder: even with a single worker thread the
-/// message goes to the orchestrator, and an answer in it is relayed like any delegated one.
+/// message goes to the orchestrator (as one without `to` does while it runs), and an answer in it
+/// is relayed like any delegated one.
 #[tokio::test]
 async fn say_to_the_orchestrator_skips_routing() {
     let mut th = start(true).await;
@@ -660,18 +661,20 @@ async fn say_to_the_orchestrator_skips_routing() {
     user.call("thread.stop", json!({"thread": "web"}))
         .await
         .unwrap();
-    // Without `to`, the only worker gets it.
-    let r = say(&mut user, "look at the flaky test", "").await;
-    assert_eq!(r["action"], "send", "{r}");
-    assert_eq!(r["thread_name"], "api");
-    // With it, the orchestrator does.
+    // Without `to`, it goes there too, even with only one worker running.
+    let first = "what is api doing";
+    let r = say(&mut user, first, "").await;
+    assert_eq!(r["action"], "delegate", "{r}");
+    assert_eq!(r["thread_name"], "orchestrator");
+    let mut rt = th.orch().await;
+    let turn = rt.user_turn(first).await;
+    rt.end_turn(turn);
     let msg = "look at the flaky test";
     let r = say_to_orch(&mut user, msg).await;
     assert_eq!(r["action"], "delegate", "{r}");
     assert_eq!(r["thread_name"], "orchestrator");
     assert!(r["turn"].as_u64().is_some(), "{r}");
     assert_eq!(r["decision_ids"].as_array().unwrap().len(), 1, "{r}");
-    let mut rt = th.orch().await;
     let turn = rt.user_turn(msg).await;
     rt.end_turn(turn);
     // A complete command is checked and applied by the hub without another model turn.

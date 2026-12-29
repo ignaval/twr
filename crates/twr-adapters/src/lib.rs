@@ -305,6 +305,25 @@ mod tests {
         }
     }
 
+    /// What loops run on when nobody chose is in the pickers, and so are the models twr's
+    /// defaults named before, which saved settings may still name.
+    #[test]
+    fn pickers_list_the_loops_models_and_the_earlier_ones() {
+        let has = |rt: &str, id: &str| super::models(rt).iter().any(|m| m.id == id);
+        for rt in [super::claude_code::NAME, super::codex::NAME] {
+            let (model, _) = twr_core::loops::settings::default_model(rt).unwrap();
+            assert!(has(rt, model), "{rt} {model}");
+        }
+        for (rt, id) in [
+            ("claude-code", "claude-opus-5-5"),
+            ("claude-code", "claude-sonnet-5-5"),
+            ("codex", "gpt-6.1-sol"),
+            ("codex", "gpt-6.2-sol"),
+        ] {
+            assert!(has(rt, id), "{rt} {id}");
+        }
+    }
+
     /// A narrowing is any capability lost, not only a lower level: Codex's same-level modes
     /// with another approval policy, network or roots; another mode or runtime at one level;
     /// anything unknown. Equal effective policies and wider ones do not narrow.

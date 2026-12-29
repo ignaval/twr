@@ -469,6 +469,7 @@ fn runner_msg(rng: &mut Rng) -> RunnerMsg {
                 version: r.next() as u32,
                 dir: string(r).into(),
             }),
+            land: opt(rng, |r| r.next() as u32),
         }),
         3 | 4 => RunnerMsg::Event {
             thread: string(rng),

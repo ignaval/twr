@@ -26,7 +26,7 @@ export const ACCESS_CHOICES: {
     value: "full",
     label: "Full",
     description:
-      "Like a worker in bypassPermissions: any command, your files, the web and your MCP servers, with nothing asking first.",
+      "Like a thread in bypassPermissions: any command, your files, the web and your MCP servers, with nothing asking first.",
   },
 ];
 
@@ -34,7 +34,7 @@ export const ACCESS_CHOICES: {
 export const FULL_ACCESS_CONFIRM = {
   title: "Give the orchestrator full access?",
   detail:
-    "It will run like a worker in bypassPermissions: any command, your files, the web and your own MCP servers, with nothing asking first. That holds in every turn, including turns a watch or a finished worker starts while you may be away. It reads more text you didn't write than any other agent (workers' reports, web pages, repository files), so if that text misleads it, it can do anything your account can. It takes effect when the orchestrator's current turn ends.",
+    "It will run like a thread in bypassPermissions: any command, your files, the web and your own MCP servers, with nothing asking first. That holds in every turn, including turns a watch or a finished thread starts while you may be away. It reads more text you didn't write than any other agent (threads' reports, web pages, repository files), so if that text misleads it, it can do anything your account can. It takes effect when the orchestrator's current turn ends.",
   action: "Give full access",
 };
 

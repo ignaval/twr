@@ -1022,11 +1022,11 @@ async fn a_preset_without_a_read_only_mode_cannot_review() {
     let s = setup(&hub, &t, &card["attn_id"]);
     assert_eq!(
         s.settings.reviewer.to_string(),
-        "claude-code/claude-opus-5-5"
+        "claude-code/claude-opus-5-6"
     );
     assert_eq!(
         s.warnings[0],
-        "acp preset ex names no read-only mode: reviewing with claude-code · claude-opus-5-5 \
+        "acp preset ex names no read-only mode: reviewing with claude-code · claude-opus-5-6 \
          instead"
     );
     hub.shutdown().await;
@@ -1046,11 +1046,11 @@ async fn a_missing_acp_agent_is_replaced_on_the_card() {
     let s = setup(&hub, &t, &card["attn_id"]);
     assert_eq!(
         s.settings.reviewer.to_string(),
-        "claude-code/claude-opus-5-5"
+        "claude-code/claude-opus-5-6"
     );
     assert_eq!(
         s.warnings[0],
-        "gone isn't installed: reviewing with claude-code · claude-opus-5-5 instead"
+        "gone isn't installed: reviewing with claude-code · claude-opus-5-6 instead"
     );
     // Not saved as it is either.
     let e = save(&hub, settings("low", "gone/m-large"))

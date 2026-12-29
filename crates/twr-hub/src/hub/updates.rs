@@ -23,6 +23,11 @@ fn routine(ext: Option<JsonMap>, kind: &str) -> Option<JsonMap> {
     mark(ext, json!(kind))
 }
 
+/// `ext` with `ext.twr.`[`ACTIVITY_KEY`] `true`, every other key kept.
+pub(super) fn activity(ext: Option<JsonMap>) -> Option<JsonMap> {
+    set(ext, ACTIVITY_KEY, Value::Bool(true))
+}
+
 /// `ext` with `ext.twr.`[`ROUTINE_KEY`] `null`, every other key kept: an update that is no
 /// routine one, whatever its words (a client tells an older hub's updates by them).
 fn not_routine(ext: Option<JsonMap>) -> Option<JsonMap> {
@@ -31,13 +36,18 @@ fn not_routine(ext: Option<JsonMap>) -> Option<JsonMap> {
 
 /// `ext` with `ext.twr.`[`ROUTINE_KEY`] set to `value` ([`routine`], [`not_routine`]).
 fn mark(ext: Option<JsonMap>, value: Value) -> Option<JsonMap> {
+    set(ext, ROUTINE_KEY, value)
+}
+
+/// `ext` with `ext.twr.<key>` set to `value` (a `twr` that is no object is replaced).
+fn set(ext: Option<JsonMap>, key: &str, value: Value) -> Option<JsonMap> {
     let mut ext = ext.unwrap_or_default();
     let twr = ext.entry("twr").or_insert_with(|| json!({}));
     if !twr.is_object() {
         *twr = json!({});
     }
     if let Some(t) = twr.as_object_mut() {
-        t.insert(ROUTINE_KEY.into(), value);
+        t.insert(key.into(), value);
     }
     Some(ext)
 }
@@ -64,6 +74,7 @@ fn may_update(body: &EventBody) -> bool {
             | EventBody::ConversationUpdate(_)
             | EventBody::AttentionResolved(_)
             | EventBody::ThreadDeleted(_)
+            | EventBody::ThreadLanded(_)
     )
 }
 
@@ -88,10 +99,7 @@ fn hung_closed_text(name: &str, p: &AttentionResolved, turn_ended: bool) -> Stri
         None if went_on(&p.ext) => "closed: its runtime went on".to_string(),
         None => "closed".to_string(),
     };
-    format!(
-        "{name}'s seems-hung card {} {how}; it is no longer a current alarm.",
-        p.attn_id
-    )
+    format!("{name}'s seems-hung card {how}; it is no longer a current alarm.")
 }
 
 /// The orchestrator's line when worker `v` starts loop `p` (`hub::loops`): what it runs on,
@@ -274,19 +282,18 @@ impl Core {
                 {
                     (
                         format!(
-                            "{} waits for the user to choose its loop's settings (setup card {}): {}",
+                            "{} waits for the user to choose its loop's settings: {}",
                             v.name,
-                            p.attn_id,
                             cut(&p.summary, 600)
                         ),
                         Some(e.thread.clone()),
-                        twr_ext_map(json!({"attn_id": p.attn_id})),
+                        activity(twr_ext_map(json!({"attn_id": p.attn_id}))),
                     )
                 }
                 (EventBody::LoopStarted(p), Some(v)) => (
                     loop_started_text(v, p),
                     Some(e.thread.clone()),
-                    twr_ext_map(json!({"loop": p.id})),
+                    activity(twr_ext_map(json!({"loop": p.id}))),
                 ),
                 (EventBody::AttentionResolved(p), Some(v)) if self.loop_card(&p.attn_id) => {
                     let outcome = p.answer.as_ref().map_or_else(
@@ -294,9 +301,9 @@ impl Core {
                         |a| format!("answered: {}", cut(&a.decision, 80)),
                     );
                     (
-                        format!("{}'s loop setup card {} {outcome}.", v.name, p.attn_id),
+                        format!("{}'s loop setup card {outcome}.", v.name),
                         Some(e.thread.clone()),
-                        twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true})),
+                        activity(twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true}))),
                     )
                 }
                 // A stuck loop's item: the user's to answer; not routine.
@@ -305,10 +312,9 @@ impl Core {
                 {
                     (
                         format!(
-                            "{} waits for the user: {} (stuck item {}: resume or stop)",
+                            "{} waits for the user: {} (resume or stop)",
                             v.name,
-                            cut(&p.summary, 600),
-                            p.attn_id
+                            cut(&p.summary, 600)
                         ),
                         Some(e.thread.clone()),
                         not_routine(twr_ext_map(json!({"attn_id": p.attn_id}))),
@@ -320,9 +326,9 @@ impl Core {
                         |a| format!("answered: {}", cut(&a.decision, 80)),
                     );
                     (
-                        format!("{}'s stuck loop item {} {outcome}.", v.name, p.attn_id),
+                        format!("{}'s stuck loop {outcome}.", v.name),
                         Some(e.thread.clone()),
-                        twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true})),
+                        activity(twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true}))),
                     )
                 }
                 // A loop's rounds and phases: routine; a failed round and its end not.
@@ -402,9 +408,7 @@ impl Core {
                         routine(twr_ext_map(json!({"loop": p.id})), ROUTINE_LOOP),
                     )
                 }
-                (EventBody::LoopControl(p), Some(v))
-                    if p.by != twr_core::loops::ControlBy::Hub =>
-                {
+                (EventBody::LoopControl(p), Some(v)) if p.by != twr_core::loops::ControlBy::Hub => {
                     (
                         format!(
                             "{}'s {loop_words}: {} by {}",
@@ -445,10 +449,13 @@ impl Core {
                     } else {
                         super::loops::outcome_words(kind, p.outcome, rounds)
                     };
+                    let words = super::loops::with_open_risks(words, &p.open_risks);
                     (
                         format!("{}: {words}{why}", v.name),
                         Some(e.thread.clone()),
-                        not_routine(twr_ext_map(json!({"loop": p.id, "outcome": p.outcome}))),
+                        not_routine(twr_ext_map(json!({
+                            "loop": p.id, "outcome": p.outcome, "open_risks": p.open_risks,
+                        }))),
                     )
                 }
                 // A loop's turn's report: routine but for the loop's last one, which is the
@@ -577,9 +584,9 @@ impl Core {
                         .as_ref()
                         .map(|l| (l.reviewer.model.clone(), l.plan.audit_effort.clone()))
                         .unwrap_or_default();
-                    let retried = prev_loop.as_ref().is_some_and(|l| {
-                        l.audits.iter().any(|a| a.rule == p.rule && a.retried)
-                    });
+                    let retried = prev_loop
+                        .as_ref()
+                        .is_some_and(|l| l.audits.iter().any(|a| a.rule == p.rule && a.retried));
                     let text = if p.failed {
                         format!(
                             "{}: sweep audit {audit} ({}) · {model} {effort} failed{}: {}",
@@ -610,16 +617,19 @@ impl Core {
                         ),
                     )
                 }
-                (EventBody::LoopFindings(_)
-                | EventBody::LoopRules(_)
-                | EventBody::LoopAudit(_)
-                | EventBody::LoopTransition(_)
-                | EventBody::LoopPhase(_)
-                | EventBody::LoopControl(_)
-                | EventBody::LoopPlan(_)
-                | EventBody::LoopImplemented(_)
-                | EventBody::LoopCommit(_)
-                | EventBody::LoopEnded(_), _) => continue,
+                (
+                    EventBody::LoopFindings(_)
+                    | EventBody::LoopRules(_)
+                    | EventBody::LoopAudit(_)
+                    | EventBody::LoopTransition(_)
+                    | EventBody::LoopPhase(_)
+                    | EventBody::LoopControl(_)
+                    | EventBody::LoopPlan(_)
+                    | EventBody::LoopImplemented(_)
+                    | EventBody::LoopCommit(_)
+                    | EventBody::LoopEnded(_),
+                    _,
+                ) => continue,
                 (EventBody::AttentionRaised(p), Some(v)) => (
                     format!(
                         "{} {}: {}",
@@ -635,7 +645,12 @@ impl Core {
                         cut(&p.summary, 600)
                     ),
                     Some(e.thread.clone()),
-                    twr_ext_map(json!({"attn_id": p.attn_id})),
+                    // (A failure stays in full once its card is closed.)
+                    if p.reason == AttentionReason::Error || is_hung_card(&p.ext) {
+                        not_routine(twr_ext_map(json!({"attn_id": p.attn_id})))
+                    } else {
+                        activity(twr_ext_map(json!({"attn_id": p.attn_id})))
+                    },
                 ),
                 // The report of a turn that saw no run repeats one already said (`hub::wake`).
                 (EventBody::ReportReady(p), Some(_)) if super::wake::no_run_of(p).is_some() => {
@@ -711,7 +726,7 @@ impl Core {
                 (EventBody::AttentionResolved(p), Some(v)) if self.hung_card(&p.attn_id) => (
                     hung_closed_text(&v.name, p, ended(events, &e.thread)),
                     Some(e.thread.clone()),
-                    twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true})),
+                    activity(twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true}))),
                 ),
                 (EventBody::AttentionResolved(p), Some(v))
                     if self
@@ -724,9 +739,9 @@ impl Core {
                         |a| format!("answered: {}", cut(&a.decision, 600)),
                     );
                     (
-                        format!("{} request {} {outcome}.", v.name, p.attn_id),
+                        format!("{}'s request {outcome}.", v.name),
                         Some(e.thread.clone()),
-                        twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true})),
+                        activity(twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true}))),
                     )
                 }
                 // A delete card's outcome (`hub::delete`): never routine, whoever asked for
@@ -744,11 +759,48 @@ impl Core {
                     (
                         text,
                         None,
-                        not_routine(twr_ext_map(
-                            json!({"attn_id": p.attn_id, "resolved": true}),
-                        )),
+                        not_routine(twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true}))),
                     )
                 }
+                // A land card's outcome (`hub::land`): what did not land; what did is told by
+                // its `thread.landed`.
+                (EventBody::AttentionResolved(p), _)
+                    if e.thread == HUB_THREAD && self.land.cards.contains_key(&p.attn_id) =>
+                {
+                    let Some(text) = self
+                        .land
+                        .cards
+                        .get(&p.attn_id)
+                        .and_then(|card| super::land::outcome_text(&p.attn_id, card, p))
+                    else {
+                        continue;
+                    };
+                    (
+                        text,
+                        None,
+                        not_routine(twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true}))),
+                    )
+                }
+                // A thread's work landed on its base (`hub::land`).
+                (EventBody::ThreadLanded(p), Some(v)) => (
+                    twr_core::land::landed_line(
+                        &v.name,
+                        &p.base,
+                        &p.commit,
+                        p.commit_count,
+                        p.files,
+                    ),
+                    Some(e.thread.clone()),
+                    not_routine(twr_ext_map(json!({"outcome": {
+                        "kind": "landed",
+                        "thread": e.thread,
+                        "name": v.name,
+                        "base": p.base,
+                        "commit": p.commit,
+                        "commit_count": p.commit_count,
+                        "files": p.files,
+                    }}))),
+                ),
                 (EventBody::AttentionResolved(p), _)
                     if e.thread == HUB_THREAD
                         && (self.hub_cards.contains_key(&p.attn_id)
@@ -791,9 +843,8 @@ impl Core {
                 // delete card did, thread by thread.
                 (EventBody::ThreadDeleted(p), Some(_)) => (
                     format!(
-                        "{} (thread_id={}) was deleted{}",
+                        "{} was deleted{}",
                         p.name,
-                        e.thread,
                         match (&p.trash, &p.worktree_left) {
                             (_, Some(left)) => format!(
                                 "; part of its worktree stayed at {left} for the user to look at."
@@ -803,7 +854,7 @@ impl Core {
                         }
                     ),
                     Some(e.thread.clone()),
-                    not_routine(None),
+                    not_routine(twr_ext_map(json!({"thread_deleted": e.thread}))),
                 ),
                 _ => continue,
             };
@@ -851,7 +902,7 @@ impl Core {
                     body: EventBody::ConversationUpdate(ConversationUpdate {
                         text: hung_closed_text(&v.name, p, ended(batch, &e.thread)),
                         about_thread: Some(e.thread.clone()),
-                        ext: twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true})),
+                        ext: activity(twr_ext_map(json!({"attn_id": p.attn_id, "resolved": true}))),
                         ..Default::default()
                     }),
                     raw: None,
@@ -929,7 +980,18 @@ impl Core {
                             .unwrap_or(e.seq);
                         (cut(notice, 2500), format!(" Full background notice: read_transcript thread={thread} seq={seq}."))
                     }
-                    None => (cut(&p.text, 3000), String::new()),
+                    // The ids the text leaves out: the orchestrator's tools take them, and a
+                    // deleted thread's name may be another thread's now.
+                    None => (
+                        cut(&p.text, 3000),
+                        [("attn_id", "attn_id"), ("thread_deleted", "thread_id")]
+                            .iter()
+                            .filter_map(|(key, name)| {
+                                let id = twr_ext(&p.ext)?.get(*key)?.as_str()?;
+                                Some(format!(" ({name}={id})"))
+                            })
+                            .collect(),
+                    ),
                 };
                 let mut line = serde_json::to_string(&format!("{fact}{hint}"))?;
                 while line.len() > 3500 {
@@ -970,14 +1032,24 @@ impl Core {
                         .is_some_and(|v| !v.is_orchestrator())
             })
             .collect::<Vec<_>>();
-        if questions.is_empty() && lines.is_empty() {
+        // So do the open requests: each is the orchestrator's to close (`hub::requests`).
+        let requests = self.request_lines();
+        if questions.is_empty() && lines.is_empty() && requests.is_empty() {
             return Ok(String::new());
         }
-        let mut pending = vec![serde_json::to_string(&format!(
+        let mut pending = Vec::new();
+        if !requests.is_empty() {
+            pending.push(serde_json::to_string(&format!(
+                "Open requests, yours to close with close_request once their work is finished: {}.",
+                requests.join("; ")
+            ))?);
+        }
+        let first = serde_json::to_string(&format!(
             "Current open worker questions: {}. These require user answers, not autonomous approval.",
             questions.len()
-        ))?];
-        let mut bytes = pending[0].len();
+        ))?;
+        let mut bytes = first.len();
+        pending.push(first);
         for (n, item) in questions.iter().enumerate() {
             let line = serde_json::to_string(&json!({
                 "status": "open_question",
@@ -1276,7 +1348,7 @@ mod tests {
         assert_eq!(
             loop_started_text(&v, &p),
             "api started a review loop: high · implementer claude-opus-5-5 high (the thread's \
-             own) · reviewer codex gpt-6.1-sol (saved settings; /review --setup changes them)"
+             own) · reviewer codex gpt-6.3-astra (saved settings; /review --setup changes them)"
         );
         p.settings_of = Some(SettingsOf::Project);
         p.overrides = Overrides {
@@ -1289,7 +1361,7 @@ mod tests {
         assert_eq!(
             loop_started_text(&v, &p),
             "api started a review loop: high · implementer claude-sonnet-5-5 · reviewer codex \
-             gpt-6.1-sol (api's settings; /review --setup changes them; this run only: profile high)"
+             gpt-6.3-astra (api's settings; /review --setup changes them; this run only: profile high)"
         );
         p.settings_from = SettingsSource::SetupItem;
         assert!(loop_started_text(&v, &p).ends_with(

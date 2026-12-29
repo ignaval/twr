@@ -50,8 +50,8 @@ use twr_core::reduce::{AttentionStack, Registry};
 use twr_core::usage::UsageView;
 
 use super::{
-    activity, after, delete, disk, hook, idle_compact, loops, orch, proposal, route, stall, trash,
-    wake, Core, HubState, Inner, ThreadRt,
+    activity, after, delete, disk, hook, idle_compact, land, loops, orch, proposal, route, stall,
+    trash, wake, Core, HubState, Inner, ThreadRt,
 };
 use crate::store::{self, CheckpointMeta, NewCheckpoint, Store};
 
@@ -112,6 +112,7 @@ pub(super) struct FoldSnapshot {
     hub_questions: HashMap<String, route::PendingRoute>,
     hub_cards: HashMap<String, proposal::Proposal>,
     delete_cards: HashMap<String, delete::DeleteCard>,
+    land: land::LandState,
     loops: loops::LoopsState,
     disk: disk::DiskState,
     /// The notification hook's policy (`None` without `[notify] command`).
@@ -190,6 +191,7 @@ impl Core {
             hub_questions,
             hub_cards,
             delete_cards,
+            land,
             loops,
             disk,
             // Memory only: jobs never outlive their hub (`hub::jobs`).
@@ -255,6 +257,7 @@ impl Core {
             hub_questions,
             hub_cards,
             delete_cards,
+            land,
             loops,
             disk,
             hook: hook.map(|f| f.policy),
@@ -302,6 +305,7 @@ impl Core {
             hub_questions,
             hub_cards,
             delete_cards,
+            land,
             loops,
             disk,
             hook,
@@ -337,6 +341,7 @@ impl Core {
         core.hub_questions = hub_questions;
         core.hub_cards = hub_cards;
         core.delete_cards = delete_cards;
+        core.land = land;
         core.loops = loops;
         core.disk = disk;
         if let (Some(feed), Some(policy)) = (core.hook.as_mut(), hook) {
@@ -913,6 +918,7 @@ pub(super) mod tests {
             .collect();
         let rest = [
             core.orch.skipped_set(),
+            core.land.skipped_set(),
             core.disk.skipped_set(),
             core.wake.skipped_set(),
         ];
@@ -963,6 +969,7 @@ pub(super) mod tests {
             hub_questions,
             hub_cards,
             delete_cards,
+            land,
             loops,
             disk,
             hook,
@@ -1024,6 +1031,9 @@ pub(super) mod tests {
         }
         if *delete_cards != b.delete_cards {
             out.push("delete_cards");
+        }
+        if *land != b.land {
+            out.push("land");
         }
         if *loops != b.loops {
             out.push("loops");
@@ -1759,6 +1769,31 @@ pub(super) mod tests {
             if let EventBody::AttentionRaised(p) = b {
                 p.ext = twr(json!({"disk": {"box": "local",
                     "threads": [{"thread": "t-w1", "lifecycle": 1}]}}));
+            }
+        });
+        // A thread landed, and an open land card.
+        l.ev(
+            "t-w3",
+            USER(),
+            EventBody::ThreadLanded(ThreadLanded {
+                branch: "twr/w3".into(),
+                base: "main".into(),
+                commit: "c2".into(),
+                previous: "c1".into(),
+                commit_count: 1,
+                files: 1,
+                by: "user".into(),
+                attn_id: "l0".into(),
+                ..Default::default()
+            }),
+        );
+        l.with(HUB_THREAD, hub.clone(), |s| {
+            s.raise("l1", AttentionReason::Question)
+        });
+        l.edit(|b| {
+            if let EventBody::AttentionRaised(p) = b {
+                p.ext = twr(json!({"land": {"by": "user", "threads": [{"thread": "t-w1",
+                    "name": "w1", "branch": "twr/w1", "base": "main", "tip": "a", "base_tip": "b"}]}}));
             }
         });
         // w2: a turn that stalls (and goes on), a hung-turn card the user answers, an error,
@@ -2884,8 +2919,10 @@ struct NotSerialized {
         for s in states {
             for (k, v) in s.as_object().unwrap() {
                 // One level down for the containers of several things.
-                if let ("orch" | "disk" | "after" | "wake" | "hung" | "registry", Some(m)) =
-                    (k.as_str(), v.as_object())
+                if let (
+                    "orch" | "land" | "disk" | "after" | "wake" | "hung" | "registry",
+                    Some(m),
+                ) = (k.as_str(), v.as_object())
                 {
                     for (k2, v2) in m {
                         if !empty(v2) {
@@ -2960,6 +2997,7 @@ struct NotSerialized {
             "hub_questions",
             "hub_cards",
             "delete_cards",
+            "land.cards",
             "loops",
             "disk.cards",
             "hook",

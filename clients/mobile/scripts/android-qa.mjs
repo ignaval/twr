@@ -81,7 +81,7 @@ const token = join(fixture, "test-user-token");
 writeFileSync(token, randomUUID(), { mode: 0o600 });
 writeFileSync(
   join(fixture, "config.toml"),
-  `default_runtime = "fake"\n[projects.demo]\nrepo = ${JSON.stringify(repo)}\n[projects.plain]\nrepo = ${JSON.stringify(plain)}\n[orchestrator]\nruntime = "fake"\nautostart = false\naccess = "limited"\n[tui]\nsuggest = false\nsummaries = false\n`,
+  `default_runtime = "fake"\n[projects.demo]\nrepo = ${JSON.stringify(repo)}\n[projects.plain]\nrepo = ${JSON.stringify(plain)}\n[orchestrator]\nruntime = "fake"\nautostart = false\naccess = "limited"\n[loops]\nreviewer = "codex/gpt-6.3-astra"\n[tui]\nsuggest = false\nsummaries = false\n`,
   { mode: 0o600 },
 );
 // A fake reviewer and loop templates, for the review-loop QA (loop-qa.mjs).
@@ -454,7 +454,7 @@ try {
     assert(gateway.exitCode === null, stderr);
     await new Promise((r) => setTimeout(r, 200));
   }
-  const code = stdout.match(/Pairing code[^:]+: (\w+)/)?.[1];
+  const code = stdout.match(/Pairing code[^:]+: ([\w-]+)/)?.[1];
   assert(code, "Gateway should provide a one-use pairing code: " + stderr);
   const forwardSocket = (socket, initial) => {
     const upstream = connectTCP(gatewayPort, "127.0.0.1");
@@ -761,20 +761,31 @@ try {
     mimeType: "text/plain",
     buffer: Buffer.from("ANDROID_FILE_UPLOAD_OK"),
   });
-  await expect
-    .poll(() => input.inputValue(), { timeout: 20000 })
-    .toContain(".twr-uploads/");
-  const uploaded = (await input.inputValue()).trim().split("\n").at(-1);
-  assert.equal(readFileSync(uploaded, "utf8"), "ANDROID_FILE_UPLOAD_OK");
+  // The file is a chip on the message box, never its path in the draft.
+  const chip = page
+    .locator(".composer .attachment-chip")
+    .filter({ hasText: "qa-attachment.txt" });
+  await expect(chip).toHaveAttribute("data-phase", "ready", { timeout: 20000 });
+  assert.equal(await input.inputValue(), "");
   const thread = await page.evaluate(() =>
     window.twr.rpc("thread.get", { thread: "android-worker" }),
+  );
+  const uploads = join(thread.worktree, ".twr-uploads");
+  const uploaded = readdirSync(uploads, { recursive: true })
+    .map(String)
+    .filter((path) => path.endsWith("qa-attachment.txt"));
+  assert.equal(uploaded.length, 1);
+  assert.equal(
+    readFileSync(join(uploads, uploaded[0]), "utf8"),
+    "ANDROID_FILE_UPLOAD_OK",
   );
   assert(
     !execFileSync("git", ["-C", thread.worktree, "status", "--porcelain"], {
       encoding: "utf8",
     }).includes(".twr-uploads"),
   );
-  await input.fill("");
+  await chip.locator(".attachment-remove").click();
+  await expect(chip).toHaveCount(0);
   console.log(
     "PASS: native file picker upload, checksum, working-directory placement and git exclusion",
   );
@@ -1578,9 +1589,9 @@ try {
     await page
       .getByRole("button", { name: "Test notification", exact: true })
       .click();
-    await expect(page.getByRole("status")).toContainText(
-      "Local notification sent.",
-    );
+    await expect(
+      page.getByRole("status").filter({ hasText: "Local notification sent." }),
+    ).toBeVisible();
     await expect
       .poll(() =>
         page.evaluate(async () => {
@@ -1889,7 +1900,7 @@ try {
       ["--pair", "--pair-only", "--binary-dir", bin],
       { env, encoding: "utf8" },
     );
-    const limitedCode = pairOutput.match(/Pairing code[^:]+: (\w+)/)?.[1];
+    const limitedCode = pairOutput.match(/Pairing code[^:]+: ([\w-]+)/)?.[1];
     assert(limitedCode);
     const duplicate = await page.evaluate(
       async ({ port, code }) => {
@@ -1940,6 +1951,8 @@ try {
     await page
       .getByRole("button", { name: "Pair and connect", exact: true })
       .click();
+    // Paired: the app's own header is what the next step looks in.
+    await expect(page.locator(".topbar")).toBeVisible({ timeout: 30000 });
     await expect(await shellAction(page)).toBeDisabled();
     await closeHeaderActions(page);
     await phoneGo();
@@ -2073,6 +2086,9 @@ try {
       }
     if (!surfacesOnly)
       console.log("PASS: review loops on a read-only Android device");
+    // The loops' last look leaves a thread's peek open, over a page that answers nothing.
+    const peekClose = page.locator("#twr-inspector [data-drawer-close]");
+    if (await peekClose.isVisible()) await peekClose.click();
     const stopped = new Promise((resolve) => fixtureHub.once("exit", resolve));
     fixtureHub.kill("SIGTERM");
     await stopped;

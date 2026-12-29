@@ -42,7 +42,7 @@ import {
   endedWords,
   hasSubagents,
   implementedWords,
-  outcomeWords,
+  outcomeWithRisks,
   kindWords,
   reportView,
   matchingPreset,
@@ -552,7 +552,7 @@ export function LoopsSection({
             <div className="loop-last">
               <p className="muted">
                 Last {kindWords(last.kind, last.once)}:{" "}
-                {outcomeWords(last.outcome)}
+                {outcomeWithRisks(last.outcome, last.open_risks)}
               </p>
               {last.kind === "implement" || last.commits?.length ? (
                 <Commits
@@ -1080,7 +1080,9 @@ function LoopProgress({
                           <p>{f.problem}</p>
                           {verdict && (
                             <p className="loop-verdict">
-                              {verdict.verdict}
+                              {verdict.open_risk
+                                ? "left open"
+                                : verdict.verdict}
                               {verdict.class ? ` · ${verdict.class}` : ""}
                               {verdict.rule ? ` · ${verdict.rule}` : ""}
                               {verdict.of ? ` · of ${verdict.of}` : ""}
@@ -1398,13 +1400,13 @@ function SetupCardBody({
     item,
     kind === "implement" && task !== undefined && !item.incomplete,
   );
-  const settle = async (answer: string) => {
+  const settle = async (answer: string, button: Element) => {
     if (
       pending.current ||
       sent ||
       !canRespond(item, busy) ||
       !mayAnswer({
-        arming: arming.state(),
+        arming: arming.state(button),
         now: performance.now(),
         busy,
         sent,
@@ -1542,7 +1544,9 @@ function SetupCardBody({
                 disabled={locked || option.disabled}
                 aria-disabled={waiting || undefined}
                 title={option.why}
-                onClick={() => void settle(option.answer)}
+                onClick={(event) =>
+                  void settle(option.answer, event.currentTarget)
+                }
               >
                 {option.label}
               </button>

@@ -11,8 +11,11 @@ For each finding:
   (a rule this loop had not met yet), known-site (one more site of a rule already met) or
   follow-on (a defect in one of this loop's own fixes); and name its rule, a short name
   such as identity-gating.
-- Not a defect, or intended: dismiss it with a one-line reason. It goes into the ledger
-  ({{ledger_path}}).
+- Not a defect, or intended: dismiss it with a one-line reason and `"open_risk": false`. It
+  goes into the ledger ({{ledger_path}}).
+- A real defect you leave unfixed (out of scope, pre-existing, deferred, won't fix): dismiss it
+  with its reason and `"open_risk": true`. The loop's ending names it to the user as an open
+  risk. Never pass a real defect off as no defect.
 - Already in the ledger: mark it a duplicate of that entry (L1, L2, ...).
 
 Fix any confirmed regression from this work, including one found by the scope checks.
@@ -32,12 +35,13 @@ this (without the indentation):
     ```twr-triage
     {"items": [
       {"id": "m3.1", "verdict": "fixed", "class": "new-class", "rule": "identity-gating"},
-      {"id": "m3.2", "verdict": "dismissed", "reason": "the retry is idempotent"},
-      {"id": "m3.3", "verdict": "duplicate", "of": "L4"}
+      {"id": "m3.2", "verdict": "dismissed", "reason": "the retry is idempotent", "open_risk": false},
+      {"id": "m3.3", "verdict": "dismissed", "reason": "pre-existing, out of scope", "open_risk": true},
+      {"id": "m3.4", "verdict": "duplicate", "of": "L4"}
      ],
      "gates": {"ran": ["cargo test --workspace"], "result": "pass"}}
     ```
 
-Every finding needs one item; a dismissed one its reason; a duplicate the ledger entry it
-repeats; a fixed one its class. gates.result must be "pass": the loop goes on from green
+Every finding needs one item; a dismissed one its reason and open_risk; a duplicate the ledger
+entry it repeats; a fixed one its class. gates.result must be "pass": the loop goes on from green
 only. The hub reads only that block of your final message, never the findings above.

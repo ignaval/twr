@@ -11,6 +11,7 @@ mod loops;
 mod phone;
 mod pretty;
 mod relay;
+mod requests;
 mod runner_link;
 mod runner_update;
 mod speech;
@@ -32,6 +33,7 @@ use twr_core::client::Client;
 use twr_core::config::{BoxesFile, Config};
 use twr_core::event::{Event, DELETE_KEY, HUB_THREAD};
 use twr_core::git::human_bytes;
+use twr_core::land::{counted, short_id, LandResult, LANDED_KEY};
 use twr_core::paths::{check_socket_path, sh_word, Paths, DEFAULT_WORKSPACE, WORKSPACE_ENV};
 use twr_core::proto::{codes, RpcError, StreamItem};
 use twr_hub::HubOptions;
@@ -190,9 +192,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: OrchestratorCmd,
     },
-    /// Say something: the hub routes it (a thread named with `@thread` / `on thread,`, the
-    /// only thread, `new <project>: ...`, else the orchestrator, else it asks you which
-    /// thread). It never answers a permission or question (it cannot tell which ones you had
+    /// Say something: the hub routes it (a thread named with `@thread` / `on thread,`,
+    /// `new <project>: ...`, else the orchestrator; with no orchestrator, your only thread, or
+    /// it asks you which one). It never answers a permission or question (it cannot tell which ones you had
     /// seen): a message that looks like an answer while one is pending is not sent, and the
     /// pending items are listed; answer those with `twr respond`.
     Say {
@@ -421,10 +423,27 @@ enum Cmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+    /// Land threads: merge each one's branch into its base, the local branch it was made from
+    /// (or its project's `base`). The hub checks each branch, raises one land card for them,
+    /// and nothing is merged until you confirm it: on a terminal this asks y/N (n answers
+    /// Cancel; an empty reply leaves the card open); without one the card waits for `twr
+    /// respond` or the TUI. Once confirmed, the threads land in the order given: a
+    /// fast-forward where possible, else a merge commit, only ever without conflicts. The
+    /// base's checkout moves along when it has no changes of its own. Nothing is pushed.
+    Land {
+        /// Thread ids, names, aliases or unique prefixes (1 to 8).
+        #[arg(required = true, num_args = 1..)]
+        threads: Vec<String>,
+    },
     /// List, purge or restore deleted threads in the trash.
     Trash {
         #[command(subcommand)]
         cmd: TrashCmd,
+    },
+    /// What you asked the orchestrator for, each tracked to its ending.
+    Request {
+        #[command(subcommand)]
+        cmd: requests::RequestCmd,
     },
     /// The hub's log: its size, and moving old agent events out of it (`[log]`).
     Log {
@@ -2830,10 +2849,16 @@ async fn run_simple(cmd: Cmd, paths: Paths, socket: PathBuf) -> anyhow::Result<(
             let mut ask = ask_on_stderr;
             delete(&socket, &threads, consent(yes, &mut ask)).await
         }
+        Cmd::Land { threads } => {
+            // Only a terminal can confirm: there is no --yes.
+            let mut ask = ask_on_stderr;
+            land(&socket, &threads, consent(false, &mut ask)).await
+        }
         Cmd::Trash {
             cmd: TrashCmd::List { json },
         } => trash_list(&socket, json).await,
         Cmd::Job { cmd } => job_cmd(&socket, cmd).await,
+        Cmd::Request { cmd } => requests::run(&socket, cmd).await,
         Cmd::Log {
             cmd: LogCmd::Checkpoint { all, json },
         } => log_checkpoint(&paths, all, json).await,
@@ -6318,7 +6343,8 @@ async fn respond(
     {
         outln!("nothing deleted: {}", str_of(why));
     }
-    Ok(())
+    // A land card: what landed, and what did not.
+    print_landed(&ev)
 }
 
 // --- delete ------------------------------------------------------------------------------------
@@ -6672,6 +6698,101 @@ async fn delete(socket: &Path, threads: &[String], consent: Consent<'_>) -> anyh
         bail!("{}", failures.join("\n"));
     }
     Ok(())
+}
+
+// --- land --------------------------------------------------------------------------------------
+
+/// The reply to the land card of `names`: on a terminal `y`/`yes` lands (`Some(true)`),
+/// `n`/`no` cancels (`Some(false)`), and anything else leaves the card open, as does no
+/// terminal.
+fn land_reply(names: &str, consent: Consent<'_>) -> anyhow::Result<Option<bool>> {
+    let Consent::Ask(ask) = consent else {
+        return Ok(None);
+    };
+    let reply = ask(&format!("Land {names}? [y/N] "))?;
+    Ok(match reply.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Some(true),
+        "n" | "no" => Some(false),
+        _ => None,
+    })
+}
+
+/// What the answer `ev` (an `attention.resolved`) to a land card landed, a line each, and why
+/// the others did not land; both empty for any other item's.
+fn landed_lines(ev: &Value) -> (Vec<String>, Vec<String>) {
+    let r: LandResult =
+        serde_json::from_value(ev["data"]["ext"]["twr"][LANDED_KEY].clone()).unwrap_or_default();
+    let landed = r.landed.iter().map(|l| {
+        format!(
+            "landed {} on {}: {} ({})",
+            l.name,
+            l.base,
+            counted(l.commit_count, "commit"),
+            short_id(&l.commit)
+        )
+    });
+    let refused = r
+        .refused
+        .iter()
+        .map(|x| format!("{} did not land: {}", x.name, x.why));
+    (landed.collect(), refused.collect())
+}
+
+/// Prints what `ev` landed ([`landed_lines`]); fails with what did not land, if anything.
+fn print_landed(ev: &Value) -> anyhow::Result<()> {
+    let (landed, refused) = landed_lines(ev);
+    for l in landed {
+        outln!("{l}");
+    }
+    if !refused.is_empty() {
+        bail!("{}", refused.join("\n"));
+    }
+    Ok(())
+}
+
+/// `twr land`: raises (or finds) the land card of `threads`, prints what it lands, answers it
+/// as `consent` allows ([`land_reply`]) and, once it answered Land, prints what landed and
+/// fails with what did not.
+async fn land(socket: &Path, threads: &[String], consent: Consent<'_>) -> anyhow::Result<()> {
+    let mut c = connect(socket).await?;
+    let r = c.call("thread.land", json!({ "threads": threads })).await?;
+    let names: Vec<String> = r["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| str_of(&t["name"]).to_string())
+        .collect();
+    let names = names_text(&names);
+    let card = &r["card"];
+    let id = revisioned_id(card);
+    if r["existing"].as_bool() == Some(true) {
+        outln!("a land card for {names} was already open ({id})");
+    }
+    outln!("{}", str_of(&card["summary"]));
+    std::io::stdout().flush()?;
+    let Some(land) = land_reply(&names, consent)? else {
+        outln!(
+            "not landed: the card stays open until you answer it (`twr{w} respond {id} {LAND}`, \
+             or {CANCEL}), or on the TUI",
+            LAND = twr_hub::hub::LAND_OPTION,
+            CANCEL = twr_hub::hub::LAND_CANCEL,
+            w = workspace_hint()
+        );
+        return Ok(());
+    };
+    let answer = match land {
+        true => twr_hub::hub::LAND_OPTION,
+        false => twr_hub::hub::LAND_CANCEL,
+    };
+    let mut params = json!({ "attn_id": card["attn_id"], "answer": answer });
+    if let Some(r) = card["revision"].as_u64().filter(|r| *r > 0) {
+        params["revision"] = json!(r);
+    }
+    let ev = c.call("attention.respond", params).await?;
+    if !land {
+        outln!("nothing landed (answered {answer})");
+    }
+    print_landed(&ev)
 }
 
 // --- trash -------------------------------------------------------------------------------------
@@ -9483,7 +9604,7 @@ async fn remove_workspace_deferring(
         let w = twr_core::paths::sh_word(&name);
         anyhow!("the hub of workspace {name} is running: stop it first with `twr -w {w} hub stop`")
     };
-    if probe_hub(&socket).await? != Probe::Absent {
+    if probe_hub_settled(&socket).await? != Probe::Absent {
         return Err(running());
     }
     // The rest blocks (locks, the log read, the deletion): off the async workers. The
@@ -10139,6 +10260,8 @@ async fn probe_hub(socket: &Path) -> anyhow::Result<Probe> {
         Ok(c) => c,
         Err(e) if nothing_listens(&e) => return Ok(Probe::Absent),
         Err(e) if backlog_full(&e) => return Ok(Probe::Busy),
+        // Closed on us before its owner could be read.
+        Err(e) if e.is::<twr_core::client::HubClosed>() => return Ok(Probe::Busy),
         Err(e) => return Err(e),
     };
     Ok(
@@ -10148,6 +10271,23 @@ async fn probe_hub(socket: &Path) -> anyhow::Result<Probe> {
             Ok(Err(_)) | Err(_) => Probe::Busy,
         },
     )
+}
+
+/// How long [`probe_hub_settled`] looks again at a hub that is [`Probe::Busy`].
+const PROBE_SETTLE: Duration = Duration::from_secs(2);
+
+/// [`probe_hub`], looking again for up to [`PROBE_SETTLE`] while something takes the connection
+/// and doesn't answer. A hub that was just killed leaves such a socket for a moment: a program it
+/// was starting has its files open until it runs.
+async fn probe_hub_settled(socket: &Path) -> anyhow::Result<Probe> {
+    let deadline = tokio::time::Instant::now() + PROBE_SETTLE;
+    loop {
+        let probe = probe_hub(socket).await?;
+        if probe != Probe::Busy || tokio::time::Instant::now() >= deadline {
+            return Ok(probe);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Why workspace `paths` (by id, which does not exist) can't be used, `from` saying where
@@ -13790,6 +13930,29 @@ mod tests {
             delete_reply("a", Consent::NoTerminal).unwrap(),
             DeleteReply::Open
         );
+        // Landing asks the same way, and no answer but the terminal's lands.
+        let mut ask = |q: &str| {
+            assert_eq!(q, "Land a? [y/N] ");
+            Ok("yes".to_string())
+        };
+        assert_eq!(land_reply("a", Consent::Ask(&mut ask)).unwrap(), Some(true));
+        let mut no = |_: &str| Ok("n".to_string());
+        assert_eq!(land_reply("a", Consent::Ask(&mut no)).unwrap(), Some(false));
+        let mut empty = |_: &str| Ok(String::new());
+        assert_eq!(land_reply("a", Consent::Ask(&mut empty)).unwrap(), None);
+        assert_eq!(land_reply("a", Consent::NoTerminal).unwrap(), None);
+        let ev = json!({"data": {"ext": {"twr": {"landed": {
+            "landed": [{"thread": "T1", "name": "a", "base": "main", "commit": "1a2b3c4d5e",
+                "commit_count": 1}],
+            "refused": [{"thread": "T2", "name": "b", "why": "b is working"}]}}}}});
+        assert_eq!(
+            landed_lines(&ev),
+            (
+                vec!["landed a on main: 1 commit (1a2b3c4)".to_string()],
+                vec!["b did not land: b is working".to_string()]
+            )
+        );
+        assert_eq!(landed_lines(&json!({"data": {}})), (vec![], vec![]));
         assert_eq!(
             deleted_outcome(
                 "b",
@@ -14535,6 +14698,24 @@ mod tests {
         let sock2 = dir.path().join("hub2.sock");
         slow_hub(&sock2, Duration::ZERO);
         assert_eq!(probe_hub(&sock2).await.unwrap(), Probe::Answers);
+    }
+
+    /// What a killed hub leaves for a moment (its socket, open in a program it was starting) is
+    /// looked at again; a hub that stays busy is one.
+    #[tokio::test]
+    async fn a_socket_that_goes_away_is_no_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hub.sock");
+        let left = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let gone = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(left);
+        });
+        assert_eq!(probe_hub_settled(&sock).await.unwrap(), Probe::Absent);
+        gone.join().unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        slow_hub(&sock, Duration::from_secs(60));
+        assert_eq!(probe_hub_settled(&sock).await.unwrap(), Probe::Busy);
     }
 
     /// Only a socket nothing listens on counts as no hub. One that can't be used for another

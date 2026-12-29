@@ -87,6 +87,7 @@ fn runner_emits(body: &EventBody) -> bool {
         | EventBody::ProjectRead(_)
         | EventBody::WorktreeDisk(_)
         | EventBody::WorktreeTrimmed(_)
+        | EventBody::ThreadLanded(_)
         | EventBody::Unknown { .. } => false,
     }
 }

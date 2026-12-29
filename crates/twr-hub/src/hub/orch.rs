@@ -151,6 +151,7 @@ use twr_core::event::*;
 use twr_core::loops::LoopKind;
 use twr_core::proto::{codes, RpcError};
 use twr_core::reduce::ThreadStatus;
+use twr_core::reduce::HUB_SHUTDOWN_REASON;
 use twr_core::reduce::{AttentionItem, ThreadView};
 use twr_core::runner::new_token;
 use twr_decisions::code::command::{self, Coverage, Scene, Waiting};
@@ -158,6 +159,7 @@ use twr_decisions::{RouteContext, ThreadInfo, DELEGATE};
 
 use super::agents::RuntimeRef;
 use super::handoff::{self, Summary, SwitchOptions};
+use super::land;
 use super::lifecycle::data_dir_of;
 use super::project_read;
 use super::proposal::{PendingCard, Proposed};
@@ -501,7 +503,20 @@ struct OrchTurn {
     /// device's scopes ([`Core::relayed_for_admin`]).
     #[serde(default)]
     by: Option<String>,
+    /// The worker threads the orchestrator started in this turn: the user's message can ask for
+    /// one of them to be in another mode ("start api in auto mode"), on the confirm card only
+    /// ([`Core::mode_check`]).
+    #[serde(default, serialize_with = "twr_core::sorted::set")]
+    spawned: HashSet<String>,
 }
+
+/// How long the line of a loop setup card that closed waits for its thread to start a turn
+/// after all ([`Core::queue_unset_loop_notice`]).
+const UNSET_LOOP_HOLD: chrono::Duration = chrono::Duration::seconds(3);
+
+/// How long the line of a worker stopped in the middle of its work waits for it to start a turn
+/// after all ([`Core::queue_cut_short_notice`]).
+const CUT_SHORT_HOLD: chrono::Duration = chrono::Duration::seconds(3);
 
 /// One queued notice line.
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
@@ -522,7 +537,10 @@ pub(super) struct Notice {
     /// The watches it fires (`hub::watches`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     watches: Vec<Watch>,
-    /// It is there only for its watches: it goes when they do.
+    /// The open requests its thread works on (`hub::requests`), by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requests: Vec<String>,
+    /// It is there only for its watches and requests: it goes when they do.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     for_watches: bool,
     /// Held until then (log time), and dropped when its thread starts a turn first: a worker
@@ -548,16 +566,18 @@ impl Notice {
 
     /// The line as the orchestrator reads it, firing `watches` (its own, but those an earlier
     /// line of the same notice turn fires once): ` watch=<id> note="..."` before its
-    /// ` thread_id=`.
+    /// ` thread_id=`, and before them ` request=<id>` for each request it is about.
     fn text(&self, watches: &[&Watch]) -> String {
+        let hits: String = self
+            .requests
+            .iter()
+            .map(|r| format!(" request={r}"))
+            .chain([watch::hit_text(watches)])
+            .collect();
         let tail = self.thread.as_ref().map(|t| format!(" thread_id={t}"));
         match tail.as_deref().and_then(|t| self.line.strip_suffix(t)) {
-            Some(head) => format!(
-                "{head}{}{}",
-                watch::hit_text(watches),
-                tail.unwrap_or_default()
-            ),
-            None => format!("{}{}", self.line, watch::hit_text(watches)),
+            Some(head) => format!("{head}{hits}{}", tail.unwrap_or_default()),
+            None => format!("{}{hits}", self.line),
         }
     }
 
@@ -565,14 +585,20 @@ impl Notice {
     /// them: it goes.
     fn drop_watches(&mut self, ids: &[String]) -> bool {
         self.watches.retain(|w| !ids.contains(&w.id));
-        !(self.for_watches && self.watches.is_empty())
+        self.wanted()
+    }
+
+    /// Whether anything still wants it: false once it was there only for watches and requests
+    /// that are gone.
+    fn wanted(&self) -> bool {
+        !(self.for_watches && self.watches.is_empty() && self.requests.is_empty())
     }
 
     /// What a fresh conversation (`orchestrator reset`) keeps of it: the watches it fires were
     /// the old conversation's, so the line goes without them, or goes when it was only there
-    /// for them.
+    /// for them (the requests are the user's, and stay).
     pub(super) fn without_watches(&self) -> Option<Notice> {
-        (!self.for_watches).then(|| Notice {
+        (!self.for_watches || !self.requests.is_empty()).then(|| Notice {
             watches: Vec::new(),
             ..self.clone()
         })
@@ -1192,6 +1218,7 @@ impl OrchState {
             thread: None,
             line,
             watches: Vec::new(),
+            requests: Vec::new(),
             for_watches: false,
             idle: None,
             hold: None,
@@ -1199,14 +1226,15 @@ impl OrchState {
         self.wake = true;
     }
 
-    /// Queues a line about worker `thread` (queued by event `key`) that only fires `watches`,
-    /// held until `due`.
+    /// Queues a line about worker `thread` (queued by event `key`) that is only there for
+    /// `watches` and `requests`, held until `due`.
     pub(super) fn push_held(
         &mut self,
         thread: &str,
         key: &str,
         line: String,
         watches: Vec<Watch>,
+        requests: Vec<String>,
         due: DateTime<Utc>,
     ) {
         self.push_notice(Notice {
@@ -1216,6 +1244,7 @@ impl OrchState {
             thread: Some(thread.to_string()),
             line,
             watches,
+            requests,
             for_watches: true,
             idle: Some(due),
             hold: None,
@@ -1229,6 +1258,23 @@ impl OrchState {
         if !ids.is_empty() {
             self.notices.retain_mut(|n| n.drop_watches(ids));
         }
+    }
+
+    /// Request `id` ended: no queued line is about it any more, and a line that was only there
+    /// for it goes.
+    fn drop_request(&mut self, id: &str) {
+        self.notices.retain_mut(|n| {
+            n.requests.retain(|r| r != id);
+            n.wanted()
+        });
+    }
+
+    /// Whether a line about worker `thread` is queued that tells the orchestrator of its end: a
+    /// report's, or a held one.
+    fn has_line_of(&self, thread: &str) -> bool {
+        self.notices
+            .iter()
+            .any(|n| n.attn_id.is_none() && n.thread.as_deref() == Some(thread))
     }
 
     /// Drops the line about worker `thread` going idle, held or overdue; whether there was one.
@@ -2017,6 +2063,7 @@ impl Core {
                         Source::User(c) if user => Some(c.clone()),
                         _ => None,
                     },
+                    spawned: HashSet::new(),
                 });
                 // Everything queued went out with this turn (not with a handoff's summary
                 // request: if the switch fails, the queue is still the old orchestrator's),
@@ -2067,7 +2114,12 @@ impl Core {
             // compaction (maintenance, which reported nothing: its interim report stands), as
             // when its work ends (`queue_idle_watches` checks; a work turn's end, with its
             // report still to come, is never idle).
-            EventBody::TurnEnded(_) => self.queue_idle_watches(ev),
+            EventBody::TurnEnded(p) => {
+                self.queue_idle_watches(ev);
+                if p.result == TurnResult::Interrupted {
+                    self.queue_cut_short_notice(ev, "its turn was stopped before it finished");
+                }
+            }
             // The user took back the message of the orchestrator's turn: what it proposed for it
             // goes (no card), and its next turn is told ([`Core::taken_back_fact`]).
             EventBody::TurnWithdrawn(_) if self.is_orch(&ev.thread) => {
@@ -2101,6 +2153,30 @@ impl Core {
             }
             EventBody::ThreadCrashed(_) if self.is_orch(&ev.thread) => self.orch.end_turn(),
             EventBody::ThreadDetached(_) if self.is_orch(&ev.thread) => self.orch.wake = true,
+            // Stopped with the hub or its box, crashed (an error card says it) or handed to the
+            // user: not a stop to tell the orchestrator of ([`Core::queue_cut_short_notice`]).
+            EventBody::ThreadStopped(p)
+                if [HUB_SHUTDOWN_REASON, BOX_STOPPED_REASON].contains(
+                    &twr_ext(&p.ext)
+                        .and_then(|t| t.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                ) =>
+            {
+                self.orch.drop_idle(&ev.thread);
+            }
+            EventBody::ThreadCrashed(_) | EventBody::ThreadAttached(_) => {
+                self.orch.drop_idle(&ev.thread);
+            }
+            // (Its turn was over, and work it left running in the background goes with it.)
+            EventBody::ThreadStopped(_) | EventBody::ThreadParked(_)
+                if self
+                    .registry
+                    .get(&ev.thread)
+                    .is_some_and(|v| v.cut_short.is_some()) =>
+            {
+                self.queue_cut_short_notice(ev, "its background work was stopped with it");
+            }
             EventBody::TaskUpdated(p) if !p.running && self.is_orch(&ev.thread) => {
                 if self.registry.get(&ev.thread).is_some_and(|v| !v.has_work()) {
                     self.orch.wake = true;
@@ -2144,7 +2220,16 @@ impl Core {
                 let gseq = self.gseq;
                 self.orch.close_item(&p.attn_id, gseq);
             }
-            EventBody::ReportReady(_) | EventBody::LoopEnded(_) => self.queue_notice(ev),
+            EventBody::ReportReady(_) => self.queue_notice(ev),
+            EventBody::LoopEnded(p) => {
+                self.queue_notice(ev);
+                if p.report_path.is_none() {
+                    self.queue_cut_short_notice(ev, "its loop ended before it finished");
+                }
+            }
+            EventBody::RequestClosed(p) if ev.thread == HUB_THREAD && ev.source == Source::Hub => {
+                self.orch.drop_request(&p.id);
+            }
             // A user message queued for the orchestrator (`say`, `say {to: orchestrator}`, a
             // hub question answered with it, `thread.send`): its arrival, in log order.
             EventBody::DecisionMade(p)
@@ -2220,6 +2305,11 @@ impl Core {
                         ..ThreadLife::default()
                     },
                 );
+                if ev.source == Source::Orchestrator {
+                    if let Some(t) = &mut self.orch.turn {
+                        t.spawned.insert(ev.thread.clone());
+                    }
+                }
             }
             // A thread back from the trash is another life of it
             // ([`twr_core::reduce::ThreadView::lifecycle_seq`]): a message that arrived before
@@ -2277,7 +2367,7 @@ impl Core {
             .filter(|n| self.keep_worker_notice(n))
             .filter_map(|n| match reset {
                 true => n.without_watches(),
-                false => (!n.watches.is_empty()).then(|| n.clone()),
+                false => (!n.watches.is_empty() || !n.requests.is_empty()).then(|| n.clone()),
             })
             .collect()
     }
@@ -2292,6 +2382,99 @@ impl Core {
                 .attn_id
                 .as_ref()
                 .is_none_or(|id| self.attention.get(id).is_some())
+    }
+
+    /// Queues a notice that land card `card` closed with `p` (`hub::land`), for the open
+    /// requests its threads work on: the landing was the step they waited for, and no report
+    /// follows it.
+    pub(super) fn queue_land_notice(
+        &mut self,
+        ev: &Event,
+        p: &AttentionResolved,
+        card: &twr_core::land::LandCard,
+    ) {
+        if !self.orch_active() {
+            return;
+        }
+        let Some(text) = land::notice_line(&p.attn_id, card, p) else {
+            return;
+        };
+        let mut requests: Vec<String> = Vec::new();
+        let mut thread = None;
+        for item in &card.threads {
+            for id in self.request_ids(&item.thread) {
+                thread.get_or_insert_with(|| item.thread.clone());
+                if !requests.contains(&id) {
+                    requests.push(id);
+                }
+            }
+        }
+        let Some(thread) = thread else {
+            return;
+        };
+        self.orch.push_notice(Notice {
+            key: ev.id.clone(),
+            urgent: false,
+            attn_id: None,
+            line: format!("{text} thread_id={thread}"),
+            thread: Some(thread),
+            watches: Vec::new(),
+            requests,
+            for_watches: true,
+            idle: None,
+            hold: None,
+        });
+        self.orch.wake = true;
+    }
+
+    /// Queues a notice that worker `thread`'s loop setup card closed with no loop and no task
+    /// started, for the open requests it works on: no report follows. It goes when the thread
+    /// starts a turn first (a loop started another way closes the card too).
+    pub(super) fn queue_unset_loop_notice(&mut self, ev: &Event, thread: &str) {
+        if !self.orch_active() {
+            return;
+        }
+        let requests = self.request_ids(thread);
+        let Some(name) = self.registry.get(thread).map(|v| v.name.clone()) else {
+            return;
+        };
+        if requests.is_empty() {
+            return;
+        }
+        let line = format!("- thread={name} loop setup cancelled: nothing runs thread_id={thread}");
+        let due = ev.ts + UNSET_LOOP_HOLD;
+        self.orch
+            .push_held(thread, &ev.id, line, Vec::new(), requests, due);
+    }
+
+    /// Queues a notice that worker `ev.thread`'s work was cut short (`what`), for the open
+    /// requests it works on: no report follows. It goes when the thread starts a turn first
+    /// (your next message to it, a queued one), and there is one per stop.
+    fn queue_cut_short_notice(&mut self, ev: &Event, what: &str) {
+        if ev.thread == HUB_THREAD || self.is_orch(&ev.thread) || !self.orch_active() {
+            return;
+        }
+        // (A loop's step: the loop goes on, or ends with an event of its own.)
+        let Some(name) = self
+            .registry
+            .get(&ev.thread)
+            .filter(|v| !v.is_orchestrator() && !v.has_work() && v.r#loop.is_none())
+            .map(|v| v.name.clone())
+        else {
+            return;
+        };
+        let requests = self.request_ids(&ev.thread);
+        if requests.is_empty() || self.orch.has_line_of(&ev.thread) {
+            return;
+        }
+        let line = format!(
+            "- thread={name} stopped: {what}, and nothing of it runs now; give it no more work \
+             on this unless the user asks thread_id={}",
+            ev.thread
+        );
+        let due = ev.ts + CUT_SHORT_HOLD;
+        self.orch
+            .push_held(&ev.thread, &ev.id, line, Vec::new(), requests, due);
     }
 
     /// Queues a notice for a worker's `attention.raised` / `report.ready` (see the module
@@ -2365,6 +2548,7 @@ impl Core {
                     attn_id: Some(p.attn_id.clone()),
                     thread: Some(ev.thread.clone()),
                     watches: Vec::new(),
+                    requests: Vec::new(),
                     for_watches: false,
                     idle: None,
                     line: format!(
@@ -2425,7 +2609,18 @@ impl Core {
                     } else {
                         Vec::new()
                     };
-                if p.grade == Grade::Success && hits.is_empty() && !asked {
+                // The requests it works on: the orchestrator closes them once their work is
+                // finished (`hub::requests`), so it hears of every finish, a review's included.
+                let requests =
+                    // (A loop's last report too when the loop was stopped: it is all that comes.)
+                    if p.written_by == "hub"
+                        && (loop_mark.is_some() || watch::turn_completed(view, p.turn.or(ev.turn)))
+                    {
+                        self.request_ids(&ev.thread)
+                    } else {
+                        Vec::new()
+                    };
+                if p.grade == Grade::Success && hits.is_empty() && requests.is_empty() && !asked {
                     return;
                 }
                 let turn = p.turn.or(ev.turn).map_or("?".into(), |t| t.to_string());
@@ -2446,7 +2641,12 @@ impl Core {
                     } else {
                         String::new()
                     };
-                    format!(" loop={id} kind={kind} ended{fixed}")
+                    let risks = loop_mark
+                        .and_then(|l| l["open_risks"].as_array())
+                        .map(Vec::len)
+                        .filter(|n| *n > 0)
+                        .map_or(String::new(), |n| format!(" open_risks={n}"));
+                    format!(" loop={id} kind={kind} ended{fixed}{risks}")
                 });
                 let excerpt = twr_ext(&p.ext)
                     .and_then(|t| t.get("reply_excerpt"))
@@ -2475,6 +2675,7 @@ impl Core {
                     ),
                     for_watches: p.grade == Grade::Success && !asked,
                     watches: hits,
+                    requests,
                     idle: None,
                     hold: None,
                 }
@@ -2496,11 +2697,16 @@ impl Core {
                     attn_id: None,
                     thread: Some(ev.thread.clone()),
                     watches: Vec::new(),
+                    requests: self.request_ids(&ev.thread),
                     for_watches: false,
                     idle: None,
                     line: format!(
-                        "- thread={name} loop={} ended outcome=failed reason={} thread_id={}",
+                        "- thread={name} loop={} ended outcome=failed{} reason={} thread_id={}",
                         p.id,
+                        match p.open_risks.len() {
+                            0 => String::new(),
+                            n => format!(" open_risks={n}"),
+                        },
                         quoted(&cut(
                             p.reason.as_deref().unwrap_or("the loop failed"),
                             NOTICE_SUMMARY_MAX
@@ -2646,7 +2852,7 @@ impl Core {
                 .iter()
                 .filter(|w| w.repeat || !fired.iter().any(|f| f.id == w.id))
                 .collect();
-            if n.for_watches && watches.is_empty() {
+            if n.for_watches && watches.is_empty() && n.requests.is_empty() {
                 continue;
             }
             if lines.len() == NOTICE_MAX_LINES {
@@ -3022,6 +3228,7 @@ impl Core {
         if reset {
             self.supersede_cards(&mut batch, &source);
             self.supersede_orchestrator_delete_cards(&mut batch, &source);
+            self.supersede_orchestrator_land_cards(&mut batch, &source);
             if let Some(old) = old {
                 for item in self.attention.for_thread(&old.id, &HashSet::new()) {
                     batch.push(
@@ -3459,7 +3666,8 @@ impl Core {
 
     /// The `set_mode` gate: the orchestrator may set `thread` to permission mode `mode` (its
     /// canonical id) only in a user turn whose message is the user's latest, for a thread that
-    /// existed when the message arrived, once per thread per turn (a retry that asks for the
+    /// existed when the message arrived (or one it started in this turn, always
+    /// [`Gate::Propose`]), once per thread per turn (a retry that asks for the
     /// mode the thread is in already passes, as a no-op), and not after the user changed that
     /// thread's mode since the message arrived. `relay_forbidden` otherwise. Then
     /// [`Gate::Direct`] when the message is a command that asks for that mode for that thread
@@ -3490,6 +3698,11 @@ impl Core {
                 "you already changed (or proposed a change to) {name}'s permission mode in this \
                  turn; ask the user"
             ));
+        }
+        // One the orchestrator started for this very message: the message can ask for its mode,
+        // but names a thread the user has not seen, so only the user's Confirm sets it.
+        if t.spawned.contains(thread) {
+            return Ok(Gate::Propose(mode.to_string()));
         }
         let Some((threads, waiting)) = self.scene_at(t) else {
             return forbid(format!(
@@ -4050,6 +4263,20 @@ fn notice_text(lines: &[String], left: usize, dropped: usize) -> String {
              start a review pass or loop: act only on notes that ask for something else.\n",
         );
     }
+    if shown().any(|l| l.contains(" request=")) {
+        out.push_str(
+            "request=<id> marks the user's open request the worker's turn was for: do the next \
+             step it needs or, when nothing is left, end it with close_request and what was \
+             really checked. If the worker still has something running, wait for its next \
+             report.\n",
+        );
+    }
+    if shown().any(|l| l.starts_with("- land_card=")) {
+        out.push_str(
+            "land_card=<id> is a land card the user answered (or cancelled): landed names what is \
+             on its base now, not_landed what isn't.\n",
+        );
+    }
     out.push_str(
         "The user already sees the hub's factual update. Add one or two plain sentences \
          only when interpretation or a decision is needed.\n",
@@ -4237,6 +4464,8 @@ impl Hub {
             ));
         }
         let reset = choice.is_none();
+        let named = choice.map(|(r, _)| self.inner.config.canonical_runtime(r));
+        let choice = choice.map(|(r, m)| (named.as_deref().unwrap_or(r), m));
         // Reset selects the current runtime under the same guard as a switch.
         let _switch = handoff::SwitchGuard::claim(&self.inner)?;
         if opts.first && self.has_orchestrator() {
@@ -4835,6 +5064,7 @@ mod tests {
             arrived: None,
             acted: false,
             by: None,
+            spawned: HashSet::new(),
         };
         let mut o = OrchState {
             thread: Some("orch-a".into()),
@@ -5347,7 +5577,7 @@ mod tests {
                 turn: Some(5),
                 written_by: "hub".into(),
                 ext: twr_ext_map(
-                    json!({ LOOP_REPORT_KEY: {"id": "L1", "step": "report", "fixed": 2} }),
+                    json!({ LOOP_REPORT_KEY: {"id": "L1", "step": "report", "fixed": 2, "open_risks": ["a (b.rs:1)"]} }),
                 ),
                 ..Default::default()
             }),
@@ -5355,7 +5585,10 @@ mod tests {
         )
         .unwrap();
         let (text, _) = notice_now(&hub).unwrap();
-        assert!(text.contains("loop=L1 kind=review ended fixed=2"), "{text}");
+        assert!(
+            text.contains("loop=L1 kind=review ended fixed=2 open_risks=1 "),
+            "{text}"
+        );
         assert!(text.contains(&format!("watch={standing} ")), "{text}");
 
         // New work's finish fires the standing watch again.
@@ -6144,6 +6377,12 @@ mod tests {
         assert!(p.contains("never start another pass on a pass's\nreport"));
         // Deleting goes on the user's card; the trash is read-only to it.
         assert!(p.contains("delete_thread") && p.contains("list_trash is read-only"));
+        // Merging a worker's work is a landing the user confirms, never its own git.
+        assert!(p.contains("call\nland_thread with the threads"));
+        assert!(p.contains(
+            "Never commit, merge, rebase or push a worker's branch with your own shell, even\nwith full access"
+        ));
+        assert!(p.contains("tell it to commit its work on its branch when it is done"));
         // A cut transcript line is read in full by its seq.
         assert!(p.contains("[cut; read_transcript seq=<seq>"));
         assert!(p.contains("get_spawn") && p.contains("operation_id"));
@@ -6516,6 +6755,7 @@ mod tests {
             thread: None,
             line: format!("- {i}"),
             watches: Vec::new(),
+            requests: Vec::new(),
             for_watches: false,
             idle: None,
             hold: None,
@@ -6563,6 +6803,7 @@ mod tests {
             "e1",
             "- idle".into(),
             vec![watch_on("w2", false)],
+            Vec::new(),
             now + chrono::Duration::seconds(5),
         );
         o.push_held(
@@ -6570,6 +6811,7 @@ mod tests {
             "e2",
             "- idle".into(),
             vec![watch_on("w3", false)],
+            Vec::new(),
             now + chrono::Duration::seconds(2),
         );
         let held = &o.notices[0];

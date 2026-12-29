@@ -180,6 +180,14 @@ pub fn summary(ev: &Event) -> String {
                 shown(&p.effort)
             )
         }
+        EventBody::ThreadLanded(p) => format!(
+            "{} on {}: {}, {} ({})",
+            p.branch,
+            p.base,
+            twr_core::land::counted(p.commit_count, "commit"),
+            twr_core::land::counted(p.files, "file"),
+            twr_core::land::short_id(&p.commit)
+        ),
         EventBody::ThreadDeleted(p) => {
             let mut s = format!(
                 "{} worktree={} branch={}",

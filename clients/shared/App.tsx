@@ -63,25 +63,30 @@ import {
   type ReactNode,
 } from "react";
 import {
-  Wrench,
-  X,
-  Trash2,
+  AlertCircle,
+  Bell,
+  CirclePause,
+  Cpu,
   Download,
   Eye,
   Gauge,
-  AlertCircle,
-  Bell,
-  Cpu,
-  Pencil,
-  CirclePause,
-  Scissors,
-  Shrink,
-  WifiOff,
-  Plus,
-  Search,
+  GitMerge,
   LayoutGrid,
+  Pencil,
+  Plus,
+  Scissors,
+  Search,
+  Shrink,
   TerminalSquare,
+  Trash2,
+  WifiOff,
+  Wrench,
+  X,
 } from "lucide-react";
+import { landableOn, landOf, refusedLandings, type LandRefusal } from "./land";
+import { LandRefusedDialog } from "./LandBrief";
+import { openRequestsOf, useRequests, type OpenRequest } from "./requests";
+import { RequestStrip } from "./RequestStrip";
 import {
   commands as applicationCommands,
   firstOrchestratorCommand,
@@ -750,6 +755,22 @@ export default function App({
   const wentOn = useStableList(view.went_on);
   const conversationThreads = useStableThreads(view.threads);
   const conversationTarget = useStableThread(target);
+  // The requests that wait on you now: the feed keeps an update about one at its size.
+  const openIds = useStableList(view.attention.map((item) => item.attn_id));
+  const openRequests = useMemo(() => new Set(openIds), [openIds]);
+  // What the user asked for and is still open (requests.ts): the strip above the
+  // orchestrator's conversation. Undefined for a hub without requests.
+  const { requests: hubRequests, refresh: refreshRequests } = useRequests({
+    scope: `${hostId}:${workspace}`,
+    connected,
+    rpc,
+    onEvent: hostApi.onEvent,
+    view: view.requests,
+  });
+  const stripRequests = useMemo(
+    () => openRequestsOf(hubRequests, view.threads),
+    [hubRequests, view.threads],
+  );
   const presentedEvents = useMemo(() => {
     const resolved = new Set(wentOn || []);
     return events.map((event) =>
@@ -1109,6 +1130,10 @@ export default function App({
       setDestination(undefined);
       setNeedsYou(false);
       setSelected(undefined);
+      // What a dialog asks about is the workspace's it opened over: confirmed here, it would
+      // act on this one's (a request's id, `r1`, is in both).
+      setConfirmation(undefined);
+      setLandRefused(undefined);
       setEvents([]);
       setInfo(undefined);
       setQueued([]);
@@ -1851,9 +1876,7 @@ export default function App({
       return;
     }
     if (!target) {
-      fail(
-        "Choose an orchestrator or open a worker thread before sending a message.",
-      );
+      fail("Choose an orchestrator or open a thread before sending a message.");
       return;
     }
     // Reserved before anything is awaited: a hands-free message sent meanwhile can't name
@@ -2415,6 +2438,13 @@ export default function App({
             { fixed: !!args },
           );
           break;
+        case "Land": {
+          // `/land [thread]`: the hub's card asks before anything merges.
+          const target = named(thread(args));
+          if (!target) throw new Error("Choose a thread to land.");
+          await land(target.id);
+          break;
+        }
         case "Attach": {
           const target = thread(args);
           if (!target) throw new Error("Choose a thread to attach.");
@@ -2554,7 +2584,7 @@ export default function App({
           if (!target) throw new Error(`No thread named ${implemented}.`);
           if (target.is_orchestrator)
             throw new Error(
-              "The orchestrator runs no loop: name a worker thread.",
+              "The orchestrator runs no loop: name another thread.",
             );
           if (await startImplement(target.id, request))
             drafts.set(draftKey, "");
@@ -2893,14 +2923,76 @@ export default function App({
   const respond = useCallback(
     async (item: Attention, answer: string, message?: string) => {
       liveAnswerCheck();
-      await rpc("attention.respond", {
-        attn_id: item.attn_id,
-        revision: item.revision,
-        answer,
-        ...(message ? { message } : {}),
-      });
+      const landing = answer === "Land" && !!landOf(item);
+      if (landing) landAnswers.current.add(item.attn_id);
+      try {
+        await rpc("attention.respond", {
+          attn_id: item.attn_id,
+          revision: item.revision,
+          answer,
+          ...(message ? { message } : {}),
+        });
+      } catch (error) {
+        landAnswers.current.delete(item.attn_id);
+        throw error;
+      }
     },
     [liveAnswerCheck, rpc],
+  );
+  // Landing (land.ts): `thread.land` raises the hub's card, or says why it can't. What it
+  // refuses, then or once Land was answered here, is shown with its sentence.
+  const [landRefused, setLandRefused] = useState<LandRefusal[]>();
+  /** The land cards this window answered with Land. */
+  const landAnswers = useRef(new Set<string>());
+  const landing = useRef(false);
+  /** A device's own list says whether its hub lands; this computer's hub that has requests
+   * is one that lands (they came together). */
+  const mayLand =
+    connected &&
+    permitted("operate") &&
+    (deviceScopes
+      ? !!allowedMethods?.includes("thread.land")
+      : hubRequests !== undefined);
+  async function land(id: string) {
+    if (landing.current) return;
+    try {
+      liveAnswerCheck();
+    } catch (error) {
+      // Nothing about the thread: not a refusal to send it.
+      return fail(error);
+    }
+    landing.current = true;
+    try {
+      await rpc("thread.land", { threads: [id] });
+      // Its card is the attention dock's; behind others, the dock's whole list.
+      if (view.attention.length) openNeedsYou();
+      else setSection("chat");
+      if (inspectorOverlays) setSelected(undefined);
+    } catch (error) {
+      const why = errorMessage(error);
+      if (!connectionRef.current || /unknown method|not allowed/i.test(why))
+        fail(error);
+      else
+        setLandRefused([
+          {
+            thread: id,
+            name: view.threads.find((t) => t.id === id)?.name || id,
+            why,
+          },
+        ]);
+    } finally {
+      landing.current = false;
+    }
+  }
+  useEffect(
+    () =>
+      hostApi.onEvent((event) => {
+        if (event.type !== "control") return;
+        const answer = refusedLandings(event.event);
+        if (answer && landAnswers.current.delete(answer.attnId))
+          setLandRefused(answer.refused);
+      }),
+    [hostApi],
   );
   const dismissAttention = useCallback(
     async (item: Attention) => {
@@ -3019,7 +3111,7 @@ export default function App({
         threadName={
           approval.proposal.thread_name ||
           view.threads.find((t) => t.id === approval.proposal.thread)?.name ||
-          "a worker"
+          "a thread"
         }
         readOnly={!connected || !permitted("operate")}
         variant={variant}
@@ -3539,7 +3631,7 @@ export default function App({
         id: "voice:catch-up",
         title: "Catch me up",
         description:
-          "A briefing: a line per worker, in the conversation and read aloud.",
+          "A briefing: a line per thread, in the conversation and read aloud.",
         group: "Voice",
         fields: [],
       },
@@ -3891,8 +3983,32 @@ export default function App({
       onSelect: openShell,
     },
   ];
+  /** Opens a thread's conversation with its message box ready to type in. */
+  function openFull(id: string) {
+    flushSync(() => {
+      openThread(id);
+      if (phoneTalk) setPhoneInputState("type");
+    });
+    input.current?.focus();
+  }
+  /** Asks, then drops an open request: its threads go on. */
+  const dropRequest = (request: OpenRequest) =>
+    setConfirmation({
+      title: `Drop “${request.title}”?`,
+      detail:
+        "twr stops tracking this request. Its threads and their work stay as they are.",
+      action: "Drop request",
+      destructive: true,
+      run: () =>
+        void rpc("request.drop", { id: request.id })
+          .then(refreshRequests)
+          .catch(fail),
+    });
   /** A thread's less common actions, each opening its form (the hub confirms). */
   function threadMenu(thread: string, hints = false): MenuItem[] {
+    const base = mayLand
+      ? landableOn(view.threads.find((t) => t.id === thread))
+      : undefined;
     const entries: [string, string, string, ReactNode][] = [
       [
         "rename",
@@ -3925,17 +4041,31 @@ export default function App({
         <Trash2 size={16} aria-hidden="true" key="i" />,
       ],
     ];
-    return entries
-      .filter(([id]) => has(id) && (hints ? id !== "rename" : id !== "trim"))
-      .map(([id, label, hint, icon]) => ({
-        key: id,
-        label,
-        icon,
-        hint: hints ? hint : undefined,
-        dialog: true,
-        danger: id === "delete",
-        onSelect: () => action(id, { thread }, { fixed: true }),
-      }));
+    return [
+      ...(base
+        ? [
+            {
+              key: "land",
+              label: `Land on ${base}…`,
+              icon: <GitMerge size={16} aria-hidden="true" />,
+              hint: hints ? "Merge its commits, once you confirm." : undefined,
+              dialog: true,
+              onSelect: () => void land(thread),
+            },
+          ]
+        : []),
+      ...entries
+        .filter(([id]) => has(id) && (hints ? id !== "rename" : id !== "trim"))
+        .map(([id, label, hint, icon]) => ({
+          key: id,
+          label,
+          icon,
+          hint: hints ? hint : undefined,
+          dialog: true,
+          danger: id === "delete",
+          onSelect: () => action(id, { thread }, { fixed: true }),
+        })),
+    ];
   }
   // The crew pinned as a rail (Settings › Layout & text) in a wide window; a strip otherwise.
   const crewRail =
@@ -3951,6 +4081,7 @@ export default function App({
     palette ||
     !!operation ||
     !!confirmation ||
+    !!landRefused ||
     workspaceModal ||
     !!loopEditor ||
     searchOpen ||
@@ -4169,6 +4300,18 @@ export default function App({
                 }}
               />
             )}
+            {section === "chat" && !destination && (
+              <RequestStrip
+                requests={stripRequests}
+                openThread={openWorker}
+                onDrop={
+                  connected &&
+                  (!deviceScopes || allowedMethods?.includes("request.drop"))
+                    ? dropRequest
+                    : undefined
+                }
+              />
+            )}
             {section === "chat" && (
               <>
                 <WorkerBoxContext.Provider value={workerBoxes}>
@@ -4196,6 +4339,7 @@ export default function App({
                         onError={fail}
                         sentImage={uploads.sentImage}
                         onVisibleRoutines={setVisibleRoutines}
+                        openRequests={openRequests}
                         briefings={destination ? undefined : shownBriefings}
                         offer={
                           destination &&
@@ -4525,13 +4669,8 @@ export default function App({
                   : "details"
               }
               setTab={(tab) => setDrawerTab({ thread: selectedThread.id, tab })}
-              openFull={(id) => {
-                flushSync(() => {
-                  openThread(id);
-                  if (phoneTalk) setPhoneInputState("type");
-                });
-                input.current?.focus();
-              }}
+              openFull={openFull}
+              land={mayLand ? land : undefined}
               onClose={closeDrawer}
               sheet={drawerSheet}
               queueRefresh={queueRefresh}
@@ -4631,6 +4770,19 @@ export default function App({
         <ConfirmationDialog
           confirmation={confirmation}
           setConfirmation={setConfirmation}
+        />
+      )}
+      {landRefused && (
+        <LandRefusedDialog
+          refused={landRefused}
+          onClose={() => setLandRefused(undefined)}
+          onSend={({ thread, why }) => {
+            restoreDraft(workspace + ":" + thread, why, true);
+            // The others stay to be sent; the last one opens its thread's message box.
+            const rest = landRefused.filter((r) => r.thread !== thread);
+            setLandRefused(rest.length ? rest : undefined);
+            if (!rest.length) openFull(thread);
+          }}
         />
       )}
       {searchOpen && (

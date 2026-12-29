@@ -298,7 +298,7 @@ export function Sidebar({
                                 ? "Connecting…"
                                 : workers.length
                                   ? "No threads match your filters."
-                                  : "Threads appear here as your agents start working."}
+                                  : "Threads appear here as they start."}
                             </p>
                           )}
                         </div>
@@ -443,7 +443,7 @@ export function Sidebar({
               : connecting
                 ? "Connecting…"
                 : "Disconnected"}
-            <span>v{version || "0.7.0"}</span>
+            <span>v{version || "0.8.0"}</span>
           </div>
         </div>
       </aside>

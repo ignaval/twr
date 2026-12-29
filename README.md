@@ -18,7 +18,7 @@ The grid view (Ctrl-G), captured from the real TUI running twr's scripted test r
 
 ## What twr is not
 
-twr is not a terminal multiplexer. It doesn't manage panes or depend on tmux, and it only reads a terminal in the clearly marked `pty` fallback. It's not a kanban board either. There are no tickets or columns, just live threads and the things waiting on you. And it's not an agent. It writes no code. It routes, watches, asks and summarizes, and the agents you already pay for do the work. It never answers a permission prompt for you.
+twr is not a terminal multiplexer. It doesn't manage panes or depend on tmux, and it only reads a terminal in the clearly marked `pty` fallback. It's not a kanban board either. There are no tickets or columns, just live threads and the things waiting on you. And it doesn't bring a model of its own. It routes, watches, asks and summarizes, and the agents you already pay for do the work, each in a thread and branch of its own. It never answers a permission prompt for you.
 
 ## Install
 
@@ -54,6 +54,7 @@ twr loop review api                    # a review loop: another model reviews ap
 twr loop show api                      # its rounds, findings and ledger; `twr loop report api` when it ended
 twr resume api                         # recreate the worktree, same session
 twr stop api                           # stop the runtime, drop queued prompts
+twr land api                           # after a y/N: merge its branch into its base
 twr delete api                         # after a y/N: move its worktree and branch to the trash
 twr trash list                         # deleted threads; `twr trash restore <id>` brings one back
 twr attach api                         # open the agent's own CLI on the same session

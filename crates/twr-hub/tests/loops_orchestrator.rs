@@ -1247,7 +1247,7 @@ async fn a_first_single_pass_shows_the_card_and_its_answer_starts_one() {
         "{summary}"
     );
     assert!(
-        summary.contains("Reviewer     codex · gpt-6.1-sol · xhigh\n"),
+        summary.contains("Reviewer     claude-code · claude-opus-5-6 · xhigh\n"),
         "{summary}"
     );
     answer(&hub, &r, START, &user()).unwrap();

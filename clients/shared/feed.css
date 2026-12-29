@@ -1,0 +1,417 @@
+/* The decision feed (shared/activity.ts): activity in one quiet line (ActivityFold.tsx), and
+ * what finished in a card of its own (OutcomeCard.tsx). */
+.conversation-scroll .transcript-block:is(.block-quiet, .block-outcome) {
+  padding: 6px 0 8px;
+}
+.quiet-fold {
+  color: var(--muted);
+  font-size: 1rem;
+}
+.quiet-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  border-radius: 6px;
+  cursor: pointer;
+  list-style: none;
+}
+.quiet-fold > summary::-webkit-details-marker {
+  display: none;
+}
+.quiet-fold > summary::before {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin: 0 3px 0 2px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+}
+.quiet-fold[open] > summary::before {
+  transform: rotate(45deg);
+}
+.quiet-fold > summary:hover {
+  color: var(--text);
+}
+.quiet-fold-words {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quiet-fold time,
+.outcome-head > time {
+  flex: none;
+  margin-inline-start: auto;
+  color: var(--faint);
+  font-size: 0.923077rem;
+  font-variant-numeric: tabular-nums;
+}
+.quiet-fold-body,
+.activity-lines,
+.activity-summary {
+  margin: 0 0 0 4px;
+  padding: 2px 0 2px 12px;
+  border-left: 1px solid var(--border);
+}
+.activity-lines {
+  display: grid;
+  gap: 2px;
+  list-style: none;
+}
+.activity-lines > li,
+.activity-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
+  min-width: 0;
+}
+.activity-lines > li > time {
+  margin: 0;
+}
+.activity-summary {
+  padding-block: 4px;
+  color: var(--text);
+}
+.activity-line {
+  flex: 1 1 24ch;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+/* The words beside the time and the thread; a long one takes a line of its own. */
+.conversation-scroll
+  .transcript-block
+  :is(.activity-lines, .activity-summary)
+  > :is(li > .markdown, .markdown) {
+  flex: 1 1 24ch;
+  min-width: 0;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+:is(.activity-lines, .activity-summary, .outcome-lines)
+  .markdown
+  > :first-child {
+  margin-top: 0;
+}
+:is(.activity-lines, .activity-summary, .outcome-lines)
+  .markdown
+  > :last-child {
+  margin-bottom: 0;
+}
+.feed-thread {
+  display: inline;
+  min-height: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  font: inherit;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+[data-mobile="true"] button.feed-thread {
+  min-width: 0;
+  min-height: 0;
+}
+button.feed-thread {
+  cursor: pointer;
+}
+button.feed-thread:hover {
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.outcome-card {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--success);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 1.076923rem;
+  line-height: 1.5;
+}
+.outcome-card[data-state="open_points"] {
+  border-left-color: var(--warning);
+}
+.outcome-card[data-state="dropped"] {
+  border-left-color: var(--field-border);
+}
+.outcome-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  min-width: 0;
+}
+.outcome-head > svg {
+  flex: none;
+  color: var(--success);
+}
+[data-state="open_points"] > .outcome-head > svg,
+[data-state="open_points"] > .outcome-head > .outcome-state {
+  color: var(--warning);
+}
+[data-state="dropped"] > .outcome-head > svg,
+[data-state="dropped"] > .outcome-head > .outcome-state {
+  color: var(--muted);
+}
+.outcome-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+b.outcome-title {
+  font-weight: 600;
+}
+.outcome-state {
+  color: var(--success);
+}
+.outcome-counts,
+.outcome-head > code {
+  color: var(--muted);
+}
+.outcome-head > code {
+  font: 0.923077rem var(--font-mono);
+}
+.conversation-scroll .block-outcome .outcome-card .markdown {
+  font-size: 1.076923rem;
+  line-height: 1.5;
+}
+.outcome-card > .markdown {
+  margin-top: 6px;
+}
+.outcome-lines {
+  margin-top: 8px;
+}
+.outcome-lines > h4 {
+  margin: 0 0 2px;
+  color: var(--muted);
+  font-size: 0.923077rem;
+  font-weight: 600;
+}
+.outcome-lines.warning > h4 {
+  color: var(--warning);
+}
+.outcome-lines > ul {
+  margin: 0;
+  padding-inline-start: 18px;
+}
+.outcome-more {
+  min-height: 24px;
+  padding: 0 6px;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: 0.923077rem;
+}
+.outcome-facts {
+  display: grid;
+  gap: 4px;
+  margin: 10px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--border);
+  list-style: none;
+}
+.outcome-fact {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
+}
+.outcome-risk {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  color: var(--warning);
+}
+.outcome-risk > svg {
+  flex: none;
+  transform: translateY(1px);
+}
+
+/* Open requests above the orchestrator's conversation (RequestStrip.tsx). */
+.request-strip {
+  flex-shrink: 0;
+  padding: 3px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+.request-list {
+  display: flex;
+  gap: 6px;
+  margin: 0;
+  padding: 2px;
+  list-style: none;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+.request-list > li {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: min(16rem, 80%);
+  max-width: 100%;
+}
+.request-list > li:only-child {
+  min-width: 0;
+}
+.request-chip {
+  gap: 8px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 8px;
+  border-color: transparent;
+  background: transparent;
+  font-size: 0.961538rem;
+}
+.request-chip[aria-expanded="true"] {
+  background: var(--raised);
+}
+.request-chip > svg {
+  flex: none;
+  color: var(--muted);
+}
+.request-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.request-dots {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+.request-dot {
+  display: inline-flex;
+}
+.request-chevron {
+  transition: transform 120ms;
+}
+[aria-expanded="true"] > .request-chevron {
+  transform: rotate(180deg);
+}
+.request-panel {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-height: 30vh;
+  padding: 2px 2px 6px 8px;
+  overflow-y: auto;
+}
+.request-panel:has(.actions-menu[open]) {
+  overflow: visible;
+}
+.request-threads {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.request-thread {
+  gap: 6px;
+  min-height: 28px;
+  padding: 2px 10px 2px 8px;
+  font-size: 0.961538rem;
+  overflow-wrap: anywhere;
+}
+.request-menu {
+  flex: none;
+}
+[data-mobile="true"] :is(.request-chip, .request-thread) {
+  min-height: 44px;
+}
+[data-mobile="true"] .request-strip {
+  padding-block: 0;
+}
+
+/* A land card (LandBrief.tsx), in the place of the request's text. */
+.land-brief {
+  font-size: 1rem;
+  line-height: 1.5;
+}
+.land-title {
+  margin: 0 0 6px;
+  font-size: 1.076923rem;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.land-thread + .land-thread {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.land-merge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  margin: 0 0 4px;
+}
+.land-merge > b {
+  font-weight: 600;
+}
+.land-merge > :is(b, code) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.land-merge > code {
+  font: 0.923077rem var(--font-mono);
+}
+.land-merge > svg {
+  flex: none;
+  color: var(--muted);
+}
+.land-counts {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.land-added {
+  color: var(--success);
+}
+.land-removed {
+  color: var(--danger);
+}
+.land-commits {
+  margin: 0;
+  padding-inline-start: 18px;
+  overflow-wrap: anywhere;
+}
+.land-unlisted {
+  margin: 0;
+  color: var(--muted);
+}
+.land-thread > .outcome-risk {
+  margin: 0 0 4px;
+}
+[data-mobile="true"] .land-thread > .outcome-more {
+  min-height: 44px;
+}
+.land-refused {
+  display: grid;
+  gap: 12px;
+  padding: 8px 24px 20px;
+  overflow-y: auto;
+}
+.land-refused p {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+.landed-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--success);
+  font-size: 0.923077rem;
+}

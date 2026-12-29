@@ -646,6 +646,11 @@ pub struct TriageItem {
     /// A `dismissed` finding's reason.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// A `dismissed` finding that is a real defect left unfixed (out of scope, pre-existing,
+    /// deferred): an open risk the loop's ending names. As the item says (`"open_risk"`), or,
+    /// when it doesn't, as its reason reads ([`reads_as_open_risk`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub open_risk: bool,
     /// A `duplicate` finding's ledger entry (`L4`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub of: Option<String>,
@@ -755,9 +760,18 @@ fn triage_with(
                 Verdict::Dismissed => {
                     t.reason =
                         opt_str(o, "reason", &id, MAX_REASON_BYTES)?.filter(|r| !r.is_empty());
-                    if t.reason.is_none() {
+                    let Some(reason) = &t.reason else {
                         return Err(BlockProblem::NoReason(id.clone()));
-                    }
+                    };
+                    t.open_risk = match o.get("open_risk") {
+                        None | Some(Value::Null) => reads_as_open_risk(reason),
+                        Some(Value::Bool(b)) => *b,
+                        Some(_) => {
+                            return Err(BlockProblem::Field(format!(
+                                "{id}: `open_risk` is not true or false"
+                            )))
+                        }
+                    };
                 }
                 Verdict::Duplicate => {
                     let of = opt_str(o, "of", &id, 32)?.filter(|r| !r.is_empty());
@@ -818,6 +832,46 @@ fn triage_with(
         items: by_id.into_iter().flatten().collect(),
         gates,
     })
+}
+
+/// Whether a dismissal's reason says the finding is a real defect left unfixed rather than no
+/// defect: what a triage item without `open_risk` (an older template of the user's, a thread
+/// that left the key out) is read by.
+fn reads_as_open_risk(reason: &str) -> bool {
+    let r = reason.to_lowercase().replace(['-', '\u{2019}'], " ");
+    let has = |words: &[&str]| words.iter().any(|w| r.contains(w));
+    has(&[
+        "out of scope",
+        "outside the scope",
+        "outside this scope",
+        "outside scope",
+        "not in scope",
+        "beyond the scope",
+        "pre existing",
+        "preexisting",
+        "already existed",
+        "existed before",
+        "predates",
+        "won't fix",
+        "won t fix",
+        "wontfix",
+        "will not fix",
+        "deferred",
+        "deferring",
+        "follow up",
+        "known issue",
+        "accepted risk",
+    ]) && !has(&[
+        "not a defect",
+        "not a bug",
+        "not an issue",
+        "not a real",
+        "not real",
+        "false positive",
+        "by design",
+        "intended",
+        "intentional",
+    ])
 }
 
 /// `s`, at most 64 bytes of it (an id another model made up, quoted back to it).
@@ -1599,6 +1653,69 @@ pub struct LedgerEntry {
     pub problem: String,
     /// Why it is not changed.
     pub reason: String,
+    /// A dismissed finding that is a real defect left unfixed ([`TriageItem::open_risk`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub open_risk: bool,
+}
+
+/// Most open risks a loop's ending lists.
+pub const MAX_OPEN_RISKS: usize = 20;
+/// Longest open risk's title, in characters, its location left out.
+pub const MAX_RISK_TITLE: usize = 100;
+/// Longest location an open risk's title names, in characters.
+pub const MAX_RISK_LOCATION: usize = 60;
+
+/// `s` on one line without control characters, at most `max` characters of it (a cut one ends
+/// with `…`).
+fn title_part(s: &str, max: usize) -> String {
+    let words: String = s
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect();
+    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let mut cut: String = line.chars().take(max.saturating_sub(1)).collect();
+    if let Some(space) = cut.rfind(' ').filter(|i| *i > cut.len() / 2) {
+        cut.truncate(space);
+    }
+    format!("{}…", cut.trim_end())
+}
+
+impl LedgerEntry {
+    /// Its title when it is an open risk: a real defect the loop leaves unfixed, which is a
+    /// dismissed finding marked so or a site the sweep left. The problem's first sentence (an
+    /// accepted residual's rule and reason) and where: `login() accepts unknown users
+    /// (auth.py:12)`. `None` for a finding dismissed as no defect.
+    pub fn open_risk_title(&self) -> Option<String> {
+        let what = match self.kind {
+            LedgerKind::Dismissed if !self.open_risk => return None,
+            LedgerKind::Dismissed if self.problem.trim().is_empty() => self.reason.clone(),
+            LedgerKind::Dismissed => self.problem.clone(),
+            LedgerKind::AcceptedResidual => format!("{}: {}", self.from, self.reason),
+        };
+        let what = title_part(&what, usize::MAX);
+        let first = what.split_once(". ").map_or(what.as_str(), |(s, _)| s);
+        let title = title_part(first.trim_end_matches('.'), MAX_RISK_TITLE);
+        let at = title_part(&self.location, MAX_RISK_LOCATION);
+        Some(if at.is_empty() {
+            title
+        } else {
+            format!("{title} ({at})")
+        })
+    }
+}
+
+/// Adds the open risks of `entries` ([`LedgerEntry::open_risk_title`]) to `risks`, each once,
+/// at most [`MAX_OPEN_RISKS`] in all.
+pub fn add_open_risks(risks: &mut Vec<String>, entries: &[LedgerEntry]) {
+    for title in entries.iter().filter_map(LedgerEntry::open_risk_title) {
+        if risks.len() < MAX_OPEN_RISKS && !risks.contains(&title) {
+            risks.push(title);
+        }
+    }
 }
 
 /// The id of the `n`th ledger entry, from 1: `L1`.
@@ -1629,6 +1746,7 @@ pub fn render_ledger_entries(entries: &[LedgerEntry]) -> String {
     let mut out = String::new();
     for e in entries {
         let kind = match e.kind {
+            LedgerKind::Dismissed if e.open_risk => "left open",
             LedgerKind::Dismissed => "dismissed",
             LedgerKind::AcceptedResidual => "accepted residual",
         };
@@ -1852,6 +1970,115 @@ mod tests {
         );
         assert_eq!(t.items[2].of.as_deref(), Some("L4"));
         assert_eq!(t.gates.ran, ["cargo test --workspace"]);
+        assert!(!t.items[1].open_risk);
+    }
+
+    /// A dismissed finding is an open risk when its item says so, and, when the item doesn't
+    /// say, when its reason reads as a real defect left unfixed.
+    #[test]
+    fn a_dismissed_finding_may_be_an_open_risk() {
+        let read = |item: serde_json::Value| {
+            parse_triage(
+                &triage(
+                    &serde_json::json!({"items": [item], "gates": {"ran": [], "result": "pass"}})
+                        .to_string(),
+                ),
+                &ids(&["m1.1"]),
+                &ids(&["L1"]),
+            )
+            .map(|t| t.items[0].open_risk)
+        };
+        let said = |reason: &str, open: serde_json::Value| {
+            read(
+                serde_json::json!({"id": "m1.1", "verdict": "dismissed", "reason": reason,
+                                    "open_risk": open}),
+            )
+        };
+        assert_eq!(said("the caller checks it", true.into()), Ok(true));
+        assert_eq!(said("pre-existing, out of scope", false.into()), Ok(false));
+        assert_eq!(
+            said("x", "yes".into()).unwrap_err(),
+            [BlockProblem::Field(
+                "m1.1: `open_risk` is not true or false".into()
+            )]
+        );
+        for (reason, open) in [
+            ("Pre-existing; out of scope for this change", true),
+            ("real, but deferred to a follow-up", true),
+            ("won\u{2019}t fix: the CLI is going away", true),
+            ("the retry is idempotent", false),
+            ("intended", false),
+            ("out of scope, and not a bug: by design", false),
+        ] {
+            assert_eq!(said(reason, serde_json::Value::Null), Ok(open), "{reason}");
+            assert_eq!(
+                read(serde_json::json!({"id": "m1.1", "verdict": "dismissed", "reason": reason})),
+                Ok(open),
+                "{reason}"
+            );
+        }
+        // Only a dismissed one can be.
+        assert_eq!(
+            read(
+                serde_json::json!({"id": "m1.1", "verdict": "duplicate", "of": "L1",
+                                    "open_risk": true})
+            ),
+            Ok(false)
+        );
+    }
+
+    /// An open risk's title: what and where, on one line, bounded; the list holds each once,
+    /// at most [`MAX_OPEN_RISKS`].
+    #[test]
+    fn open_risks_are_short_titles() {
+        let left = |problem: &str, location: &str| LedgerEntry {
+            kind: LedgerKind::Dismissed,
+            problem: problem.into(),
+            location: location.into(),
+            reason: "out of scope".into(),
+            open_risk: true,
+            ..Default::default()
+        };
+        let login = left(
+            "login() accepts\nunknown users. Any name gets a session.",
+            "auth.py:12",
+        );
+        let title = "login() accepts unknown users (auth.py:12)";
+        assert_eq!(login.open_risk_title().as_deref(), Some(title));
+        assert_eq!(
+            left("", "").open_risk_title().as_deref(),
+            Some("out of scope")
+        );
+        let refuted = LedgerEntry {
+            open_risk: false,
+            ..login.clone()
+        };
+        assert_eq!(refuted.open_risk_title(), None);
+        // A site the sweep left is one.
+        let residual = LedgerEntry {
+            kind: LedgerKind::AcceptedResidual,
+            from: "locks".into(),
+            reason: "bounded by the queue".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            residual.open_risk_title().as_deref(),
+            Some("locks: bounded by the queue")
+        );
+        let long = left(&"word ".repeat(200), &"d/".repeat(200))
+            .open_risk_title()
+            .unwrap();
+        assert!(
+            long.chars().count() <= MAX_RISK_TITLE + MAX_RISK_LOCATION + 3,
+            "{long}"
+        );
+        assert!(long.contains("word…"), "{long}");
+        let mut risks = Vec::new();
+        add_open_risks(&mut risks, &[login.clone(), refuted, login, residual]);
+        assert_eq!(risks, [title, "locks: bounded by the queue"]);
+        let many: Vec<LedgerEntry> = (0..40).map(|i| left(&format!("p{i}"), "a")).collect();
+        add_open_risks(&mut risks, &many);
+        assert_eq!(risks.len(), MAX_OPEN_RISKS);
     }
 
     #[test]
@@ -2426,6 +2653,7 @@ mod tests {
                 location: "src/a.rs:10".into(),
                 problem: "retry is\nnot idempotent".into(),
                 reason: "it is: upsert on (user_id, key)".into(),
+                open_risk: false,
             },
             LedgerEntry {
                 id: ledger_id(2),

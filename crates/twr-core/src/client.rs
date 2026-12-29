@@ -188,7 +188,9 @@ fn hello_user_token(debug_build: bool, token: impl FnOnce() -> Option<String>) -
 /// from the connection's credentials, `SO_PEERCRED` / `getpeereid`) runs as this process's
 /// effective user `me`. Prompts, answers and the user's identity go to whoever listens there,
 /// so another user's socket (a path in a shared directory, `--socket`, `TWR_HOME`) is never
-/// used, and neither is one whose peer cannot be told.
+/// used, and neither is one whose peer cannot be told. A connection the listener closed before
+/// its peer was read (a hub that is stopping) is [`HubClosed`], like one it closes a moment
+/// later: nothing was sent either way, and whoever stops or awaits that hub can tell.
 fn check_socket_owner(path: &Path, peer: std::io::Result<u32>, me: u32) -> anyhow::Result<()> {
     match peer {
         Ok(uid) if uid == me => Ok(()),
@@ -196,6 +198,9 @@ fn check_socket_owner(path: &Path, peer: std::io::Result<u32>, me: u32) -> anyho
             "the hub socket {} belongs to uid {uid}, not to you (uid {me}): refusing to use it",
             path.display()
         )),
+        Err(e) if connection_closed(&e) => {
+            Err(HubClosed::new("hello", false, None, Some(e)).into())
+        }
         Err(e) => Err(anyhow!(
             "cannot tell who listens on the hub socket {}: {e}; refusing to use it",
             path.display()
@@ -1389,5 +1394,14 @@ mod tests {
             e.contains("no credentials") && e.contains("refusing"),
             "{e}"
         );
+        // The listener hung up first (macOS answers ENOTCONN): the hub closed the connection.
+        let e = check_socket_owner(
+            path,
+            Err(std::io::Error::from(std::io::ErrorKind::NotConnected)),
+            1000,
+        )
+        .unwrap_err();
+        let closed = e.downcast_ref::<HubClosed>().expect("a closed connection");
+        assert!(!closed.maybe_done && closed.resendable(), "{e}");
     }
 }

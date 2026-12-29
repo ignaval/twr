@@ -21,8 +21,9 @@
 //!    orchestrator or the user, decide; the item stays open for the user to answer); anything
 //!    else is not a reply (rule 4 may still apply). Without such an item, a reply-shaped
 //!    message ([`reply::classify`]) is sent to the focused thread as text.
-//! 4. Single-thread routing: exactly one worker thread (not the orchestrator, not stopped) →
-//!    send it the message, unless that thread has an open permission/question and the message
+//! 4. Single-thread routing, only without an orchestrator to take the message (an unaddressed
+//!    message is the orchestrator's): exactly one worker thread (not stopped) → send it the
+//!    message, unless that thread has an open permission/question and the message
 //!    is [`answer_shaped`] (then abstain: only rules 2 and 3 answer items).
 //!
 //! Anything else abstains (the orchestrator, then the user decide).
@@ -52,6 +53,9 @@ pub fn route(ctx: &RouteContext) -> Option<RouteOutcome> {
     }
     if let Some(r) = reply_to_focused(ctx, msg) {
         return r;
+    }
+    if ctx.orchestrator_available {
+        return None;
     }
     match ctx.workers().as_slice() {
         [only]

@@ -1173,8 +1173,8 @@ async fn after_a_handoff_the_next_user_turn_is_told_its_delete_card_was_confirme
     let (prompt, t3) = codex.next_turn().await;
     for part in [
         format!("Delete card {attn} (api, web): the user confirmed it; it is no longer waiting."),
-        format!("api (thread_id={api}) was deleted"),
-        format!("web (thread_id={web}) was deleted"),
+        format!("api was deleted. (thread_id={api})"),
+        format!("web was deleted. (thread_id={web})"),
     ] {
         assert!(prompt.contains(&part), "{part:?} missing from:\n{prompt}");
     }
@@ -2135,7 +2135,7 @@ async fn show_says_whether_the_runtime_was_configured_and_what_is_installed() {
     );
     assert_eq!(
         models["codex"]["models"][0]["id"],
-        json!("gpt-6.2-sol"),
+        json!("gpt-6.3-astra"),
         "{o}"
     );
     assert_eq!(

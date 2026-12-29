@@ -39,6 +39,10 @@ pub enum ChangeKind {
     /// `twr trim`: its build output deleted. Like a removal, refused while a runtime works in
     /// it (the hub stops an idle one first), and none starts until the trim is over.
     Trim,
+    /// A landing moves the checkout its base is in to the base's new commit
+    /// ([`twr_core::land`]). A runtime may stay alive in it (the hub lands nothing while a turn
+    /// runs there), and none starts until its files are in place.
+    Land,
 }
 
 impl ChangeKind {
@@ -47,6 +51,7 @@ impl ChangeKind {
             ChangeKind::Create => "created",
             ChangeKind::Remove => "removed",
             ChangeKind::Trim => "trimmed",
+            ChangeKind::Land => "brought up to date by a landing",
         }
     }
 }

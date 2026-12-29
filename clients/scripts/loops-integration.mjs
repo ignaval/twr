@@ -77,9 +77,10 @@ execFileSync("git", ["init", "-b", "main", repo], { stdio: "ignore" });
 writeFileSync(join(repo, "lib.rs"), "pub fn f() {}\n");
 git("add", "-A");
 git("commit", "-m", "Initial");
-// One sweep audit at a time (step 10): the fake reviewer's runs keep their order.
+// One sweep audit at a time (step 10): the fake reviewer's runs keep their order. Codex is
+// named: left to twr, a thread on a model it can't place gets Claude Code first.
 const config = (offer) =>
-  `default_runtime = "fake"\n[projects.demo]\nrepo = ${JSON.stringify(repo)}\n[orchestrator]\nautostart = false\n[threads]\nidle_compaction = "off"\n[tui]\nsuggest = false\nsummaries = false\n[loops]\nmax_audit_runs = 1\n${offer === false ? "offer_review = false\n" : ""}`;
+  `default_runtime = "fake"\n[projects.demo]\nrepo = ${JSON.stringify(repo)}\n[orchestrator]\nautostart = false\n[threads]\nidle_compaction = "off"\n[tui]\nsuggest = false\nsummaries = false\n[loops]\nmax_audit_runs = 1\nreviewer = "codex/gpt-6.3-astra"\n${offer === false ? "offer_review = false\n" : ""}`;
 // The hub starts with the offer off; step 1 turns it on.
 writeFileSync(join(home, "config.toml"), config(false), { mode: 0o600 });
 const reviewers = join(home, "reviewers");
@@ -892,7 +893,7 @@ try {
   await editor.getByText("Loading loop settings…").waitFor({ state: "hidden" });
   await customize(editor);
   const presets = editor.getByRole("group", { name: "Preset" });
-  assert.equal(await presets.getByRole("button").count(), 4);
+  assert.equal(await presets.getByRole("button").count(), 5);
   const field = (name, group) =>
     (group ? editor.getByRole("group", { name: group }) : editor).getByRole(
       "combobox",
@@ -986,7 +987,7 @@ try {
   assert.match(cardText, /background/);
   assert.match(
     cardText,
-    /gpt-6\.1-sol/,
+    /gpt-6\.3-astra/,
     "The card's activity names the reviewer",
   );
   assert.equal(
@@ -1233,7 +1234,7 @@ try {
   await toast
     .filter({
       hasText:
-        "api started a review loop: low · implementer fake-1 (the thread's own) · reviewer codex gpt-6.1-sol (saved settings).",
+        "api started a review loop: low · implementer fake-1 (the thread's own) · reviewer codex gpt-6.3-astra (saved settings).",
     })
     .waitFor();
   assert.equal(await composer.inputValue(), "", "/review clears the composer");
@@ -2399,12 +2400,12 @@ exit 1
   await boxSetup.waitFor({ timeout: 15000 });
   await boxSetup
     .getByText(
-      "codex isn't installed on box lab: reviewing with claude-code · claude-opus-5-5 instead",
+      "codex isn't installed on box lab: reviewing with claude-code · claude-opus-5-6 instead",
     )
     .waitFor();
   assert.match(
     await boxSetup.locator(".loop-setup-rows").innerText(),
-    /Reviewer\s+claude-code · claude-opus-5-5 · medium → xhigh/,
+    /Reviewer\s+claude-code · claude-opus-5-6 · medium → xhigh/,
   );
   await ariaOf("40-box-not-installed", boxSetup);
   await capture("40-box-not-installed", null, {
@@ -2995,12 +2996,12 @@ exit 1
   await acpSetup.waitFor({ timeout: 15000 });
   await acpSetup
     .getByText(
-      "ex is no reviewer: neither a built-in one (claude-code, codex, grok-build) nor an acp preset in the config: reviewing with claude-code · claude-opus-5-5 instead",
+      "ex is no reviewer: neither a built-in one (claude-code, codex, grok-build) nor an acp preset in the config: reviewing with claude-code · claude-opus-5-6 instead",
     )
     .waitFor();
   assert.match(
     await acpSetup.locator(".loop-setup-rows").innerText(),
-    /Reviewer\s+claude-code · claude-opus-5-5 · medium → xhigh/,
+    /Reviewer\s+claude-code · claude-opus-5-6 · medium → xhigh/,
   );
   await ariaOf("55-acp-removed", acpSetup);
   await capture("55-acp-removed", null, {

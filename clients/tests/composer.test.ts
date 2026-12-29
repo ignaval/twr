@@ -445,6 +445,49 @@ describe("a workspace that cannot be opened at start", () => {
   }, 30_000);
 });
 
+describe("a confirmation open as the workspace changes", () => {
+  it("closes: a request's id is in both, and the other workspace's must stay", async () => {
+    const dropped: Json[] = [];
+    const app = await mount({
+      rpc: (method, params) => {
+        if (method === "request.list")
+          return Promise.resolve({
+            requests: [
+              {
+                id: "r1",
+                title: "Add rate limits",
+                state: "open",
+                threads: [],
+              },
+            ],
+          });
+        if (method === "request.drop") dropped.push(params);
+        return undefined;
+      },
+    });
+    await app.click(app.find(".request-list button", "Add rate limits"));
+    await app.click(app.find(".request-menu button", "Drop request…"));
+    expect(app.find("[role=dialog]").textContent).toContain(
+      "Drop “Add rate limits”?",
+    );
+    // A notification of another workspace is opened meanwhile.
+    await app.act(async () => {
+      window.dispatchEvent(
+        new FakeEvent("twr:open-attention", {
+          detail: { workspace: "b" },
+        }) as unknown as Event,
+      );
+    });
+    await app.settle();
+    await app.live("b", []);
+    expect(
+      app.all("[role=dialog]").some((n) => n.textContent.includes("Drop “")),
+    ).toBe(false);
+    expect(dropped).toEqual([]);
+    await app.unmount();
+  }, 30_000);
+});
+
 describe("a workspace the app holds the id of", () => {
   it("is connected by that id alone: the bootstrap's, and a listed one's", async () => {
     const calls: [string, { byId?: boolean } | undefined][] = [];
@@ -836,12 +879,10 @@ describe("the latest user message above conversation history", () => {
     expect(preview()).toBe("Worker request");
   });
 
-  it("has no jump action when the complete history has no user message", async () => {
+  it("shows no row over a complete history without a message from you", async () => {
     await start({ events: [prompt(1, "Automatic", "orchestrator")] });
-    expect(app().all(".latest-user-message button")).toHaveLength(0);
-    expect(app().find(".latest-user-empty").textContent).toBe(
-      "No messages from you yet",
-    );
+    // It has a conversation: "No messages from you yet" over it would read as empty.
+    expect(app().all(".latest-user-message")).toHaveLength(0);
   });
 
   it("keeps a message with a blank first line reachable", async () => {
@@ -4474,22 +4515,25 @@ describe("the working cursor in the conversation", () => {
     await app().live("default", orchestrator("running"));
     expect(lineCursor()).toBe(1);
     const scroller = app().find(".conversation-scroll");
-    Object.assign(scroller, {
-      scrollHeight: 3000,
-      clientHeight: 500,
-      scrollTop: 200,
-    });
-    await app().act(async () => {
-      scroller.dispatchEvent(new FakeEvent("scroll"));
-    });
-    await app().settle();
-    expect(lineCursor()).toBe(0);
-    Object.assign(scroller, { scrollTop: 2500 });
-    await app().act(async () => {
-      scroller.dispatchEvent(new FakeEvent("scroll"));
-    });
-    await app().settle();
+    const scrolled = async (place: Record<string, number>) => {
+      Object.assign(scroller, place);
+      await app().act(async () => {
+        scroller.dispatchEvent(new FakeEvent("scroll"));
+      });
+      await app().settle();
+    };
+    // It opens at its end, as the app itself scrolls it there.
+    await scrolled({ scrollHeight: 3000, clientHeight: 500, scrollTop: 2500 });
     expect(lineCursor()).toBe(1);
+    await scrolled({ scrollTop: 200 });
+    expect(lineCursor()).toBe(0);
+    await scrolled({ scrollTop: 2500 });
+    expect(lineCursor()).toBe(1);
+    // Taller content under the same place is no scroll away from the end.
+    await scrolled({ scrollHeight: 3400 });
+    expect(lineCursor()).toBe(1);
+    await scrolled({ scrollTop: 1000 });
+    expect(lineCursor()).toBe(0);
   });
 
   it("keeps still with [tui] animate = false, and moves again once it is set back", async () => {

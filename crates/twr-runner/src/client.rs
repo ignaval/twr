@@ -1609,6 +1609,7 @@ async fn handshake<S: HubStream>(
             generation: lbox.spool().generation()?,
         }),
         loops: Some(lbox.loops_support()),
+        land: Some(twr_core::land::LAND_VERSION),
     });
     sink.send(text(&inventory)?)
         .await

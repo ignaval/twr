@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -26,12 +27,15 @@ import {
 } from "lucide-react";
 import { scrollBehavior } from "./a11y";
 import type { Act, Confirmation, Setter } from "./appHelpers";
+import { activityThreads, foldActivity } from "./activity";
+import { ActivityFold, QuietFold } from "./ActivityFold";
 import type { Summary } from "./assistance";
 import { splitAttachments } from "./attachmentText";
 import { QueuedText, SentMessage } from "./ComposerAttachments";
 import { useHostAPI } from "./host";
 import { ReviewLoopOffer } from "./LoopViews";
 import { MessageBody } from "./MessageBody";
+import { OutcomeCard } from "./OutcomeCard";
 import { ThreadBox, aboutThread, sectionThreadIds } from "./ThreadMessage";
 import { LatestBoxes, WorkerTrail } from "./WorkerBox";
 import {
@@ -94,6 +98,7 @@ const noSubscription = () => () => {};
 
 /** No worker's latest box is in this reply. */
 const noLatest: readonly string[] = [];
+const noOpen: ReadonlySet<string> = new Set();
 
 /** A row of the conversation: a message of the transcript, or a briefing of this session
  * (never the hub's: it sits at the time it was asked). */
@@ -159,7 +164,10 @@ export const Conversation = memo(function Conversation({
   animate = true,
   briefings,
   onStopReading,
+  openRequests = noOpen,
 }: {
+  /** The ids of the requests still waiting on you: an update about one keeps its size. */
+  openRequests?: ReadonlySet<string>;
   /** Quiets this device's speaker: a reply's Play is Stop while it is read aloud. */
   onStopReading?: () => void;
   /** This session's briefings (Catch me up, What needs me), placed by time. */
@@ -200,6 +208,9 @@ export const Conversation = memo(function Conversation({
   const hasScrolled = useRef(false);
   /** The history's height at its last scroll event (see onScroll). */
   const seenHeight = useRef(0);
+  /** The content's height and the scroll position at the last scroll event. */
+  const seenContent = useRef(0);
+  const seenTop = useRef(0);
   const follow = useRef(true);
   const [following, setFollowing] = useState(true);
   // Expanded messages and open tool details, by block: rows scrolled out of the virtual
@@ -216,21 +227,38 @@ export const Conversation = memo(function Conversation({
       return next;
     });
   }, []);
-  const blocks = useMemo(
-    () =>
-      withBriefings(
-        foldRoutineBlocks(blocksOf(events), events, summaries).filter(
-          (b) =>
-            (showTools || b.kind !== "tool") &&
-            (showThinking || b.kind !== "thinking"),
-        ),
-        briefings,
-      ),
-    [events, showTools, showThinking, summaries, briefings],
-  );
-  // Each worker's latest box in the conversation: its status line shows there only. A box
-  // is a hub update about it, or an orchestrator reply's `<thread>` section naming it.
+  // The orchestrator's conversation folds activity across every thread (activity.ts);
+  // another thread's, its routine updates per thread.
   const sectioned = !!target?.is_orchestrator;
+  const blocks = useMemo(() => {
+    const shown = (list: Block[]) =>
+      list.filter(
+        (b) =>
+          (showTools || b.kind !== "tool") &&
+          (showThinking || b.kind !== "thinking"),
+      );
+    return withBriefings(
+      sectioned
+        ? foldActivity(shown(blocksOf(events)), openRequests)
+        : shown(foldRoutineBlocks(blocksOf(events), events, summaries)),
+      briefings,
+    );
+  }, [
+    events,
+    showTools,
+    showThinking,
+    // Drawn inside an open fold there, no part of the rows.
+    sectioned ? undefined : summaries,
+    briefings,
+    sectioned,
+    openRequests,
+  ]);
+  // A run of activity is open when any of its lines was in the open one: it stays so as
+  // lines join it at either end.
+  const runOpen = (block: Row) =>
+    !!block.children?.some((line) => opened.get("activity:" + line.id));
+  // Each thread's latest box in the conversation: its status line shows there only. A box
+  // is a hub update about it, or an orchestrator reply's `<thread>` section naming it.
   const [activeReply, setActiveReply] = useState<{
     block: string;
     thread: string;
@@ -412,7 +440,9 @@ export const Conversation = memo(function Conversation({
           ? "Connect to load earlier messages"
           : userIndexes.length
             ? "No earlier messages from you"
-            : "No messages from you yet";
+            : blocks.length
+              ? ""
+              : "No messages from you yet";
   useEffect(() => {
     // Lookup must not turn off bottom-follow, move focus, or scroll. The parent
     // serializes/pages requests and fences their results on thread switches.
@@ -500,8 +530,16 @@ export const Conversation = memo(function Conversation({
       virtual
         .getVirtualItems()
         .map((row) => blocks[row.index])
-        .filter((block) => block.children && block.about)
-        .map((block) => block.about!),
+        .flatMap((block) =>
+          block.fold
+            ? // Its summaries show only once it is open.
+              runOpen(block)
+              ? activityThreads(block.children!)
+              : []
+            : block.children && block.about
+              ? [block.about]
+              : [],
+        ),
     ),
   ]
     .sort()
@@ -564,7 +602,19 @@ export const Conversation = memo(function Conversation({
         const resized =
           seenHeight.current !== 0 && p.clientHeight !== seenHeight.current;
         seenHeight.current = p.clientHeight;
-        if (resized && follow.current && !jumpTarget && !steppedFrom) {
+        // Nor is a message measured taller than it was laid out for (a request's ending, a
+        // long reply): the end moved away from the view, which did not go up.
+        const grew =
+          p.scrollHeight > seenContent.current &&
+          p.scrollTop >= seenTop.current;
+        seenContent.current = p.scrollHeight;
+        seenTop.current = p.scrollTop;
+        if (
+          (resized || grew) &&
+          follow.current &&
+          !jumpTarget &&
+          !steppedFrom
+        ) {
           p.scrollTop = p.scrollHeight;
           return;
         }
@@ -609,7 +659,7 @@ export const Conversation = memo(function Conversation({
               ? target.is_orchestrator
                 ? "What are we building?"
                 : target.name
-              : "One conversation. All your agents."
+              : "One conversation. All your threads."
           }
           description={
             target
@@ -665,6 +715,72 @@ export const Conversation = memo(function Conversation({
               >
                 <LiveBriefing item={block.briefing} />
               </div>
+            );
+          // Quiet rows, and what finished: no sender line of their own, their time is
+          // in the line.
+          const quietRow = (kind: string, children: ReactNode) => (
+            <article
+              key={block.id}
+              data-index={row.index}
+              ref={virtual.measureElement}
+              className={`transcript-block block-${kind}`}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                width: "100%",
+                transform: `translateY(${row.start - scrollMargin}px)`,
+              }}
+            >
+              {children}
+            </article>
+          );
+          if (block.fold && block.children)
+            return quietRow(
+              "quiet",
+              <ActivityFold
+                block={block as Block}
+                threads={threads}
+                summaries={summaries}
+                conversation={target?.id}
+                open={runOpen(block)}
+                onOpenChange={(open) => {
+                  for (const line of block.children!)
+                    setOpen("activity:" + line.id, open);
+                }}
+              />,
+            );
+          if (block.outcome)
+            return quietRow(
+              "outcome",
+              <OutcomeCard
+                outcome={block.outcome}
+                ts={block.ts}
+                threads={threads}
+                isOpen={(part) => opened.get(`${part}:${block.id}`) ?? false}
+                setOpen={(part, open) => setOpen(`${part}:${block.id}`, open)}
+              />,
+            );
+          if (block.step)
+            return quietRow(
+              "quiet",
+              <QuietFold
+                className="loop-step"
+                words={block.step}
+                ts={block.ts}
+                open={opened.get("step:" + block.id) ?? false}
+                onOpenChange={(open) => setOpen("step:" + block.id, open)}
+              >
+                {() => (
+                  <div className="quiet-fold-body">
+                    <MessageBody
+                      text={block.text}
+                      expanded={opened.get(block.id) ?? false}
+                      onExpandedChange={(open) => setOpen(block.id, open)}
+                    />
+                  </div>
+                )}
+              </QuietFold>,
             );
           return (
             <WorkerTrail.Provider
@@ -869,39 +985,43 @@ export const Conversation = memo(function Conversation({
   );
   return (
     <>
-      <div className="latest-user-message">
-        {previousUser || userIndexes.length ? (
-          <button
-            type="button"
-            title={previousUser ? previousUserLine : boundaryText}
-            aria-label={
-              previousUser
-                ? `Jump to your previous message: ${previousUserLine}`
-                : boundaryText
-            }
-            // Keep keyboard focus stable while a predecessor loads or at the
-            // earliest boundary. An unavailable action remains a no-op.
-            aria-disabled={!previousUser || undefined}
-            onClick={() => {
-              if (!previousUser || previousIndex == null) return;
-              follow.current = false;
-              setFollowing(false);
-              setJumpTarget(previousUser.id);
-              setSteppedFrom(previousUser.id);
-            }}
-          >
-            <ArrowUpRight size={14} aria-hidden="true" />
-            <span className="latest-user-label">You</span>
-            <span className="latest-user-preview">
-              {previousUser ? previousUserLine : boundaryText}
+      {/* A conversation none of whose messages are yours (a thread the orchestrator runs) has
+          nothing to jump to: no row. */}
+      {(boundaryText || previousUser) && (
+        <div className="latest-user-message">
+          {previousUser || userIndexes.length ? (
+            <button
+              type="button"
+              title={previousUser ? previousUserLine : boundaryText}
+              aria-label={
+                previousUser
+                  ? `Jump to your previous message: ${previousUserLine}`
+                  : boundaryText
+              }
+              // Keep keyboard focus stable while a predecessor loads or at the
+              // earliest boundary. An unavailable action remains a no-op.
+              aria-disabled={!previousUser || undefined}
+              onClick={() => {
+                if (!previousUser || previousIndex == null) return;
+                follow.current = false;
+                setFollowing(false);
+                setJumpTarget(previousUser.id);
+                setSteppedFrom(previousUser.id);
+              }}
+            >
+              <ArrowUpRight size={14} aria-hidden="true" />
+              <span className="latest-user-label">You</span>
+              <span className="latest-user-preview">
+                {previousUser ? previousUserLine : boundaryText}
+              </span>
+            </button>
+          ) : (
+            <span className="latest-user-empty" role="status">
+              {boundaryText}
             </span>
-          </button>
-        ) : (
-          <span className="latest-user-empty" role="status">
-            {boundaryText}
-          </span>
-        )}
-      </div>
+          )}
+        </div>
+      )}
       <ReadingReveal.Provider value={reveal}>{history}</ReadingReveal.Provider>
     </>
   );

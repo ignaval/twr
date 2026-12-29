@@ -342,9 +342,12 @@ fn hub_events(hub: &Hub) -> Vec<Event> {
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn say_sends_to_the_single_thread_with_routed_by() {
+async fn without_an_orchestrator_say_sends_to_the_single_thread_with_routed_by() {
     let env = Env::new();
-    let hub = env.hub().await;
+    // With an orchestrator the message is the orchestrator's, however many threads there are.
+    let hub = env
+        .hub_with(|c: &mut Config| c.orchestrator.runtime = Some("nope".into()))
+        .await;
     let api = env.worker(&hub, "api").await;
     let mut sub = hub.subscribe_control(0);
     let r = hub.say("  run the tests ", None, &tui()).await.unwrap();
@@ -425,9 +428,11 @@ async fn say_reply_answers_the_focused_threads_permission() {
             1 + usize::from(r["action"] == "ask")
         );
     }
-    // Focus defaults to the leftmost card (api, it has the permission); `web` focused gets
-    // the reply as text instead.
-    let r = hub.say_seen("yes", None, Some(seen), &tui()).await.unwrap();
+    // With `api` focused it answers the permission; `web` focused gets the reply as text.
+    let r = hub
+        .say_seen("yes", Some("api"), Some(seen), &tui())
+        .await
+        .unwrap();
     assert_eq!(r["action"], "respond");
     assert_eq!(r["attn_id"], attn.as_str());
     assert_eq!(r["answer"], "allow");
@@ -1364,8 +1369,10 @@ async fn the_next_user_turn_is_told_how_its_delete_card_was_answered() {
     );
     for part in [
         format!("Delete card {attn} (api, web): the user confirmed it; it is no longer waiting."),
-        format!("api (thread_id={api}) was deleted"),
-        format!("web (thread_id={web}) was deleted"),
+        "api was deleted. (thread_id=".to_string(),
+        format!(" (thread_id={api})"),
+        "web was deleted. (thread_id=".to_string(),
+        format!(" (thread_id={web})"),
     ] {
         assert!(prompt.contains(&part), "{part:?} missing from:\n{prompt}");
     }
@@ -2486,6 +2493,19 @@ async fn the_orchestrator_cannot_choose_a_threads_permission_mode() {
             .await
             .unwrap();
         assert_eq!(t["mode"], "manual");
+    }
+    // A mode that allows less needs no card; one that allows more, or other things, does.
+    let t = hub
+        .new_thread_by(req("e", Some("read-only")), &Caller::Orchestrator)
+        .await
+        .unwrap();
+    assert_eq!(t["mode"], "read-only");
+    for mode in ["acceptEdits", "auto"] {
+        let e = hub
+            .new_thread_by(req("f", Some(mode)), &Caller::Orchestrator)
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("call set_mode on it"), "{mode}: {e:?}");
     }
     // The user chooses freely.
     let t = hub
@@ -3653,9 +3673,30 @@ async fn worker_questions_cost_no_notice_turn_and_reach_the_next_user_turn() {
         prompt.contains("Current open worker questions: 0"),
         "{prompt}"
     );
+    // The orchestrator gets the id its tools take; the conversation's line has none, and is
+    // one of those clients fold.
     assert!(
-        prompt.contains(&format!("request {question} answered: cancel")),
+        prompt.contains(&format!(
+            "api's request answered: cancel. (attn_id={question})"
+        )),
         "{prompt}"
+    );
+    let (_, evs) = hub.thread_events(&orch, 0, 10_000).unwrap();
+    let said: Vec<&ConversationUpdate> = evs
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::ConversationUpdate(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    let answered = said
+        .iter()
+        .find(|p| p.text == "api's request answered: cancel.")
+        .unwrap_or_else(|| panic!("{said:#?}"));
+    assert!(twr_core::event::is_activity(&answered.ext));
+    assert!(
+        said.iter().all(|p| !p.text.contains(&question)),
+        "{said:#?}"
     );
     assert!(!prompt.contains("\"status\":\"open_question\""), "{prompt}");
     rt.end_turn(turn, "No worker questions remain.");

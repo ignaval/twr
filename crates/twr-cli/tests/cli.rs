@@ -1711,6 +1711,69 @@ fn park_and_resume_free_and_recreate_the_worktree() {
     assert!(wt.join("scratch.txt").exists());
 }
 
+/// `twr land` without a terminal leaves the card open; `twr respond` lands and says what landed.
+#[test]
+fn land_asks_on_a_card_and_respond_lands() {
+    use twr_core::testkit::git::{init_repo, run as git};
+    let home = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(home.path()).unwrap();
+    let home = home.as_path();
+    let repo = init_repo(&home.join("proj"));
+    let base = git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+    let _hub = start_hub(home);
+    let dir = repo.to_str().unwrap();
+    ok(
+        home,
+        &["thread", "new", dir, "--runtime", "fake", "--name", "wt"],
+    );
+    let wt = home.join("data").join("worktrees").join("proj").join("wt");
+    std::fs::write(wt.join("new.txt"), "new\n").unwrap();
+
+    // Uncommitted work is refused with what to do, and no card is raised.
+    let out = twr(home, &["land", "wt"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("ask it to commit it first"), "{err}");
+
+    git(&wt, &["add", "new.txt"]);
+    git(&wt, &["commit", "-qm", "add new"]);
+    let said = ok(home, &["land", "wt"]);
+    assert!(
+        said.starts_with(&format!(
+            "Land wt on {}? 1 commit, 1 file (+1 -0)\n- add new\n",
+            base.trim()
+        )),
+        "{said}"
+    );
+    assert!(
+        !repo.join("new.txt").exists(),
+        "nothing lands without an answer"
+    );
+    let id = said
+        .split("respond ")
+        .nth(1)
+        .and_then(|s| s.split(' ').next())
+        .unwrap()
+        .to_string();
+    let again = ok(home, &["land", "wt"]);
+    assert!(again.starts_with("a land card for wt was already open"));
+
+    let landed = ok(home, &["respond", &id, "Land"]);
+    assert!(
+        landed.contains(&format!("landed wt on {}: 1 commit (", base.trim())),
+        "{landed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("new.txt")).unwrap(),
+        "new\n"
+    );
+    assert_eq!(thread_get(home, "wt")["landed"]["commit_count"], 1);
+    let out = twr(home, &["land", "wt"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("there is nothing to land"), "{err}");
+}
+
 #[test]
 fn info_prints_the_hub_and_its_orchestrator() {
     let home = tempfile::tempdir().unwrap();

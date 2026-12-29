@@ -2419,7 +2419,7 @@ fn card_body(
                 let room = width.saturating_sub(crate::edit::width(turns));
                 let (spans, whole) = match g {
                     Some(g) => {
-                        let (line, whole) = fit_git(g, room);
+                        let (line, whole) = fit_git(g, landed_on(t, g), room);
                         (line.spans, whole)
                     }
                     None => (
@@ -2444,7 +2444,7 @@ fn card_body(
                 with(turns).0
             })
         }
-        (None, Some(g)) => Some(git_line(g, width)),
+        (None, Some(g)) => Some(fit_git(g, landed_on(t, g), width).0),
         (None, None) => None,
     };
     // The loop line: on a card (stack, sidebar), not on a grid tile. Once the loop ended, how
@@ -3169,13 +3169,21 @@ pub fn conflicts_text(g: &GitSnapshot) -> String {
 /// [`git_text`]. Where it does not fit, how far it is from its base takes its short form
 /// (`+3/−2 vs dev`), then the branch is cut with `…` (to 4 characters at least: the thread's
 /// name is in the title), then left out, and only then is the line cut at its end ([`fit_git`]).
+#[cfg(test)]
 fn git_line(g: &GitSnapshot, width: usize) -> Line<'static> {
-    fit_git(g, width).0
+    fit_git(g, None, width).0
+}
+
+/// The base thread `t`'s work landed on, while its branch has nothing its base lacks and no
+/// changes: its card says so (`landed on main`) in place of how far it is from the base.
+fn landed_on<'a>(t: &'a ThreadView, g: &GitSnapshot) -> Option<&'a str> {
+    let l = t.landed.as_ref()?;
+    (g.base_ahead == Some(0) && g.dirty_files == 0).then_some(l.base.as_str())
 }
 
 /// [`git_line`], and whether it says all it has to say but the branch: false when it is cut at
-/// its end (what follows the branch does not fit even without it).
-fn fit_git(g: &GitSnapshot, width: usize) -> (Line<'static>, bool) {
+/// its end (what follows the branch does not fit even without it). `landed`: [`landed_on`].
+fn fit_git(g: &GitSnapshot, landed: Option<&str>, width: usize) -> (Line<'static>, bool) {
     let cells = crate::edit::width;
     let style = Style::default().fg(if g.dirty_files > 0 { WARN } else { LABEL });
     let conflicts = conflicts_text(g);
@@ -3200,7 +3208,10 @@ fn fit_git(g: &GitSnapshot, width: usize) -> (Line<'static>, bool) {
         spans.push(Span::styled(text, style));
         Line::from(spans)
     };
-    let distance = distance_text(g);
+    let distance = match landed {
+        Some(base) => Some((format!("landed on {base}"), format!("landed on {base}"))),
+        None => distance_text(g),
+    };
     let (long, short) = match &distance {
         Some((l, s)) => (Some(l.as_str()), Some(s.as_str())),
         None => (None, None),
@@ -5861,6 +5872,7 @@ fn tool_phrase(tool: &str) -> (&'static str, &'static str) {
             "park" => ("parked", "thread"),
             "resume" => ("resumed", "thread"),
             "delete_thread" => ("asked to delete", "thread"),
+            "land_thread" => ("asked to land", "thread"),
             "list_trash" => ("listed the trash", ""),
             "get_usage" => ("checked the usage", ""),
             "list_accounts" => ("listed the accounts", ""),
@@ -6992,10 +7004,14 @@ fn render_orch_banner(
 }
 
 /// The title of confirm card `item`: ` confirm deleting web, api ` for a delete card,
-/// ` confirm what you asked ` for the orchestrator's proposals.
+/// ` confirm landing ` for a land card (its summary names the threads), ` confirm what you
+/// asked ` for the orchestrator's proposals.
 fn confirm_title(state: &AppState, item: &AttentionItem) -> String {
     match state.delete_card(&item.attn_id) {
         Some(names) => format!(" confirm deleting {} ", names.join(", ")),
+        None if item.options.first().map(String::as_str) == Some("Land") => {
+            " confirm landing ".to_string()
+        }
         None => " confirm what you asked ".to_string(),
     }
 }
@@ -14496,6 +14512,29 @@ mod tests {
                 .map(|s| s.content.as_ref())
                 .collect()
         };
+        // Landed, with nothing more on the branch since: its card says where.
+        let landed = |g: &GitSnapshot| -> String {
+            let t = ThreadView {
+                landed: Some(twr_core::reduce::Landed {
+                    base: "dev".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            fit_git(g, landed_on(&t, g), 80)
+                .0
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect()
+        };
+        let even_now = GitSnapshot {
+            conflicts: None,
+            base_ahead: Some(0),
+            ..based.clone()
+        };
+        assert_eq!(landed(&even_now), "twr/api · landed on dev");
+        assert!(landed(&based).ends_with("4 ahead of dev · 12 behind"));
         assert_eq!(
             fitted(&based, 80),
             "conflicts: 2 files · twr/api · 4 ahead of dev · 12 behind"
@@ -18283,7 +18322,7 @@ mod tests {
                 vec![a.clone(), b.clone()],
             ),
             (
-                "Stopped watching every worker, gamma (w1, w2).",
+                "Stopped watching every thread, gamma (w1, w2).",
                 None,
                 vec![g.clone()],
             ),
@@ -18315,7 +18354,7 @@ mod tests {
                 vec![a.clone(), b.clone(), g.clone()],
             ),
             (
-                "Watching every worker: the orchestrator is woken each time it finishes (w3). \
+                "Watching every thread: the orchestrator is woken each time it finishes (w3). \
                  Note: alpha",
                 None,
                 vec![],

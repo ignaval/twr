@@ -777,6 +777,7 @@ impl Core {
                     | EventBody::WorktreeDisk(_)
                     | EventBody::WorktreeTrimmed(_)
                     | EventBody::GitSnapshot(_)
+                    | EventBody::ThreadLanded(_)
                     | EventBody::TaskUpdated(TaskUpdated {
                         heartbeat: true,
                         ..
@@ -1268,7 +1269,7 @@ mod tests {
         assert!(
             evs.iter()
                 .any(|e| matches!(&e.body, EventBody::ConversationUpdate(p)
-                if p.text == "api's seems-hung card h1 closed: nothing waits behind its turn \
+                if p.text == "api's seems-hung card closed: nothing waits behind its turn \
                               any longer; it is no longer a current alarm.")),
             "{evs:#?}"
         );
@@ -1371,7 +1372,7 @@ mod tests {
             .collect();
         assert!(
             said.contains(
-                &"api2's seems-hung card h1 closed: its runtime went on; it is no longer a \
+                &"api2's seems-hung card closed: its runtime went on; it is no longer a \
                   current alarm."
                     .to_string()
             ),

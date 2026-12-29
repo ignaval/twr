@@ -649,6 +649,7 @@ async fn raw_hello(ws: &mut RawWs, h: Hello) {
         launch: None,
         spool: h.spool,
         loops: None,
+        land: None,
     };
     raw_send(ws, &RunnerMsg::Inventory(inv)).await;
 }

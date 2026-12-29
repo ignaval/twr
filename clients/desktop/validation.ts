@@ -154,6 +154,7 @@ export const attentionSummarySchema = z
             card: z
               .enum([
                 "confirm",
+                "land",
                 "delete",
                 "loop_setup",
                 "loop_stuck",

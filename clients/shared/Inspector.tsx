@@ -10,6 +10,7 @@ import {
 import {
   Check,
   GitBranch,
+  GitMerge,
   Maximize2,
   MessageSquare,
   TerminalSquare,
@@ -22,6 +23,8 @@ import { AttentionCard } from "./AttentionViews";
 import { QueuedText } from "./ComposerAttachments";
 import { QueuedMessages } from "./Conversation";
 import { errorMessage } from "./errors";
+import { landableOn, landedOn } from "./land";
+import { LandedLine } from "./LandBrief";
 import { PaneResize } from "./LayoutOptions";
 import { LoopsSection, ReviewLoopOffer } from "./LoopViews";
 import type { Section } from "./Managers";
@@ -289,7 +292,7 @@ function WorkerTail({
               <span aria-hidden="true">›</span>
               <span className="worker-tail-prompt-text">
                 {/* On one line, the files it carries by name, never their paths. */}
-                <QueuedText text={block.text} />
+                {block.step ?? <QueuedText text={block.text} />}
               </span>
               <time dateTime={block.ts}>{messageTime(block.ts)}</time>
             </div>
@@ -373,6 +376,7 @@ export function Inspector({
   togglePin,
   action,
   threadMenu,
+  land,
   target,
   permitted,
   connected,
@@ -406,6 +410,8 @@ export function Inspector({
   togglePin: (id: string) => void;
   action: Act;
   threadMenu: (thread: string, hints?: boolean) => MenuItem[];
+  /** Asks the hub to land a thread's branch; absent where this hub or device can't. */
+  land?: (thread: string) => void;
   target?: Thread;
   permitted: Permitted;
   connected: boolean;
@@ -431,6 +437,8 @@ export function Inspector({
   queueRefresh: number;
 }) {
   const thread = selectedThread;
+  const landed = landedOn(thread);
+  const landBase = landableOn(thread);
   const drawer = useRef<HTMLElement>(null);
   const diving = section === "chat" && destination === thread.id;
   useLayoutEffect(() => {
@@ -624,8 +632,19 @@ export function Inspector({
             <QueuedMessages queued={queue.items} queueInfo={queue.info} />
           )}
           <div className="worker-drawer-actions">
-            {!thread.is_orchestrator && !thread.loop && (
+            {!thread.is_orchestrator && !thread.loop && !landed && (
               <ReviewLoopOffer thread={thread} />
+            )}
+            {landed && <LandedLine base={landed} />}
+            {land && landBase && (
+              <button
+                type="button"
+                className="worker-drawer-action"
+                aria-haspopup="dialog"
+                onClick={() => land(thread.id)}
+              >
+                <GitMerge size={13} aria-hidden="true" /> Land on {landBase}…
+              </button>
             )}
             {!thread.is_orchestrator && (
               <button
@@ -664,6 +683,7 @@ export function Inspector({
             {statusIcon(thread.status)}
             {thread.status_label || thread.status}
           </div>
+          {landed && <LandedLine base={landed} />}
           <button
             className="primary full-width"
             onClick={() => openFull(thread.id)}
@@ -683,6 +703,16 @@ export function Inspector({
             <TerminalSquare size={15} />
             Attach agent terminal
           </button>
+          {land && landBase && (
+            <button
+              className="full-width"
+              aria-haspopup="dialog"
+              onClick={() => land(thread.id)}
+            >
+              <GitMerge size={15} aria-hidden="true" />
+              Land on {landBase}…
+            </button>
+          )}
           <ThreadActions
             thread={thread}
             has={has}

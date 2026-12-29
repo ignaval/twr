@@ -3546,9 +3546,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkarr"
@@ -4485,9 +4485,9 @@ dependencies = [
 
 [[package]]
 name = "serde_bencode"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a70dfc7b7438b99896e7f8992363ab8e2c4ba26aa5ec675d32d1c3c2c33d413e"
+checksum = "b10865519581b717f198a89998b9aa53fc1d9834f50facb4f327bb5947deba29"
 dependencies = [
  "serde",
  "serde_bytes",
@@ -5561,7 +5561,7 @@ dependencies = [
 
 [[package]]
 name = "twr-adapters"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5580,7 +5580,7 @@ dependencies = [
 
 [[package]]
 name = "twr-app"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5616,7 +5616,7 @@ dependencies = [
 
 [[package]]
 name = "twr-avspeech"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "objc2",
  "objc2-avf-audio",
@@ -5625,7 +5625,7 @@ dependencies = [
 
 [[package]]
 name = "twr-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5666,7 +5666,7 @@ dependencies = [
 
 [[package]]
 name = "twr-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5691,7 +5691,7 @@ dependencies = [
 
 [[package]]
 name = "twr-decisions"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5700,11 +5700,11 @@ dependencies = [
 
 [[package]]
 name = "twr-docs"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "twr-hub"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5733,7 +5733,7 @@ dependencies = [
 
 [[package]]
 name = "twr-link"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5758,7 +5758,7 @@ dependencies = [
 
 [[package]]
 name = "twr-mcp"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5774,7 +5774,7 @@ dependencies = [
 
 [[package]]
 name = "twr-neural"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -5788,7 +5788,7 @@ dependencies = [
 
 [[package]]
 name = "twr-relay"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5823,7 +5823,7 @@ dependencies = [
 
 [[package]]
 name = "twr-runner"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -5845,7 +5845,7 @@ dependencies = [
 
 [[package]]
 name = "twr-source"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -5861,7 +5861,7 @@ dependencies = [
 
 [[package]]
 name = "twr-speech"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -5881,7 +5881,7 @@ dependencies = [
 
 [[package]]
 name = "twr-tui"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5902,7 +5902,7 @@ dependencies = [
 
 [[package]]
 name = "twr-voice"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "libc",

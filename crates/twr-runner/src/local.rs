@@ -143,6 +143,7 @@ use twr_core::paths::resolve_lenient;
 use crate::workdirs::{Blocked, ChangeKind, WorkdirChange, Workdirs, CHANGE_WAIT};
 
 pub mod dirfd;
+mod land;
 mod trash;
 
 /// Longest base ref accepted, in bytes.
@@ -1224,6 +1225,13 @@ impl LocalGit {
             .env_remove("GIT_SSH_COMMAND")
             .env_remove("GIT_PROXY_COMMAND")
             .env_remove("GIT_ASKPASS")
+            // Who makes a landing's merge commit is what the user's git config says.
+            .env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_AUTHOR_DATE")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .env_remove("GIT_COMMITTER_DATE")
             // Messages the code matches ("not a git repository") are the untranslated ones.
             .env("LC_ALL", "C")
             .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
@@ -1928,69 +1936,7 @@ impl LocalGit {
             .split_whitespace()
             .map(|n| n.parse::<u64>().unwrap_or(0));
         let (behind, ahead) = (n.next().unwrap_or(0), n.next().unwrap_or(0));
-        // Its result tree goes into the object store, unreferenced (pruned by a gc). It runs
-        // from a directory of its own against the worktree's git dir and work tree: a merge
-        // driver (turned off, but still git's external one) writes its temporary files where
-        // it runs, never into the checkout. The drivers to turn off are read in the worktree,
-        // with that same work tree.
-        let git_dir = self
-            .git(dir, ["rev-parse", "--absolute-git-dir"])
-            .await?
-            .into_stdout_bytes("git rev-parse --absolute-git-dir")?;
-        let git_dir = PathBuf::from(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(
-            git_dir.strip_suffix(b"\n").unwrap_or(&git_dir),
-        ));
-        let overrides = self.neutralized(&[dir.to_path_buf()], false).await?;
-        // The repository the listing read (git itself runs on `git_dir`): another one found
-        // from `dir` once it ran is one whose config the second listing would read instead.
-        let repository = self.repository_of(dir).await?;
-        let scratch = Scratch::new()?;
-        let mut at_git_dir = OsString::from("--git-dir=");
-        at_git_dir.push(&git_dir);
-        // Its work tree the checkout, named: a conditional include on the work tree applies as
-        // when its drivers were read. Its attributes, which decide how files merge, read from
-        // its `HEAD`'s tree (`--attr-source`, a recent git; an older one refuses it, and
-        // the conflicts stay unknown): from outside the checkout git finds none of its
-        // `.gitattributes`.
-        let mut at_work_tree = OsString::from("--work-tree=");
-        at_work_tree.push(checkout_top(dir));
-        let args: Vec<OsString> = vec![
-            format!("--attr-source={head}").into(),
-            at_git_dir,
-            at_work_tree,
-            "merge-tree".into(),
-            "--write-tree".into(),
-            "--name-only".into(),
-            "--no-messages".into(),
-            "-z".into(),
-            (&base_oid).into(),
-            (&head).into(),
-        ];
-        // Checked again once it ran, as any command: a result that may come from a driver
-        // named meanwhile is an error, not kept.
-        let recheck = self.recheck(
-            dir,
-            &["merge-tree".into()],
-            &[dir.to_path_buf()],
-            None,
-            false,
-            overrides.clone(),
-            repository,
-        );
-        #[cfg(test)]
-        between_list_and_run(dir);
-        let merged = self
-            .spawn_git(
-                scratch.path(),
-                args,
-                Mode::Read(self.timeouts.read),
-                None,
-                None,
-                overrides,
-                Some(recheck),
-            )
-            .await?;
-        drop(scratch);
+        let merged = self.merge_tree(dir, &base_oid, &head).await?;
         let conflicts = match merged.code {
             Some(0) => Some(Vec::new()),
             // `<tree>\0<file>\0<file>\0...`: the files that conflict (quoted as git would a
@@ -2034,6 +1980,75 @@ impl LocalGit {
             cache.insert(key, (head, base_oid, r.clone(), Instant::now()));
         }
         Ok(r)
+    }
+
+    /// `git merge-tree` of the commits `base` and `head` in the repository of the work tree at
+    /// `dir`: exit 0 and the merged tree's id, or 1 and that of a tree with conflict markers,
+    /// followed by the files that conflict, each ended by a NUL; anything else is git unable to
+    /// say (an older git, histories with nothing in common, a missing object). Changes no ref
+    /// and no work tree.
+    async fn merge_tree(&self, dir: &Path, base: &str, head: &str) -> anyhow::Result<Out> {
+        // Its result tree goes into the object store, unreferenced (pruned by a gc). It runs
+        // from a directory of its own against the worktree's git dir and work tree: a merge
+        // driver (turned off, but still git's external one) writes its temporary files where
+        // it runs, never into the checkout. The drivers to turn off are read in the worktree,
+        // with that same work tree.
+        let git_dir = self
+            .git(dir, ["rev-parse", "--absolute-git-dir"])
+            .await?
+            .into_stdout_bytes("git rev-parse --absolute-git-dir")?;
+        let git_dir = PathBuf::from(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(
+            git_dir.strip_suffix(b"\n").unwrap_or(&git_dir),
+        ));
+        let overrides = self.neutralized(&[dir.to_path_buf()], false).await?;
+        // The repository the listing read (git itself runs on `git_dir`): another one found
+        // from `dir` once it ran is one whose config the second listing would read instead.
+        let repository = self.repository_of(dir).await?;
+        let scratch = Scratch::new()?;
+        let mut at_git_dir = OsString::from("--git-dir=");
+        at_git_dir.push(&git_dir);
+        // Its work tree the checkout, named: a conditional include on the work tree applies as
+        // when its drivers were read. Its attributes, which decide how files merge, read from
+        // its `HEAD`'s tree (`--attr-source`, a recent git; an older one refuses it, and
+        // the conflicts stay unknown): from outside the checkout git finds none of its
+        // `.gitattributes`.
+        let mut at_work_tree = OsString::from("--work-tree=");
+        at_work_tree.push(checkout_top(dir));
+        let args: Vec<OsString> = vec![
+            format!("--attr-source={head}").into(),
+            at_git_dir,
+            at_work_tree,
+            "merge-tree".into(),
+            "--write-tree".into(),
+            "--name-only".into(),
+            "--no-messages".into(),
+            "-z".into(),
+            base.into(),
+            head.into(),
+        ];
+        // Checked again once it ran, as any command: a result that may come from a driver
+        // named meanwhile is an error, not kept.
+        let recheck = self.recheck(
+            dir,
+            &["merge-tree".into()],
+            &[dir.to_path_buf()],
+            None,
+            false,
+            overrides.clone(),
+            repository,
+        );
+        #[cfg(test)]
+        between_list_and_run(dir);
+        self.spawn_git(
+            scratch.path(),
+            args,
+            Mode::Read(self.timeouts.read),
+            None,
+            None,
+            overrides,
+            Some(recheck),
+        )
+        .await
     }
 
     /// Checks out the files of the commit the worktree at `path`'s `HEAD` names, into its index
@@ -5135,6 +5150,35 @@ impl GitOps for LocalGit {
     ) -> BoxFuture<'static, anyhow::Result<twr_core::git::TrimOutcome>> {
         self.supervised("trimming the worktree", self.clone().trim(req))
             .boxed()
+    }
+
+    fn land_plan(
+        &self,
+        req: twr_core::land::LandRequest,
+    ) -> BoxFuture<'static, anyhow::Result<twr_core::land::LandCheck>> {
+        self.clone().plan_landing(req).boxed()
+    }
+
+    fn land_apply(
+        &self,
+        req: twr_core::land::LandApply,
+    ) -> BoxFuture<'static, anyhow::Result<twr_core::land::LandOutcome>> {
+        self.supervised("landing the branch", self.clone().make_landing(req))
+            .boxed()
+    }
+
+    fn land_find(
+        &self,
+        req: twr_core::land::LandFind,
+    ) -> BoxFuture<'static, anyhow::Result<twr_core::land::LandFound>> {
+        self.clone().find_landing(req).boxed()
+    }
+
+    fn branch_ahead(
+        &self,
+        ask: twr_core::land::BranchAsk,
+    ) -> BoxFuture<'static, anyhow::Result<twr_core::land::BranchAhead>> {
+        self.clone().ahead_of_base(ask).boxed()
     }
 
     fn trash_purge(&self, purge: TrashPurge) -> BoxFuture<'static, anyhow::Result<PurgeOutcome>> {

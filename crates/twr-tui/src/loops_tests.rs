@@ -357,11 +357,12 @@ pub(crate) fn settings_got() -> Value {
         "profiles": ["low", "medium", "high", "deep"],
         "runtimes": [
             {"runtime": "claude-code", "found": true, "login": true,
-             "models": ["claude-opus-5-5", "claude-sonnet-5-5"], "efforts": ["low", "medium", "high"],
-             "subagents": true, "accounts": []},
+             "models": ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5"],
+             "efforts": ["low", "medium", "high"], "subagents": true, "accounts": []},
             {"runtime": "codex", "found": true, "login": true,
-             "models": ["gpt-6.1-sol", "gpt-6.1-mini"], "efforts": ["medium", "high", "xhigh"],
-             "subagents": false, "accounts": ["work", "home"]},
+             "models": ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-6.1-mini"],
+             "efforts": ["medium", "high", "xhigh"], "subagents": false,
+             "accounts": ["work", "home"]},
             {"runtime": "grok-build", "found": false, "login": false,
              "models": [], "efforts": [], "subagents": false, "accounts": []},
         ],
@@ -926,8 +927,12 @@ fn the_editor_of_the_saved_settings() {
     assert_eq!(value(&st, RowKey::Preset), "Claude Code + Codex");
     assert_eq!(value(&st, RowKey::Implementer), "named");
     assert_eq!(value(&st, RowKey::ImplRuntime), "claude-code");
-    assert_eq!(value(&st, RowKey::ImplModel), "claude-opus-5-5");
+    assert_eq!(value(&st, RowKey::ImplModel), "claude-opus-5-6");
     assert_eq!(value(&st, RowKey::ImplEffort), "high");
+    change(&mut st, RowKey::Preset, KeyCode::Right);
+    assert_eq!(value(&st, RowKey::Preset), "Codex + Claude Code");
+    assert_eq!(value(&st, RowKey::ImplRuntime), "codex");
+    assert_eq!(value(&st, RowKey::ReviewerRuntime), "claude-code");
     change(&mut st, RowKey::Preset, KeyCode::Right);
     assert_eq!(value(&st, RowKey::Preset), "all Claude Code");
     change(&mut st, RowKey::Preset, KeyCode::Right);
@@ -942,7 +947,7 @@ fn the_editor_of_the_saved_settings() {
     // codex (grok-build skipped).
     change(&mut st, RowKey::ReviewerRuntime, KeyCode::Right);
     assert_eq!(value(&st, RowKey::ReviewerRuntime), "claude-code");
-    assert_eq!(value(&st, RowKey::ReviewerModel), "claude-opus-5-5");
+    assert_eq!(value(&st, RowKey::ReviewerModel), "claude-opus-5-6");
     let screen = text(&draw(&mut st, 120, 50));
     assert!(
         screen.contains("skipped: grok-build (not installed)"),
@@ -950,7 +955,7 @@ fn the_editor_of_the_saved_settings() {
     );
     change(&mut st, RowKey::ReviewerRuntime, KeyCode::Right);
     assert_eq!(value(&st, RowKey::ReviewerRuntime), "codex");
-    assert_eq!(value(&st, RowKey::ReviewerModel), "gpt-6.1-sol");
+    assert_eq!(value(&st, RowKey::ReviewerModel), "gpt-6.3-astra");
     assert_eq!(value(&st, RowKey::Preset), "Claude Code + Codex");
     change(&mut st, RowKey::ReviewerAccount, KeyCode::Right);
     assert_eq!(value(&st, RowKey::ReviewerAccount), "work");

@@ -157,8 +157,8 @@
 //! [loops]
 //! profile = "high"                 # low | medium | high | a [loops.profiles.*] name
 //! implementer = "thread"           # "thread", or runtime[:account]/model[:effort]
-//! reviewer = "codex/gpt-6.1-sol"   # runtime[:account]/model
-//! workers = "claude-opus-5-5:high" # the implementer's subagents, where its runtime has them
+//! reviewer = "auto"                # another family than the implementer's, or runtime[:account]/model
+//! workers = "claude-opus-5-6:high" # the implementer's subagents, where its runtime has them
 //! commit = "end"                   # implementation loops: end | per-round | none
 //! sweep = "thread"                 # thread | runs
 //! max_audit_runs = 4
@@ -2044,8 +2044,85 @@ impl Config {
         })?;
         let home = std::env::var_os("HOME").map(PathBuf::from);
         cfg.expand_account_dirs(home.as_deref());
+        cfg.expand_runtime_aliases();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// `spec`, a runtime as the user writes it, with a short name of a built-in runtime
+    /// spelled out: `claude` is `claude-code` and `grok` is `grok-build` (also before an
+    /// account, `claude:work`), unless a `[runtimes.<name>]` preset has that name. Anything
+    /// else as it is.
+    pub fn canonical_runtime(&self, spec: &str) -> String {
+        let (name, account) = split_runtime(spec);
+        let full = match name {
+            "claude" => "claude-code",
+            "grok" => "grok-build",
+            _ => return spec.to_string(),
+        };
+        if self.runtimes.contains_key(name) {
+            return spec.to_string();
+        }
+        account.map_or_else(|| full.to_string(), |a| format!("{full}:{a}"))
+    }
+
+    /// Spells out every short runtime name the config gives ([`Config::canonical_runtime`]).
+    fn expand_runtime_aliases(&mut self) {
+        self.default_runtime = self.canonical_runtime(&self.default_runtime);
+        if let Some(r) = self.orchestrator.runtime.take() {
+            self.orchestrator.runtime = Some(self.canonical_runtime(&r));
+        }
+        let mut projects = std::mem::take(&mut self.projects);
+        for p in projects.values_mut() {
+            p.runtime = p.runtime.take().map(|r| self.canonical_runtime(&r));
+        }
+        self.projects = projects;
+        let mut boxes = std::mem::take(&mut self.boxes);
+        for p in boxes.values_mut().flat_map(|b| b.projects.values_mut()) {
+            p.runtime = p.runtime.take().map(|r| self.canonical_runtime(&r));
+        }
+        self.boxes = boxes;
+    }
+
+    /// The runtimes the config names that are none, each with its key: neither a built-in
+    /// runtime, an `acp:<command>` or `pty:<command>` line, nor a `[runtimes.<name>]` preset. A
+    /// thread can't start on one. No edit twr makes adds one ([`crate::config_edit`]), and the
+    /// hub warns about those a file has ([`Config::warnings`]); reading the file refuses none,
+    /// so that one left over in a project keeps neither the hub nor `twr hub stop` from running.
+    pub fn unknown_runtimes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut check = |key: String, spec: &str| {
+            let (name, _) = split_runtime(spec);
+            let known = ["acp:", "pty:"].iter().any(|p| name.starts_with(p))
+                || self.runtimes.contains_key(name)
+                || (RESERVED_RUNTIME_NAMES.contains(&name) && !["acp", "pty"].contains(&name));
+            if known {
+                return;
+            }
+            let presets: String = self.runtimes.keys().map(|n| format!(", {n}")).collect();
+            out.push(format!(
+                "{key}: {spec:?} is not a runtime: use claude-code, codex, grok-build{presets}, \
+                 \"acp:<command line>\" or a [runtimes.<name>] preset"
+            ));
+        };
+        check("default_runtime".into(), &self.default_runtime);
+        // `none` runs the hub without an orchestrator.
+        if let Some(r) = self.orchestrator.runtime.as_ref().filter(|r| *r != "none") {
+            check("orchestrator.runtime".into(), r);
+        }
+        for (name, p) in &self.projects {
+            if let Some(r) = &p.runtime {
+                check(format!("projects.{name}.runtime"), r);
+            }
+        }
+        for (b, bc) in &self.boxes {
+            for (name, p) in &bc.projects {
+                if let Some(r) = &p.runtime {
+                    check(format!("boxes.{b}.projects.{name}.runtime"), r);
+                }
+            }
+        }
+        out
     }
 
     /// Expands a leading `~` of every account `dir` with `home` ([`expand_home`]); one under
@@ -2363,7 +2440,7 @@ impl Config {
 
     /// What the hub warns about when it starts with this config, read from `file` and the
     /// `boxes.toml` next to it ([`Config::load_with_boxes`]; `hub.info` `warnings`, and its
-    /// log): box tokens shorter than [`crate::runner::TOKEN_GOOD_LEN`], and either file when it
+    /// log): runtime names that are none ([`Config::unknown_runtimes`]), box tokens shorter than [`crate::runner::TOKEN_GOOD_LEN`], and either file when it
     /// holds a secret and other users can access it ([`exposed_config_warning`]). Each file is
     /// judged by its own secrets: `file`'s are the tokens of the boxes `boxes.toml` does not
     /// hold, and `[notify]`; `boxes.toml`'s are its tokens. Without a file only the config
@@ -2381,6 +2458,7 @@ impl Config {
                     .flatten()
             })
             .collect();
+        out.extend(self.unknown_runtimes());
         out.extend(self.tui_warnings());
         let Some(file) = file else {
             return out;
@@ -2448,6 +2526,7 @@ impl Config {
             config.boxes.insert(name, b);
         }
         // `config_file` alone passed: what fails now came from `boxes.toml`.
+        config.expand_runtime_aliases();
         config
             .validate()
             .with_context(|| format!("in {}", boxes_file.display()))?;
@@ -3636,7 +3715,7 @@ mod tests {
             Some("personal")
         );
         assert_eq!(c.orchestrator_account(), Some(&Pin::parse("work")));
-        assert_eq!(c.loops.reviewer, "codex/gpt-6.1-sol");
+        assert!(c.loops.auto_reviewer());
         assert_eq!(
             c.loops.profile("quick").unwrap().tiers[0].max_rounds,
             Some(2)
@@ -4828,5 +4907,78 @@ account = "gpu-work"
         ] {
             assert!(Config::from_toml_str(bad).is_err(), "{bad}");
         }
+    }
+
+    /// `claude` and `grok` are the built-in runtimes, a preset keeps its name, and a name that
+    /// is no runtime is a warning: the config still loads.
+    #[test]
+    fn runtime_names_are_checked_and_spelled_out() {
+        // In `boxes.toml` too.
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        let project = |runtime: &str| {
+            let boxes = format!(
+                "[boxes.gpu]\ntransport = \"ssh\"\nssh = \"me@gpu\"\n\
+                 [boxes.gpu.projects.q]\nrepo = \"/r\"\nruntime = \"{runtime}\"\n"
+            );
+            std::fs::write(BoxesFile::path_for(&config), boxes).unwrap();
+            Config::load_with_boxes(&config)
+        };
+        assert_eq!(
+            project("claude").unwrap().boxes["gpu"].projects["q"]
+                .runtime
+                .as_deref(),
+            Some("claude-code")
+        );
+        let w = project("cluade").unwrap().warnings(None).join("\n");
+        assert!(
+            w.starts_with("boxes.gpu.projects.q.runtime: \"cluade\" is not a runtime"),
+            "{w}"
+        );
+        let c = Config::from_toml_str(
+            "default_runtime = \"claude\"\n[orchestrator]\nruntime = \"grok\"\n\
+             [projects.p]\nrepo = \"/r\"\nruntime = \"claude\"\n\
+             [boxes.gpu]\ntransport = \"ssh\"\nssh = \"me@gpu\"\n\
+             [boxes.gpu.projects.q]\nrepo = \"/r\"\nruntime = \"grok\"",
+        )
+        .unwrap();
+        assert_eq!(c.default_runtime, "claude-code");
+        assert_eq!(c.orchestrator.runtime.as_deref(), Some("grok-build"));
+        assert_eq!(c.projects["p"].runtime.as_deref(), Some("claude-code"));
+        assert_eq!(
+            c.boxes["gpu"].projects["q"].runtime.as_deref(),
+            Some("grok-build")
+        );
+        assert_eq!(c.canonical_runtime("claude:work"), "claude-code:work");
+        for same in ["codex", "acp:claude --acp", "claude-code:work", "nope"] {
+            assert_eq!(c.canonical_runtime(same), same);
+        }
+        let c = Config::from_toml_str(
+            "default_runtime = \"claude\"\n[runtimes.claude]\nacp = \"my-agent --acp\"",
+        )
+        .unwrap();
+        assert_eq!(c.default_runtime, "claude");
+        let c = Config::from_toml_str("[orchestrator]\nruntime = \"none\"").unwrap();
+        assert_eq!(c.orchestrator.runtime.as_deref(), Some("none"));
+        for (toml, key) in [
+            ("default_runtime = \"none\"", "default_runtime"),
+            ("default_runtime = \"cluade\"", "default_runtime"),
+            ("default_runtime = \"acp\"", "default_runtime"),
+            ("[orchestrator]\nruntime = \"gpt\"", "orchestrator.runtime"),
+            (
+                "[projects.p]\nrepo = \"/r\"\nruntime = \"gpt\"",
+                "projects.p.runtime",
+            ),
+        ] {
+            let w = Config::from_toml_str(toml).unwrap().warnings(None);
+            assert!(
+                w.len() == 1
+                    && w[0].starts_with(key)
+                    && w[0].contains("is not a runtime: use claude-code"),
+                "{toml}\n=> {w:?}"
+            );
+        }
+        assert!(c.warnings(None).is_empty());
     }
 }

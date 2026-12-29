@@ -242,7 +242,7 @@ export const commands: Command[] = [
         advanced: true,
       }),
     ],
-    "Give an agent its own thread and working directory.",
+    "Start a thread with its own working directory.",
   ),
   cmd("mode", "Change permission mode", "Threads", "thread.set_mode", [
     thread,
@@ -371,7 +371,7 @@ export const commands: Command[] = [
     "Orchestrator",
     "orchestrator.reset",
     [],
-    "Keep workers and history; start a fresh orchestrator session.",
+    "Keep threads and history; start a fresh orchestrator session.",
     "Start a fresh orchestrator conversation?",
   ),
   {

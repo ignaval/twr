@@ -811,7 +811,7 @@ export async function loopQA(driver, fixture, options) {
     return { presets, group, fields, saveFor: lq.all('.segmented:not(.loop-presets) button', d).map(lq.nameOf), save: lq.all('button', d).map(lq.nameOf) };
   }`);
   console.log("LOOP_QA_EDITOR", JSON.stringify(editor));
-  assert.equal(editor.presets.length, 4, "Four presets");
+  assert.equal(editor.presets.length, 5, "Five presets");
   assert.equal(editor.group, "group");
   for (const field of [
     "Preset",
@@ -1033,7 +1033,7 @@ export async function loopQA(driver, fixture, options) {
   const settings = await run.ev(
     "async (a, lq) => { const s = lq.all('.settings-section').find((s) => lq.text(s.querySelector('h2')) === 'Loops'); return { presets: lq.all('.loop-presets button', s).length, save: !!lq.find('button', 'Save settings', s), disabled: s.querySelector('fieldset.loop-editor')?.disabled }; }",
   );
-  assert.equal(settings.presets, 4);
+  assert.equal(settings.presets, 5);
   assert.equal(settings.save, true);
   assert.equal(settings.disabled, false);
   run.pass("Settings › Loops opens the editor", settings);
@@ -1900,8 +1900,10 @@ export async function surfacesQA(driver, fixture, options) {
     )
       problems.push("a wrapped message did not make the field taller");
     if (!(
-      Math.abs(long.height - Math.max(long.cap, long.min)) <= 1 &&
-      long.hidden > 0
+      Math.abs(long.height - Math.max(long.cap, long.min)) <=
+        // Sideways under a keyboard the cap leaves no line to grow by, and the field gives
+        // up a few pixels more to keep its controls in view (Composer.tsx, fitToText).
+        (room ? 1 : 4) && long.hidden > 0
     ))
       problems.push(
         "a long message did not grow the field to its cap and scroll inside",
@@ -2653,7 +2655,7 @@ exit 1
     const notInstalled = await setupSheet();
     assert(
       notInstalled.includes(
-        "codex isn't installed on box lab: reviewing with claude-code · claude-opus-5-5 instead",
+        "codex isn't installed on box lab: reviewing with claude-code · claude-opus-5-6 instead",
       ),
       notInstalled,
     );
@@ -3164,11 +3166,11 @@ exit 1
     });
     assert(
       removed.includes(
-        "ex is no reviewer: neither a built-in one (claude-code, codex, grok-build) nor an acp preset in the config: reviewing with claude-code · claude-opus-5-5 instead",
+        "ex is no reviewer: neither a built-in one (claude-code, codex, grok-build) nor an acp preset in the config: reviewing with claude-code · claude-opus-5-6 instead",
       ),
       removed,
     );
-    assert.match(removed, /Reviewer claude-code · claude-opus-5-5/);
+    assert.match(removed, /Reviewer claude-code · claude-opus-5-6/);
     await run.shots("acp-removed", { root: "[role=dialog]" });
     await run.tap("[role=dialog] .attention-options button", "Cancel");
     await run.until(
