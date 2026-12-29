@@ -1025,7 +1025,8 @@ impl Hub {
         caller: &Caller,
     ) -> Result<Step, Trouble> {
         let hub = &self.inner;
-        let (t, _op) = {
+        // Where its repository is, for a runner that can say what this card did there.
+        let (at, _op) = {
             let core = hub.core();
             if core.shutting_down {
                 return Err(Trouble(rpc(codes::CONFLICT, "hub is shutting down")));
@@ -1033,51 +1034,65 @@ impl Hub {
             if core.registry.is_deleted(&item.thread) {
                 return Ok(Step::Refused(format!("{} was deleted", item.name)));
             }
-            // Its box being away says nothing about the thread: the card waits for it.
+            let mut at = None;
+            let mut op = None;
             if let Some(v) = core.registry.get(&item.thread) {
+                // Its box being away says nothing about the thread: the card waits for it.
                 core.require_box(v).map_err(Trouble)?;
+                op = core.reserve_box(hub, &v.box_name).map_err(Trouble)?;
+                let info = hub.remote(&v.box_name).and_then(|r| r.info());
+                let old = info.is_some_and(|i| i.land.is_none_or(|v| v < LAND_VERSION));
+                at = v.repo.as_ref().filter(|_| !old).and_then(|repo| {
+                    let git = hub.host(&v.box_name)?.git();
+                    Some((git, v.box_name.clone(), PathBuf::from(repo)))
+                });
             }
-            let t = match core.refuse_land(hub, &item.thread) {
+            (at, op)
+        };
+        let failed = |e: anyhow::Error| Trouble(git_trouble(&item.name, &e));
+        // This card landed it already: a trouble, or a crash, came before its record or before
+        // the card's next thread. First, whatever the thread does since: it is on its base.
+        let mut found = None;
+        if let Some((git, box_name, repo)) = &at {
+            let find = find_of(item, repo, attn_id);
+            if let LandFound::Landed { done } = git.land_find(find).await.map_err(failed)? {
+                let common = git.git_common_dir(repo.clone()).await.map_err(failed)?;
+                found = Some(((box_name.clone(), common, item.base.clone()), done));
+            }
+        }
+        let (key, done) = if let Some(found) = found {
+            found
+        } else {
+            let t = match hub.core().refuse_land(hub, &item.thread) {
                 Ok(t) => t,
                 Err(why) => return Ok(Step::Refused(why)),
             };
-            let op = core.reserve_box(hub, &t.box_name).map_err(Trouble)?;
-            (t, op)
-        };
-        if t.request.branch != item.branch {
-            return Ok(Step::Refused(format!(
-                "{} works on {} now, not {}: ask to land it again",
-                t.name, t.request.branch, item.branch
-            )));
-        }
-        let Some(host) = hub.host(&t.box_name) else {
-            return Err(Trouble(rpc(
-                codes::BOX_OFFLINE,
-                format!("box {} is gone", t.box_name),
-            )));
-        };
-        let git = host.git();
-        let failed = |e: anyhow::Error| Trouble(git_trouble(&t.name, &e));
-        let common = git
-            .git_common_dir(t.request.repo.clone())
+            if t.request.branch != item.branch {
+                return Ok(Step::Refused(format!(
+                    "{} works on {} now, not {}: ask to land it again",
+                    t.name, t.request.branch, item.branch
+                )));
+            }
+            let Some((git, ..)) = at else {
+                return Err(Trouble(rpc(
+                    codes::BOX_OFFLINE,
+                    format!("box {} is gone", t.box_name),
+                )));
+            };
+            let common = git
+                .git_common_dir(t.request.repo.clone())
+                .await
+                .map_err(failed)?;
+            let Ok(held) = tokio::time::timeout(
+                RESERVE_WAIT,
+                hub.reservations
+                    .reserve_repository(&t.box_name, git.as_ref(), &t.request.repo),
+            )
             .await
-            .map_err(failed)?;
-        let Ok(held) = tokio::time::timeout(
-            RESERVE_WAIT,
-            hub.reservations
-                .reserve_repository(&t.box_name, git.as_ref(), &t.request.repo),
-        )
-        .await
-        else {
-            return Ok(Step::Refused(repository_busy(&t.name)));
-        };
-        let key = (t.box_name.clone(), common, item.base.clone());
-        // This card landed it already: a trouble, or a crash, came before its record.
-        let find = find_of(item, &t.request.repo, attn_id);
-        let found = git.land_find(find.clone()).await.map_err(failed)?;
-        let done = if let LandFound::Landed { done } = found {
-            done
-        } else {
+            else {
+                return Ok(Step::Refused(repository_busy(&t.name)));
+            };
+            let key = (t.box_name.clone(), common, item.base.clone());
             // Found by a review since: the user confirmed a card that did not say it.
             if let Some(risk) = t.open_risks.iter().find(|r| !item.open_risks.contains(r)) {
                 return Ok(Step::Refused(format!(
@@ -1133,15 +1148,16 @@ impl Hub {
                 base_tip: left.get(&key).unwrap_or(&item.base_tip).clone(),
                 card: attn_id.to_string(),
             };
-            match held.during(git.land_apply(apply)).await {
+            let done = match held.during(git.land_apply(apply)).await {
                 Ok(LandOutcome::Landed { done }) => done,
                 Ok(LandOutcome::Refused { why }) => return Ok(Step::Refused(why)),
                 // It may have landed all the same: the reflog tells.
-                Err(e) => match git.land_find(find).await {
+                Err(e) => match git.land_find(find_of(item, &t.request.repo, attn_id)).await {
                     Ok(LandFound::Landed { done }) => done,
                     _ => return Err(failed(e)),
                 },
-            }
+            };
+            (key, done)
         };
         left.insert(key, done.commit.clone());
         let threads = {

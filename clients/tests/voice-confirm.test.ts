@@ -199,6 +199,14 @@ describe("a spoken approval on screen", () => {
     ).toHaveLength(1);
   });
 
+  it("keeps Confirm and Never mind in view as a long request scrolls", async () => {
+    // What `dockArea` marks, the stylesheet pins (dock-layout.test.ts); nothing has a size here.
+    const d = await dock([p1]);
+    expect(
+      d.find(".attention-dock.confirming .attention-dock-item").dataset.pin,
+    ).toBe("answers");
+  });
+
   it("shows what was heard, the read-back, the time left and which request it answers", async () => {
     const d = await dock([p1, d1]);
     const card = d.find(".attention-dock.confirming .voice-confirm-card");

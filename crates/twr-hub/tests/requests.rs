@@ -549,12 +549,18 @@ async fn landing_finishes_a_request() {
     assert!(detail.starts_with("1 commit on main ("), "{detail}");
     rt.end_turn(t4, "Landed.");
 
+    // What landed for one request isn't the next one's doing.
+    hub.track_request("Explain the limits", Some("api"), &Caller::Orchestrator)
+        .unwrap();
+    let r = close(&hub, done("r2")).await.unwrap()["request"].clone();
+    assert_eq!(r["facts"][0]["state"], "no_changes", "{r}");
+
     // Work after the landing isn't landed.
     std::fs::write(dir.join("more.rs"), "fn more() {}\n").unwrap();
     commit_all(&dir, "more");
     hub.track_request("More limits", Some("api"), &Caller::Orchestrator)
         .unwrap();
-    let r = close(&hub, done("r2")).await.unwrap()["request"].clone();
+    let r = close(&hub, done("r3")).await.unwrap()["request"].clone();
     assert_eq!(r["open"], json!(["api: 1 commit, not on main yet"]), "{r}");
     drop(rt);
     hub.shutdown().await;
@@ -739,6 +745,37 @@ async fn a_worker_stopped_at_work_wakes_the_orchestrator_for_its_request() {
     assert!(notice.contains("- thread=api report"), "{notice}");
     assert!(!notice.contains("- thread=api stopped"), "{notice}");
     drop(rt);
+    hub.shutdown().await;
+}
+
+/// An update that a worker failed is no activity: it keeps its size once its card is closed. A
+/// question's is, once answered.
+#[tokio::test]
+async fn a_failure_is_no_activity() {
+    let mut env = Env::new();
+    let hub = env.hub().await;
+    let mut sub = hub.subscribe_control(0);
+    let (_rt, _) = env.orchestrator(&hub).await;
+    let (api, _) = env.worker(&hub, "api", None).await;
+    let id = api["id"].as_str().unwrap().to_string();
+    for prompt in ["!error boom", "!perm Bash cargo test"] {
+        hub.send_by(&id, prompt, &tui()).unwrap();
+        until(&mut sub, |e| {
+            e.kind() == "attention.raised" && e.thread == id
+        })
+        .await;
+    }
+    let marks = |words: &str| {
+        let all = updates(&hub);
+        let u = all.iter().find(|u| u.text.starts_with(words));
+        let u = u.unwrap_or_else(|| panic!("{words}: {all:?}"));
+        json!(u.ext)["twr"].clone()
+    };
+    let failed = marks("api failed: ");
+    assert!(failed["attn_id"].is_string(), "{failed}");
+    assert_eq!(failed.get("activity"), None, "{failed}");
+    assert_eq!(failed.get("routine"), Some(&Value::Null), "{failed}");
+    assert_eq!(marks("api needs permission: ")["activity"], true);
     hub.shutdown().await;
 }
 

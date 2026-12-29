@@ -503,6 +503,53 @@ async fn threads_on_one_card_land_in_order_and_a_refusal_stops_no_other() {
     hub.shutdown().await;
 }
 
+/// A card some of whose threads landed before a trouble is answered again: those are landed,
+/// whatever they do by then.
+#[tokio::test]
+async fn a_thread_that_landed_is_not_refused_when_its_card_goes_on() {
+    let (r, other) = (Repo::new(), Repo::new());
+    let hub = Hub::open(opts(&r.root)).await.unwrap();
+    let a = create(&hub, &r.repo, "a", false).await;
+    let b = create(&hub, &other.repo, "b", false).await;
+    let tip = r.work("a", "a.txt", "a");
+    let b_dir = PathBuf::from(
+        json!(hub.thread_view(&b).unwrap())["worktree"]
+            .as_str()
+            .unwrap(),
+    );
+    work_in(&b_dir, "b.txt", "b");
+    let card = ask(&hub, &["a", "b"]).await;
+
+    // Its repository can't be read for now.
+    let away = other.root.join("away");
+    std::fs::rename(&other.repo, &away).unwrap();
+    let e = answer(&hub, &card, "Land", &user()).await.unwrap_err();
+    assert!(
+        e.message.contains("(a landed); the card stays open"),
+        "{}",
+        e.message
+    );
+    std::fs::rename(&away, &other.repo).unwrap();
+    assert_eq!(r.main(), tip);
+    hub.send_by(&a, "!sleep 60000\nworking", &user()).unwrap();
+    until("a at work", || {
+        hub.thread_view(&a).unwrap().current_turn.is_some()
+    })
+    .await;
+
+    let v = land(&hub, &card).await;
+    assert_eq!(v["refused"], json!([]), "{v}");
+    assert_eq!(
+        (&v["landed"][0]["name"], &v["landed"][0]["commit"]),
+        (&json!("a"), &json!(tip))
+    );
+    assert_eq!(v["landed"][1]["name"], "b", "{v}");
+    assert_eq!(landings(&hub, &a).len(), 1, "recorded once");
+    assert!(!open(&hub, &card));
+    hub.stop_thread("a", "test").unwrap();
+    hub.shutdown().await;
+}
+
 /// The threads land in the order asked for: asked again in another, the card is another.
 #[tokio::test]
 async fn the_order_asked_for_is_the_cards() {

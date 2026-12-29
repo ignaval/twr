@@ -2697,7 +2697,7 @@ impl Core {
                     attn_id: None,
                     thread: Some(ev.thread.clone()),
                     watches: Vec::new(),
-                    requests: Vec::new(),
+                    requests: self.request_ids(&ev.thread),
                     for_watches: false,
                     idle: None,
                     line: format!(

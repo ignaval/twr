@@ -645,7 +645,12 @@ impl Core {
                         cut(&p.summary, 600)
                     ),
                     Some(e.thread.clone()),
-                    activity(twr_ext_map(json!({"attn_id": p.attn_id}))),
+                    // (A failure stays in full once its card is closed.)
+                    if p.reason == AttentionReason::Error || is_hung_card(&p.ext) {
+                        not_routine(twr_ext_map(json!({"attn_id": p.attn_id})))
+                    } else {
+                        activity(twr_ext_map(json!({"attn_id": p.attn_id})))
+                    },
                 ),
                 // The report of a turn that saw no run repeats one already said (`hub::wake`).
                 (EventBody::ReportReady(p), Some(_)) if super::wake::no_run_of(p).is_some() => {

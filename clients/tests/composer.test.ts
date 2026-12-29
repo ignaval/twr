@@ -449,7 +449,7 @@ describe("a confirmation open as the workspace changes", () => {
   it("closes: a request's id is in both, and the other workspace's must stay", async () => {
     const dropped: Json[] = [];
     const app = await mount({
-      rpc: (method, params) => {
+      rpc: async (method, params) => {
         if (method === "request.list")
           return {
             requests: [

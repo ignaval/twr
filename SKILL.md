@@ -257,7 +257,8 @@ it, a retry) relays nothing and changes no mode. A turn whose message the user t
 (`thread.new`, `thread.spawn`, `thread.send`, `thread.stop`, `thread.set_mode`,
 `thread.set_model`, `thread.rename`, `thread.delete`, `thread.land`, `thread.park`, `thread.resume`,
 `attention.respond`, `attention.annotate`, `report.write`, `context.set`,
-`orchestrator.watch`, `orchestrator.unwatch`): a call received in that turn stays refused when
+`orchestrator.watch`, `orchestrator.unwatch`, `request.track`, `request.close`,
+`loop.request`, `loop.control`): a call received in that turn stays refused when
 the hub gets to it after the turn ended, and so does one received after it until the next
 turn starts, even when the hub gets to it once that turn runs. A change asked by an
 orchestrator that was replaced or restarted since the request came in is `unauthorized`. The first such call of a turn, like its first tool call, makes its message too
@@ -627,7 +628,7 @@ Details:
   `loop.started` until it ends (an implementation loop's also `plan_revision`,
   `contract_risk`, `commit: "none" \| "end" \| "per-round"`, `commits`, `commit_problem`; a
   single review pass's `once: true`);
-  `last_loop` (`{id, kind, outcome, ended_turn, commits?, commit_problem?, once?, open_risks?}`) the last one that
+  `last_loop` (`{id, kind, outcome, ended_turn, ended_at, commits?, commit_problem?, once?, open_risks?}`) the last one that
   ended (`open_risks`: see Open risks below; a repository is in `commits` or named in `commit_problem`, never both). Each is left
   out when unset. `stopped_by_hub: true` marks a thread that counts as `stopped` only because
   the hub's own shutdown stopped its runtime, or its remote box's runner did as the runner
@@ -2010,7 +2011,8 @@ the orchestrator only when the worker works on an open request (`track_request`,
 on the notice line), through a watch it set (`watch_thread`), or as the end of a loop it asked
 for (`start_loop`). An update that only says work goes on or a request was dealt with has
 `ext.twr.activity: true` (one with `ext.twr.routine` is activity too): a client folds
-consecutive ones, but not one whose `ext.twr.attn_id` is still open. An ending the user reads
+consecutive ones, but not one whose `ext.twr.attn_id` is still open. A failure (an error, a
+hung turn) is no activity, its card closed too. An ending the user reads
 has `ext.twr.outcome`: `{kind: "request", request}` with the request as `request.list` gives
 it. The texts name threads and never give an id. Complete exact commands on
 `say {to: "orchestrator"}` are preflighted atomically with the existing grammar and seen
@@ -2036,7 +2038,7 @@ is only the first one's): it is the socket call's result as is.
 |---|---|---|
 | `list_threads` | - | `thread.list` |
 | `get_thread` | `thread` | `thread.get` |
-| `spawn_thread` | `project, name?, prompt?, runtime?, model?, effort?, mode?, request?, box?, operation_id?, loop?: {kind: "implement", setup?, profile?, reviewer?, implementer?, workers?, commit?, plan_check?}` | `thread.spawn`, briefly polls `thread.spawn_status`; returns `{operation_id, status, thread_name?, thread?, send?, loop?, machine_load?, warning?, error?}` (with `loop`, only when the user asks for an implementation loop: `prompt` is required and becomes `thread.new`'s `loop.task`, never an ordinary prompt; the other `loop` keys are its `setup` and `overrides`; the result's `loop` is what `start_loop` returns of it, or `{status: "error", code, message, tell_user}` when it failed after the thread was made, which stays; the description carries the loop rule) (`thread_name` first, the id when unnamed; `machine_load` while the machine of a local thread is busy or saturated; `warning`: the box reports the runtime's CLI missing); `box` is any box the hub has (`local` or a configured one), passed to `thread.new` with its errors (`box_offline` for one not configured or not online); its description says to pick one `hub_info` shows online with the runtime's agent found and `logged_in`; the runtime is the project's (else `default_runtime`) unless `runtime` names a built-in agent runtime (`claude-code`, `codex`, `grok-build`) or a `[runtimes]` preset, only when the user asks for one (never a command line), and the permission mode is always `threads.default_mode` (the user's setting); `project` may be a repository folder name, looked up under `project_roots` (result `project_found`; `ambiguous` / `not_found` otherwise) |
+| `spawn_thread` | `project, name?, prompt?, runtime?, model?, effort?, mode?, request?, box?, operation_id?, loop?: {kind: "implement", setup?, profile?, reviewer?, implementer?, workers?, commit?, plan_check?}` | `thread.spawn`, briefly polls `thread.spawn_status`; returns `{operation_id, status, thread_name?, thread?, send?, request?, loop?, machine_load?, warning?, error?}` (with `loop`, only when the user asks for an implementation loop: `prompt` is required and becomes `thread.new`'s `loop.task`, never an ordinary prompt; the other `loop` keys are its `setup` and `overrides`; the result's `loop` is what `start_loop` returns of it, or `{status: "error", code, message, tell_user}` when it failed after the thread was made, which stays; the description carries the loop rule) (`thread_name` first, the id when unnamed; `machine_load` while the machine of a local thread is busy or saturated; `warning`: the box reports the runtime's CLI missing); `box` is any box the hub has (`local` or a configured one), passed to `thread.new` with its errors (`box_offline` for one not configured or not online); its description says to pick one `hub_info` shows online with the runtime's agent found and `logged_in`; the runtime is the project's (else `default_runtime`) unless `runtime` names a built-in agent runtime (`claude-code`, `codex`, `grok-build`) or a `[runtimes]` preset, only when the user asks for one (never a command line), the permission mode is `threads.default_mode` (the user's setting) unless `mode` allows less than it, any other `mode` going on the confirm card, and `request` (an open request's id, or a few words that open one) links the thread to it (the result's `request`); `project` may be a repository folder name, looked up under `project_roots` (result `project_found`; `ambiguous` / `not_found` otherwise) |
 | `get_spawn` | `operation_id` | `thread.spawn_status`; check pending or lost responses before retrying. Reuse the same id and identical request. |
 | `send` | `thread, prompt, after?, request?` | `thread.send` (with `after`: held until those threads finish; with `request`: the thread works on that request from then on) |
 | `respond_attention` | `attn_id, answer? \| option_index?, message?` | `attention.respond` (relay rule; once per item; may return `needs_confirmation`) |

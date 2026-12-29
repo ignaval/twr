@@ -43,13 +43,15 @@ const ANSWERS = ".attention-options, .voice-confirm-buttons";
  * (the width its own controls take of the header under them) and `--dock-header` (that
  * header's height), as the request, its answers, the text size and the room change, along
  * with that cue (`scrollCue`). A request whose header can't
- * stay starts at its text, not at its header: what is asked shows beside its answers. Pinning
- * changes no height, so measuring again finds the same. The returned cleanup stops it. */
+ * stay starts at its text, not at its header: what is asked shows beside its answers. The next
+ * request starts at its own top, wherever the last one was scrolled to. Pinning changes no height, so measuring again finds the same. The returned cleanup stops it. */
 export function dockArea(node: HTMLElement | null) {
   if (!node) return;
   const stopCue = scrollCue(node);
   if (typeof ResizeObserver === "undefined") return stopCue;
   let frame = 0;
+  /** The card shown. */
+  let shown: Element | null = null;
   /** The card already scrolled to its text. */
   let started: Element | null = null;
   const update = () => {
@@ -74,6 +76,10 @@ export function dockArea(node: HTMLElement | null) {
     if (bar) dock?.style.setProperty("--dock-bar", `${bar.offsetWidth + 14}px`);
     dock?.style.setProperty("--dock-header", `${height}px`);
     const card = node.firstElementChild;
+    if (shown !== card) {
+      if (shown) node.scrollTop = 0;
+      shown = card;
+    }
     if (pin === "answers" && started !== card) {
       started = card;
       if (!node.scrollTop) node.scrollTop = height;

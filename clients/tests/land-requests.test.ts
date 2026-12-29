@@ -197,7 +197,9 @@ describe("what can land, and what has", () => {
   const landed = { base: "main", commit: "1a2b", commit_count: 2 };
   it("says landed until the thread has something new", () => {
     expect(landedOn(thread({ landed }, { base_ahead: 0 }))).toBe("main");
-    expect(landedOn(thread({ landed, git: undefined }))).toBe("main");
+    // Not known: as in the TUI, it isn't said.
+    expect(landedOn(thread({ landed, git: undefined }))).toBeUndefined();
+    expect(landedOn(thread({ landed }, { base_ahead: null }))).toBeUndefined();
     expect(landedOn(thread({ landed }))).toBeUndefined();
     expect(
       landedOn(thread({ landed }, { base_ahead: 0, dirty_files: 1 })),

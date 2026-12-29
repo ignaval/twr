@@ -374,6 +374,36 @@ try {
       expect(await place()).toEqual(before);
     }),
     check(
+      "the next request starts at its own top",
+      { width: 360, height: 380, phone: true, keyboard: true },
+      "",
+      async (page) => {
+        await page.evaluate(() =>
+          window.feedQA.attention("permission", "land"),
+        );
+        const area = page.locator(".attention-dock-item");
+        const card = page.locator(".attention-dock .attention-card");
+        await expect(card).toContainText("rm -rf");
+        await area.evaluate((node) => node.scrollTo({ top: 1e6 }));
+        await frames(page);
+        const left = await area.evaluate((node) => node.scrollTop);
+        await page.getByRole("button", { name: "Next request" }).click();
+        await expect(card).toContainText("Land api");
+        await frames(page);
+        await frames(page);
+        const [top, most, header] = await area.evaluate((node) => [
+          node.scrollTop,
+          node.scrollHeight - node.clientHeight,
+          node.dataset.pin === "answers"
+            ? node.querySelector(".attention-card > header").offsetHeight
+            : 0,
+        ]);
+        // (Both are scrolled far enough for the check to say something.)
+        expect(Math.min(left, most)).toBeGreaterThan(header + 20);
+        expect(Math.abs(top - header)).toBeLessThanOrEqual(1);
+      },
+    ),
+    check(
       "an update about an open request keeps its size",
       desktop,
       "",

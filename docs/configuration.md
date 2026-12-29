@@ -2,7 +2,7 @@
 
 twr reads `~/.config/twr/config.toml`, or `$XDG_CONFIG_HOME/twr/config.toml`, or `$TWR_HOME/config.toml` when `TWR_HOME` is set. Every key is optional and a missing file means all defaults. An unknown key is an error, so a typo doesn't go unnoticed. The hub reads the file when it starts: restart it after a change.
 
-`twr info` shows what the running hub uses: its boxes and the orchestrator runtime. It also lists warnings about the config the hub started with, such as a short box token or a config file other users can access.
+`twr info` shows what the running hub uses: its boxes and the orchestrator runtime. It also lists warnings about the config the hub started with, such as a short box token, a runtime name that is no runtime (a thread can't start on it) or a config file other users can access.
 
 You can also ask the orchestrator to change a key, as in "turn off suggestions". The hub edits that one value in place, as the TUI's settings do: the file's comments, spacing and every other line stay as they are, and a key the file lacks is added under its table's header. Display and voice preferences change at once; any other key waits for you to confirm a card; `[boxes]`, `hub.tls`, `env` values, command lines and secrets are never changed that way, and lists and tables you edit by hand. Each change says when it takes effect, which for most keys is the next start of the program that reads them. See [orchestrator.md](orchestrator.md#changing-twrs-configuration).
 

@@ -81,14 +81,15 @@ function localBranch(base: unknown): string | undefined {
     : base;
 }
 
-/** The base a thread's work is on: it landed, and nothing it did since is left to land. */
+/** The base a thread's work is on: it landed, and nothing it did since is left to land, as far
+ * as its worktree could be read (`landed_on` in the TUI). */
 export function landedOn(thread: Thread | undefined): string | undefined {
   const base = (thread?.landed as Json)?.base;
   if (!thread || typeof base !== "string" || !base) return undefined;
   const git = gitOf(thread);
-  return Number(git?.base_ahead) > 0 || Number(git?.dirty_files) > 0
-    ? undefined
-    : base;
+  return git?.base_ahead === 0 && !(Number(git.dirty_files) > 0)
+    ? base
+    : undefined;
 }
 
 /** A thread the hub did not land, and its sentence saying why. */

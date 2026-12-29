@@ -2046,7 +2046,6 @@ impl Config {
         cfg.expand_account_dirs(home.as_deref());
         cfg.expand_runtime_aliases();
         cfg.validate()?;
-        cfg.check_runtimes()?;
         Ok(cfg)
     }
 
@@ -2085,43 +2084,45 @@ impl Config {
         self.boxes = boxes;
     }
 
-    /// Every runtime the config names is one: a built-in runtime, an `acp:<command>` or
-    /// `pty:<command>` line, or a `[runtimes.<name>]` preset. A misspelled one would only fail
-    /// when a thread is started on it. Checked where the file is read (a [`Config`] made in
-    /// code can name a runtime its hub is given an adapter for).
-    fn check_runtimes(&self) -> anyhow::Result<()> {
-        let check = |key: String, spec: &str| -> anyhow::Result<()> {
+    /// The runtimes the config names that are none, each with its key: neither a built-in
+    /// runtime, an `acp:<command>` or `pty:<command>` line, nor a `[runtimes.<name>]` preset. A
+    /// thread can't start on one. No edit twr makes adds one ([`crate::config_edit`]), and the
+    /// hub warns about those a file has ([`Config::warnings`]); reading the file refuses none,
+    /// so that one left over in a project keeps neither the hub nor `twr hub stop` from running.
+    pub fn unknown_runtimes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut check = |key: String, spec: &str| {
             let (name, _) = split_runtime(spec);
             let known = ["acp:", "pty:"].iter().any(|p| name.starts_with(p))
                 || self.runtimes.contains_key(name)
                 || (RESERVED_RUNTIME_NAMES.contains(&name) && !["acp", "pty"].contains(&name));
             if known {
-                return Ok(());
+                return;
             }
             let presets: String = self.runtimes.keys().map(|n| format!(", {n}")).collect();
-            anyhow::bail!(
+            out.push(format!(
                 "{key}: {spec:?} is not a runtime: use claude-code, codex, grok-build{presets}, \
                  \"acp:<command line>\" or a [runtimes.<name>] preset"
-            )
+            ));
         };
-        check("default_runtime".into(), &self.default_runtime)?;
+        check("default_runtime".into(), &self.default_runtime);
         // `none` runs the hub without an orchestrator.
         if let Some(r) = self.orchestrator.runtime.as_ref().filter(|r| *r != "none") {
-            check("orchestrator.runtime".into(), r)?;
+            check("orchestrator.runtime".into(), r);
         }
         for (name, p) in &self.projects {
             if let Some(r) = &p.runtime {
-                check(format!("projects.{name}.runtime"), r)?;
+                check(format!("projects.{name}.runtime"), r);
             }
         }
         for (b, bc) in &self.boxes {
             for (name, p) in &bc.projects {
                 if let Some(r) = &p.runtime {
-                    check(format!("boxes.{b}.projects.{name}.runtime"), r)?;
+                    check(format!("boxes.{b}.projects.{name}.runtime"), r);
                 }
             }
         }
-        Ok(())
+        out
     }
 
     /// Expands a leading `~` of every account `dir` with `home` ([`expand_home`]); one under
@@ -2439,7 +2440,7 @@ impl Config {
 
     /// What the hub warns about when it starts with this config, read from `file` and the
     /// `boxes.toml` next to it ([`Config::load_with_boxes`]; `hub.info` `warnings`, and its
-    /// log): box tokens shorter than [`crate::runner::TOKEN_GOOD_LEN`], and either file when it
+    /// log): runtime names that are none ([`Config::unknown_runtimes`]), box tokens shorter than [`crate::runner::TOKEN_GOOD_LEN`], and either file when it
     /// holds a secret and other users can access it ([`exposed_config_warning`]). Each file is
     /// judged by its own secrets: `file`'s are the tokens of the boxes `boxes.toml` does not
     /// hold, and `[notify]`; `boxes.toml`'s are its tokens. Without a file only the config
@@ -2457,6 +2458,7 @@ impl Config {
                     .flatten()
             })
             .collect();
+        out.extend(self.unknown_runtimes());
         out.extend(self.tui_warnings());
         let Some(file) = file else {
             return out;
@@ -2527,7 +2529,6 @@ impl Config {
         config.expand_runtime_aliases();
         config
             .validate()
-            .and_then(|()| config.check_runtimes())
             .with_context(|| format!("in {}", boxes_file.display()))?;
         Ok(config)
     }
@@ -4908,8 +4909,8 @@ account = "gpu-work"
         }
     }
 
-    /// `claude` and `grok` are the built-in runtimes, a name that is no runtime is refused when
-    /// the config is read, and a preset keeps its name.
+    /// `claude` and `grok` are the built-in runtimes, a preset keeps its name, and a name that
+    /// is no runtime is a warning: the config still loads.
     #[test]
     fn runtime_names_are_checked_and_spelled_out() {
         // In `boxes.toml` too.
@@ -4930,10 +4931,10 @@ account = "gpu-work"
                 .as_deref(),
             Some("claude-code")
         );
-        let e = format!("{:#}", project("cluade").unwrap_err());
+        let w = project("cluade").unwrap().warnings(None).join("\n");
         assert!(
-            e.contains("boxes.toml") && e.contains("is not a runtime"),
-            "{e}"
+            w.starts_with("boxes.gpu.projects.q.runtime: \"cluade\" is not a runtime"),
+            "{w}"
         );
         let c = Config::from_toml_str(
             "default_runtime = \"claude\"\n[orchestrator]\nruntime = \"grok\"\n\
@@ -4970,11 +4971,14 @@ account = "gpu-work"
                 "projects.p.runtime",
             ),
         ] {
-            let e = format!("{:#}", Config::from_toml_str(toml).unwrap_err());
+            let w = Config::from_toml_str(toml).unwrap().warnings(None);
             assert!(
-                e.contains(key) && e.contains("is not a runtime: use claude-code"),
-                "{toml}\n=> {e}"
+                w.len() == 1
+                    && w[0].starts_with(key)
+                    && w[0].contains("is not a runtime: use claude-code"),
+                "{toml}\n=> {w:?}"
             );
         }
+        assert!(c.warnings(None).is_empty());
     }
 }

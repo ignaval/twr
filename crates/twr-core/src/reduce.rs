@@ -536,6 +536,9 @@ pub struct LastLoop {
     pub outcome: crate::loops::Outcome,
     /// The thread's turn when it ended (its report turn, for a loop that reported).
     pub ended_turn: Option<u64>,
+    /// When it ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
     /// What it committed, as the hub's check found it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commits: Vec<crate::loops::contract::Commit>,
@@ -571,13 +574,13 @@ impl ThreadView {
         };
         l.apply(ev);
         if l.ended {
-            self.end_loop(None);
+            self.end_loop(None, ev.ts);
         }
     }
 
-    /// Its loop is over: into [`ThreadView::last_loop`], with `outcome` when the loop did not
+    /// Its loop is over at `at`: into [`ThreadView::last_loop`], with `outcome` when the loop did not
     /// end itself (its thread was stopped, parked, deleted or restored: `stopped`).
-    pub fn end_loop(&mut self, outcome: Option<crate::loops::Outcome>) {
+    pub fn end_loop(&mut self, outcome: Option<crate::loops::Outcome>, at: DateTime<Utc>) {
         let Some(l) = self.r#loop.take() else {
             return;
         };
@@ -595,6 +598,7 @@ impl ThreadView {
             ended_turn: self
                 .current_turn
                 .or(self.last_turn.as_ref().map(|t| t.turn)),
+            ended_at: Some(at),
         });
     }
 
@@ -765,7 +769,7 @@ impl ThreadView {
                 self.set_session(&p.session_id);
                 self.parked = true;
                 self.close_for_exit();
-                self.end_loop(Some(crate::loops::Outcome::Stopped));
+                self.end_loop(Some(crate::loops::Outcome::Stopped), ev.ts);
             }
             EventBody::ThreadStopped(p) => {
                 self.set_session(&p.session_id);
@@ -777,7 +781,7 @@ impl ThreadView {
                     self.box_stopped = reason == Some(BOX_STOPPED_REASON);
                     self.stopped_by_hub = reason == Some(HUB_SHUTDOWN_REASON) || self.box_stopped;
                     if !self.stopped_by_hub {
-                        self.end_loop(Some(crate::loops::Outcome::Stopped));
+                        self.end_loop(Some(crate::loops::Outcome::Stopped), ev.ts);
                     }
                 }
                 self.close_for_exit();
@@ -799,7 +803,7 @@ impl ThreadView {
                 self.open_attention.clear();
                 self.git = None;
                 self.close_for_exit();
-                self.end_loop(Some(crate::loops::Outcome::Stopped));
+                self.end_loop(Some(crate::loops::Outcome::Stopped), ev.ts);
             }
             EventBody::ThreadRenamed(p) => {
                 if p.name != self.name {
@@ -1659,7 +1663,7 @@ impl Registry {
                 .remove(&ev.thread)
                 .unwrap_or_else(|| ThreadView::new(ev.thread.clone()));
             // (A deleted thread's loop is over.)
-            view.end_loop(Some(crate::loops::Outcome::Stopped));
+            view.end_loop(Some(crate::loops::Outcome::Stopped), ev.ts);
             self.deleted.insert(ev.thread.clone(), view);
             match &d.trash {
                 Some(item) => self.deleted_items.insert(ev.thread.clone(), item.clone()),
@@ -5473,6 +5477,7 @@ mod tests {
                 kind: crate::loops::LoopKind::Review,
                 outcome: Outcome::Clean,
                 ended_turn: None,
+                ended_at: v.last_activity,
                 ..Default::default()
             })
         );

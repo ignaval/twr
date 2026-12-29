@@ -1056,6 +1056,7 @@ fn a_loop_that_committed_some_repositories_says_both() {
         kind: LoopKind::Implement,
         outcome: twr_core::loops::Outcome::Clean,
         ended_turn: Some(4),
+        ended_at: None,
         commits: vec![commit("/w/api", "abc1234def")],
         commit_problem: Some("/w/web: 1 path is uncommitted beyond the baseline: a.rs".into()),
         requested_by: Default::default(),

@@ -358,9 +358,12 @@ impl Core {
             .filter_map(|id| match self.registry.get(id) {
                 Some(v) => {
                     let own = read.get(id).and_then(|r| r.own.as_ref());
-                    Some(fact(v, own, false))
+                    Some(fact(v, own, false, r.opened_at))
                 }
-                None => self.registry.deleted_view(id).map(|v| fact(v, None, true)),
+                None => self
+                    .registry
+                    .deleted_view(id)
+                    .map(|v| fact(v, None, true, r.opened_at)),
             })
             .collect()
     }

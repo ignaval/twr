@@ -304,9 +304,9 @@ pub fn set_key(text: &str, table: &[&str], key: &str, value: &Scalar) -> Result<
     let old: toml::Table = text
         .parse()
         .map_err(|_| "config.toml does not parse: fix it by hand".to_string())?;
-    if Config::from_toml_str(text).is_err() {
+    let Ok(before) = Config::from_toml_str(text) else {
         return Err("config.toml is not a config twr loads: fix it by hand first".into());
-    }
+    };
     let name = dotted(table, Some(key));
     let header_name = format!("[{}]", dotted(table, None));
     let by_hand =
@@ -424,14 +424,26 @@ pub fn set_key(text: &str, table: &[&str], key: &str, value: &Scalar) -> Result<
             "could not edit config.toml safely: edit {name} by hand"
         ));
     }
-    if let Err(e) = Config::from_toml_str(&new) {
-        return Err(format!(
-            "twr does not take {name} = {}: {}",
-            value.text(),
-            refusal_reason(&e)
-        ));
+    let refused = |why: String| {
+        Err(format!(
+            "twr does not take {name} = {}: {why}",
+            value.text()
+        ))
+    };
+    let after = match Config::from_toml_str(&new) {
+        Ok(c) => c,
+        Err(e) => return refused(refusal_reason(&e)),
+    };
+    // One the file had already is no reason to refuse another key.
+    let had = before.unknown_runtimes();
+    match after
+        .unknown_runtimes()
+        .into_iter()
+        .find(|w| !had.contains(w))
+    {
+        Some(why) => refused(why),
+        None => Ok(new),
     }
-    Ok(new)
 }
 
 /// Why twr refuses a config, in a line: the TOML parser's message without the excerpt of the
@@ -553,6 +565,10 @@ fn write_key_with(
 /// lock, private recovery copy and inode checks as scalar TUI edits.
 pub fn write_text(path: &Path, content: &str, expected_hash: &str) -> Result<(), String> {
     let mut config = Config::from_toml_str(content).map_err(|e| e.to_string())?;
+    // (`boxes.toml`'s own are not in the text to fix.)
+    if let Some(why) = config.unknown_runtimes().into_iter().next() {
+        return Err(why);
+    }
     let added = crate::config::BoxesFile::load(&crate::config::BoxesFile::path_for(path))
         .map_err(|e| e.to_string())?;
     for (name, b) in added.boxes {
@@ -1027,6 +1043,30 @@ terminal = \"bell\"
         assert!(err.contains("unknown field `bogus`"), "{err}");
         let err = set_key(SAMPLE, &["speech"], "volume", &Scalar::Float(f64::NAN)).unwrap_err();
         assert!(err.contains("only a finite number"), "{err}");
+    }
+
+    /// No edit names a runtime there is none of, and one left over in the file keeps no other
+    /// key from being set.
+    #[test]
+    fn a_runtime_that_is_none_is_not_written() {
+        let old = "[projects.old]\nrepo = \"/r\"\nruntime = \"gone\"\n";
+        let set = |key: &str, to: &str| set_key(old, &[], key, &Scalar::Str(to.into()));
+        let err = set("default_runtime", "cluade").unwrap_err();
+        assert!(
+            err.starts_with(
+                "twr does not take default_runtime = \"cluade\": default_runtime: \"cluade\" is \
+                 not a runtime: use claude-code"
+            ),
+            "{err}"
+        );
+        assert!(set("default_runtime", "codex").unwrap().ends_with(old));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        let err = write_text(&path, old, &text_hash("")).unwrap_err();
+        assert!(err.starts_with("projects.old.runtime: \"gone\""), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
     #[test]

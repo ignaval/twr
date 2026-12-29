@@ -2955,9 +2955,14 @@ export default function App({
       : hubRequests !== undefined);
   async function land(id: string) {
     if (landing.current) return;
-    landing.current = true;
     try {
       liveAnswerCheck();
+    } catch (error) {
+      // Nothing about the thread: not a refusal to send it.
+      return fail(error);
+    }
+    landing.current = true;
+    try {
       await rpc("thread.land", { threads: [id] });
       // Its card is the attention dock's; behind others, the dock's whole list.
       if (view.attention.length) openNeedsYou();

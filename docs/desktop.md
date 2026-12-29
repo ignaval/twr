@@ -204,7 +204,8 @@ open line stays open as updates join it and when you scroll away and back.
 
 The hub decides which updates are activity (`event.activity`, or `event.routine` from an
 older hub); the app never goes by their text. An update about a request that still waits on
-you keeps its size until the request is answered.
+you keeps its size until the request is answered, and one that says a thread failed or seems
+hung keeps it for good.
 
 What finished has a card of its own:
 

@@ -299,7 +299,7 @@ export const AttentionDock = memo(function AttentionDock({
         data-bar="none"
       >
         {live}
-        <div className="attention-dock-item">
+        <div className="attention-dock-item" ref={dockArea}>
           <VoiceConfirmCard
             approval={approval.state}
             item={pinnedItem}

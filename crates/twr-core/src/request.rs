@@ -333,9 +333,15 @@ impl OwnBranch {
 }
 
 /// What the hub knows of `v`'s work now, `own` being its branch when it has one of its own;
-/// `deleted`: the thread is gone, `v` is as it was.
-pub fn fact(v: &ThreadView, own: Option<&OwnBranch>, deleted: bool) -> RequestFact {
-    let (state, detail) = work(v, own);
+/// `deleted`: the thread is gone, `v` is as it was. A landing or a review from before `since`,
+/// when the request was opened, was another request's.
+pub fn fact(
+    v: &ThreadView,
+    own: Option<&OwnBranch>,
+    deleted: bool,
+    since: Option<DateTime<Utc>>,
+) -> RequestFact {
+    let (state, detail) = work(v, own, since);
     RequestFact {
         thread: v.id.clone(),
         name: v.name.clone(),
@@ -345,7 +351,7 @@ pub fn fact(v: &ThreadView, own: Option<&OwnBranch>, deleted: bool) -> RequestFa
         } else {
             detail
         },
-        review: review(v),
+        review: review(v, since),
         open_risks: v.open_risks().to_vec(),
     }
 }
@@ -365,7 +371,11 @@ fn branch_name(r: &str) -> &str {
     }
 }
 
-fn work(v: &ThreadView, own: Option<&OwnBranch>) -> (WorkState, String) {
+fn work(
+    v: &ThreadView,
+    own: Option<&OwnBranch>,
+    since: Option<DateTime<Utc>>,
+) -> (WorkState, String) {
     if v.git.is_none() && own.is_none() {
         return (WorkState::Unknown, "twr can't tell what it changed".into());
     }
@@ -423,7 +433,8 @@ fn work(v: &ThreadView, own: Option<&OwnBranch>) -> (WorkState, String) {
         );
     }
     // (Asked last: a thread that landed and committed more since has that left to land.)
-    if let Some(l) = &v.landed {
+    let landed = v.landed.as_ref();
+    if let Some(l) = landed.filter(|l| since.is_none_or(|t| l.at >= t)) {
         return (
             WorkState::Landed,
             format!(
@@ -443,9 +454,12 @@ fn work(v: &ThreadView, own: Option<&OwnBranch>) -> (WorkState, String) {
     }
 }
 
-fn review(v: &ThreadView) -> Option<String> {
+fn review(v: &ThreadView, since: Option<DateTime<Utc>>) -> Option<String> {
     use crate::loops::Outcome;
     let l = v.last_loop.as_ref()?;
+    if since.zip(l.ended_at).is_some_and(|(t, at)| at < t) {
+        return None;
+    }
     Some(
         match l.outcome {
             Outcome::Clean => "reviewed, no findings left",
@@ -589,7 +603,7 @@ mod tests {
             ..Default::default()
         };
         let of = |g| {
-            let f = fact(&with_git(g), None, false);
+            let f = fact(&with_git(g), None, false, None);
             (f.state, f.detail)
         };
         assert_eq!(
@@ -612,10 +626,10 @@ mod tests {
         );
         assert_eq!(of(git(0, None)).0, WorkState::Unknown);
         assert_eq!(
-            fact(&ThreadView::new("t1"), None, false).state,
+            fact(&ThreadView::new("t1"), None, false, None).state,
             WorkState::Unknown
         );
-        assert!(fact(&with_git(git(1, None)), None, true)
+        assert!(fact(&with_git(git(1, None)), None, true, None)
             .detail
             .ends_with("(the thread was deleted)"));
     }
@@ -637,7 +651,7 @@ mod tests {
             ..Default::default()
         };
         let of = |v: &ThreadView, own: &OwnBranch| {
-            let f = fact(v, Some(own), false);
+            let f = fact(v, Some(own), false, None);
             (f.state, f.detail)
         };
         let detached = with_git(on(None, Some(0)));
@@ -678,6 +692,36 @@ mod tests {
             of(&parked, &own(Some(0), Some(1))),
             (WorkState::Uncommitted, "1 uncommitted file".into())
         );
+    }
+
+    /// A thread that worked on another request before: what it landed and how it was reviewed
+    /// then says nothing of this one. Its open risks are open still.
+    #[test]
+    fn what_came_before_the_request_is_not_its_own() {
+        let at = |s| DateTime::from_timestamp(s, 0).unwrap();
+        let mut v = with_git(GitSnapshot {
+            base: Some("main".into()),
+            base_ahead: Some(0),
+            ..Default::default()
+        });
+        v.landed = Some(crate::reduce::Landed {
+            base: "main".into(),
+            commit_count: 1,
+            at: at(10),
+            ..Default::default()
+        });
+        v.last_loop = Some(crate::reduce::LastLoop {
+            ended_at: Some(at(9)),
+            open_risks: vec!["no rate limit".into()],
+            ..Default::default()
+        });
+        let of = |since| {
+            let f = fact(&v, None, false, Some(at(since)));
+            (f.state, f.review.is_some(), f.open_risks.len())
+        };
+        assert_eq!(of(5), (WorkState::Landed, true, 1));
+        assert_eq!(of(10), (WorkState::Landed, false, 1));
+        assert_eq!(of(11), (WorkState::NoChanges, false, 1));
     }
 
     #[test]
