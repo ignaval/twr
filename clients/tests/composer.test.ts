@@ -449,9 +449,9 @@ describe("a confirmation open as the workspace changes", () => {
   it("closes: a request's id is in both, and the other workspace's must stay", async () => {
     const dropped: Json[] = [];
     const app = await mount({
-      rpc: async (method, params) => {
+      rpc: (method, params) => {
         if (method === "request.list")
-          return {
+          return Promise.resolve({
             requests: [
               {
                 id: "r1",
@@ -460,7 +460,7 @@ describe("a confirmation open as the workspace changes", () => {
                 threads: [],
               },
             ],
-          };
+          });
         if (method === "request.drop") dropped.push(params);
         return undefined;
       },

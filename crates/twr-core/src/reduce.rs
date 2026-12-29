@@ -5477,7 +5477,7 @@ mod tests {
                 kind: crate::loops::LoopKind::Review,
                 outcome: Outcome::Clean,
                 ended_turn: None,
-                ended_at: v.last_activity,
+                ended_at: Some("2026-01-01T00:00:10Z".parse().unwrap()),
                 ..Default::default()
             })
         );
