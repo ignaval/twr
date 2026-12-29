@@ -461,6 +461,7 @@ pub const METHOD_SCOPES: &[(&str, &[&str])] = &[
             "usage.threads",
             "orchestrator.show",
             "orchestrator.watches",
+            "request.list",
             "context.read",
             "memory.list",
             "memory.read",
@@ -553,6 +554,7 @@ pub const METHOD_SCOPES: &[(&str, &[&str])] = &[
             "thread.set_model",
             "thread.rename",
             "thread.delete",
+            "thread.land",
             "attention.respond",
             "attention.dismiss",
             "attention.annotate",
@@ -582,6 +584,7 @@ pub const METHOD_SCOPES: &[(&str, &[&str])] = &[
             "loop.settings.set",
             "loop.settings.reset",
             "loop.control",
+            "request.drop",
         ],
     ),
 ];

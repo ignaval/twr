@@ -347,6 +347,8 @@ impl Hub {
         // What a crash left the log and the local box's trash disagreeing on, before anything
         // else can touch those threads.
         hub.reconcile_boxes(Some(LOCAL_BOX)).await;
+        // A landing a crash left unrecorded (`hub::land`).
+        hub.reconcile_land_cards(LOCAL_BOX).await;
         twr_core::trace::mark("hub: local box reconciled");
         // Jobs a stopped hub ran and did not see end (what is left of them is gone already):
         // recorded lost.
@@ -767,6 +769,7 @@ impl Core {
             hub_questions: HashMap::new(),
             hub_cards: HashMap::new(),
             delete_cards: HashMap::new(),
+            land: Default::default(),
             disk: Default::default(),
             jobs: Default::default(),
             loop_runs: Default::default(),

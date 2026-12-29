@@ -558,6 +558,17 @@ impl Core {
             }
         }
 
+        let requests = self.request_lines();
+        if !requests.is_empty() {
+            body.push_str(
+                "\n## Open requests: what the user asked for, yours to close with close_request \
+                 once the work is finished\n",
+            );
+            for line in requests {
+                body.push_str(&format!("- {line}\n"));
+            }
+        }
+
         body.push_str("\n## Recent reports (newest first)\n");
         let mut reports = 0;
         for ev in

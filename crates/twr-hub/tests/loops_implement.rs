@@ -40,13 +40,16 @@ struct Env {
 
 impl Env {
     /// An `Env` whose loops run: the thread answers each step, and the reviewers each round.
+    /// (The fake reviewers answer as Codex does: `[loops]` names it.)
     fn new() -> Env {
+        let mut config = Config {
+            default_runtime: "fake".into(),
+            ..Default::default()
+        };
+        config.loops.reviewer = "codex/gpt-6.1-sol".into();
         let env = Env {
             dir: tempfile::tempdir().unwrap(),
-            config: Config {
-                default_runtime: "fake".into(),
-                ..Default::default()
-            },
+            config,
             brain: Arc::new(Mutex::new(Brain {
                 auto: true,
                 ..Default::default()

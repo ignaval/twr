@@ -104,7 +104,7 @@ mod report;
 use twr_runner::loops::{acp_review, git, review};
 
 pub(super) use driver::{reap_reviews, watch, LoopRuns};
-pub(super) use report::{kind_words, outcome_words, transition_words, PASS_WORDS};
+pub(super) use report::{kind_words, outcome_words, transition_words, with_open_risks, PASS_WORDS};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1165,14 +1165,12 @@ impl Hub {
         }
         let core = self.inner.core();
         let config = &self.inner.config.loops;
-        let base = core
-            .loops
-            .saved
-            .for_project(Some(project))
-            .map(|(s, _)| s.settings.clone())
-            .unwrap_or_else(|| LoopSettings::first_card(config));
-        let run = l.overrides.apply(&base, LoopKind::Implement).ok()?;
         let avail = availability_on(&self.inner, &core.accounts, None, box_name);
+        let run = match core.loops.saved.for_project(Some(project)) {
+            Some((s, _)) => l.overrides.apply(&s.settings, LoopKind::Implement),
+            None => LoopSettings::first_card_for(config, &avail, &l.overrides, LoopKind::Implement),
+        }
+        .ok()?;
         propose(&run, &avail, config).settings.implementer
     }
 
@@ -1466,7 +1464,9 @@ impl Hub {
             .clone()
             .or_else(|| view.as_ref().and_then(|v| v.project.clone()));
         let saved = core.loops.saved.for_project(project.as_deref());
-        let first = LoopSettings::first_card(config);
+        let first =
+            LoopSettings::first_card_for(config, &avail, &Overrides::default(), LoopKind::Review)
+                .map_err(internal)?;
         let shown = saved.map_or(&first, |(s, _)| &s.settings);
         let proposal = propose(shown, &avail, config);
         let runtimes: Vec<Value> = avail
@@ -1698,6 +1698,7 @@ impl Hub {
             "kind": d["kind"],
             "running": running,
             "outcome": d["outcome"],
+            "open_risks": d["open_risks"],
             "path": path,
             "written": false,
             "text": null,
@@ -2259,6 +2260,7 @@ fn loop_detail(view: &ThreadView, id: &str, events: &[Event]) -> Value {
                     "report_path": p.report_path,
                     "commits": p.commits,
                     "commit_problem": p.commit_problem,
+                    "open_risks": p.open_risks,
                     "reason": p.reason,
                 });
             }
@@ -2312,6 +2314,14 @@ fn loop_detail(view: &ThreadView, id: &str, events: &[Event]) -> Value {
         "ended": ended,
         "folder": folder,
         "report_path": ended.get("report_path").cloned().unwrap_or(Value::Null),
+        // What it leaves unfixed: so far while it runs, as its end says once it ended.
+        "open_risks": running
+            .map(|l| &l.open_risks)
+            .or(last.map(|l| &l.open_risks))
+            .map_or_else(
+                || ended.get("open_risks").cloned().unwrap_or_else(|| json!([])),
+                |r| json!(r),
+            ),
         "outcome": ended
             .get("outcome")
             .cloned()
@@ -2358,7 +2368,15 @@ impl Core {
                     .insert(p.attn_id.clone(), ev.thread.clone());
             }
             EventBody::AttentionResolved(p) => {
-                self.loops.cards.remove(&p.attn_id);
+                if let Some(card) = self.loops.cards.remove(&p.attn_id) {
+                    let runs = p
+                        .answer
+                        .as_ref()
+                        .is_some_and(|a| [START, RUN_WITHOUT].contains(&a.decision.as_str()));
+                    if !runs {
+                        self.queue_unset_loop_notice(ev, &card.thread);
+                    }
+                }
                 self.loops.stuck.remove(&p.attn_id);
             }
             EventBody::ThreadDeleted(_) => {
@@ -2398,7 +2416,7 @@ impl Core {
     }
 
     /// Thread `thread`'s open setup card, if it has one: its attention id and card.
-    fn setup_card_of(&self, thread: &str) -> Option<(String, SetupCard)> {
+    pub(super) fn setup_card_of(&self, thread: &str) -> Option<(String, SetupCard)> {
         self.loops
             .cards
             .iter()
@@ -2534,13 +2552,12 @@ impl Core {
             .map(|(s, of)| (s.clone(), of));
         // The user's overrides apply to one run: checked now, whatever comes next.
         let overrides = req.overrides.clone();
-        let base = match &saved {
-            Some((s, _)) => s.settings.clone(),
-            None => LoopSettings::first_card(config),
-        };
-        let run = overrides
-            .apply(&base, kind)
-            .map_err(|e| rpc(codes::BAD_REQUEST, e))?;
+        // (Before the first save, the reviewer is picked for the implementer they leave.)
+        let run = match &saved {
+            Some((s, _)) => overrides.apply(&s.settings, kind),
+            None => LoopSettings::first_card_for(config, &avail, &overrides, kind),
+        }
+        .map_err(|e| rpc(codes::BAD_REQUEST, e))?;
         let user = !caller.is_orchestrator();
         // On a hub notice (a fired watch), the orchestrator never reviews a thread again before
         // it has done more work: a review whose report fired a standing review rule (one that
@@ -2730,7 +2747,7 @@ impl Core {
         // in them) with what is missing replaced; this run's overrides beside them.
         let run_reviewer = run.reviewer.runtime.clone();
         let (shown, card_overrides) = match &saved {
-            Some(_) => (base, overrides),
+            Some((s, _)) => (s.settings.clone(), overrides),
             None => (run, Overrides::default()),
         };
         let mut proposal = propose_run(&shown, &avail, config, req.once);
@@ -3182,6 +3199,7 @@ impl Core {
                 id: l.id.clone(),
                 outcome: twr_core::loops::Outcome::Stopped,
                 reason: Some(format!("{} was {what}", view.name)),
+                open_risks: l.open_risks.clone(),
                 ..Default::default()
             }));
         }
@@ -3365,8 +3383,8 @@ mod tests {
              Profile      high · medium tier, then xhigh tier · sweep · 5 verify\n\
              Scope        branch · 7 commits, 23 files\n\
              Implementer  claude-code · claude-opus-5-5 · high (the thread's own)\n\
-             Workers      claude-opus-5-5 · high\n\
-             Reviewer     codex · gpt-6.1-sol · medium → xhigh\n\
+             Workers      claude-opus-5-6 · high\n\
+             Reviewer     codex · gpt-6.3-astra · medium → xhigh\n\
              This run     profile low\n\
              Save for     all projects\n\
              Warning: codex isn't installed"

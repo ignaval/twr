@@ -11,6 +11,7 @@ use rusqlite::Connection;
 use serde_json::{Map, Value};
 use twr_core::blob::{cap_for_log, BlobStore, CapError};
 use twr_core::event::*;
+use twr_core::land::{land_card, LAND_KEY};
 
 use super::{
     delete, git, proposal, route, runtime_spec, trash, twr_ext, Batch, BatchEvent, Committed, Core,
@@ -370,6 +371,12 @@ impl Core {
                         if let Some(card) = delete::DeleteCard::from_raised(p) {
                             self.delete_cards.insert(p.attn_id.clone(), card);
                         }
+                    } else if ev.source == Source::Hub
+                        && twr_ext(&p.ext).is_some_and(|t| t.contains_key(LAND_KEY))
+                    {
+                        if let Some(card) = land_card(&ev.thread, &p.ext) {
+                            self.land.cards.insert(p.attn_id.clone(), card);
+                        }
                     } else if ev.source == Source::Hub && super::disk::is_disk_card(&p.ext) {
                         if let Some(card) = super::disk::DiskCard::from_raised(p) {
                             self.disk.cards.insert(p.attn_id.clone(), card);
@@ -388,6 +395,9 @@ impl Core {
                 self.adapter_attn.remove(&p.attn_id);
                 self.hub_questions.remove(&p.attn_id);
                 self.delete_cards.remove(&p.attn_id);
+                if let Some(card) = self.land.cards.remove(&p.attn_id) {
+                    self.queue_land_notice(ev, p, &card);
+                }
                 self.disk.cards.remove(&p.attn_id);
                 self.track_card(p);
                 self.hub_errors.remove(&p.attn_id);

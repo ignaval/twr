@@ -400,6 +400,41 @@ async fn snapshots_tell_merge_readiness_against_the_threads_base() {
     hub.shutdown().await;
 }
 
+/// A stopped thread's git state is read too: after a hub restart, its card says that its
+/// branch was merged and its files changed meanwhile.
+#[tokio::test]
+async fn a_stopped_threads_git_state_is_read_after_a_restart() {
+    let r = Repo::new();
+    let every = Some(Duration::from_millis(100));
+    let hub = Hub::open(opts(&r.root, every)).await.unwrap();
+    let t = create(&hub, &r.repo, "gone").await.unwrap();
+    let id = t["id"].as_str().unwrap().to_string();
+    let wt = r.worktree("gone");
+    std::fs::write(wt.join("x.txt"), "x\n").unwrap();
+    commit_all(&wt, "x");
+    let ahead = |hub: &Hub| hub.thread_view(&id).unwrap().git.and_then(|g| g.base_ahead);
+    let mut sub = hub.subscribe_thread(&id, 0).unwrap();
+    until(&mut sub, |e| {
+        snapshot(e).is_some_and(|s| s.base_ahead == Some(1))
+    })
+    .await;
+    hub.stop_thread(&id, "test").unwrap();
+    drop(sub);
+    hub.shutdown().await;
+    drop(hub);
+
+    run(&r.repo, &["merge", "--ff-only", "twr/gone"]);
+    let hub = Hub::open(opts(&r.root, every)).await.unwrap();
+    assert!(hub.thread_view(&id).unwrap().stopped);
+    let mut sub = hub.subscribe_thread(&id, 0).unwrap();
+    until(&mut sub, |e| {
+        snapshot(e).is_some_and(|s| s.base_ahead == Some(0))
+    })
+    .await;
+    assert_eq!(ahead(&hub), Some(0));
+    hub.shutdown().await;
+}
+
 /// A readiness probe that fails (here: the base is gone) leaves readiness unknown: the last
 /// one, read at other commits, is not carried over.
 #[tokio::test]

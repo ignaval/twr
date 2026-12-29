@@ -162,7 +162,7 @@ pub mod reasons {
     pub const UNUSUAL: &str = "it asks for settings beyond the command";
     /// The orchestrator's proposals.
     pub const PROPOSAL: &str = "the orchestrator's proposals are answered on screen";
-    /// twr's own cards (loops, routing questions).
+    /// twr's own cards (loops, landings, routing questions).
     pub const HUB: &str = "twr's own cards are answered on screen";
     /// Nothing structured to say: the request can't be described without what the agent
     /// wrote.

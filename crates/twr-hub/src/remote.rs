@@ -268,6 +268,9 @@ pub struct BoxInfo {
     /// What the runner can do for loops (its inventory's, [`twr_core::runner::LoopsSupport`]):
     /// `None` from a runner too old to run them, which the hub then asks nothing of the sort.
     pub loops: Option<twr_core::runner::LoopsSupport>,
+    /// The version of the landing ops the runner takes (its inventory's,
+    /// [`twr_core::land::LAND_VERSION`]): `None` from a runner too old to land.
+    pub land: Option<u32>,
 }
 
 /// A box's report of its agent CLIs as the hub keeps it: the probe's own filters applied
@@ -1129,6 +1132,7 @@ impl RemoteBox {
                 .loops
                 .clone()
                 .filter(|l| l.version >= 1 && l.dir.is_absolute()),
+            land: inv.land,
         });
         drop(st);
         *self.refusal_slot() = None;
@@ -2043,6 +2047,27 @@ fn not_on_remote_boxes<T: Send + 'static>() -> BoxFuture<'static, anyhow::Result
 }
 
 impl GitOps for RemoteGit {
+    fn land_plan(
+        &self,
+        request: twr_core::land::LandRequest,
+    ) -> BoxFuture<'static, anyhow::Result<twr_core::land::LandCheck>> {
+        self.run(Op::LandPlan { request })
+    }
+
+    fn land_apply(
+        &self,
+        apply: twr_core::land::LandApply,
+    ) -> BoxFuture<'static, anyhow::Result<twr_core::land::LandOutcome>> {
+        self.run(Op::LandApply { apply })
+    }
+
+    fn land_find(
+        &self,
+        find: twr_core::land::LandFind,
+    ) -> BoxFuture<'static, anyhow::Result<twr_core::land::LandFound>> {
+        self.run(Op::LandFind { find })
+    }
+
     fn repo_root(&self, dir: PathBuf) -> BoxFuture<'static, anyhow::Result<Option<PathBuf>>> {
         self.run(Op::RepoRoot { dir })
     }

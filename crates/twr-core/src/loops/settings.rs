@@ -75,6 +75,24 @@ impl LoopSettings {
         }
     }
 
+    /// [`LoopSettings::first_card`] for a loop on what the hub found (`avail`), with a
+    /// request's `overrides`: while neither the config file nor the request names a reviewer,
+    /// it is one of another model family than the implementer's ([`other_family_reviewer`]).
+    pub fn first_card_for(
+        config: &LoopsConfig,
+        avail: &Availability,
+        overrides: &Overrides,
+        kind: LoopKind,
+    ) -> Result<LoopSettings, String> {
+        let mut s = overrides.apply(&LoopSettings::first_card(config), kind)?;
+        if config.auto_reviewer() && overrides.reviewer.is_none() {
+            if let Some(r) = other_family_reviewer(&s, avail) {
+                s.reviewer = r;
+            }
+        }
+        Ok(s)
+    }
+
     /// These settings with preset `preset`'s implementer, workers and reviewer.
     pub fn with_preset(&self, preset: &Preset) -> LoopSettings {
         LoopSettings {
@@ -153,15 +171,16 @@ pub struct Preset {
 /// for.
 pub fn default_model(runtime: &str) -> Option<(&'static str, &'static str)> {
     match runtime {
-        "claude-code" => Some(("claude-opus-5-5", "high")),
-        "codex" => Some(("gpt-6.1-sol", "high")),
+        "claude-code" => Some(("claude-opus-5-6", "high")),
+        "codex" => Some(("gpt-6.3-astra", "high")),
         "grok-build" => Some(("grok-4.7", "high")),
         _ => None,
     }
 }
 
-/// The editor's four presets, the default first: **Claude Code + Codex**, **all Claude
-/// Code**, **all Codex**, **all Grok**.
+/// The editor's five presets, the default first: **Claude Code + Codex**, **Codex + Claude
+/// Code**, **all Claude Code**, **all Codex**, **all Grok**. The first two have a reviewer of
+/// another model family than the implementer's.
 pub fn presets() -> Vec<Preset> {
     let named = |rt: &str| {
         let (model, effort) = default_model(rt).unwrap_or(("", "high"));
@@ -197,6 +216,12 @@ pub fn presets() -> Vec<Preset> {
             "Claude Code + Codex",
             "claude-code",
             "codex",
+        ),
+        preset(
+            "codex+claude-code",
+            "Codex + Claude Code",
+            "codex",
+            "claude-code",
         ),
         preset(
             "claude-code",
@@ -697,18 +722,49 @@ fn pick_model(runtime: &str, avail: &Availability) -> Option<(String, Option<Str
 }
 
 /// The first runtime of the reviewer runtimes (Claude Code first) other than `not` that is
-/// installed and logged in.
-fn next_runtime(not: &str, avail: &Availability) -> Option<&'static str> {
-    REVIEWER_RUNTIMES
-        .iter()
-        .copied()
-        .find(|rt| *rt != not && avail.usable(rt))
+/// installed and logged in; one whose own models are not of `family` before one whose are.
+fn next_runtime(not: &str, family: Option<&str>, avail: &Availability) -> Option<&'static str> {
+    let usable = || {
+        REVIEWER_RUNTIMES
+            .iter()
+            .copied()
+            .filter(|rt| *rt != not && avail.usable(rt))
+    };
+    usable()
+        .find(|rt| family.is_none() || runtime_family(rt) != family)
+        .or_else(|| usable().next())
+}
+
+/// The reviewer twr picks when nobody named one: of another model family than the implementer
+/// of `s`, so it doesn't miss what the implementer missed. Codex for a Claude implementer,
+/// Claude Code for a GPT one; for any other (Grok, a model twr can't place), whichever of
+/// Claude Code and Codex is installed and logged in, Claude Code first. `None` when the
+/// implementer isn't known (the settings editor, outside a thread). A pick that isn't
+/// installed or logged in is replaced as any reviewer is ([`propose`]), with its warning: by
+/// another family's runtime if there is one, else by one of the implementer's own.
+pub fn other_family_reviewer(s: &LoopSettings, avail: &Availability) -> Option<ReviewerChoice> {
+    if s.implementer.is_none() && avail.thread.is_none() {
+        return None;
+    }
+    let runtime = match implementer_family(s, avail) {
+        Some("claude") => "codex",
+        Some("gpt") => "claude-code",
+        _ if !avail.usable("claude-code") && avail.usable("codex") => "codex",
+        _ => "claude-code",
+    };
+    let (model, _) = pick_model(runtime, avail)?;
+    Some(ReviewerChoice {
+        runtime: runtime.into(),
+        account: None,
+        model,
+    })
 }
 
 /// The settings the setup card shows for `s` (saved settings, the first card's, or a request's
 /// overrides applied to them): each role whose runtime isn't installed or logged in moved to
-/// the next runtime that is, Claude Code first, on its default model, with the warning
-/// `codex isn't installed: reviewing with claude-code · claude-opus-5-5 instead`; a model the
+/// the next runtime that is, Claude Code first (a reviewer to one of another model family than
+/// the implementer's before one of the same), on its default model, with the warning
+/// `codex isn't installed: reviewing with claude-code · claude-opus-5-6 instead`; a model the
 /// runtime no longer offers replaced by its default; an unknown account dropped; a named
 /// implementer on another runtime than the thread's replaced by the thread's own model; a
 /// profile that is gone replaced by `[loops] profile`. Then the same-family warning
@@ -738,7 +794,8 @@ pub fn propose_run(
                 Role::Reviewer,
                 ProblemKind::NotInstalled | ProblemKind::LoggedOut | ProblemKind::NotAReviewer,
             ) => {
-                if let Some(rt) = next_runtime(&s.reviewer.runtime, avail) {
+                let family = implementer_family(s, avail);
+                if let Some(rt) = next_runtime(&s.reviewer.runtime, family, avail) {
                     if let Some((model, _)) = pick_model(rt, avail) {
                         warnings.push(format!(
                             "{}: reviewing with {rt} · {model} instead",
@@ -787,7 +844,7 @@ pub fn propose_run(
                     .zip(s.implementer.as_ref())
                     .is_some_and(|(t, m)| t.runtime != m.runtime);
                 let from = s.implementer.as_ref().map_or("", |m| m.runtime.as_str());
-                if let (false, Some(rt)) = (other, next_runtime(from, avail)) {
+                if let (false, Some(rt)) = (other, next_runtime(from, None, avail)) {
                     if let Some((model, effort)) = pick_model(rt, avail) {
                         warnings.push(format!(
                             "{}: implementing with {rt} · {model} instead",
@@ -866,23 +923,29 @@ pub fn propose_run(
     }
 }
 
-/// Whether the reviewer of `s` is the implementer's model family ([`model_family`]): the
-/// named implementer's, or the thread's model (or its runtime's family when it runs the
-/// runtime's default).
-pub fn same_family(s: &LoopSettings, avail: &Availability) -> bool {
-    let family = |model: Option<&str>, runtime: &str| {
-        model
-            .and_then(model_family)
-            .or_else(|| runtime_family(runtime))
-    };
-    let implementer = match &s.implementer {
-        Some(m) => family(Some(&m.model), &m.runtime),
+/// The family of `model` on `runtime`: the model's, else that of the runtime's own models.
+fn family_of(model: Option<&str>, runtime: &str) -> Option<&'static str> {
+    model
+        .and_then(model_family)
+        .or_else(|| runtime_family(runtime))
+}
+
+/// The implementer's model family ([`model_family`]): the named implementer's, or the thread's
+/// model's (or its runtime's family when it runs the runtime's default).
+fn implementer_family(s: &LoopSettings, avail: &Availability) -> Option<&'static str> {
+    match &s.implementer {
+        Some(m) => family_of(Some(&m.model), &m.runtime),
         None => avail
             .thread
             .as_ref()
-            .and_then(|t| family(t.model.as_deref(), &t.runtime)),
-    };
-    let reviewer = family(Some(&s.reviewer.model), &s.reviewer.runtime);
+            .and_then(|t| family_of(t.model.as_deref(), &t.runtime)),
+    }
+}
+
+/// Whether the reviewer of `s` is the implementer's model family.
+pub fn same_family(s: &LoopSettings, avail: &Availability) -> bool {
+    let implementer = implementer_family(s, avail);
+    let reviewer = family_of(Some(&s.reviewer.model), &s.reviewer.runtime);
     implementer.is_some() && implementer == reviewer
 }
 
@@ -1200,13 +1263,13 @@ mod tests {
     fn all_found() -> Availability {
         Availability {
             runtimes: vec![
-                rt("claude-code", &["claude-opus-5-5", "claude-sonnet-5-5"]),
-                rt("codex", &["gpt-6.1-sol", "gpt-6-astra"]),
+                rt("claude-code", &["claude-opus-5-6", "claude-sonnet-5-6"]),
+                rt("codex", &["gpt-6.3-astra", "gpt-6-astra"]),
                 rt("grok-build", &["grok-4.7"]),
             ],
             thread: Some(ThreadModel {
                 runtime: "claude-code".into(),
-                model: Some("claude-opus-5-5".into()),
+                model: Some("claude-opus-5-6".into()),
                 effort: Some("high".into()),
             }),
             box_name: None,
@@ -1222,37 +1285,165 @@ mod tests {
         let s = first();
         assert_eq!(s.profile, "high");
         assert_eq!(s.implementer, None);
-        assert_eq!(s.reviewer.to_string(), "codex/gpt-6.1-sol");
-        assert_eq!(s.workers.to_string(), "claude-opus-5-5:high");
+        assert_eq!(s.reviewer.to_string(), "codex/gpt-6.3-astra");
+        assert_eq!(s.workers.to_string(), "claude-opus-5-6:high");
         assert_eq!(s.commit, ImplCommit::End);
         assert_eq!(s.review_commit, ReviewCommit::Match);
         let p = presets();
         let ids: Vec<&str> = p.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["claude-code+codex", "claude-code", "codex", "grok-build"]
+            [
+                "claude-code+codex",
+                "codex+claude-code",
+                "claude-code",
+                "codex",
+                "grok-build"
+            ]
         );
         assert_eq!(
             p[0].implementer.to_string(),
-            "claude-code/claude-opus-5-5:high"
+            "claude-code/claude-opus-5-6:high"
         );
-        assert_eq!(p[0].reviewer.to_string(), "codex/gpt-6.1-sol");
-        assert_eq!(p[3].reviewer.to_string(), "grok-build/grok-4.7");
-        let applied = s.with_preset(&p[2]);
+        assert_eq!(p[0].reviewer.to_string(), "codex/gpt-6.3-astra");
+        assert_eq!(p[1].label, "Codex + Claude Code");
+        assert_eq!(p[1].implementer.to_string(), "codex/gpt-6.3-astra:high");
+        assert_eq!(p[1].reviewer.to_string(), "claude-code/claude-opus-5-6");
+        assert_eq!(p[4].reviewer.to_string(), "grok-build/grok-4.7");
+        let applied = s.with_preset(&p[3]);
         assert_eq!(applied.profile, "high");
         assert_eq!(applied.implementer.unwrap().runtime, "codex");
         // Every preset's implementer and reviewer are of one family when the runtime is.
-        assert!(!same_family(&s.with_preset(&p[0]), &all_found()));
-        assert!(same_family(&s.with_preset(&p[1]), &all_found()));
-        assert!(same_family(&s.with_preset(&p[3]), &all_found()));
+        for (i, same) in [false, false, true, true, true].into_iter().enumerate() {
+            assert_eq!(
+                same_family(&s.with_preset(&p[i]), &all_found()),
+                same,
+                "{i}"
+            );
+        }
+    }
+
+    /// `all_found`, its thread on `runtime` and `model`, `missing` not installed.
+    fn thread_on(runtime: &str, model: Option<&str>, missing: &[&str]) -> Availability {
+        let mut a = all_found();
+        a.runtimes
+            .retain(|r| !missing.contains(&r.runtime.as_str()));
+        a.thread = Some(ThreadModel {
+            runtime: runtime.into(),
+            model: model.map(str::to_string),
+            effort: None,
+        });
+        a
+    }
+
+    /// Nobody named a reviewer: it is of another model family than the implementer, by the
+    /// implementer's model where it says one, and of its own only when no other is there.
+    #[test]
+    fn the_default_reviewer_is_of_another_family() {
+        let c = LoopsConfig::default();
+        let pick = |a: &Availability| {
+            let none = Overrides::default();
+            let s = LoopSettings::first_card_for(&c, a, &none, LoopKind::Review).unwrap();
+            let p = propose(&s, a, &c);
+            assert_eq!(p.problems, vec![], "{:?}", a.thread);
+            (p.settings.reviewer.to_string(), p.warnings)
+        };
+        let claude = "claude-code/claude-opus-5-6";
+        let codex = "codex/gpt-6.3-astra";
+        let quiet = |r: &str| (r.to_string(), Vec::<String>::new());
+        for (runtime, model, missing, want) in [
+            ("claude-code", Some("claude-opus-5-6"), &[][..], codex),
+            ("claude-code", None, &[], codex),
+            ("codex", Some("gpt-6.3-astra"), &[], claude),
+            ("codex", None, &[], claude),
+            ("grok-build", None, &[], claude),
+            ("grok-build", None, &["claude-code"], codex),
+            // An ACP agent: by its model's family where twr can tell it.
+            ("some-acp", Some("m-large"), &[], claude),
+            ("some-acp", Some("m-large"), &["claude-code"], codex),
+            ("some-acp", Some("claude-opus-5-6"), &[], codex),
+            ("some-acp", Some("gpt-6.3-astra"), &[], claude),
+        ] {
+            assert_eq!(
+                pick(&thread_on(runtime, model, missing)),
+                quiet(want),
+                "{runtime} {model:?} without {missing:?}"
+            );
+        }
+        // The first choice missing: another family still, then the implementer's own, said.
+        let (r, w) = pick(&thread_on("codex", None, &["claude-code"]));
+        assert_eq!(r, "grok-build/grok-4.7");
+        assert_eq!(
+            w,
+            ["claude-code isn't installed: reviewing with grok-build · grok-4.7 instead"]
+        );
+        let (r, w) = pick(&thread_on("codex", None, &["claude-code", "grok-build"]));
+        assert_eq!(r, codex);
+        assert_eq!(w.last().map(String::as_str), Some(SAME_FAMILY_WARNING));
+        let (r, w) = pick(&thread_on("claude-code", None, &["codex", "grok-build"]));
+        assert_eq!(r, claude);
+        assert_eq!(w.last().map(String::as_str), Some(SAME_FAMILY_WARNING));
+        // Logged out counts as missing.
+        let mut a = thread_on("claude-code", None, &["grok-build"]);
+        a.runtimes[1].login = false;
+        assert_eq!(pick(&a).0, claude);
+    }
+
+    /// The pick follows the implementer a request names, and gives way to a reviewer the
+    /// request or the config file names.
+    #[test]
+    fn a_named_reviewer_is_kept() {
+        let a = thread_on("claude-code", None, &[]);
+        let card = |c: &LoopsConfig, a: &Availability, o: &Overrides| {
+            LoopSettings::first_card_for(c, a, o, LoopKind::Implement)
+                .unwrap()
+                .reviewer
+                .to_string()
+        };
+        let auto = LoopsConfig::default();
+        let implementer = Overrides {
+            implementer: Some("codex/gpt-6.3-astra:high".into()),
+            ..Default::default()
+        };
+        assert_eq!(card(&auto, &a, &implementer), "claude-code/claude-opus-5-6");
+        let reviewer = Overrides {
+            reviewer: Some("claude-code/claude-sonnet-5-6".into()),
+            ..Default::default()
+        };
+        assert_eq!(card(&auto, &a, &reviewer), "claude-code/claude-sonnet-5-6");
+        let named = LoopsConfig {
+            reviewer: "claude-code/claude-opus-5-5".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            card(&named, &a, &Overrides::default()),
+            "claude-code/claude-opus-5-5"
+        );
+        // Outside a thread, with no implementer named: Codex, as the presets' first.
+        let nowhere = Availability {
+            thread: None,
+            ..all_found()
+        };
+        assert_eq!(
+            card(&auto, &nowhere, &Overrides::default()),
+            "codex/gpt-6.3-astra"
+        );
+        // Settings someone saved hold as they are, a reviewer of the same family included.
+        let mut saved = first();
+        saved.reviewer = ReviewerChoice::parse("claude-code/claude-opus-5-6").unwrap();
+        let p = propose(&saved, &all_found(), &auto);
+        assert_eq!(p.settings, saved);
+        assert_eq!(p.warnings, [SAME_FAMILY_WARNING]);
     }
 
     #[test]
     fn families() {
         for (m, f) in [
+            ("claude-opus-5-6", Some("claude")),
             ("claude-opus-5-5", Some("claude")),
             ("opus", Some("claude")),
             ("anthropic.claude-sonnet-5-5-v1:0", Some("claude")),
+            ("gpt-6.3-astra", Some("gpt")),
             ("gpt-6.1-sol", Some("gpt")),
             ("codex-mini", Some("gpt")),
             ("grok-4.7-build-fast", Some("grok")),
@@ -1369,7 +1560,7 @@ mod tests {
         assert_eq!(kinds(&s, &on_box), []);
         s.reviewer.account = Some("team".into());
         let mut s = first();
-        s.implementer = Some(ModelChoice::parse("codex/gpt-6.1-sol:high").unwrap());
+        s.implementer = Some(ModelChoice::parse("codex/gpt-6.3-astra:high").unwrap());
         assert_eq!(
             kinds(&s, &all_found()),
             [(Role::Implementer, ProblemKind::OtherRuntime)]
@@ -1397,19 +1588,28 @@ mod tests {
     }
 
     #[test]
-    fn missing_runtimes_are_replaced_claude_code_first() {
+    fn missing_runtimes_are_replaced() {
         let c = LoopsConfig::default();
         let mut a = all_found();
         a.runtimes.retain(|r| r.runtime != "codex");
+        // Another family's runtime first: Grok for the Claude thread.
+        let p = propose(&first(), &a, &c);
+        assert_eq!(p.settings.reviewer.to_string(), "grok-build/grok-4.7");
+        assert_eq!(
+            p.warnings,
+            ["codex isn't installed: reviewing with grok-build · grok-4.7 instead"]
+        );
+        // None but the implementer's own family: that, said.
+        a.runtimes.retain(|r| r.runtime != "grok-build");
         let p = propose(&first(), &a, &c);
         assert_eq!(
             p.settings.reviewer.to_string(),
-            "claude-code/claude-opus-5-5"
+            "claude-code/claude-opus-5-6"
         );
         assert_eq!(
             p.warnings,
             [
-                "codex isn't installed: reviewing with claude-code · claude-opus-5-5 instead",
+                "codex isn't installed: reviewing with claude-code · claude-opus-5-6 instead",
                 SAME_FAMILY_WARNING
             ]
         );
@@ -1420,11 +1620,11 @@ mod tests {
         let p = propose(&first(), &on_box, &c);
         assert_eq!(
             p.warnings[0],
-            "codex isn't installed on box devbox: reviewing with claude-code · claude-opus-5-5 \
+            "codex isn't installed on box devbox: reviewing with claude-code · claude-opus-5-6 \
              instead"
         );
-        // Claude Code missing too: Grok.
-        a.runtimes.retain(|r| r.runtime != "claude-code");
+        // Claude Code missing too, Grok there: Grok.
+        a.runtimes = vec![rt("grok-build", &["grok-4.7"])];
         a.thread = None;
         let p = propose(&first(), &a, &c);
         assert_eq!(p.settings.reviewer.to_string(), "grok-build/grok-4.7");
@@ -1435,23 +1635,23 @@ mod tests {
         assert_eq!(p.problems[0].kind, ProblemKind::NotInstalled);
         // A logged-out implementer on a new thread.
         let mut s = first();
-        s.implementer = Some(ModelChoice::parse("claude-code/claude-opus-5-5:high").unwrap());
+        s.implementer = Some(ModelChoice::parse("claude-code/claude-opus-5-6:high").unwrap());
         let mut a = all_found();
         a.thread = None;
         a.runtimes[0].login = false;
         let p = propose(&s, &a, &c);
         assert_eq!(
             p.settings.implementer.as_ref().unwrap().to_string(),
-            "codex/gpt-6.1-sol:high"
+            "codex/gpt-6.3-astra:high"
         );
         assert_eq!(
             p.warnings[0],
-            "claude-code isn't logged in: implementing with codex · gpt-6.1-sol instead"
+            "claude-code isn't logged in: implementing with codex · gpt-6.3-astra instead"
         );
         assert_eq!(p.warnings[1], SAME_FAMILY_WARNING);
         // A named implementer on another runtime than the thread's: the thread's own.
         let mut s = first();
-        s.implementer = Some(ModelChoice::parse("codex/gpt-6.1-sol:high").unwrap());
+        s.implementer = Some(ModelChoice::parse("codex/gpt-6.3-astra:high").unwrap());
         let p = propose(&s, &all_found(), &c);
         assert_eq!(p.settings.implementer, None);
         assert_eq!(
@@ -1470,7 +1670,7 @@ mod tests {
             p.warnings,
             [
                 "there is no profile \"gone\" any more: high instead",
-                "codex no longer offers gpt-6.1-sol: reviewing with codex · gpt-7 instead"
+                "codex no longer offers gpt-6.3-astra: reviewing with codex · gpt-7 instead"
             ]
         );
     }
@@ -1486,7 +1686,7 @@ mod tests {
             runtime: name.into(),
             found,
             login: found,
-            models: vec!["m-large".into(), "gpt-6.1-sol".into()],
+            models: vec!["m-large".into(), "gpt-6.3-astra".into()],
             efforts: vec!["medium".into(), "xhigh".into()],
             acp: true,
             review_mode: mode.map(str::to_string),
@@ -1526,8 +1726,8 @@ mod tests {
         // The model's family when it can be told: an ACP reviewer on gpt beside a codex
         // implementer is the same family; on a model twr does not know, nothing is said.
         let mut same = s.clone();
-        same.reviewer.model = "gpt-6.1-sol".into();
-        same.implementer = Some(ModelChoice::parse("claude-code/gpt-6.1-sol:high").unwrap());
+        same.reviewer.model = "gpt-6.3-astra".into();
+        same.implementer = Some(ModelChoice::parse("claude-code/gpt-6.3-astra:high").unwrap());
         assert!(same_family(&same, &a));
         assert!(!same_family(&s, &a));
         // A model or an effort it does not list, an account.
@@ -1557,28 +1757,22 @@ mod tests {
         assert_eq!(v[0].kind, ProblemKind::NotAReviewer);
         assert_eq!(v[0].message, "acp preset bare names no read-only mode");
         let p = propose(&bare, &a, &c);
-        assert_eq!(
-            p.settings.reviewer.to_string(),
-            "claude-code/claude-opus-5-5"
-        );
+        assert_eq!(p.settings.reviewer.to_string(), "codex/gpt-6.3-astra");
         assert_eq!(
             p.warnings[0],
-            "acp preset bare names no read-only mode: reviewing with claude-code · \
-             claude-opus-5-5 instead"
+            "acp preset bare names no read-only mode: reviewing with codex · \
+             gpt-6.3-astra instead"
         );
         // The saved reviewer's preset removed from the config: the card says it is no
         // preset there any more, and moves it.
         let mut removed = a.clone();
         removed.runtimes.retain(|r| r.runtime != "ex");
         let p = propose(&s, &removed, &c);
-        assert_eq!(
-            p.settings.reviewer.to_string(),
-            "claude-code/claude-opus-5-5"
-        );
+        assert_eq!(p.settings.reviewer.to_string(), "codex/gpt-6.3-astra");
         assert_eq!(
             p.warnings[0],
             "ex is no reviewer: neither a built-in one (claude-code, codex, grok-build) nor an \
-             acp preset in the config: reviewing with claude-code · claude-opus-5-5 instead"
+             acp preset in the config: reviewing with codex · gpt-6.3-astra instead"
         );
         // Its agent not installed: the same replacement as a missing built-in reviewer.
         let mut gone = s.clone();
@@ -1587,7 +1781,7 @@ mod tests {
         let p = propose(&gone, &a, &c);
         assert_eq!(
             p.warnings[0],
-            "gone isn't installed: reviewing with claude-code · claude-opus-5-5 instead"
+            "gone isn't installed: reviewing with codex · gpt-6.3-astra instead"
         );
         // The JSON a client reads: the ACP keys only on an ACP preset.
         let v = serde_json::to_value(&a.runtimes[0]).unwrap();
@@ -1605,9 +1799,9 @@ mod tests {
         let s = first();
         let o = Overrides {
             profile: Some("low".into()),
-            reviewer: Some("claude-code/claude-opus-5-5".into()),
+            reviewer: Some("claude-code/claude-opus-5-6".into()),
             implementer: Some("thread".into()),
-            workers: Some("claude-sonnet-5-5".into()),
+            workers: Some("claude-sonnet-5-6".into()),
             commit: Some("none".into()),
             plan_check: None,
         };
@@ -1696,7 +1890,7 @@ mod tests {
         assert!(!workers_apply(&s, &a));
         // A named implementer's runtime decides, not the thread's.
         let mut named = first();
-        named.implementer = Some(ModelChoice::parse("codex/gpt-6.1-sol:high").unwrap());
+        named.implementer = Some(ModelChoice::parse("codex/gpt-6.3-astra:high").unwrap());
         assert!(!workers_apply(&named, &all_found()));
         // Outside a thread, with the thread's own: they may.
         let mut editor = all_found();

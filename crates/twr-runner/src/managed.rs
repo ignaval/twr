@@ -176,6 +176,14 @@ impl Managed {
                     self.path(path)?;
                 }
             }
+            Op::LandPlan { request }
+            | Op::LandApply {
+                apply: twr_core::land::LandApply { request, .. },
+            } => {
+                self.path(&request.repo)?;
+                self.path(&request.worktree)?;
+            }
+            Op::LandFind { find } => self.path(&find.repo)?,
             Op::DiskUsage {
                 worktree: Some(path),
                 ..

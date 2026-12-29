@@ -274,6 +274,8 @@ fn short_of(e: &Entry, k: Routine, state: Option<&AppState>) -> String {
             loop_short(&rest, kind)
         }
         Routine::Other => rest,
+        // (It need not start with the thread's name: `Watching api: …`.)
+        Routine::Activity => text,
     }
 }
 
@@ -1047,6 +1049,20 @@ mod tests {
         v.as_object().cloned()
     }
 
+    /// A routine update about api.
+    fn update(text: &str, routine: Routine) -> Entry {
+        Entry::HubUpdate {
+            text: text.into(),
+            user_message: None,
+            attn_id: None,
+            about: Some("t-api".into()),
+            outcome: None,
+            seq: 0,
+            resolution: false,
+            routine: Some(routine),
+        }
+    }
+
     /// The mark of a loop's routine update.
     fn marked_loop() -> Option<JsonMap> {
         ext(json!({"twr": {"routine": "loop"}}))
@@ -1067,6 +1083,21 @@ mod tests {
             Some(Routine::AutoWake)
         );
         assert_eq!(Routine::of(&marked("later"), "x"), Some(Routine::Other));
+        let activity = serde_json::json!({"twr": {"activity": true}})
+            .as_object()
+            .cloned();
+        assert_eq!(Routine::of(&activity, "Watching api: x"), None);
+        let kind = Routine::folded(&activity, "Watching api: x").unwrap();
+        assert_eq!(kind, Routine::Activity);
+        assert_eq!(
+            short(&update("Watching api: x", kind), kind),
+            "Watching api: x"
+        );
+        assert_eq!(Routine::folded(&None, "Done: Add rate limits."), None);
+        assert_eq!(
+            Routine::folded(&marked("interim"), "x"),
+            Some(Routine::Interim)
+        );
         // Older hubs.
         for (text, kind) in [
             (
@@ -1128,16 +1159,6 @@ mod tests {
     /// The short forms: what ran on and what the report said, without the thread's name.
     #[test]
     fn a_runs_plain_text_is_its_newest_update_said_short() {
-        let update = |text: &str, routine| Entry::HubUpdate {
-            text: text.into(),
-            user_message: None,
-            attn_id: None,
-            about: Some("t-api".into()),
-            outcome: None,
-            seq: 0,
-            resolution: false,
-            routine: Some(routine),
-        };
         let entries = vec![
             update(
                 "api yielded with 2 background tasks still running (interim report: the \

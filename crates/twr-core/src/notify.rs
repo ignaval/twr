@@ -260,9 +260,12 @@ impl Policy {
                 if gseq.is_some_and(|g| item.first_revision != 0 && item.first_revision != g) {
                     return None;
                 }
-                // A delete card a user client asked for: that client shows it (`twr delete`
-                // asks y/N, the TUI its card).
-                if is_delete_card(&ev.thread, &p.ext) && delete_asked_by_user(&p.ext) {
+                // A delete or land card a user client asked for: that client shows it (`twr
+                // delete` asks y/N, the TUI its card).
+                if (is_delete_card(&ev.thread, &p.ext) && delete_asked_by_user(&p.ext))
+                    || crate::land::land_card(&ev.thread, &p.ext)
+                        .is_some_and(|c| c.by == crate::land::LandBy::User)
+                {
                     return None;
                 }
                 let event = if is_confirm_card(&ev.thread, &p.ext) {

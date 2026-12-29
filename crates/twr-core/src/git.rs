@@ -1043,6 +1043,31 @@ pub trait GitOps: Send + Sync {
     /// alive in it, but none starts until this is over. See [`TrimOutcome`].
     fn worktree_trim(&self, req: TrimRequest) -> BoxFuture<'static, anyhow::Result<TrimOutcome>>;
 
+    /// What landing a thread's branch on its base would do now (`thread.land`,
+    /// [`crate::land`]), or why it can't. Changes no ref and no work tree (the merge's objects
+    /// go into the object store, unreferenced).
+    fn land_plan(
+        &self,
+        req: crate::land::LandRequest,
+    ) -> BoxFuture<'static, anyhow::Result<crate::land::LandCheck>>;
+
+    /// Lands a thread's branch on its base, which the user confirmed: checks everything again
+    /// as [`GitOps::land_plan`] does, and that neither commit moved from what `req` names, then
+    /// fast-forwards the base or makes a merge commit from the very tree the check made. A
+    /// checkout the base is in moves along, only when it is completely clean. An error means
+    /// it is not known what was done ([`GitOps::land_find`] tells).
+    fn land_apply(
+        &self,
+        req: crate::land::LandApply,
+    ) -> BoxFuture<'static, anyhow::Result<crate::land::LandOutcome>>;
+
+    /// Whether a land card's landing was made, for one whose outcome was never recorded (a
+    /// crash, a lost connection). Read only.
+    fn land_find(
+        &self,
+        req: crate::land::LandFind,
+    ) -> BoxFuture<'static, anyhow::Result<crate::land::LandFound>>;
+
     /// Whether the repository whose git directory is `repo` is a partial clone (a promisor
     /// remote, a remote with a `partialclonefilter`, or `extensions.partialClone`): reading a missing object would start a fetch,
     /// which writes to its config before any transport runs.

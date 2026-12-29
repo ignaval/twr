@@ -95,7 +95,11 @@ impl Env {
             .port();
         std::fs::write(
             hub.join("config.toml"),
-            format!("[hub]\nlisten = \"127.0.0.1:{port}\"\n\n[boxes.lab]\ntoken = \"{TOKEN}\"\n"),
+            // (The box's fake reviewer is Codex's: named.)
+            format!(
+                "[hub]\nlisten = \"127.0.0.1:{port}\"\n\n[boxes.lab]\ntoken = \"{TOKEN}\"\n\n\
+                 [loops]\nreviewer = \"codex/gpt-6.1-sol\"\n"
+            ),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;

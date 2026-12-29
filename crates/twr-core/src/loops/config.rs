@@ -22,6 +22,10 @@ use crate::config::parse_span;
 /// ([`crate::config::PresetReview`], [`crate::loops::settings::RuntimeAvailability::reviews`]).
 pub const REVIEWER_RUNTIMES: &[&str] = &["claude-code", "codex", "grok-build"];
 
+/// `reviewer = "auto"`: a reviewer of another model family than the implementer's, picked per
+/// loop ([`crate::loops::settings::other_family_reviewer`]).
+pub const AUTO_REVIEWER: &str = "auto";
+
 /// The built-in profiles, from the skills' table. A `[loops.profiles.<name>]` of the same name
 /// overrides the keys it gives ([`LoopsConfig::profile`]).
 pub const BUILTIN_PROFILES: &[&str] = &["low", "medium", "high"];
@@ -53,7 +57,8 @@ pub struct LoopsConfig {
     /// The implementer the first card shows: `thread` (the thread's own model) or
     /// `runtime[:account]/model[:effort]` ([`LoopsConfig::implementer`]).
     pub implementer: String,
-    /// The reviewer the first card shows, `runtime[:account]/model` ([`LoopsConfig::reviewer`]).
+    /// The reviewer the first card shows: `auto` ([`AUTO_REVIEWER`], the default) or
+    /// `runtime[:account]/model` ([`LoopsConfig::reviewer`]).
     pub reviewer: String,
     /// The implementer's subagents, `model[:effort]`, where its runtime has them
     /// ([`LoopsConfig::workers`]).
@@ -81,8 +86,8 @@ impl Default for LoopsConfig {
         LoopsConfig {
             profile: "high".into(),
             implementer: "thread".into(),
-            reviewer: "codex/gpt-6.1-sol".into(),
-            workers: "claude-opus-5-5:high".into(),
+            reviewer: AUTO_REVIEWER.into(),
+            workers: "claude-opus-5-6:high".into(),
             commit: ImplCommit::End,
             sweep: SweepMode::Thread,
             max_audit_runs: 4,
@@ -106,9 +111,23 @@ impl LoopsConfig {
         parse_implementer(&self.implementer)
     }
 
-    /// `reviewer`, parsed.
+    /// Whether `reviewer` is left to twr ([`AUTO_REVIEWER`]).
+    pub fn auto_reviewer(&self) -> bool {
+        self.reviewer.trim() == AUTO_REVIEWER
+    }
+
+    /// `reviewer`, parsed. For `auto`, Codex on its default model: what the first card shows
+    /// where the implementer isn't known.
     pub fn reviewer(&self) -> Result<ReviewerChoice, String> {
-        ReviewerChoice::parse(&self.reviewer)
+        if self.auto_reviewer() {
+            let (model, _) = super::settings::default_model("codex").unwrap_or_default();
+            return Ok(ReviewerChoice {
+                runtime: "codex".into(),
+                account: None,
+                model: model.into(),
+            });
+        }
+        ReviewerChoice::parse(&self.reviewer).map_err(|e| format!("{e}, or \"auto\""))
     }
 
     /// `workers`, parsed.
@@ -866,18 +885,30 @@ mod tests {
             ReviewerChoice {
                 runtime: "codex".into(),
                 account: None,
-                model: "gpt-6.1-sol".into()
+                model: "gpt-6.3-astra".into()
             }
         );
+        assert!(c.auto_reviewer());
         assert_eq!(
             c.workers().unwrap(),
             WorkersChoice {
-                model: "claude-opus-5-5".into(),
+                model: "claude-opus-5-6".into(),
                 effort: Some("high".into())
             }
         );
         assert_eq!(c.round_timeout(), Duration::from_secs(3600));
         assert_eq!(c.profile_names(), ["low", "medium", "high"]);
+    }
+
+    /// `reviewer = "auto"` leaves the pick to twr; a config file that names one keeps it.
+    #[test]
+    fn a_named_reviewer_is_not_auto() {
+        assert!(parse("reviewer = \"auto\"").unwrap().auto_reviewer());
+        let c = parse("reviewer = \"codex/gpt-6.1-sol\"").unwrap();
+        assert!(!c.auto_reviewer());
+        assert_eq!(c.reviewer().unwrap().to_string(), "codex/gpt-6.1-sol");
+        let e = parse("reviewer = \"automatic\"").unwrap_err().to_string();
+        assert!(e.contains("or \"auto\""), "{e}");
     }
 
     #[test]

@@ -121,7 +121,8 @@ impl Run {
     }
 
     /// The thread triages the current round, one verdict per finding (`fixed:new-class`,
-    /// `fixed:known-site`, `fixed:follow-on`, `dismissed`, `dup:L1`).
+    /// `fixed:known-site`, `fixed:follow-on`, `dismissed`, `open`: dismissed as an open risk,
+    /// `dup:L1`).
     fn triage(&mut self, verdicts: &[&str]) -> Vec<Action> {
         let ids = self.state.round_finding_ids();
         assert_eq!(ids.len(), verdicts.len(), "one verdict per finding");
@@ -224,6 +225,9 @@ fn triage_text(ids: &[String], verdicts: &[&str], gates: &str) -> String {
             Some(("dup", of)) => {
                 format!(r#"{{"id": "{id}", "verdict": "duplicate", "of": "{of}"}}"#)
             }
+            _ if *v == "open" => format!(
+                r#"{{"id": "{id}", "verdict": "dismissed", "reason": "later", "open_risk": true}}"#
+            ),
             _ => format!(r#"{{"id": "{id}", "verdict": "dismissed", "reason": "intended"}}"#),
         })
         .collect();
@@ -379,6 +383,60 @@ fn medium_findings_then_convergence_sweep_and_a_ledger_fixed_point() {
     assert_eq!(run.round_ids(), ["m1", "m2", "v1"]);
     assert_eq!(run.state.rounds[0].findings, 2);
     assert_eq!(run.state.rounds[0].new_class, 1);
+}
+
+/// The open risks a run's `loop.ended` names.
+fn open_risks(run: &Run) -> Vec<String> {
+    run.log
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::LoopEnded(p) => Some(p.open_risks.clone()),
+            _ => None,
+        })
+        .expect("it ended")
+}
+
+/// Real defects a loop leaves unfixed are named by its end, however it ends, and change
+/// nothing of how it runs or what its outcome is: a finding marked an open risk, a site the
+/// sweep left; not one dismissed as no defect.
+#[test]
+fn a_loops_end_names_its_open_risks() {
+    let mut run = Run::new("medium").0;
+    run.goal();
+    run.answer(3);
+    run.triage(&["fixed:new-class", "open", "dismissed"]);
+    let left = "problem 1 (src/a.rs:2)";
+    assert_eq!(run.state.open_risks, [left]);
+    run.answer(0);
+    run.reply(
+        "```twr-sweep\n{\"rules\": [{\"rule\": \"retries\", \"result\": \"accepted residual\", \
+         \"reason\": \"bounded\"}]}\n```",
+    );
+    run.answer(0);
+    run.report();
+    assert_eq!(ended(&run), Outcome::Clean);
+    assert_eq!(open_risks(&run), [left, "retries: bounded"]);
+    // Stopped after its triage: named too.
+    let mut run = Run::new("medium").0;
+    run.goal();
+    run.answer(1);
+    run.triage(&["open"]);
+    run.step(Input::Control {
+        action: ControlAction::Stop,
+        by: ControlBy::User,
+    });
+    assert_eq!(ended(&run), Outcome::Stopped);
+    assert_eq!(open_risks(&run), ["problem 0 (src/a.rs:1)"]);
+    // Nothing left open: none.
+    let mut run = Run::new("medium").0;
+    run.goal();
+    run.answer(1);
+    run.triage(&["dismissed"]);
+    run.step(Input::Control {
+        action: ControlAction::Stop,
+        by: ControlBy::User,
+    });
+    assert!(open_risks(&run).is_empty());
 }
 
 #[test]

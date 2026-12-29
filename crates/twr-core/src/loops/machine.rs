@@ -776,6 +776,10 @@ pub struct LoopState {
     /// The commit's check failed twice: what is left (`not committed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_problem: Option<String>,
+    /// The real defects it leaves unfixed so far, as short titles
+    /// ([`contract::add_open_risks`]); once it ended, those its `loop.ended` names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_risks: Vec<String>,
     /// An implementation loop's plan: 0 before the plan turn answered, 1 once it did, 2 once
     /// the plan check revised it.
     #[serde(skip_serializing_if = "is_zero")]
@@ -1179,6 +1183,7 @@ impl LoopState {
                     report_path: Some(report_path),
                     commits: self.commits.clone(),
                     commit_problem: self.commit_problem.clone(),
+                    open_risks: self.open_risks.clone(),
                     ..Default::default()
                 })]
             }
@@ -1385,6 +1390,7 @@ impl LoopState {
                 id,
                 outcome: Outcome::Failed,
                 reason: Some(why),
+                open_risks: self.open_risks.clone(),
                 ..Default::default()
             }),
             _ => return Err(not_waiting()),
@@ -1579,6 +1585,8 @@ impl LoopState {
                 if p.commit_problem.is_some() {
                     self.commit_problem.clone_from(&p.commit_problem);
                 }
+                // (As the end says it, so a log from before open risks reads as it did.)
+                self.open_risks.clone_from(&p.open_risks);
                 self.end(p.outcome, None)
             }
             // Records (plain phases, ledger entries, transitions) and other loops' events.
@@ -1838,6 +1846,7 @@ impl LoopState {
                     location: finding.map(|f| f.location.clone()).unwrap_or_default(),
                     problem: finding.map(|f| f.problem.clone()).unwrap_or_default(),
                     reason: i.reason.clone().unwrap_or_default(),
+                    open_risk: i.open_risk,
                 }
             })
             .collect();
@@ -2058,6 +2067,7 @@ impl LoopState {
                 location: r.location.clone().unwrap_or_default(),
                 problem: String::new(),
                 reason: r.reason.clone().unwrap_or_default(),
+                open_risk: false,
             })
             .collect();
         self.append_ledger(entries)
@@ -2069,6 +2079,7 @@ impl LoopState {
             return vec![];
         }
         self.ledger += u32::try_from(entries.len()).unwrap_or(u32::MAX);
+        contract::add_open_risks(&mut self.open_risks, &entries);
         vec![Action::Record(EventBody::LoopLedger(LoopLedger {
             id: self.id.clone(),
             entries,
@@ -2159,6 +2170,7 @@ impl LoopState {
                     id: self.id.clone(),
                     outcome: Outcome::Stopped,
                     commits: self.commits.clone(),
+                    open_risks: self.open_risks.clone(),
                     ..Default::default()
                 }),
             ),

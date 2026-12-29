@@ -6,7 +6,8 @@
 //! long ended), then `git.snapshot`, `account.usage` and `worktree.disk`, of which only the
 //! latest counts. [`select`] keeps, of the items of `(since, head]`:
 //!
-//! - every item of every other kind, and the first item of each thread (its view's
+//! - every item of every other kind (every `thread.landed` too: there is one per landing, and
+//!   a client shows each), and the first item of each thread (its view's
 //!   `created_at` when it has no `thread.created`);
 //! - `task.updated`, per task of a thread:
 //!   - for the task present at `head` (in the thread's view, or its deleted view: [`Head`]),

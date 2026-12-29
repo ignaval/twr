@@ -51,6 +51,7 @@ use twr_core::proto::{codes, RpcError};
 use twr_core::reduce::ThreadView;
 
 use super::orch::cut;
+use super::updates::activity;
 use super::{append_err, rpc, twr_ext, twr_ext_map, Caller, Core, Hub, Inner};
 use crate::report;
 
@@ -202,7 +203,8 @@ impl Core {
             return;
         }
         let hits = self.matching_watches(&ev.thread);
-        if hits.is_empty() {
+        let requests = self.request_ids(&ev.thread);
+        if hits.is_empty() && requests.is_empty() {
             return;
         }
         let line = format!(
@@ -220,7 +222,8 @@ impl Core {
             Some(wake) => (ev.ts + IDLE_GRACE).max(wake + IDLE_GRACE),
             None => ev.ts + IDLE_GRACE,
         };
-        self.orch.push_held(&ev.thread, &ev.id, line, hits, due);
+        self.orch
+            .push_held(&ev.thread, &ev.id, line, hits, requests, due);
     }
 
     /// Worker `ev.thread` runs background task `task` again (`ev`, a `task.updated` running
@@ -251,7 +254,7 @@ impl Core {
                     "thread": w.thread.as_deref().unwrap_or("*"),
                     "thread_name": match &w.thread {
                         Some(t) => self.registry.get(t).map(|v| v.name.clone()),
-                        None => Some("every worker".into()),
+                        None => Some("every thread".into()),
                     },
                     "note": w.note,
                     "repeat": w.repeat,
@@ -271,7 +274,7 @@ impl Core {
                         .registry
                         .get(t)
                         .map_or_else(|| t.clone(), |v| format!("{} ({t})", v.name)),
-                    None => "every worker".into(),
+                    None => "every thread".into(),
                 };
                 format!(
                     "- {} on {who}{}: {}",
@@ -341,7 +344,7 @@ impl Core {
                     "follow_up": report::is_follow_up(r),
                 })),
             }),
-            None => json!({ "thread": "*", "thread_name": "every worker" }),
+            None => json!({ "thread": "*", "thread_name": "every thread" }),
         };
         if let Some(w) = self
             .orch
@@ -366,7 +369,7 @@ impl Core {
             note: note.to_string(),
             repeat,
         };
-        let who = view.as_ref().map_or("every worker", |v| v.name.as_str());
+        let who = view.as_ref().map_or("every thread", |v| v.name.as_str());
         let text = format!(
             "Watching {who}: the orchestrator is woken {} it finishes ({}). Note: {note}",
             if repeat { "each time" } else { "the next time" },
@@ -385,7 +388,7 @@ impl Core {
             EventBody::ConversationUpdate(ConversationUpdate {
                 text,
                 about_thread: thread,
-                ext: twr_ext_map(Value::Object(twr)),
+                ext: activity(twr_ext_map(Value::Object(twr))),
                 ..Default::default()
             }),
         )
@@ -421,7 +424,7 @@ impl Core {
                         .registry
                         .get(t)
                         .map_or_else(|| t.clone(), |v| v.name.clone()),
-                    None => "every worker".into(),
+                    None => "every thread".into(),
                 })
                 .collect();
             let ids: Vec<&str> = gone.iter().map(|w| w.id.as_str()).collect();
@@ -440,7 +443,7 @@ impl Core {
                         [w] => w.thread.clone(),
                         _ => None,
                     },
-                    ext: twr_ext_map(json!({ UNWATCH_KEY: { "ids": ids } })),
+                    ext: activity(twr_ext_map(json!({ UNWATCH_KEY: { "ids": ids } }))),
                     ..Default::default()
                 }),
             )

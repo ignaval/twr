@@ -223,6 +223,10 @@ async fn conn(mock: Arc<Mock>, stream: UnixStream, n: usize) {
             })),
             "orchestrator.unwatch" => Ok(json!({ "removed": [p["watch"]], "watches": [] })),
             "orchestrator.watches" => Ok(json!({ "watches": [] })),
+            "request.list" => Ok(json!({ "requests": [] })),
+            "request.track" | "request.close" => {
+                Ok(json!({ "request": {"id": "r1", "title": "Add rate limits"} }))
+            }
             "thread.events" | "thread.transcript" => {
                 let since = p["since_seq"].as_u64().unwrap_or(0);
                 let limit = p["limit"].as_u64().unwrap_or(1000) as usize;
@@ -314,7 +318,7 @@ async fn conn(mock: Arc<Mock>, stream: UnixStream, n: usize) {
                     {"name": "work", "native": false, "dir": "/home/u/.twr/accounts/w"}]}} }),
             ),
             "attention.respond" | "attention.annotate" | "context.read" | "context.set"
-            | "thread.delete" | "config.show" | "config.set" => {
+            | "thread.delete" | "thread.land" | "config.show" | "config.set" => {
                 Ok(json!({ "ok": true, "method": req.method }))
             }
             // As the hub answers the orchestrator (`hub::loops`).
@@ -524,6 +528,7 @@ const TOOLS: &[&str] = &[
     "resume",
     "stop",
     "delete_thread",
+    "land_thread",
     "list_trash",
     "get_usage",
     "list_accounts",
@@ -535,6 +540,9 @@ const TOOLS: &[&str] = &[
     "watch_thread",
     "unwatch",
     "list_watches",
+    "track_request",
+    "close_request",
+    "list_requests",
     "read_docs",
     "hub_info",
     "show_config",
@@ -602,7 +610,7 @@ async fn hello_and_tool_list() {
     assert_eq!(schema("list_threads")["type"], "object");
     assert!(props("list_threads").is_empty());
     assert_eq!(required("get_thread"), ["thread"]);
-    // No `mode`: the user's mode. A `runtime` only among agents (the hub checks).
+    // A `mode` that allows less than the user's, and a `runtime` among agents (the hub checks).
     assert_eq!(
         props("spawn_thread"),
         [
@@ -610,14 +618,39 @@ async fn hello_and_tool_list() {
             "box",
             "effort",
             "loop",
+            "mode",
             "model",
             "name",
             "operation_id",
             "project",
             "prompt",
+            "request",
             "runtime"
         ]
     );
+    assert_eq!(props("track_request"), ["request", "thread"]);
+    assert_eq!(required("track_request"), ["request"]);
+    assert_eq!(
+        props("close_request"),
+        ["changed", "checked", "id", "open", "outcome", "summary"]
+    );
+    assert!(props("list_requests").is_empty());
+    // Those nearly every request needs are loaded up front, the rest on demand.
+    for t in &tools {
+        let up_front = t
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.0.get("anthropic/alwaysLoad") == Some(&json!(true)));
+        assert_eq!(
+            up_front,
+            twr_mcp::EVERYDAY_TOOLS.contains(&t.name.as_ref()),
+            "{}",
+            t.name
+        );
+    }
+    for name in twr_mcp::EVERYDAY_TOOLS {
+        assert!(TOOLS.contains(name), "{name}");
+    }
     assert_eq!(required("spawn_thread"), ["project"]);
     assert_eq!(required("send"), ["prompt", "thread"]);
     assert_eq!(
@@ -652,6 +685,8 @@ async fn hello_and_tool_list() {
     assert_eq!(required("stop"), ["thread"]);
     assert_eq!(props("delete_thread"), ["threads"]);
     assert_eq!(required("delete_thread"), ["threads"]);
+    assert_eq!(props("land_thread"), ["threads"]);
+    assert_eq!(required("land_thread"), ["threads"]);
     assert_eq!(
         schema("delete_thread")["properties"]["threads"]["type"],
         "array"
@@ -781,6 +816,20 @@ async fn hello_and_tool_list() {
         "a new card lists it",
     ] {
         assert!(delete.contains(want), "{want:?} missing: {delete}");
+    }
+    // So does landing: the only way to merge a worker's branch, with what to do on a refusal.
+    let land = desc("land_thread");
+    for want in [
+        "only the user can confirm",
+        "never commit, merge, rebase or push it yourself",
+        "needs_confirmation",
+        "card: {attn_id, revision, summary}",
+        "uncommitted work or conflicts, send that worker the instruction and watch_thread it",
+        "Nothing is pushed",
+        "Never answer",
+        "until its thread.landed shows up",
+    ] {
+        assert!(land.contains(want), "{want:?} missing: {land}");
     }
     // Park, resume and delete work on the branch the thread recorded, not one named after
     // its name now.
@@ -1061,6 +1110,11 @@ async fn each_tool_sends_the_expected_request() {
             json!({ "threads": ["api"] }),
             vec![("thread.delete", json!({ "threads": ["api"] }))],
         ),
+        (
+            "land_thread",
+            json!({ "threads": ["api", "web"] }),
+            vec![("thread.land", json!({ "threads": ["api", "web"] }))],
+        ),
         ("list_trash", json!({}), vec![("trash.list", json!({}))]),
         ("get_usage", json!({}), vec![("usage.get", json!({}))]),
         (
@@ -1117,6 +1171,50 @@ async fn each_tool_sends_the_expected_request() {
             "unwatch",
             json!({ "watch": "w3" }),
             vec![("orchestrator.unwatch", json!({ "watch": "w3" }))],
+        ),
+        (
+            "track_request",
+            json!({ "request": "Add rate limits", "thread": "api" }),
+            vec![(
+                "request.track",
+                json!({ "request": "Add rate limits", "thread": "api" }),
+            )],
+        ),
+        (
+            "close_request",
+            json!({ "id": "r1", "outcome": "done", "summary": "Rate limits are in.",
+                    "checked": ["the test suite passes"] }),
+            vec![(
+                "request.close",
+                json!({ "id": "r1", "outcome": "done", "summary": "Rate limits are in.",
+                        "checked": ["the test suite passes"] }),
+            )],
+        ),
+        (
+            "list_requests",
+            json!({}),
+            vec![("request.list", json!({}))],
+        ),
+        (
+            "send",
+            json!({ "thread": "api", "prompt": "and per key", "request": "r1" }),
+            vec![(
+                "thread.send",
+                json!({ "thread": "api", "prompt": "and per key", "from": "orchestrator",
+                        "request": "r1" }),
+            )],
+        ),
+        (
+            "spawn_thread",
+            json!({ "project": "twr", "name": "limits", "request": "Add rate limits",
+                    "mode": "manual", "operation_id": "op3" }),
+            vec![(
+                "thread.spawn",
+                json!({"operation_id": "op3",
+                       "request": {"project": "twr", "name": "limits", "mode": "manual",
+                                   "request": "Add rate limits"},
+                       "prompt": null}),
+            )],
         ),
         (
             "list_watches",
@@ -1336,7 +1434,7 @@ const ONE_THREAD_TOOLS: &[&str] = &[
     "stop_loop",
 ];
 
-/// The other tools: about no one thread, about several (`delete_thread`: its card lists them
+/// The other tools: about no one thread, about several (`delete_thread`, `land_thread`: the card lists them
 /// all), about an attention item (its input names the item first), or returning text.
 /// `get_spawn` is about an operation: pending or failed, it names no thread yet; complete, it
 /// leads with its thread's name like `spawn_thread` (checked in
@@ -1347,6 +1445,7 @@ const OTHER_TOOLS: &[&str] = &[
     "respond_attention",
     "annotate_attention",
     "delete_thread",
+    "land_thread",
     "list_trash",
     "get_usage",
     "list_accounts",
@@ -1356,6 +1455,9 @@ const OTHER_TOOLS: &[&str] = &[
     "set_context",
     "unwatch",
     "list_watches",
+    "track_request",
+    "close_request",
+    "list_requests",
     "read_docs",
     "hub_info",
     "show_config",

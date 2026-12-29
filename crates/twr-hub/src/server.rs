@@ -39,6 +39,7 @@
 //! | `thread.set_model`  | `{thread, runtime?, account?, outside_pin?, model?, effort?}` (at least one; blank or `default` = the runtime's default; with another `runtime`, one left out is that runtime's default; the orchestrator's thread: the user's model and effort only, changed in place, `hub::model`) | `{thread, thread_name, runtime, previous_runtime, runtime_changed, model, effort, previous_model, previous_effort, changed, applies?, message?, dispatch_error?}` |
 //! | `thread.rename`     | `{thread, name}` (a worker thread; the name free and valid as for `thread.new`) | `{thread, thread_name, previous, changed, worktree, branch, message}` (`thread.renamed`; the worktree and branch keep their names) |
 //! | `thread.delete`     | `{thread}` or `{threads: [string]}` (one to 32)      | `{status: "needs_confirmation", threads: [{thread, thread_name, pending, worktree?, branch?, dirty_files?, hidden_changes?, ignored?, ignored_entries?, head_only_commits?, branch_only_commits?, checkout?, checkout_only_commits?, shared?, existing_branch?, worktree_missing?, worktree_unchecked?}], thread, thread_name, attn_id, revision, summary, options, existing, replaces?, message}` (a delete card for all of them; nothing is deleted until the user confirms it; `thread` / `thread_name`: the first thread's) |
+//! | `thread.land`       | `{threads: [string]}` (one to 8)                    | `{status: "needs_confirmation", card: {attn_id, revision, summary}, existing, threads: [{thread, name, project, branch, base, tip, base_tip, commits: [{id, subject}], commit_count, files, insertions, deletions, open_risks?}], message}` (a land card for all of them; nothing is merged until the user confirms it, `hub::land`) |
 //! | `trash.list`        | -                                                   | `{items: [{item, short, thread, thread_name, project, box, deleted_at, deleted_at_ms, purge_at, purge_at_ms, bytes, size, losses, worktree, branch, dir, incomplete?, kept?, box_offline?}], keep_days, bytes, size, unavailable: [{box, error}], message}` (oldest first) |
 //! | `trash.empty`       | `{items?: [string], all?, dry_run?}` (users only)   | `{purged: [{item, short, thread_name, box, bytes}], failed: [{item, box, error}], bytes, size, message}`; with `dry_run` nothing is purged: `{dry_run: true, items: [item as in trash.list], bytes, size, message}` (clients purge exactly those ids after asking) |
 //! | `trash.restore`     | `{item, as?}` (users only)                          | `{thread, thread_name, previous_name, item, box, worktree, branch, checkout?, notes, skipped, session_id, message}` |
@@ -89,13 +90,17 @@
 //! | `account.add`       | `{runtime, account, dir?, share?, native?, dry_run?, after_native_name?}` (users only) | `{runtime, account, native, dir, share, source, config, existing, recorded}`: records `account.added` unless config.toml declares it or a live record says the same; `dry_run` records nothing; `after_native_name` (a named account's dry run only) answers as if the native account were named that first, that rename checked too |
 //! | `account.remove`    | `{runtime, account, move_to?, force?}` (users only)  | `{runtime, account, native, dir, removed, config, threads, moved, running, message, dispatch_error?}`: records `account.removed`; refused for a config account without a record, and while threads run on it unless `move_to` or `force`; `running`: `[{thread, thread_name}]` whose runtime process still runs on the removed login (their thread objects say `runtime_account_removed` `{runtime, account, dir?}` until it stops; `dir`, the directory it was started in, for users only) |
 //! | `account.status`    | `{runtime?, account?, refresh?}` (users only)        | as `account.list`, after checking the logins again with `refresh` |
+//! | `request.list`      | -                                                   | `{requests: [{id, title, state: "open" \| "done" \| "open_points" \| "dropped", opened_at, closed_at, threads: [{thread, name, status}], summary, changed, checked, open, facts: [{thread, name, state, detail, review, open_risks}]}]}`: the open requests, oldest first, then the newest 20 that ended (`hub::requests`) |
+//! | `request.track`     | `{request, thread?}`                                | `{request}`: thread `thread` works on it; `request` is an open request's id or title, else a new one's title |
+//! | `request.close`     | `{id, outcome: "done" \| "dropped", summary, changed?, checked?, open?}` | `{request}`: how it ended; `done` is `conflict` while a linked thread works, has a message queued or waits for the user, and becomes `open_points` when anything is left (uncommitted files, commits not on the base branch, open risks, `open`) |
+//! | `request.drop`      | `{id}` (users only)                                 | `{request}`: closed as `dropped`; its threads keep running |
 //! | `loop.request`      | `{thread, kind, task?, setup?, scope?, overrides?: {profile?, implementer?, workers?, reviewer?, commit?, plan_check?}}` | `{status: "started", thread, thread_name, loop, settings, settings_of}` or `{status: "needs_setup", thread, thread_name, attn_id, revision, why, existing?}`: the hub alone decides which (`hub::loops`): a loop starts at once only on saved settings that still hold, without `setup`, and, for the orchestrator, with no override that differs from them (`existing`: the orchestrator's request found the thread's card open, and left it as it is); otherwise the thread's setup card is raised (again, as a new revision, when it has one open). Refused: an unknown thread (`not_found`), the orchestrator thread (`bad_request`), a remote box's thread or no git workspace (`unsupported`), a stopped, parked or deleting thread, a mode that can't edit, a loop already running (`conflict`) |
 //! | `loop.setup.get`    | `{attn_id}` (users only)                             | `{attn_id, revision, thread, thread_name, setup, summary, options}`: the open setup card as last raised, read only (`not_found` when `attn_id` is no open setup card) |
 //! | `loop.setup.update` | `{attn_id, revision, settings?, save_for?: "all" \| "project", scope?}` (users only) | `{attn_id, revision, setup, summary, options}`: the setup card raised again with the new values (`conflict` when `revision` is not its current one) |
 //! | `loop.settings.get` | `{project?, thread?}`                                | `{settings, id, source: "project" \| "workspace" \| null, first_card, projects, presets, profiles, runtimes: [{runtime, found, login, models, efforts, subagents, accounts}], warnings, problems, box}` |
 //! | `loop.settings.set` | `{project?, settings}` (users only)                  | `{id}` (`loop.settings_saved`; `bad_request` naming each setting that does not hold) |
 //! | `loop.settings.reset` | `{project?}` (users only)                          | `{ok, reset}` (`loop.settings_reset`) |
-//! | `loop.get`          | `{thread}` or `{id}`                                 | `{thread, thread_name, id, kind, running, state, line, last, started, phases, rounds: [{id, tier, effort, runs, findings, triage, failed?, reason?, answer_path?, usage?, files: {diffs, prompt?, answer?, log?}}], ledger, transition, controls, ended, folder, files: {goal?, ledger?, schema?, report?}, report_path, outcome}` |
+//! | `loop.get`          | `{thread}` or `{id}`                                 | `{thread, thread_name, id, kind, running, state, line, last, started, phases, rounds: [{id, tier, effort, runs, findings, triage, failed?, reason?, answer_path?, usage?, files: {diffs, prompt?, answer?, log?}}], ledger, transition, controls, ended, open_risks, folder, files: {goal?, ledger?, schema?, report?}, report_path, outcome}` |
 //! | `loop.list`         | -                                                   | `[{thread, thread_name, id, kind, profile, phase, round, ledger, paused, stuck, waiting_on, line}]`: the running loops |
 //! | `loop.control`      | `{thread, action: "pause" \| "resume" \| "stop" \| "skip_to_verify"}` (users only, but `stop`, which the orchestrator may) | the loop: `{thread, thread_name, id, running, phase, paused, stuck, waiting_on, line, state}`, or once it ended `{thread, thread_name, id, running: false, last}` (`conflict` when it runs none, or the action does nothing now) |
 //!
@@ -238,7 +243,11 @@
 //! one after another: stops the runtime, moves the worktree (also with uncommitted changes;
 //! only its record when a park removed it already) and the `twr/<name>` branch to the trash
 //! of the thread's box and records `thread.deleted`, after which the thread is gone from every
-//! listing. `trash.list` lists the trash of every box (the orchestrator may call it);
+//! listing. `thread.land` merges nothing itself either: it checks the branches and raises one
+//! land card, which only the user answers (`hub::land`); `Land`, through `attention.respond`,
+//! lands them one after another and answers once that is over, with what landed and what did
+//! not in the event's `ext.twr.landed`. `trash.list` lists the trash of every box (the
+//! orchestrator may call it);
 //! `trash.empty` purges items now and `trash.restore` puts a thread back (`hub::trash`): users
 //! only, not in `ORCHESTRATOR_METHODS`, and the hub refuses the orchestrator identity as
 //! well. Items are purged `[trash] keep_days` after their deletion. `box.add`,
@@ -308,7 +317,7 @@ use twr_runner::reap::{self, AncestryEnd, ProcessId};
 use crate::hub::{
     wait_state, AgentPeer, AgentWhy, BoxView, Caller, Hub, HubState, LoopControlParams,
     LoopRequest, LoopSettingsSet, LoopSetupGet, LoopSetupUpdate, NewThread, PeerWalk, ReadTool,
-    SayOrigin, StartedKind, SwitchOptions, SUMMARY_WAIT_MAX,
+    RequestClose, SayOrigin, StartedKind, SwitchOptions, SUMMARY_WAIT_MAX,
 };
 
 /// Attach leases held by one connection: `(thread id, lease id)`.
@@ -791,6 +800,7 @@ pub const METHODS: &[&str] = &[
     "thread.set_model",
     "thread.rename",
     "thread.delete",
+    "thread.land",
     "thread.park",
     "thread.resume",
     "thread.trim",
@@ -825,6 +835,10 @@ pub const METHODS: &[&str] = &[
     "orchestrator.watch",
     "orchestrator.unwatch",
     "orchestrator.watches",
+    "request.list",
+    "request.track",
+    "request.close",
+    "request.drop",
     "attention.list",
     "attention.respond",
     "attention.dismiss",
@@ -896,6 +910,7 @@ pub const ORCHESTRATOR_METHODS: &[&str] = &[
     "thread.set_model",
     "thread.rename",
     "thread.delete",
+    "thread.land",
     "trash.list",
     "thread.park",
     "thread.resume",
@@ -925,6 +940,10 @@ pub const ORCHESTRATOR_METHODS: &[&str] = &[
     "orchestrator.watch",
     "orchestrator.unwatch",
     "orchestrator.watches",
+    // What the user asked for, tracked to its ending (`hub::requests`).
+    "request.list",
+    "request.track",
+    "request.close",
     // Loops (`hub::loops`): asked for (started only on the user's saved settings, else the
     // setup card goes to the user), read, and stopped (`stop` alone).
     "loop.request",
@@ -947,6 +966,7 @@ const ORCHESTRATOR_CHANGES: &[&str] = &[
     "thread.set_model",
     "thread.rename",
     "thread.delete",
+    "thread.land",
     "thread.park",
     "thread.resume",
     "attention.respond",
@@ -955,6 +975,8 @@ const ORCHESTRATOR_CHANGES: &[&str] = &[
     "context.set",
     "orchestrator.watch",
     "orchestrator.unwatch",
+    "request.track",
+    "request.close",
     "loop.request",
     "loop.control",
 ];
@@ -1380,11 +1402,28 @@ async fn connection(
                     break;
                 }
             }
+            // Landing takes git, on the thread's box (`hub::land`); other answers are applied in
+            // `call`.
+            "attention.respond"
+                if req.params["attn_id"]
+                    .as_str()
+                    .is_some_and(|a| hub.is_land_card(a)) =>
+            {
+                let result = answer_land_card(&hub, &caller, req.params).await;
+                let resp = match result {
+                    Ok(v) => Response::ok(id, v),
+                    Err(e) => Response::err(id, e),
+                };
+                if send(&writer, &resp).await.is_err() {
+                    break;
+                }
+            }
             "thread.pull"
             | "thread.new"
             | "thread.park"
             | "thread.resume"
             | "thread.delete"
+            | "thread.land"
             | "thread.trim"
             | "usage.threads"
             | "context.read"
@@ -1418,6 +1457,7 @@ async fn connection(
             | "thread.set_model"
             | "speech.request"
             | "speech.control"
+            | "request.close"
             | "loop.request"
             | "loop.setup.update"
             | "loop.settings.get"
@@ -2198,6 +2238,9 @@ struct SendParams {
     /// Given, it names 1 to 8 of them.
     #[serde(default)]
     after: Option<Vec<String>>,
+    /// The request the prompt is for (`hub::requests`): an open one's id, or a new one's title.
+    #[serde(default)]
+    request: Option<String>,
     /// Accepted for compatibility and ignored: `from` follows the caller's identity.
     #[serde(default)]
     #[allow(dead_code)]
@@ -2275,6 +2318,23 @@ struct RenameParams {
     name: String,
 }
 
+/// `request.track` params.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestTrackParams {
+    /// An open request's id or title, or a new one's title.
+    request: String,
+    #[serde(default)]
+    thread: Option<String>,
+}
+
+/// `request.drop` params.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestRef {
+    id: String,
+}
+
 /// `orchestrator.watch` params.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2347,6 +2407,33 @@ struct RespondParams {
     answer: Option<AnswerParam>,
     option_index: Option<usize>,
     message: Option<String>,
+}
+
+/// The answer [`RespondParams`] give.
+enum RespondWith {
+    /// The item's option at this index.
+    Option(usize),
+    Answer(Answer),
+}
+
+impl RespondParams {
+    fn with(&self) -> Result<RespondWith, RpcError> {
+        let bad = |m: &str| Err(RpcError::new(codes::BAD_REQUEST, m));
+        let mut answer = match (&self.answer, self.option_index) {
+            (Some(_), Some(_)) => return bad("give either answer or option_index, not both"),
+            (None, Some(i)) => return Ok(RespondWith::Option(i)),
+            (Some(AnswerParam::Decision(d)), None) => Answer::new(d.clone()),
+            (Some(AnswerParam::Full(a)), None) => a.clone(),
+            (None, None) => return bad("answer or option_index is required"),
+        };
+        if self.message.is_some() {
+            answer.message = self.message.clone();
+        }
+        if answer.decision.is_empty() {
+            return bad("answer is empty");
+        }
+        Ok(RespondWith::Answer(answer))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -2432,6 +2519,23 @@ struct ParkParams {
     force: bool,
 }
 
+/// `attention.respond` to a land card: `Land` answers once its threads landed or were refused
+/// ([`Hub::respond_land_card`]).
+async fn answer_land_card(hub: &Hub, caller: &Caller, p: Value) -> Result<Value, RpcError> {
+    let p: RespondParams = params(p)?;
+    let ev = match p.with()? {
+        RespondWith::Option(i) => {
+            hub.respond_land_card_option(&p.attn_id, i, p.revision, caller)
+                .await?
+        }
+        RespondWith::Answer(a) => {
+            hub.respond_land_card(&p.attn_id, a, p.revision, caller)
+                .await?
+        }
+    };
+    serde_json::to_value(ev).map_err(internal)
+}
+
 /// Methods that wait on git or on a runtime's exit. The orchestrator's `thread.new` and
 /// `thread.set_model` are bound to the call as admitted (`received`, [`Hub::orchestrator_acts`]):
 /// checked again after what they wait on.
@@ -2470,6 +2574,11 @@ async fn call_async(
             let p: ThreadRef = params(p)?;
             let out = hub.resume_thread(&p.thread, caller).await?;
             serde_json::to_value(out).map_err(internal)
+        }
+        // The linked worktrees are read again first (`hub::requests`).
+        "request.close" => {
+            let p: RequestClose = params(p)?;
+            hub.close_request(p, caller).await
         }
         // Review loops (`hub::loops`): git and the hub's agent probe are awaited.
         "loop.request" => {
@@ -2539,6 +2648,16 @@ async fn call_async(
                 }
             };
             hub.delete_threads(&threads, caller).await
+        }
+        // Checks the branch on the thread's box, then raises the land card (`hub::land`).
+        "thread.land" => {
+            #[derive(Default, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct LandParams {
+                threads: Vec<String>,
+            }
+            let p: LandParams = required_params(p)?;
+            hub.land_threads(&p.threads, caller).await
         }
         // Each box lists, purges and restores its own trash.
         "trash.list" => hub.trash_list().await,
@@ -3355,11 +3474,22 @@ fn call(
         }
         "thread.send" => {
             let p: SendParams = params(p)?;
-            if let Some(after) = &p.after {
-                return hub.send_after_by(&p.thread, &p.prompt, after, caller);
+            if let Some(r) = &p.request {
+                hub.check_request(r)?;
             }
-            let out = hub.send_by(&p.thread, &p.prompt, caller)?;
-            serde_json::to_value(out).map_err(internal)
+            let mut out = match &p.after {
+                Some(after) => hub.send_after_by(&p.thread, &p.prompt, after, caller)?,
+                None => serde_json::to_value(hub.send_by(&p.thread, &p.prompt, caller)?)
+                    .map_err(internal)?,
+            };
+            if let Some(r) = &p.request {
+                // The prompt went out: a request that can't take it is said, not an error.
+                match hub.track_request(r, Some(&p.thread), caller) {
+                    Ok(v) => out["request"] = v["request"]["id"].clone(),
+                    Err(e) => out["request_error"] = Value::String(e.message),
+                }
+            }
+            Ok(out)
         }
         "thread.send_cancel" => {
             #[derive(Default, Deserialize)]
@@ -3434,6 +3564,15 @@ fn call(
             hub.unwatch(&p.watch, caller)
         }
         "orchestrator.watches" => Ok(hub.watches()),
+        "request.list" => Ok(hub.requests()),
+        "request.track" => {
+            let p: RequestTrackParams = params(p)?;
+            hub.track_request(&p.request, p.thread.as_deref(), caller)
+        }
+        "request.drop" => {
+            let p: RequestRef = params(p)?;
+            hub.drop_request(&p.id, caller)
+        }
         "loop.setup.get" => {
             let p: LoopSetupGet = required_params(p)?;
             hub.loop_setup_get(p, caller)
@@ -3463,35 +3602,13 @@ fn call(
         "briefing" => hub.briefing(params(p)?),
         "attention.respond" => {
             let p: RespondParams = params(p)?;
-            let mut answer = match (p.answer, p.option_index) {
-                (Some(_), Some(_)) => {
-                    return Err(RpcError::new(
-                        codes::BAD_REQUEST,
-                        "give either answer or option_index, not both",
-                    ))
+            match p.with()? {
+                RespondWith::Option(i) => {
+                    hub.respond_option_relay(&p.attn_id, i, p.message, p.revision, caller)?
                 }
-                (None, Some(i)) => {
-                    return hub
-                        .respond_option_relay(&p.attn_id, i, p.message, p.revision, caller)?
-                        .into_json();
-                }
-                (Some(AnswerParam::Decision(d)), None) => Answer::new(d),
-                (Some(AnswerParam::Full(a)), None) => a,
-                (None, None) => {
-                    return Err(RpcError::new(
-                        codes::BAD_REQUEST,
-                        "answer or option_index is required",
-                    ))
-                }
-            };
-            if p.message.is_some() {
-                answer.message = p.message;
+                RespondWith::Answer(a) => hub.respond_relay(&p.attn_id, a, p.revision, caller)?,
             }
-            if answer.decision.is_empty() {
-                return Err(RpcError::new(codes::BAD_REQUEST, "answer is empty"));
-            }
-            hub.respond_relay(&p.attn_id, answer, p.revision, caller)?
-                .into_json()
+            .into_json()
         }
         "attention.dismiss" => {
             let p: DismissParams = params(p)?;

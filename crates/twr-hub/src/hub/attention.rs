@@ -349,6 +349,13 @@ impl Core {
                 .answer_delete_card(hub, &item, &card, decision.as_deref(), caller)
                 .map(|ev| Relay::Applied(Box::new(ev)));
         }
+        // A land card: only the user answers it. Landing takes git: `attention.respond` goes
+        // through [`Hub::respond_land_card`], and only Cancel is applied here (`hub::land`).
+        if self.land.cards.contains_key(attn_id) {
+            return self
+                .answer_land_card(hub, &item, response, caller)
+                .map(|ev| Relay::Applied(Box::new(ev)));
+        }
         // A disk card: only the user answers it, and Trim trims (`hub::disk`).
         if let Some(card) = self.disk.cards.get(attn_id).cloned() {
             let decision = match response {

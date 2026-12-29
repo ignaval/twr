@@ -722,6 +722,21 @@ impl Core {
         (out, rows)
     }
 
+    /// `turn.started` `ext.twr.loop` ([`LOOP_TURN_KEY`]) of a turn the hub starts with `prompt`
+    /// on thread `thread`, when it is a prompt of the loop the thread runs.
+    pub(in crate::hub) fn loop_turn_mark(&self, thread: &str, prompt: &str) -> Option<Value> {
+        let (id, step) = prompts::parse_marker(prompt)?;
+        let state = self.loop_state(thread).filter(|s| s.id == id)?;
+        let mut mark = json!({"id": id, "kind": state.kind, "step": step});
+        if state.once {
+            mark["once"] = json!(true);
+        }
+        if prompt.starts_with(&prompts::marker(&id, &step, true)) {
+            mark["correction"] = json!(true);
+        }
+        Some(mark)
+    }
+
     /// The loop whose prompt queued prompt `prompt` of thread `thread` (queued by `source`)
     /// is, when that is not the loop the thread runs now (it ended, or another one runs): one
     /// such never starts a turn ([`Core::dispatch_next`] withdraws it).
@@ -1319,6 +1334,7 @@ impl Core {
                         mark["kind"] = json!(state.kind);
                         mark["fixed"] = json!(log.fixed().len().max(state.fixed as usize));
                         mark["commits"] = json!(state.commits);
+                        mark["open_risks"] = json!(log.open_risks());
                         Input::ReportWritten { report_path: shown }
                     }
                     Err(e) => Input::Fail {
@@ -2068,6 +2084,7 @@ impl Core {
                         "report_path": shown,
                         "commits": committed.commits,
                         "commit_problem": committed.problem,
+                        "open_risks": log.open_risks(),
                     }})),
                     ..Default::default()
                 }),

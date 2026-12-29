@@ -361,7 +361,24 @@ fn method_status(method: &str, result: &Value) -> Option<String> {
             return Some(msg);
         }
         // `Delete` to a card a thread of which was deleted and restored since: nothing went.
+        // (A land card's answer says what did not land; what did is said by `thread.landed`.)
         "attention.respond" => {
+            let refused: Vec<String> = result["data"]["ext"]["twr"][twr_core::land::LANDED_KEY]
+                ["refused"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| {
+                    Some(format!(
+                        "{} did not land: {}",
+                        r["name"].as_str()?,
+                        r["why"].as_str()?
+                    ))
+                })
+                .collect();
+            if !refused.is_empty() {
+                return Some(refused.join("; "));
+            }
             let changed: Vec<&str> = result["data"]["ext"]["twr"]["changed"]
                 .as_array()
                 .into_iter()
@@ -407,6 +424,20 @@ fn method_status(method: &str, result: &Value) -> Option<String> {
             return Some(format!(
                 "the delete card for {names} is{already} waiting for you; nothing is deleted \
                  until you answer Delete on it"
+            ));
+        }
+        // Nothing is merged yet: the card waits for the user's answer.
+        "thread.land" => {
+            let already = match result["existing"].as_bool() {
+                Some(true) => " already",
+                _ => "",
+            };
+            return Some(format!(
+                "the land card for {} is{already} waiting for you; nothing lands until you \
+                 answer Land on it",
+                result["threads"][0]["name"]
+                    .as_str()
+                    .unwrap_or("the thread")
             ));
         }
         // A change of the orchestrator's access (a read says nothing here: the view does,
@@ -624,6 +655,7 @@ pub fn action_request(action: &Action) -> Option<(&'static str, Value)> {
         }
         Action::Stop { thread } => Some(("thread.stop", json!({"thread": thread}))),
         Action::Delete { threads } => Some(("thread.delete", json!({"threads": threads}))),
+        Action::Land { thread } => Some(("thread.land", json!({"threads": [thread]}))),
         Action::TrashList => Some(("trash.list", Value::Null)),
         Action::TrashChoose { items, all } => Some((
             "trash.empty",

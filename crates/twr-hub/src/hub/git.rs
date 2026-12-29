@@ -47,7 +47,7 @@
 //! queue, which resumes the runtime's session (`adapter.resume(session_id)`).
 //!
 //! **Snapshots.** After an adapter ends a turn, and on a tick (30 s by default) for threads
-//! that are not parked or stopped, the hub runs `git status --porcelain=v2 --branch` in the
+//! that are not parked, the hub runs `git status --porcelain=v2 --branch` in the
 //! thread's directory and appends `git.snapshot{branch, dirty_files, ahead, behind}` (source
 //! hub, no turn) only when one of those changed since the thread's last snapshot. The tick
 //! backs off a thread whose snapshot found nothing new and that had no event since: twice the
@@ -552,13 +552,15 @@ impl Core {
         })
     }
 
-    /// Whether the hub snapshots `thread` now, and in which directory.
+    /// Whether the hub snapshots `thread` now, and in which directory. A stopped thread too: a
+    /// finished one stays stopped after a hub restart, its worktree is still there, and its
+    /// branch can be merged or its files changed meanwhile, which its card must say.
     fn snapshot_dir(&self, thread: &str) -> Option<PathBuf> {
         if self.shutting_down {
             return None;
         }
         let view = self.registry.get(thread)?;
-        if view.parked || view.stopped || view.is_orchestrator() {
+        if view.parked || view.is_orchestrator() {
             return None;
         }
         let rt = self.rt.get(thread);
@@ -982,17 +984,26 @@ const SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
 
 /// Snapshots `thread` (see the module docs): appends `git.snapshot` when it changed.
 pub(super) async fn snapshot(hub: &Arc<Inner>, thread: &str) {
-    let Ok(_serial) = tokio::time::timeout(SNAPSHOT_WAIT, hub.snapshots.lock()).await else {
-        tracing::debug!(
-            thread,
-            "skipping a git snapshot: the previous one is still running"
-        );
-        return;
+    if let Err(why) = snapshot_within(hub, thread, SNAPSHOT_WAIT).await {
+        tracing::debug!(thread, %why, "no git snapshot");
+    }
+}
+
+/// [`snapshot`], waiting up to `wait` for the one in progress. `Err` says why its work tree
+/// could not be read, so what is recorded may be out of date; a thread that has none to read
+/// now (parked, or not in git) is `Ok`.
+pub(super) async fn snapshot_within(
+    hub: &Arc<Inner>,
+    thread: &str,
+    wait: Duration,
+) -> Result<(), String> {
+    let Ok(_serial) = tokio::time::timeout(wait, hub.snapshots.lock()).await else {
+        return Err("another git check is still running".into());
     };
     let (dir, git, base) = {
         let core = hub.core();
         let Some(dir) = core.snapshot_dir(thread) else {
-            return;
+            return Ok(());
         };
         let base = core.readiness_base(hub, thread);
         let Some(host) = core
@@ -1000,21 +1011,18 @@ pub(super) async fn snapshot(hub: &Arc<Inner>, thread: &str) {
             .get(thread)
             .and_then(|v| hub.host(&v.box_name))
         else {
-            return;
+            return Err("its box is gone".into());
         };
         (dir, host.git(), base)
     };
     let snap = match git.snapshot(dir.clone(), base.clone()).await {
         Ok(s) => s,
-        Err(e) => {
-            tracing::debug!(thread, dir = %dir.display(), error = %format!("{e:#}"), "no git snapshot");
-            return;
-        }
+        Err(e) => return Err(format!("{e:#}")),
     };
     let mut core = hub.core();
-    // Parked or stopped meanwhile: the snapshot describes a directory it no longer uses.
+    // Parked meanwhile: the snapshot describes a directory it no longer uses.
     if core.snapshot_dir(thread).is_none() {
-        return;
+        return Ok(());
     }
     let old = core.registry.get(thread).and_then(|v| v.git.as_ref());
     // A readiness that could not be read this time is unknown: the last one was read at
@@ -1022,11 +1030,13 @@ pub(super) async fn snapshot(hub: &Arc<Inner>, thread: &str) {
     // own results by the commits they were read at, for a while: one whose commits did not
     // move is served from there, [`twr_runner::local::LocalGit`].)
     if !snapshot_changed(old, &snap) {
-        return;
+        return Ok(());
     }
     if let Err(e) = core.append(hub, thread, None, Source::Hub, EventBody::GitSnapshot(snap)) {
         tracing::warn!(thread, error = %format!("{e:#}"), "cannot record a git snapshot");
+        return Err("it could not be recorded".into());
     }
+    Ok(())
 }
 
 impl Core {

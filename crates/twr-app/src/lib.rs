@@ -148,6 +148,7 @@ pub fn present_event(value: &mut Value) {
     let ext = serde_json::from_value(data["ext"].clone()).unwrap_or(None);
     let item = data["ext"]["twr"]["attn_id"].as_str().is_some()
         || data["ext"]["attn_id"].as_str().is_some();
+    let unsaid = data["user_message"].as_str().is_none();
     let routine = !item
         && data["user_message"].as_str().is_none()
         && twr_core::routine::Routine::of(&ext, data["text"].as_str().unwrap_or("")).is_some();
@@ -163,6 +164,9 @@ pub fn present_event(value: &mut Value) {
         .then(|| twr["attn_id"].as_str().map(str::to_owned))
         .flatten();
     value["routine"] = json!(routine);
+    // What the conversation folds into one quiet line; an item's update too, which a client
+    // keeps in full while the item is open.
+    value["activity"] = json!(unsaid && (routine || twr_core::event::is_activity(&ext)));
     if let Some(id) = stall_id {
         value["stall"] = json!(id);
     }
@@ -204,6 +208,7 @@ pub fn allowed_method(method: &str) -> bool {
             | "thread.set_model"
             | "thread.rename"
             | "thread.delete"
+            | "thread.land"
             | "thread.queue"
             | "thread.events"
             | "thread.transcript"
@@ -231,6 +236,8 @@ pub fn allowed_method(method: &str) -> bool {
             | "orchestrator.watch"
             | "orchestrator.unwatch"
             | "orchestrator.watches"
+            | "request.list"
+            | "request.drop"
             | "context.read"
             | "context.set"
             | "memory.list"

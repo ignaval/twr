@@ -143,6 +143,8 @@ mod handoff;
 mod hook;
 mod idle_compact;
 mod jobs;
+mod land;
+pub use land::{CANCEL as LAND_CANCEL, LAND as LAND_OPTION};
 mod lifecycle;
 mod limits;
 mod loops;
@@ -164,6 +166,7 @@ mod prune;
 mod queue;
 mod reactions;
 mod rename;
+mod requests;
 mod restart;
 mod retry;
 mod route;
@@ -237,6 +240,7 @@ pub use lifecycle::SHUTDOWN_LONGEST;
 pub use model::ModelRequest;
 pub use net::{own_net_probe, probe_targets, NetProbe, NetTiming, Probed};
 pub use project_read::{ReadParams, Tool as ReadTool};
+pub use requests::RequestClose;
 pub use retry::RETRY_PROMPT;
 pub use runners::SealedEnd;
 pub use shell::ShellRun;
@@ -750,6 +754,10 @@ pub struct NewThread {
     /// answers the setup card `run without a loop`. The orchestrator's too, under its rule.
     #[serde(rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_req: Option<NewThreadLoop>,
+    /// The request the thread works on (`hub::requests`): an open one's id, or a new one's
+    /// title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
     /// Internal atomic creation bookkeeping, never accepted by `thread.new`.
     #[serde(skip)]
     pub spawn_operation: Option<String>,
@@ -1780,6 +1788,9 @@ struct Core {
     /// Delete cards (`attention.raised` on [`HUB_THREAD`] with `ext.twr.delete`) still open,
     /// with the threads each one deletes once confirmed (`hub::delete`).
     delete_cards: HashMap<String, delete::DeleteCard>,
+    /// The open land cards (`attention.raised` on [`HUB_THREAD`] with `ext.twr.land`), with
+    /// what each lands once confirmed (`hub::land`).
+    land: land::LandState,
     /// The saved loop settings and the open loop setup cards (`hub::loops`).
     loops: loops::LoopsState,
     /// What the hub knows of its boxes' disks: free space, worktree measurements, the open
@@ -2343,6 +2354,10 @@ impl Core {
         if view.current_turn.is_some() || view.attached.is_some() || view.parked || view.retired {
             return false;
         }
+        // A landing is moving the files it works on (`hub::land`), which dispatches it after.
+        if self.landing_under(view) {
+            return false;
+        }
         // Being deleted: nothing more runs. Being trimmed: nothing runs until that is over.
         if self
             .rt
@@ -2600,6 +2615,13 @@ impl Core {
         let memory = self.memory_for_turn(hub, thread);
         if let Some(m) = memory.as_ref().and_then(|m| m.ext.clone()) {
             twr.insert("memory".into(), m);
+        }
+        // A loop's prompt: which loop and step, so a client can draw the turn as one line
+        // instead of its prompt.
+        if source == Source::Hub {
+            if let Some(mark) = self.loop_turn_mark(thread, &prompt) {
+                twr.insert(LOOP_TURN_KEY.into(), mark);
+            }
         }
         let ext = if twr.is_empty() {
             None

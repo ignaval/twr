@@ -157,8 +157,8 @@
 //! [loops]
 //! profile = "high"                 # low | medium | high | a [loops.profiles.*] name
 //! implementer = "thread"           # "thread", or runtime[:account]/model[:effort]
-//! reviewer = "codex/gpt-6.1-sol"   # runtime[:account]/model
-//! workers = "claude-opus-5-5:high" # the implementer's subagents, where its runtime has them
+//! reviewer = "auto"                # another family than the implementer's, or runtime[:account]/model
+//! workers = "claude-opus-5-6:high" # the implementer's subagents, where its runtime has them
 //! commit = "end"                   # implementation loops: end | per-round | none
 //! sweep = "thread"                 # thread | runs
 //! max_audit_runs = 4
@@ -2044,8 +2044,84 @@ impl Config {
         })?;
         let home = std::env::var_os("HOME").map(PathBuf::from);
         cfg.expand_account_dirs(home.as_deref());
+        cfg.expand_runtime_aliases();
         cfg.validate()?;
+        cfg.check_runtimes()?;
         Ok(cfg)
+    }
+
+    /// `spec`, a runtime as the user writes it, with a short name of a built-in runtime
+    /// spelled out: `claude` is `claude-code` and `grok` is `grok-build` (also before an
+    /// account, `claude:work`), unless a `[runtimes.<name>]` preset has that name. Anything
+    /// else as it is.
+    pub fn canonical_runtime(&self, spec: &str) -> String {
+        let (name, account) = split_runtime(spec);
+        let full = match name {
+            "claude" => "claude-code",
+            "grok" => "grok-build",
+            _ => return spec.to_string(),
+        };
+        if self.runtimes.contains_key(name) {
+            return spec.to_string();
+        }
+        account.map_or_else(|| full.to_string(), |a| format!("{full}:{a}"))
+    }
+
+    /// Spells out every short runtime name the config gives ([`Config::canonical_runtime`]).
+    fn expand_runtime_aliases(&mut self) {
+        self.default_runtime = self.canonical_runtime(&self.default_runtime);
+        if let Some(r) = self.orchestrator.runtime.take() {
+            self.orchestrator.runtime = Some(self.canonical_runtime(&r));
+        }
+        let mut projects = std::mem::take(&mut self.projects);
+        for p in projects.values_mut() {
+            p.runtime = p.runtime.take().map(|r| self.canonical_runtime(&r));
+        }
+        self.projects = projects;
+        let mut boxes = std::mem::take(&mut self.boxes);
+        for p in boxes.values_mut().flat_map(|b| b.projects.values_mut()) {
+            p.runtime = p.runtime.take().map(|r| self.canonical_runtime(&r));
+        }
+        self.boxes = boxes;
+    }
+
+    /// Every runtime the config names is one: a built-in runtime, an `acp:<command>` or
+    /// `pty:<command>` line, or a `[runtimes.<name>]` preset. A misspelled one would only fail
+    /// when a thread is started on it. Checked where the file is read (a [`Config`] made in
+    /// code can name a runtime its hub is given an adapter for).
+    fn check_runtimes(&self) -> anyhow::Result<()> {
+        let check = |key: String, spec: &str| -> anyhow::Result<()> {
+            let (name, _) = split_runtime(spec);
+            let known = ["acp:", "pty:"].iter().any(|p| name.starts_with(p))
+                || self.runtimes.contains_key(name)
+                || (RESERVED_RUNTIME_NAMES.contains(&name) && !["acp", "pty"].contains(&name));
+            if known {
+                return Ok(());
+            }
+            let presets: String = self.runtimes.keys().map(|n| format!(", {n}")).collect();
+            anyhow::bail!(
+                "{key}: {spec:?} is not a runtime: use claude-code, codex, grok-build{presets}, \
+                 \"acp:<command line>\" or a [runtimes.<name>] preset"
+            )
+        };
+        check("default_runtime".into(), &self.default_runtime)?;
+        // `none` runs the hub without an orchestrator.
+        if let Some(r) = self.orchestrator.runtime.as_ref().filter(|r| *r != "none") {
+            check("orchestrator.runtime".into(), r)?;
+        }
+        for (name, p) in &self.projects {
+            if let Some(r) = &p.runtime {
+                check(format!("projects.{name}.runtime"), r)?;
+            }
+        }
+        for (b, bc) in &self.boxes {
+            for (name, p) in &bc.projects {
+                if let Some(r) = &p.runtime {
+                    check(format!("boxes.{b}.projects.{name}.runtime"), r)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Expands a leading `~` of every account `dir` with `home` ([`expand_home`]); one under
@@ -2448,8 +2524,10 @@ impl Config {
             config.boxes.insert(name, b);
         }
         // `config_file` alone passed: what fails now came from `boxes.toml`.
+        config.expand_runtime_aliases();
         config
             .validate()
+            .and_then(|()| config.check_runtimes())
             .with_context(|| format!("in {}", boxes_file.display()))?;
         Ok(config)
     }
@@ -3636,7 +3714,7 @@ mod tests {
             Some("personal")
         );
         assert_eq!(c.orchestrator_account(), Some(&Pin::parse("work")));
-        assert_eq!(c.loops.reviewer, "codex/gpt-6.1-sol");
+        assert!(c.loops.auto_reviewer());
         assert_eq!(
             c.loops.profile("quick").unwrap().tiers[0].max_rounds,
             Some(2)
@@ -4827,6 +4905,76 @@ account = "gpu-work"
             "[tui.notify]\nquiet = true\n",
         ] {
             assert!(Config::from_toml_str(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `claude` and `grok` are the built-in runtimes, a name that is no runtime is refused when
+    /// the config is read, and a preset keeps its name.
+    #[test]
+    fn runtime_names_are_checked_and_spelled_out() {
+        // In `boxes.toml` too.
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        let project = |runtime: &str| {
+            let boxes = format!(
+                "[boxes.gpu]\ntransport = \"ssh\"\nssh = \"me@gpu\"\n\
+                 [boxes.gpu.projects.q]\nrepo = \"/r\"\nruntime = \"{runtime}\"\n"
+            );
+            std::fs::write(BoxesFile::path_for(&config), boxes).unwrap();
+            Config::load_with_boxes(&config)
+        };
+        assert_eq!(
+            project("claude").unwrap().boxes["gpu"].projects["q"]
+                .runtime
+                .as_deref(),
+            Some("claude-code")
+        );
+        let e = format!("{:#}", project("cluade").unwrap_err());
+        assert!(
+            e.contains("boxes.toml") && e.contains("is not a runtime"),
+            "{e}"
+        );
+        let c = Config::from_toml_str(
+            "default_runtime = \"claude\"\n[orchestrator]\nruntime = \"grok\"\n\
+             [projects.p]\nrepo = \"/r\"\nruntime = \"claude\"\n\
+             [boxes.gpu]\ntransport = \"ssh\"\nssh = \"me@gpu\"\n\
+             [boxes.gpu.projects.q]\nrepo = \"/r\"\nruntime = \"grok\"",
+        )
+        .unwrap();
+        assert_eq!(c.default_runtime, "claude-code");
+        assert_eq!(c.orchestrator.runtime.as_deref(), Some("grok-build"));
+        assert_eq!(c.projects["p"].runtime.as_deref(), Some("claude-code"));
+        assert_eq!(
+            c.boxes["gpu"].projects["q"].runtime.as_deref(),
+            Some("grok-build")
+        );
+        assert_eq!(c.canonical_runtime("claude:work"), "claude-code:work");
+        for same in ["codex", "acp:claude --acp", "claude-code:work", "nope"] {
+            assert_eq!(c.canonical_runtime(same), same);
+        }
+        let c = Config::from_toml_str(
+            "default_runtime = \"claude\"\n[runtimes.claude]\nacp = \"my-agent --acp\"",
+        )
+        .unwrap();
+        assert_eq!(c.default_runtime, "claude");
+        let c = Config::from_toml_str("[orchestrator]\nruntime = \"none\"").unwrap();
+        assert_eq!(c.orchestrator.runtime.as_deref(), Some("none"));
+        for (toml, key) in [
+            ("default_runtime = \"none\"", "default_runtime"),
+            ("default_runtime = \"cluade\"", "default_runtime"),
+            ("default_runtime = \"acp\"", "default_runtime"),
+            ("[orchestrator]\nruntime = \"gpt\"", "orchestrator.runtime"),
+            (
+                "[projects.p]\nrepo = \"/r\"\nruntime = \"gpt\"",
+                "projects.p.runtime",
+            ),
+        ] {
+            let e = format!("{:#}", Config::from_toml_str(toml).unwrap_err());
+            assert!(
+                e.contains(key) && e.contains("is not a runtime: use claude-code"),
+                "{toml}\n=> {e}"
+            );
         }
     }
 }

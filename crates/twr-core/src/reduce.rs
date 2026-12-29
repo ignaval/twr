@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::CardOrder;
 use crate::event::*;
+use crate::land::{land_card, LandCard};
 
 // ---------------------------------------------------------------------------------------------
 // ThreadStatus
@@ -405,6 +406,10 @@ pub struct ThreadView {
     /// that freed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trimmed: Option<(DateTime<Utc>, u64)>,
+    /// Its latest landing (`thread.landed`). It stays when the thread commits more: whether
+    /// there is something to land again is what its git readiness says (`ahead`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed: Option<Landed>,
     /// What its turns and its loops' review runs spent: tokens and cost, summed from
     /// `turn.ended` and `loop.findings` `usage` ([`crate::usage::Spent`]).
     #[serde(default, skip_serializing_if = "crate::usage::Spent::is_empty")]
@@ -505,6 +510,20 @@ pub struct ThreadView {
     pub last_loop: Option<LastLoop>,
 }
 
+/// A thread's latest landing ([`ThreadView::landed`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Landed {
+    /// The local branch it landed on (`main`).
+    pub base: String,
+    /// The commit that branch was then moved to.
+    pub commit: String,
+    /// The commits it brought there.
+    pub commit_count: u64,
+    /// When.
+    pub at: DateTime<Utc>,
+}
+
 /// The last loop that ended on a thread ([`ThreadView::last_loop`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -523,6 +542,9 @@ pub struct LastLoop {
     /// Its commit's check failed twice: what is left (`not committed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_problem: Option<String>,
+    /// The real defects it left unfixed ([`crate::event::LoopEnded::open_risks`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_risks: Vec<String>,
     /// Who asked for it: left out for the user.
     #[serde(skip_serializing_if = "crate::loops::ControlBy::is_user")]
     pub requested_by: crate::loops::ControlBy,
@@ -567,12 +589,19 @@ impl ThreadView {
             kind: l.kind,
             commits: l.commits,
             commit_problem: l.commit_problem,
+            open_risks: l.open_risks,
             requested_by: l.requested_by,
             once: l.once,
             ended_turn: self
                 .current_turn
                 .or(self.last_turn.as_ref().map(|t| t.turn)),
         });
+    }
+
+    /// The real defects its last loop left unfixed, as short titles with where
+    /// ([`LastLoop::open_risks`]); empty when it left none or no loop ended here.
+    pub fn open_risks(&self) -> &[String] {
+        self.last_loop.as_ref().map_or(&[], |l| &l.open_risks)
     }
 
     /// Who it was, alone: its id, name, former names, aliases, role, color, box and creation
@@ -620,8 +649,8 @@ impl ThreadView {
         if self.created_at.is_none() {
             self.created_at = Some(ev.ts);
         }
-        // Hub conversation facts, what the hub measures or trims of its worktree, its jobs and
-        // review runs and its loop's steps are not activity from this runtime.
+        // Hub conversation facts, what the hub measures, trims or lands of its worktree, its
+        // jobs and review runs and its loop's steps are not activity from this runtime.
         if !is_hub_task(&ev.source, &ev.body)
             && !ev.kind().starts_with("loop.")
             && !matches!(
@@ -629,6 +658,7 @@ impl ThreadView {
                 EventBody::ConversationUpdate(_)
                     | EventBody::WorktreeDisk(_)
                     | EventBody::WorktreeTrimmed(_)
+                    | EventBody::ThreadLanded(_)
                     | EventBody::TaskUpdated(TaskUpdated {
                         heartbeat: true,
                         ..
@@ -642,6 +672,7 @@ impl ThreadView {
             EventBody::ConversationUpdate(_)
                 | EventBody::WorktreeDisk(_)
                 | EventBody::WorktreeTrimmed(_)
+                | EventBody::ThreadLanded(_)
                 | EventBody::GitSnapshot(_)
                 | EventBody::TaskUpdated(TaskUpdated {
                     heartbeat: true,
@@ -1068,6 +1099,14 @@ impl ThreadView {
                 }
                 self.trimmed = Some((ev.ts, p.freed));
             }
+            EventBody::ThreadLanded(p) => {
+                self.landed = Some(Landed {
+                    base: p.base.clone(),
+                    commit: p.commit.clone(),
+                    commit_count: p.commit_count,
+                    at: ev.ts,
+                });
+            }
             EventBody::ContextCompacting(_) => self.compacting = Some(ev.ts),
             EventBody::ContextCompacted(p) => {
                 self.compacting = None;
@@ -1474,6 +1513,9 @@ pub struct Registry {
         with = "purged_views"
     )]
     purged: BTreeMap<String, ThreadView>,
+    /// What the user asked for, tracked to its ending ([`crate::request`]).
+    #[serde(default, skip_serializing_if = "crate::request::Requests::is_empty")]
+    requests: crate::request::Requests,
 }
 
 /// [`Registry`]'s purged threads, written as who they were ([`Gone`]) and read back as views
@@ -1563,7 +1605,8 @@ impl Registry {
         r
     }
 
-    /// Folds an event; events on [`HUB_THREAD`] are ignored.
+    /// Folds an event; of those on [`HUB_THREAD`], only a purge from the trash and the
+    /// requests' ([`Registry::requests`]).
     ///
     /// A `thread.created` with role `orchestrator` makes that thread the orchestrator and
     /// retires every other orchestrator thread ([`ThreadView::retired`]): the log's order
@@ -1584,6 +1627,7 @@ impl Registry {
                     self.purge(&p.thread, &p.item);
                 }
             }
+            self.requests.apply(ev);
             return;
         }
         if self.is_deleted(&ev.thread) {
@@ -1661,6 +1705,11 @@ impl Registry {
     /// The current orchestrator thread (the latest one created), if any.
     pub fn current_orchestrator(&self) -> Option<&ThreadView> {
         self.threads.values().find(|t| t.is_current_orchestrator())
+    }
+
+    /// What the user asked for, tracked to its ending.
+    pub fn requests(&self) -> &crate::request::Requests {
+        &self.requests
     }
 
     /// View by thread id.
@@ -1875,6 +1924,10 @@ pub struct AttentionItem {
     /// with the whole summary behind it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete: Option<DeleteBrief>,
+    /// What a land card lands ([`crate::land::land_card`]): clients show its threads, commits
+    /// and open risks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land: Option<LandCard>,
     /// Why it is answered on screen only, never by a spoken confirmation
     /// ([`crate::spoken::classify`]): the hub's short reason ("it deletes or overwrites
     /// something"). Clients show a lock on it. None for an item that may be confirmed by voice
@@ -1957,6 +2010,14 @@ impl RequestContext {
     }
 }
 
+/// [`AttentionItem::land`] of the item `ev` raises with `ext`: only the hub raises land cards.
+fn land_of(ev: &Event, ext: &Option<JsonMap>) -> Option<LandCard> {
+    match ev.source {
+        Source::Hub => land_card(&ev.thread, ext),
+        _ => None,
+    }
+}
+
 /// An item's [`AttentionItem::screen_only`] and [`AttentionItem::spoken`], from its raise
 /// ([`crate::spoken::classify`]; `source`: who raised it, `ext`: its `ext`).
 fn voice_of(
@@ -1977,7 +2038,7 @@ fn voice_of(
         by_runtime: matches!(source, Source::Adapter(_)),
         hub_card: item.thread == HUB_THREAD,
         delete,
-        proposal: item.proposal && !delete,
+        proposal: item.proposal && !delete && crate::land::land_card(&item.thread, ext).is_none(),
         loop_card: item.loop_setup || item.loop_stuck,
         ext,
     }) {
@@ -2075,6 +2136,7 @@ impl AttentionStack {
                     item.offline_since = offline_since(&ev.source, &p.ext);
                     item.context = RequestContext::of(p.reason, &p.ext);
                     item.delete = delete_brief(&ev.thread, &p.ext);
+                    item.land = land_of(ev, &p.ext);
                     (item.screen_only, item.spoken) = voice_of(item, &ev.source, &p.ext);
                     return;
                 }
@@ -2096,6 +2158,7 @@ impl AttentionStack {
                     offline_since: offline_since(&ev.source, &p.ext),
                     context: RequestContext::of(p.reason, &p.ext),
                     delete: delete_brief(&ev.thread, &p.ext),
+                    land: land_of(ev, &p.ext),
                     screen_only: None,
                     spoken: None,
                 };
@@ -5417,6 +5480,7 @@ mod tests {
         let j = serde_json::to_value(&v).unwrap();
         assert!(j.get("loop").is_none());
         assert_eq!(j["last_loop"]["outcome"], "clean");
+        assert!(j["last_loop"].get("open_risks").is_none());
     }
 
     /// What stopping, parking, deleting or restoring a thread does to its loop, and what a
@@ -5532,6 +5596,22 @@ mod tests {
         assert_eq!(last.kind, crate::loops::LoopKind::Implement);
         assert_eq!(last.commits.len(), 1);
         assert_eq!(last.commit_problem, None);
+        assert!(v.open_risks().is_empty());
+        // The open risks its end names are the thread's until its next loop ends.
+        v.apply(&t.event(EventBody::LoopStarted(Box::new(LoopStarted {
+            id: "l4".into(),
+            profile: Profile::builtin("low").unwrap(),
+            ..Default::default()
+        }))));
+        v.apply(&t.event(EventBody::LoopEnded(LoopEnded {
+            id: "l4".into(),
+            open_risks: vec!["login() accepts unknown users (auth.py:12)".into()],
+            ..Default::default()
+        })));
+        assert_eq!(
+            v.open_risks(),
+            ["login() accepts unknown users (auth.py:12)"]
+        );
         let mut empty = Profile::builtin("low").unwrap();
         empty.tiers.clear();
         let mut v = ThreadView::new("t1");
