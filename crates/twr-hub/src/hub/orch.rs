@@ -151,6 +151,7 @@ use twr_core::event::*;
 use twr_core::loops::LoopKind;
 use twr_core::proto::{codes, RpcError};
 use twr_core::reduce::ThreadStatus;
+use twr_core::reduce::HUB_SHUTDOWN_REASON;
 use twr_core::reduce::{AttentionItem, ThreadView};
 use twr_core::runner::new_token;
 use twr_decisions::code::command::{self, Coverage, Scene, Waiting};
@@ -512,6 +513,10 @@ struct OrchTurn {
 /// How long the line of a loop setup card that closed waits for its thread to start a turn
 /// after all ([`Core::queue_unset_loop_notice`]).
 const UNSET_LOOP_HOLD: chrono::Duration = chrono::Duration::seconds(3);
+
+/// How long the line of a worker stopped in the middle of its work waits for it to start a turn
+/// after all ([`Core::queue_cut_short_notice`]).
+const CUT_SHORT_HOLD: chrono::Duration = chrono::Duration::seconds(3);
 
 /// One queued notice line.
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
@@ -1262,6 +1267,14 @@ impl OrchState {
             n.requests.retain(|r| r != id);
             n.wanted()
         });
+    }
+
+    /// Whether a line about worker `thread` is queued that tells the orchestrator of its end: a
+    /// report's, or a held one.
+    fn has_line_of(&self, thread: &str) -> bool {
+        self.notices
+            .iter()
+            .any(|n| n.attn_id.is_none() && n.thread.as_deref() == Some(thread))
     }
 
     /// Drops the line about worker `thread` going idle, held or overdue; whether there was one.
@@ -2101,7 +2114,12 @@ impl Core {
             // compaction (maintenance, which reported nothing: its interim report stands), as
             // when its work ends (`queue_idle_watches` checks; a work turn's end, with its
             // report still to come, is never idle).
-            EventBody::TurnEnded(_) => self.queue_idle_watches(ev),
+            EventBody::TurnEnded(p) => {
+                self.queue_idle_watches(ev);
+                if p.result == TurnResult::Interrupted {
+                    self.queue_cut_short_notice(ev, "its turn was stopped before it finished");
+                }
+            }
             // The user took back the message of the orchestrator's turn: what it proposed for it
             // goes (no card), and its next turn is told ([`Core::taken_back_fact`]).
             EventBody::TurnWithdrawn(_) if self.is_orch(&ev.thread) => {
@@ -2135,6 +2153,30 @@ impl Core {
             }
             EventBody::ThreadCrashed(_) if self.is_orch(&ev.thread) => self.orch.end_turn(),
             EventBody::ThreadDetached(_) if self.is_orch(&ev.thread) => self.orch.wake = true,
+            // Stopped with the hub or its box, crashed (an error card says it) or handed to the
+            // user: not a stop to tell the orchestrator of ([`Core::queue_cut_short_notice`]).
+            EventBody::ThreadStopped(p)
+                if [HUB_SHUTDOWN_REASON, BOX_STOPPED_REASON].contains(
+                    &twr_ext(&p.ext)
+                        .and_then(|t| t.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                ) =>
+            {
+                self.orch.drop_idle(&ev.thread);
+            }
+            EventBody::ThreadCrashed(_) | EventBody::ThreadAttached(_) => {
+                self.orch.drop_idle(&ev.thread);
+            }
+            // (Its turn was over, and work it left running in the background goes with it.)
+            EventBody::ThreadStopped(_) | EventBody::ThreadParked(_)
+                if self
+                    .registry
+                    .get(&ev.thread)
+                    .is_some_and(|v| v.cut_short.is_some()) =>
+            {
+                self.queue_cut_short_notice(ev, "its background work was stopped with it");
+            }
             EventBody::TaskUpdated(p) if !p.running && self.is_orch(&ev.thread) => {
                 if self.registry.get(&ev.thread).is_some_and(|v| !v.has_work()) {
                     self.orch.wake = true;
@@ -2178,7 +2220,13 @@ impl Core {
                 let gseq = self.gseq;
                 self.orch.close_item(&p.attn_id, gseq);
             }
-            EventBody::ReportReady(_) | EventBody::LoopEnded(_) => self.queue_notice(ev),
+            EventBody::ReportReady(_) => self.queue_notice(ev),
+            EventBody::LoopEnded(p) => {
+                self.queue_notice(ev);
+                if p.report_path.is_none() {
+                    self.queue_cut_short_notice(ev, "its loop ended before it finished");
+                }
+            }
             EventBody::RequestClosed(p) if ev.thread == HUB_THREAD && ev.source == Source::Hub => {
                 self.orch.drop_request(&p.id);
             }
@@ -2399,6 +2447,36 @@ impl Core {
             .push_held(thread, &ev.id, line, Vec::new(), requests, due);
     }
 
+    /// Queues a notice that worker `ev.thread`'s work was cut short (`what`), for the open
+    /// requests it works on: no report follows. It goes when the thread starts a turn first
+    /// (your next message to it, a queued one), and there is one per stop.
+    fn queue_cut_short_notice(&mut self, ev: &Event, what: &str) {
+        if ev.thread == HUB_THREAD || self.is_orch(&ev.thread) || !self.orch_active() {
+            return;
+        }
+        // (A loop's step: the loop goes on, or ends with an event of its own.)
+        let Some(name) = self
+            .registry
+            .get(&ev.thread)
+            .filter(|v| !v.is_orchestrator() && !v.has_work() && v.r#loop.is_none())
+            .map(|v| v.name.clone())
+        else {
+            return;
+        };
+        let requests = self.request_ids(&ev.thread);
+        if requests.is_empty() || self.orch.has_line_of(&ev.thread) {
+            return;
+        }
+        let line = format!(
+            "- thread={name} stopped: {what}, and nothing of it runs now; give it no more work \
+             on this unless the user asks thread_id={}",
+            ev.thread
+        );
+        let due = ev.ts + CUT_SHORT_HOLD;
+        self.orch
+            .push_held(&ev.thread, &ev.id, line, Vec::new(), requests, due);
+    }
+
     /// Queues a notice for a worker's `attention.raised` / `report.ready` (see the module
     /// docs). Never for the orchestrator's own events or the hub thread.
     fn queue_notice(&mut self, ev: &Event) {
@@ -2534,7 +2612,10 @@ impl Core {
                 // The requests it works on: the orchestrator closes them once their work is
                 // finished (`hub::requests`), so it hears of every finish, a review's included.
                 let requests =
-                    if p.written_by == "hub" && watch::turn_completed(view, p.turn.or(ev.turn)) {
+                    // (A loop's last report too when the loop was stopped: it is all that comes.)
+                    if p.written_by == "hub"
+                        && (loop_mark.is_some() || watch::turn_completed(view, p.turn.or(ev.turn)))
+                    {
                         self.request_ids(&ev.thread)
                     } else {
                         Vec::new()

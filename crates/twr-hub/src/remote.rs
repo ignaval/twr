@@ -2068,6 +2068,13 @@ impl GitOps for RemoteGit {
         self.run(Op::LandFind { find })
     }
 
+    fn branch_ahead(
+        &self,
+        ask: twr_core::land::BranchAsk,
+    ) -> BoxFuture<'static, anyhow::Result<twr_core::land::BranchAhead>> {
+        self.run(Op::LandAhead { ask })
+    }
+
     fn repo_root(&self, dir: PathBuf) -> BoxFuture<'static, anyhow::Result<Option<PathBuf>>> {
         self.run(Op::RepoRoot { dir })
     }

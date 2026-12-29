@@ -2111,6 +2111,50 @@ async fn an_ending_names_its_open_risks() {
     hub.shutdown().await;
 }
 
+/// A land card raised before a review does not say what the review then found: confirmed, it
+/// lands nothing, and the card asked for next says it.
+#[tokio::test]
+async fn a_land_card_from_before_a_risk_was_found_lands_nothing() {
+    let env = Env::drive();
+    env.answer(1, findings(1));
+    env.brain.lock().unwrap().replies.push((
+        "triage m1]".into(),
+        triage_reply(&[("m1.1", "open:pre-existing, not this change's")], "pass"),
+    ));
+    let hub = env.hub().await;
+    let repo = env.repo("api");
+    let t = thread(&hub, &repo, "api").await;
+    let wt = hub.thread_view(&t).unwrap().worktree.unwrap();
+    std::fs::write(Path::new(&wt).join("lib.rs"), "fn changed() {}\n").unwrap();
+    twr_core::testkit::git::commit_all(Path::new(&wt), "change it");
+    let threads = [t.clone()];
+    let old = hub.land_threads(&threads, &user()).await.unwrap()["card"].clone();
+    save(&hub, None, settings("low", "codex/gpt-6.1-sol")).await;
+    let r = request(&hub, &t, json!({})).await.unwrap();
+    assert_eq!(r["status"], "started", "{r}");
+    let risk = "problem 1 (src/lib.rs:1)";
+    assert_eq!(ended(&hub, &t).await.open_risks, [risk]);
+
+    let ev = hub
+        .respond_land_card(
+            old["attn_id"].as_str().unwrap(),
+            Answer::new("Land"),
+            None,
+            &user(),
+        )
+        .await
+        .unwrap();
+    let landed = json!(ev).to_string();
+    assert!(
+        landed.contains("open risk this card did not show") && landed.contains(risk),
+        "{landed}"
+    );
+    assert!(hub.thread_view(&t).unwrap().landed.is_none());
+    let new = hub.land_threads(&threads, &user()).await.unwrap();
+    assert_eq!(new["threads"][0]["open_risks"], json!([risk]), "{new}");
+    hub.shutdown().await;
+}
+
 /// Each turn the loop starts carries which loop and step it is (`ext.twr.loop`), a
 /// correction's saying so; a turn of the user's carries none.
 #[tokio::test]

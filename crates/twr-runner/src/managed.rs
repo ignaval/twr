@@ -184,6 +184,7 @@ impl Managed {
                 self.path(&request.worktree)?;
             }
             Op::LandFind { find } => self.path(&find.repo)?,
+            Op::LandAhead { ask } => self.path(&ask.repo)?,
             Op::DiskUsage {
                 worktree: Some(path),
                 ..

@@ -55,6 +55,8 @@ All notable changes to twr are recorded here. The format is based on [Keep a Cha
 - `twr hub stop --all` no longer fails when a hub closes its socket while twr checks who listens on it.
 - `serde_bencode` is updated past an advisory (RUSTSEC-2026-0715: deeply nested input overflowed the stack).
 - On a phone, a request's answers are always in view and at least 44 points tall, also with the keyboard up, a file attached, the largest text or the phone on its side. The rest of the screen gives way first, and only the request's text scrolls.
+- A question with more answers than fit on the screen at once can be answered on a phone: each counts once it has been in view for 600 ms. Before, none did, since they were never all in view.
+- A confirmation left open in the desktop and phone apps closes when the app moves to another workspace, by a notification for example. Before, it could act on the new one.
 - The pairing form's **Hub address** field is named only that for a screen reader; its hint is read as a description.
 - A conversation in the desktop and phone apps keeps following its end when tall messages come in, and opens there. Before, it could stop a few hundred pixels above the latest one, as if you had scrolled up.
 - vite 8.3.8 for the clients' build, past a critical advisory (GHSA-p4f5-76q4-ffq7).

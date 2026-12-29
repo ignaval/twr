@@ -16,7 +16,7 @@ use twr_core::adapter::{SpawnConfig, Tier};
 use twr_core::config::Config;
 use twr_core::event::*;
 use twr_core::proto::codes;
-use twr_core::testkit::git::{commit_all, init_repo};
+use twr_core::testkit::git::{commit_all, init_repo, run};
 use twr_hub::hub::{ControlSubscription, RequestClose};
 use twr_hub::{Caller, Hub, HubOptions, NewThread};
 
@@ -617,5 +617,153 @@ async fn files_that_cannot_be_read_are_an_open_point() {
         "{open}"
     );
     drop(rt);
+    hub.shutdown().await;
+}
+
+/// The branch decides, wherever the checkout is: work on it is open while the checkout is detached
+/// at the base, while the thread is parked, and when the base can't be read any more.
+#[tokio::test]
+async fn unmerged_work_is_open_wherever_the_checkout_is() {
+    let mut env = Env::new();
+    let hub = env.hub().await;
+    let (rt, t1) = env.orchestrator(&hub).await;
+    rt.end_turn(t1, "On it.");
+    let (_, dir) = env.worker(&hub, "api", Some("Add rate limits")).await;
+    std::fs::write(dir.join("limits.rs"), "fn limit() {}\n").unwrap();
+    commit_all(&dir, "limits");
+    let ending = |title: &'static str| {
+        let hub = hub.clone();
+        async move {
+            let r = hub
+                .track_request(title, Some("api"), &Caller::Orchestrator)
+                .unwrap();
+            let id = r["request"]["id"].as_str().unwrap().to_string();
+            let r = close(&hub, done(&id)).await.unwrap()["request"].clone();
+            assert_eq!(r["state"], "open_points", "{r}");
+            r["open"].clone()
+        }
+    };
+    run(&dir, &["checkout", "-q", "--detach", "main"]);
+    assert_eq!(
+        ending("Add rate limits").await,
+        json!(["api: 1 commit on twr/api, not on main yet"])
+    );
+    run(&dir, &["checkout", "-q", "twr/api"]);
+
+    hub.park_thread("api", false, false, &tui()).await.unwrap();
+    assert!(!dir.exists());
+    assert_eq!(
+        ending("Parked").await,
+        json!(["api: 1 commit, not on main yet"])
+    );
+    hub.resume_thread("api", &tui()).await.unwrap();
+
+    run(&env.repo(), &["branch", "-m", "main", "trunk"]);
+    assert_eq!(
+        ending("Renamed").await,
+        json!(["api: twr can't tell whether every commit on twr/api is on its base branch"])
+    );
+    drop(rt);
+    hub.shutdown().await;
+}
+
+/// A thread linked while the others are read is read too, before the ending says anything of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_linked_while_a_request_closes_is_checked_too() {
+    let mut env = Env::new();
+    let hub = env.hub().await;
+    let (rt, t1) = env.orchestrator(&hub).await;
+    rt.end_turn(t1, "On it.");
+    env.worker(&hub, "api", Some("Add rate limits")).await;
+    let (_, ui) = env.worker(&hub, "ui", None).await;
+    std::fs::write(ui.join("ui.rs"), "fn ui() {}\n").unwrap();
+    // The file was never read, so its thread's card does not know of it either.
+    let closing = tokio::spawn({
+        let hub = hub.clone();
+        async move { close(&hub, done("r1")).await }
+    });
+    // Linked while api's files are read, or refused after the ending: never in it unread.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let linked = hub.track_request("r1", Some("ui"), &Caller::Orchestrator);
+    let r = closing.await.unwrap().unwrap()["request"].clone();
+    if linked.is_ok() {
+        assert_eq!(r["open"], json!(["ui: 1 uncommitted file"]), "{r}");
+    } else {
+        assert_eq!(r["threads"].as_array().unwrap().len(), 1, "{r}");
+    }
+    drop(rt);
+    hub.shutdown().await;
+}
+
+/// No report follows work that was stopped: the orchestrator is told once, unless the worker
+/// goes on.
+#[tokio::test]
+async fn a_worker_stopped_at_work_wakes_the_orchestrator_for_its_request() {
+    let mut env = Env::new();
+    let hub = env.hub().await;
+    let mut sub = hub.subscribe_control(0);
+    let (mut rt, t1) = env.orchestrator(&hub).await;
+    let (api, _) = env.worker(&hub, "api", Some("Add rate limits")).await;
+    let id = api["id"].as_str().unwrap().to_string();
+    let (web, _) = env.worker(&hub, "web", None).await;
+    let web = web["id"].as_str().unwrap().to_string();
+    rt.end_turn(t1, "On it.");
+    for t in [&id, &web] {
+        hub.send_by(t, "!sleep 60000\nworking", &tui()).unwrap();
+        until(&mut sub, |e| e.kind() == "turn.started" && e.thread == **t).await;
+    }
+    // It has no request: nobody waits for it.
+    hub.stop_thread("web", "test").unwrap();
+    hub.stop_thread("api", "test").unwrap();
+    let (notice, t2) = rt.next_turn().await;
+    let line = notice
+        .lines()
+        .find(|l| l.starts_with("- thread=api stopped"))
+        .unwrap_or_else(|| panic!("{notice}"));
+    assert!(line.contains(" request=r1"), "{line}");
+    assert!(!notice.contains("thread=web"), "{notice}");
+    rt.end_turn(t2, "You stopped it; the request is still open.");
+    rt.no_turn(Duration::from_millis(600)).await;
+
+    // Stopped, and at work again at once: its report is what counts.
+    let n = hub.thread_view("api").unwrap().turns;
+    hub.send_by(&id, "!sleep 60000\nworking", &tui()).unwrap();
+    until(&mut sub, |e| {
+        e.kind() == "turn.started" && e.thread == id && e.turn == Some(n + 1)
+    })
+    .await;
+    hub.stop_thread("api", "test").unwrap();
+    until(&mut sub, |e| e.kind() == "thread.stopped" && e.thread == id).await;
+    hub.send_by(&id, "Finished it.", &tui()).unwrap();
+    let (notice, _) = rt.next_turn().await;
+    assert!(notice.contains("- thread=api report"), "{notice}");
+    assert!(!notice.contains("- thread=api stopped"), "{notice}");
+    drop(rt);
+    hub.shutdown().await;
+}
+
+/// A request that is full takes no other thread, and none is made for it.
+#[tokio::test]
+async fn a_full_request_starts_no_thread_it_could_not_track() {
+    let env = Env::new();
+    let hub = env.hub().await;
+    let new = |i: usize| NewThread {
+        project: env.repo().to_string_lossy().into_owned(),
+        runtime: Some("fake".into()),
+        name: Some(format!("w{i}")),
+        no_worktree: true,
+        request: Some("Explain it".into()),
+        ..Default::default()
+    };
+    let max = twr_core::request::THREADS_MAX;
+    for i in 0..max {
+        hub.new_thread_by(new(i), &tui()).await.unwrap();
+    }
+    let e = hub.new_thread_by(new(max), &tui()).await.unwrap_err();
+    assert_eq!(e.code, codes::CONFLICT, "{}", e.message);
+    assert!(e.message.contains("32 threads already"), "{}", e.message);
+    assert_eq!(hub.list_threads().len(), max);
+    // One it has already is no other.
+    hub.track_request("r1", Some("w0"), &tui()).unwrap();
     hub.shutdown().await;
 }

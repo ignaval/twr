@@ -503,6 +503,27 @@ async fn threads_on_one_card_land_in_order_and_a_refusal_stops_no_other() {
     hub.shutdown().await;
 }
 
+/// The threads land in the order asked for: asked again in another, the card is another.
+#[tokio::test]
+async fn the_order_asked_for_is_the_cards() {
+    let r = Repo::new();
+    let hub = Hub::open(opts(&r.root)).await.unwrap();
+    for name in ["a", "b"] {
+        create(&hub, &r.repo, name, false).await;
+        r.work(name, "same.txt", name);
+    }
+    let first = ask(&hub, &["a", "b"]).await;
+    let again = ask(&hub, &["a", "b"]).await;
+    assert_eq!(again["card"]["attn_id"], first["card"]["attn_id"]);
+    let turned = ask(&hub, &["b", "a"]).await;
+    assert_ne!(turned["card"]["attn_id"], first["card"]["attn_id"]);
+    assert!(!open(&hub, &first));
+    let result = land(&hub, &turned).await;
+    assert_eq!(result["landed"][0]["name"], "b", "{result}");
+    assert_eq!(result["refused"][0]["name"], "a", "{result}");
+    hub.shutdown().await;
+}
+
 /// What moved between the card and the user's Land lands nothing: a new commit on the branch,
 /// a new commit on the base, uncommitted work, a turn that started; and another thread at work
 /// in the base's checkout.

@@ -1068,6 +1068,13 @@ pub trait GitOps: Send + Sync {
         req: crate::land::LandFind,
     ) -> BoxFuture<'static, anyhow::Result<crate::land::LandFound>>;
 
+    /// How many commits a thread's branch has that its base lacks, whatever its worktree is on
+    /// and whether it is still there. Read only.
+    fn branch_ahead(
+        &self,
+        ask: crate::land::BranchAsk,
+    ) -> BoxFuture<'static, anyhow::Result<crate::land::BranchAhead>>;
+
     /// Whether the repository whose git directory is `repo` is a partial clone (a promisor
     /// remote, a remote with a `partialclonefilter`, or `extensions.partialClone`): reading a missing object would start a fetch,
     /// which writes to its config before any transport runs.

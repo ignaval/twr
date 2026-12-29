@@ -3475,7 +3475,7 @@ fn call(
         "thread.send" => {
             let p: SendParams = params(p)?;
             if let Some(r) = &p.request {
-                hub.check_request(r)?;
+                hub.check_request(r, &p.thread)?;
             }
             let mut out = match &p.after {
                 Some(after) => hub.send_after_by(&p.thread, &p.prompt, after, caller)?,

@@ -1130,6 +1130,11 @@ impl LocalBox {
                 .map(|o| json!(o))
                 .map_err(failed),
             Op::LandFind { find } => git.land_find(find).await.map(|f| json!(f)).map_err(failed),
+            Op::LandAhead { ask } => git
+                .branch_ahead(ask)
+                .await
+                .map(|a| json!(a))
+                .map_err(failed),
             Op::DiskUsage {
                 worktree,
                 disposable,

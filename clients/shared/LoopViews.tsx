@@ -1400,13 +1400,13 @@ function SetupCardBody({
     item,
     kind === "implement" && task !== undefined && !item.incomplete,
   );
-  const settle = async (answer: string) => {
+  const settle = async (answer: string, button: Element) => {
     if (
       pending.current ||
       sent ||
       !canRespond(item, busy) ||
       !mayAnswer({
-        arming: arming.state(),
+        arming: arming.state(button),
         now: performance.now(),
         busy,
         sent,
@@ -1544,7 +1544,9 @@ function SetupCardBody({
                 disabled={locked || option.disabled}
                 aria-disabled={waiting || undefined}
                 title={option.why}
-                onClick={() => void settle(option.answer)}
+                onClick={(event) =>
+                  void settle(option.answer, event.currentTarget)
+                }
               >
                 {option.label}
               </button>

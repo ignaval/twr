@@ -10,30 +10,35 @@
 //!
 //! **The ending is checked.** The hub refuses `done` while a linked thread is still at it (a
 //! turn, a loop, a message queued for it, or one waiting on other threads) or waits for the
-//! user's answer. It reads each linked worktree again first ([`super::git::snapshot`]), records
-//! a fact per thread, and turns `done` into `open_points` when something is left: uncommitted
-//! files, commits not on the base branch, a review's open risks, work still running in the
+//! user's answer. It reads each linked worktree again first ([`super::git::snapshot`]) and
+//! compares each thread's own branch with its base, wherever its checkout is, records a fact per
+//! thread, and turns `done` into `open_points` when something is left: uncommitted
+//! files, commits not on the base branch, either of them not known, a review's open risks, work still running in the
 //! background, or a line the orchestrator gave itself.
 //!
 //! **The orchestrator is woken for it.** A linked thread's final reports reach the orchestrator
 //! as a watch's do (`hub::watches`), with ` request=<id>` on the notice line, until the request
-//! closes; its queued lines that were only there for the request go then. Open requests are
+//! closes; its queued lines that were only there for the request go then. One whose work was
+//! stopped, so that no report follows, is told too ([`Core::queue_cut_short_notice`]). Open requests are
 //! among the facts it gets with each user message, and in a handoff.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use twr_core::event::*;
+use twr_core::land::{BranchAsk, LAND_VERSION};
 use twr_core::proto::{codes, RpcError};
 use twr_core::request::{
-    fact, is_id, settle, Request, RequestBy, RequestClosed, RequestFact, RequestLinked,
+    fact, is_id, settle, OwnBranch, Request, RequestBy, RequestClosed, RequestFact, RequestLinked,
     RequestOpened, RequestState, LINES_MAX, LINE_MAX, THREADS_MAX, TITLE_MAX,
 };
 
 use super::orch::cut;
 use super::updates::activity;
-use super::{append_err, rpc, twr_ext_map, Batch, Caller, Core, Hub, Inner};
+use super::{append_err, rpc, twr_ext_map, Batch, Caller, Core, Hub, Inner, LOCAL_BOX};
 
 /// `conversation.update` `ext.twr` key of a request opened or linked: `{id, title, state}`.
 const REQUEST_KEY: &str = "request";
@@ -62,6 +67,16 @@ pub struct RequestClose {
     /// What is still open.
     #[serde(default)]
     pub open: Vec<String>,
+}
+
+/// What was read of a linked thread for its request's ending.
+struct Reading {
+    /// The turns it had taken: another one since, and it is read again.
+    turns: u64,
+    /// Its files could not be read now: the last reading may be out of date.
+    unread: bool,
+    /// Its own branch, when it has one.
+    own: Option<OwnBranch>,
 }
 
 /// Which request a thread's work is for, as the orchestrator named it ([`Core::request_of`]).
@@ -134,10 +149,40 @@ impl Core {
         )
     }
 
-    /// Refuses a `request` that names none and can't be a new one's title: asked before the
-    /// work it comes with is started.
-    pub(super) fn check_request(&self, spec: &str) -> Result<(), RpcError> {
-        self.request_of(spec).map(drop)
+    /// Refuses a `request` that names none and can't be a new one's title, or that has no room
+    /// for `thread` (`None`: one still to be made): asked before the work it comes with is
+    /// started.
+    pub(super) fn check_request(&self, spec: &str, thread: Option<&str>) -> Result<(), RpcError> {
+        match self.request_of(spec)? {
+            Wanted::New(_) => Ok(()),
+            Wanted::Open(id, _) => self.request_room(&id, thread),
+        }
+    }
+
+    /// Refuses one more thread in request `id` when it is full; one it has already is none.
+    fn request_room(&self, id: &str, thread: Option<&str>) -> Result<(), RpcError> {
+        let Some(r) = self.registry.requests().get(id) else {
+            return Ok(());
+        };
+        let has = thread.is_some_and(|t| r.threads.iter().any(|l| l == t));
+        if has || r.threads.len() < THREADS_MAX {
+            return Ok(());
+        }
+        Err(rpc(
+            codes::CONFLICT,
+            format!(
+                "request {id} has {THREADS_MAX} threads already: give a title to open a new one"
+            ),
+        ))
+    }
+
+    /// Why a thread just made can't join the open request `spec` names, now that it is full
+    /// ([`Core::request_room`]); a request that ended meanwhile is no reason.
+    pub(super) fn request_full(&self, spec: &str) -> Option<RpcError> {
+        match self.request_of(spec) {
+            Ok(Wanted::Open(id, _)) => self.request_room(&id, None).err(),
+            _ => None,
+        }
     }
 
     /// Adds to `batch` that thread `thread` (named `name`; `None`: no thread yet) works on the
@@ -159,11 +204,8 @@ impl Core {
             .get(&id)
             .map_or(&[][..], |r| &r.threads);
         let link = thread.filter(|(t, _)| !linked.iter().any(|l| l == t));
-        if link.is_some() && linked.len() >= THREADS_MAX {
-            return Err(rpc(
-                codes::CONFLICT,
-                format!("request {id} has {THREADS_MAX} threads already"),
-            ));
+        if let Some((t, _)) = link {
+            self.request_room(&id, Some(t))?;
         }
         if new {
             batch.push(
@@ -310,12 +352,15 @@ impl Core {
     }
 
     /// What the hub knows of each linked thread's work, in the order they were linked.
-    fn request_facts(&self, r: &Request) -> Vec<RequestFact> {
+    fn request_facts(&self, r: &Request, read: &HashMap<String, Reading>) -> Vec<RequestFact> {
         r.threads
             .iter()
             .filter_map(|id| match self.registry.get(id) {
-                Some(v) => Some(fact(v, false)),
-                None => self.registry.deleted_view(id).map(|v| fact(v, true)),
+                Some(v) => {
+                    let own = read.get(id).and_then(|r| r.own.as_ref());
+                    Some(fact(v, own, false))
+                }
+                None => self.registry.deleted_view(id).map(|v| fact(v, None, true)),
             })
             .collect()
     }
@@ -338,7 +383,7 @@ impl Core {
         &mut self,
         hub: &Arc<Inner>,
         p: RequestClose,
-        unread: &[String],
+        read: &HashMap<String, Reading>,
         caller: &Caller,
     ) -> Result<Value, RpcError> {
         if self.shutting_down {
@@ -379,7 +424,7 @@ impl Core {
                 ));
             }
         }
-        let facts = self.request_facts(&r);
+        let facts = self.request_facts(&r, read);
         let (outcome, open) = if done {
             for id in &r.threads {
                 if let Some(v) = self.registry.get(id) {
@@ -388,14 +433,21 @@ impl Core {
                         let s = if n == 1 { "" } else { "s" };
                         open.push(format!("{}: {n} background task{s} still running", v.name));
                     }
+                    let Some(read) = read.get(id) else {
+                        continue;
+                    };
                     // (A directory that never was in git has nothing to read.)
-                    if unread.contains(id)
-                        && (v.git.is_some() || self.managed_worktree(id).is_some())
-                    {
+                    if read.unread && (v.git.is_some() || self.managed_worktree(id).is_some()) {
                         open.push(format!(
                             "{}: twr couldn't read its files now, so uncommitted work there may \
                              be missing here",
                             v.name
+                        ));
+                    }
+                    if let Some(own) = read.own.as_ref().filter(|o| o.ahead_in(v).is_none()) {
+                        open.push(format!(
+                            "{}: twr can't tell whether every commit on {} is on its base branch",
+                            v.name, own.branch
                         ));
                     }
                 }
@@ -559,8 +611,11 @@ impl Hub {
     }
 
     /// Refuses a `request` that `thread.send` couldn't track ([`Core::check_request`]).
-    pub fn check_request(&self, spec: &str) -> Result<(), RpcError> {
-        self.inner.core().check_request(spec)
+    pub fn check_request(&self, spec: &str, thread: &str) -> Result<(), RpcError> {
+        let core = self.inner.core();
+        // (One that names no thread is the send's to refuse.)
+        let thread = core.resolve(thread).ok();
+        core.check_request(spec, thread.as_deref())
     }
 
     /// `request.track`: thread `thread` works on the request `spec` names (an open one's id
@@ -576,26 +631,104 @@ impl Hub {
             .track_request_locked(&self.inner, spec, thread, caller)
     }
 
-    /// `request.close` (see the module docs): the linked worktrees are read again first.
+    /// `request.close` (see the module docs): what the linked threads left is read again first,
+    /// that of one linked, or at work again, while the others were read included.
     pub async fn close_request(&self, p: RequestClose, caller: &Caller) -> Result<Value, RpcError> {
-        let threads = {
-            let core = self.inner.core();
-            core.request_open(&p.id)?.threads
+        let mut read: HashMap<String, Reading> = HashMap::new();
+        loop {
+            let left: Vec<String> = {
+                let mut core = self.inner.core();
+                let r = core.request_open(&p.id)?;
+                let stale = |t: &String| match (read.get(t), core.registry.get(t)) {
+                    (Some(read), Some(v)) => read.turns != v.turns,
+                    (read, _) => read.is_none(),
+                };
+                let left: Vec<String> = match p.outcome.as_str() {
+                    "done" => r.threads.into_iter().filter(stale).collect(),
+                    _ => Vec::new(),
+                };
+                if left.is_empty() {
+                    return core.close_request_locked(&self.inner, p, &read, caller);
+                }
+                left
+            };
+            for t in left {
+                let reading = self.read_work(&t).await;
+                read.insert(t, reading);
+            }
+        }
+    }
+
+    /// Reads what thread `thread` left: its files (a snapshot, recorded), and its own branch.
+    async fn read_work(&self, thread: &str) -> Reading {
+        let hub = &self.inner;
+        let turns = hub.core().registry.get(thread).map_or(0, |v| v.turns);
+        let mut unread = false;
+        if let Err(why) = super::git::snapshot_within(hub, thread, READ_WAIT).await {
+            tracing::info!(thread, %why, "a request ends with a thread's files unread");
+            unread = true;
+        }
+        let (own, ask, git, dir, parked, asks) = {
+            let core = hub.core();
+            let none = Reading {
+                turns,
+                unread,
+                own: None,
+            };
+            let Some((v, branch)) = core.registry.get(thread).zip(core.own_branch(thread)) else {
+                return none;
+            };
+            let Some(host) = hub.host(&v.box_name) else {
+                return Reading {
+                    unread: true,
+                    ..none
+                };
+            };
+            let base = core.readiness_base(hub, thread);
+            let ask = v.repo.as_ref().zip(base.as_ref()).map(|(r, b)| BranchAsk {
+                repo: PathBuf::from(r),
+                branch: branch.to_string(),
+                base: b.clone(),
+            });
+            let own = OwnBranch {
+                branch: branch.to_string(),
+                base,
+                ..Default::default()
+            };
+            let dir = v.worktree.as_ref().map(PathBuf::from);
+            // A runner from before landings does not know the question.
+            let asks = v.box_name == LOCAL_BOX
+                || hub
+                    .remote(&v.box_name)
+                    .and_then(|r| r.info())
+                    .is_some_and(|i| i.land.is_some_and(|n| n >= LAND_VERSION));
+            (own, ask, host.git(), dir, v.parked, asks)
         };
-        // What can't be read now is an open point: the last reading may be out of date.
-        let mut unread = Vec::new();
-        if p.outcome == "done" {
-            for t in &threads {
-                let read = super::git::snapshot_within(&self.inner, t, READ_WAIT).await;
-                if let Err(why) = read {
-                    tracing::info!(thread = %t, %why, "a request ends with a thread's files unread");
-                    unread.push(t.clone());
+        let mut own = own;
+        if let Some(ask) = ask.filter(|_| asks) {
+            match git.branch_ahead(ask).await {
+                Ok(a) => own.ahead = a.commits,
+                Err(e) => {
+                    tracing::info!(thread, error = %format!("{e:#}"), "a request ends with a thread's branch unread")
                 }
             }
         }
-        self.inner
-            .core()
-            .close_request_locked(&self.inner, p, &unread, caller)
+        // A parked thread's worktree is there still when it has uncommitted files.
+        if let Some(dir) = dir.filter(|_| parked) {
+            match git.worktree_exists(dir.clone()).await {
+                Ok(false) => own.dirty_files = Some(0),
+                Ok(true) => match git.snapshot(dir, None).await {
+                    Ok(s) => own.dirty_files = Some(s.dirty_files),
+                    Err(_) => unread = true,
+                },
+                Err(_) => unread = true,
+            }
+        }
+        Reading {
+            turns,
+            unread,
+            own: Some(own),
+        }
     }
 
     /// `request.drop {id}`: the user no longer wants it. Its threads keep running.
@@ -607,6 +740,6 @@ impl Hub {
         };
         self.inner
             .core()
-            .close_request_locked(&self.inner, p, &[], caller)
+            .close_request_locked(&self.inner, p, &HashMap::new(), caller)
     }
 }

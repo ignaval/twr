@@ -40,8 +40,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context};
 use twr_core::git::{quote_path, valid_commit_id};
 use twr_core::land::{
-    counted, reflog_message, LandApply, LandCheck, LandCommit, LandDone, LandFind, LandFound,
-    LandOutcome, LandPlan, LandRequest, LAND_COMMITS_MAX, LAND_SUBJECT_MAX,
+    counted, reflog_message, BranchAhead, BranchAsk, LandApply, LandCheck, LandCommit, LandDone,
+    LandFind, LandFound, LandOutcome, LandPlan, LandRequest, LAND_COMMITS_MAX, LAND_SUBJECT_MAX,
 };
 
 use super::{
@@ -158,6 +158,34 @@ impl LocalGit {
             .await?;
         let id = out.text().trim().to_string();
         Ok((out.ok && valid_commit_id(&id)).then_some(id))
+    }
+
+    /// Whether the repository of `dir` lists the ref `full` under exactly that name.
+    async fn is_spelled(&self, dir: &Path, full: &str) -> anyhow::Result<bool> {
+        let out = self
+            .git(dir, ["for-each-ref", "--format=%(refname)", "refs/heads/"])
+            .await?
+            .into_stdout_bytes("git for-each-ref")?;
+        Ok(out.split(|b| *b == b'\n').any(|r| r == full.as_bytes()))
+    }
+
+    /// [`GitOps::branch_ahead`](twr_core::git::GitOps::branch_ahead).
+    pub(super) async fn ahead_of_base(self, ask: BranchAsk) -> anyhow::Result<BranchAhead> {
+        let BranchAsk { repo, branch, base } = ask;
+        for name in [&branch, &base] {
+            if name.is_empty() || name.contains('\0') {
+                bail!("invalid ref {name:?}");
+            }
+        }
+        let tip = self
+            .commit_at(&repo, &format!("refs/heads/{branch}"))
+            .await?;
+        let base = self.commit_at(&repo, &base).await?;
+        let commits = match tip.zip(base) {
+            Some((tip, base)) => Some(self.commits_between(&repo, &base, &tip).await?),
+            None => None,
+        };
+        Ok(BranchAhead { commits })
     }
 
     /// Whether commit `old` is `new` or an ancestor of it.
@@ -374,6 +402,15 @@ impl LocalGit {
                  project's `base` to another one"
             );
         };
+        // Where names differing in case are one file, git finds `MAIN` for `main`, but its
+        // worktrees name the branch as it is spelled: a checkout of it would go unseen here,
+        // and be left behind.
+        if !self.is_spelled(repo, &full).await? {
+            refuse!(
+                "there is no local branch spelled exactly {short} to land {t} on: set the \
+                 project's `base` to the branch as `git branch` lists it"
+            );
+        }
         if self.git(repo, ["symbolic-ref", "-q", &full]).await?.ok {
             refuse!(
                 "{short} is a name for another branch (a symbolic ref): set the project's `base` \
@@ -1285,6 +1322,48 @@ mod tests {
         assert_eq!(read(&f.repo, "a.txt"), "ONE\ntwo\nthree\nfour\nFIVE\n");
         assert_eq!(f.status(), "");
         assert_eq!(f.find(&plan, CARD).await, LandFound::Landed { done });
+    }
+
+    /// Where the file system takes `MAIN` for `main`, so does git, but the branch's checkout is
+    /// listed under `main`: a landing on `MAIN` would move the branch and leave that checkout's
+    /// files behind, so it is refused (elsewhere there is no such branch).
+    #[tokio::test]
+    async fn a_base_spelled_in_another_case_is_refused() {
+        let f = fixture().await;
+        f.commit("b.txt", "b\n");
+        let before = f.at("main");
+        for base in ["refs/heads/MAIN", "MAIN"] {
+            let why = f.refused_on(base).await;
+            assert!(why.contains("MAIN"), "{why}");
+        }
+        assert_eq!((f.at("main"), f.status()), (before, String::new()));
+    }
+
+    /// The branch itself is compared with its base, wherever the worktree's `HEAD` is and
+    /// whether it is still there; a branch or base that is gone is not known.
+    #[tokio::test]
+    async fn a_branch_ahead_of_its_base_is_found_without_its_checkout() {
+        let f = fixture().await;
+        let ahead = |branch: &str, base: &str| {
+            let ask = BranchAsk {
+                repo: f.repo.clone(),
+                branch: branch.into(),
+                base: base.into(),
+            };
+            let g = f.g.clone();
+            async move { g.branch_ahead(ask).await.unwrap().commits }
+        };
+        assert_eq!(ahead("twr/api", "refs/heads/main").await, Some(0));
+        f.commit("b.txt", "b\n");
+        run(&f.wt, &["checkout", "-q", "--detach", "main"]);
+        assert_eq!(ahead("twr/api", "main").await, Some(1));
+        run(
+            &f.repo,
+            &["worktree", "remove", "--force", f.wt.to_str().unwrap()],
+        );
+        assert_eq!(ahead("twr/api", "refs/heads/main").await, Some(1));
+        assert_eq!(ahead("twr/gone", "main").await, None);
+        assert_eq!(ahead("twr/api", "refs/heads/gone").await, None);
     }
 
     /// A base checked out nowhere just moves.

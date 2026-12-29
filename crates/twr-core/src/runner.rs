@@ -1129,6 +1129,7 @@ pub mod hub_errors {
 /// | `land_plan` | [`crate::land::LandCheck`] |
 /// | `land_apply` | [`crate::land::LandOutcome`] |
 /// | `land_find` | [`crate::land::LandFound`] |
+/// | `land_ahead` | [`crate::land::BranchAhead`] |
 ///
 /// The `loop_*` ops go only to a runner whose [`Inventory::loops`] names them, the `land_*`
 /// ops only to one whose [`Inventory::land`] does.
@@ -1418,6 +1419,11 @@ pub enum Op {
         /// What to look for.
         find: crate::land::LandFind,
     },
+    /// `GitOps::branch_ahead`.
+    LandAhead {
+        /// The branch and its base.
+        ask: crate::land::BranchAsk,
+    },
 }
 
 impl Op {
@@ -1509,6 +1515,7 @@ impl Op {
             Op::LandPlan { .. } => "land_plan",
             Op::LandApply { .. } => "land_apply",
             Op::LandFind { .. } => "land_find",
+            Op::LandAhead { .. } => "land_ahead",
         }
     }
 
@@ -2296,6 +2303,13 @@ mod tests {
                     tip: "a".repeat(40),
                     base_tip: "b".repeat(40),
                     card: "01J00000000000000000000000".into(),
+                },
+            },
+            Op::LandAhead {
+                ask: crate::land::BranchAsk {
+                    repo: "/r".into(),
+                    branch: "twr/x".into(),
+                    base: "refs/heads/main".into(),
                 },
             },
         ];

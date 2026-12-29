@@ -354,7 +354,7 @@ impl Hub {
         let runtime = spec.runtime.clone();
         let mode = self.thread_mode(&req, caller, &runtime)?;
         if let Some(r) = &req.request {
-            self.inner.core().check_request(r)?;
+            self.inner.core().check_request(r, None)?;
         }
         if let Some(l) = &req.loop_req {
             let name = req.name.as_deref().unwrap_or(&target.project);
@@ -437,6 +437,11 @@ impl Hub {
                     None => Ok(()),
                 }
             });
+        // Its request filled up since it was checked: the thread would work on nothing tracked.
+        let refused = refused.and_then(|()| {
+            let full = req.request.as_ref().and_then(|r| core.request_full(r));
+            full.map_or(Ok(()), Err)
+        });
         if let Err(e) = refused {
             drop(core);
             workspace.discard(&self.inner, &box_name, &host, op.take());

@@ -445,6 +445,49 @@ describe("a workspace that cannot be opened at start", () => {
   }, 30_000);
 });
 
+describe("a confirmation open as the workspace changes", () => {
+  it("closes: a request's id is in both, and the other workspace's must stay", async () => {
+    const dropped: Json[] = [];
+    const app = await mount({
+      rpc: (method, params) => {
+        if (method === "request.list")
+          return {
+            requests: [
+              {
+                id: "r1",
+                title: "Add rate limits",
+                state: "open",
+                threads: [],
+              },
+            ],
+          };
+        if (method === "request.drop") dropped.push(params);
+        return undefined;
+      },
+    });
+    await app.click(app.find(".request-list button", "Add rate limits"));
+    await app.click(app.find(".request-menu button", "Drop request…"));
+    expect(app.find("[role=dialog]").textContent).toContain(
+      "Drop “Add rate limits”?",
+    );
+    // A notification of another workspace is opened meanwhile.
+    await app.act(async () => {
+      window.dispatchEvent(
+        new FakeEvent("twr:open-attention", {
+          detail: { workspace: "b" },
+        }) as unknown as Event,
+      );
+    });
+    await app.settle();
+    await app.live("b", []);
+    expect(
+      app.all("[role=dialog]").some((n) => n.textContent.includes("Drop “")),
+    ).toBe(false);
+    expect(dropped).toEqual([]);
+    await app.unmount();
+  }, 30_000);
+});
+
 describe("a workspace the app holds the id of", () => {
   it("is connected by that id alone: the bootstrap's, and a listed one's", async () => {
     const calls: [string, { byId?: boolean } | undefined][] = [];

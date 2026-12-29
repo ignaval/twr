@@ -138,9 +138,9 @@ twr only makes clean merges:
 
 When the base is checked out somewhere (usually your own checkout), its files move along. twr refuses if that checkout has uncommitted changes, is in the middle of a merge or a rebase, or has an untracked file, ignored ones included, where the landing would put one. Other untracked files stay as they are. It also refuses while another thread works in that checkout. Submodules there aren't updated: run `git submodule update` if the landing changed one.
 
-twr also refuses a thread that is working, runs a loop, has queued messages, is attached or parked, or has uncommitted files. The refusal says what to do next. A thread whose base is a remote branch (`origin/dev`) can't land: push its branch and open a pull request instead, or set the project's `base` to a local branch.
+twr also refuses a thread that is working, runs a loop, has queued messages, is attached or parked, or has uncommitted files. The refusal says what to do next. A thread whose base is a remote branch (`origin/dev`) can't land: push its branch and open a pull request instead, or set the project's `base` to a local branch. The base has to be spelled as `git branch` lists it: `MAIN` isn't `main`, even where the file system takes them for one.
 
-twr checks all of this when you ask, and again when you confirm. The card lands the commits it showed and no others: if the thread committed more, or the base moved, twr says so and you ask again. With several threads, each is checked on the base as the one before left it, and one that can't land doesn't stop the others.
+twr checks all of this when you ask, and again when you confirm. The card lands the commits it showed and no others: if the thread committed more, the base moved, or a review since found an open risk the card doesn't show, twr says so and you ask again. Asking for the same threads in another order makes a new card. With several threads, each is checked on the base as the one before left it, and one that can't land doesn't stop the others.
 
 Hooks don't run, nor do the filters and merge drivers the repository's config defines ([What twr's git runs](#what-twrs-git-runs)). So a file that needs such a merge driver counts as a conflict, and a landing that would write a file through such a filter into your checkout is refused: merge that branch yourself.
 

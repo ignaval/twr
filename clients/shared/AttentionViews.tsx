@@ -249,7 +249,7 @@ export function AttentionCard({
       obscured ||
       !canRespond(item, busy) ||
       !mayAnswer({
-        arming: arming.state(),
+        arming: arming.state(button),
         now: performance.now(),
         busy,
         sent,
@@ -487,7 +487,7 @@ export function AttentionCard({
                   armed:
                     !obscured &&
                     mayAnswer({
-                      arming: arming.state(),
+                      arming: arming.state(button),
                       now: performance.now(),
                       busy,
                       sent,

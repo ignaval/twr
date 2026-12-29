@@ -5174,6 +5174,13 @@ impl GitOps for LocalGit {
         self.clone().find_landing(req).boxed()
     }
 
+    fn branch_ahead(
+        &self,
+        ask: twr_core::land::BranchAsk,
+    ) -> BoxFuture<'static, anyhow::Result<twr_core::land::BranchAhead>> {
+        self.clone().ahead_of_base(ask).boxed()
+    }
+
     fn trash_purge(&self, purge: TrashPurge) -> BoxFuture<'static, anyhow::Result<PurgeOutcome>> {
         self.supervised("purging the trash", self.clone().purge(purge))
             .boxed()

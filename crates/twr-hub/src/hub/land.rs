@@ -520,14 +520,12 @@ impl Core {
             .any(|(b, dir)| *b == v.box_name && self.is_in(v, dir))
     }
 
-    /// An open land card that lands exactly `items`, in any order.
+    /// An open land card that lands exactly `items`, in their order.
     fn open_land_card(&self, items: &[LandItem]) -> Option<(AttentionItem, LandCard)> {
         self.land
             .cards
             .iter()
-            .filter(|(_, c)| {
-                c.threads.len() == items.len() && items.iter().all(|i| c.threads.contains(i))
-            })
+            .filter(|(_, c)| c.threads == items)
             .find_map(|(id, c)| Some((self.attention.get(id)?.clone(), c.clone())))
     }
 
@@ -1080,6 +1078,14 @@ impl Hub {
         let done = if let LandFound::Landed { done } = found {
             done
         } else {
+            // Found by a review since: the user confirmed a card that did not say it.
+            if let Some(risk) = t.open_risks.iter().find(|r| !item.open_risks.contains(r)) {
+                return Ok(Step::Refused(format!(
+                    "a review of {} found an open risk this card did not show ({risk}): ask to \
+                     land it again",
+                    t.name
+                )));
+            }
             let plan = match held
                 .during(git.land_plan(t.request.clone()))
                 .await

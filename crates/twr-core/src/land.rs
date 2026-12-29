@@ -33,7 +33,7 @@ pub const LAND_COMMITS_MAX: usize = 20;
 pub const LAND_SUBJECT_MAX: usize = 200;
 
 /// The landing ops ([`crate::runner::Op::LandPlan`], [`crate::runner::Op::LandApply`],
-/// [`crate::runner::Op::LandFind`]) a runner takes, as [`crate::runner::Inventory::land`] says:
+/// [`crate::runner::Op::LandFind`], [`crate::runner::Op::LandAhead`]) a runner takes, as [`crate::runner::Inventory::land`] says:
 /// the hub sends them only to a runner whose inventory names this version or a later one.
 pub const LAND_VERSION: u32 = 1;
 
@@ -196,6 +196,27 @@ pub enum LandFound {
     Contained,
     /// The base lacks the commit.
     Absent,
+}
+
+/// How far a thread's branch is ahead of its base, asked when the thread's checkout can't say:
+/// parked, detached, or on another branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BranchAsk {
+    /// The repository.
+    pub repo: PathBuf,
+    /// The branch, without `refs/heads/`.
+    pub branch: String,
+    /// The base as [`LandRequest::base`] has it, a remote-tracking branch included.
+    pub base: String,
+}
+
+/// The answer to a [`BranchAsk`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BranchAhead {
+    /// The commits the branch has that the base lacks; `None`: one of them is not there.
+    pub commits: Option<u64>,
 }
 
 /// The base's reflog message of a landing of `branch` for `card`.

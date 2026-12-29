@@ -139,7 +139,7 @@ export function VoiceConfirmCard({
       !canRespond(item, busy) ||
       !pressAllows<Element | null>(pressed, button, identity) ||
       !mayAnswer({
-        arming: arming.state(),
+        arming: arming.state(button),
         now: performance.now(),
         busy,
         sent: answering,
@@ -240,7 +240,7 @@ export function VoiceConfirmCard({
                 armed:
                   !obscured &&
                   mayAnswer({
-                    arming: arming.state(),
+                    arming: arming.state(button),
                     now: performance.now(),
                     busy,
                     sent: answering,

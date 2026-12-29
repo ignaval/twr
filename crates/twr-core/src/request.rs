@@ -306,9 +306,36 @@ fn count(n: u64, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
-/// What the hub knows of `v`'s work now; `deleted`: the thread is gone, `v` is as it was.
-pub fn fact(v: &ThreadView, deleted: bool) -> RequestFact {
-    let (state, detail) = work(v);
+/// A thread's own branch, read when its request ends: the thread's checkout alone says nothing of
+/// it while the checkout is gone (parked), detached or on another branch.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OwnBranch {
+    /// The branch, without `refs/heads/` (`twr/api`).
+    pub branch: String,
+    /// The base it is compared with; `None`: none is known.
+    pub base: Option<String>,
+    /// Commits the branch has that the base lacks; `None`: not known.
+    pub ahead: Option<u64>,
+    /// Uncommitted files of a parked thread's worktree, which has no snapshot since.
+    pub dirty_files: Option<u64>,
+}
+
+impl OwnBranch {
+    /// [`OwnBranch::ahead`], or what the last snapshot of `v` says when that was of the branch.
+    pub fn ahead_in(&self, v: &ThreadView) -> Option<u64> {
+        self.ahead.or_else(|| {
+            let git = v.git.as_ref().filter(|_| !v.parked)?;
+            (git.branch.as_ref() == Some(&self.branch))
+                .then_some(git.base_ahead)
+                .flatten()
+        })
+    }
+}
+
+/// What the hub knows of `v`'s work now, `own` being its branch when it has one of its own;
+/// `deleted`: the thread is gone, `v` is as it was.
+pub fn fact(v: &ThreadView, own: Option<&OwnBranch>, deleted: bool) -> RequestFact {
+    let (state, detail) = work(v, own);
     RequestFact {
         thread: v.id.clone(),
         name: v.name.clone(),
@@ -338,18 +365,43 @@ fn branch_name(r: &str) -> &str {
     }
 }
 
-fn work(v: &ThreadView) -> (WorkState, String) {
-    let Some(git) = &v.git else {
+fn work(v: &ThreadView, own: Option<&OwnBranch>) -> (WorkState, String) {
+    if v.git.is_none() && own.is_none() {
         return (WorkState::Unknown, "twr can't tell what it changed".into());
+    }
+    // What its checkout is on. (Without a base there is nothing to say of its commits: a thread
+    // in the repository's own checkout, or one whose base could not be read. A parked thread's
+    // is from before it was parked.)
+    let git = v.git.as_ref();
+    let here = git
+        .filter(|_| own.is_none() || !v.parked)
+        .and_then(|g| g.base.as_deref().map(branch_name).zip(g.base_ahead));
+    // Its own branch, wherever its checkout is.
+    let branch = own.and_then(|o| {
+        let base = o.base.as_deref().map(branch_name)?;
+        Some((base, o.ahead_in(v)?, o))
+    });
+    let unsure = own.is_some() && branch.is_none();
+    let on = |b: &str, n: u64| format!("{}, not on {b} yet", count(n, "commit"));
+    let ahead = match (here, branch) {
+        (Some((b, n)), _) if n > 0 => Some(on(b, n)),
+        (_, Some((b, n, o))) if n > 0 => {
+            let at = git.filter(|_| !v.parked).and_then(|g| g.branch.as_ref());
+            Some(if v.parked || at == Some(&o.branch) {
+                on(b, n)
+            } else {
+                format!("{} on {}, not on {b} yet", count(n, "commit"), o.branch)
+            })
+        }
+        _ => None,
     };
-    // (Without a base there is nothing to say of its commits: a thread in the repository's own
-    // checkout, or one whose base could not be read.)
-    let base = git.base.as_deref().map(branch_name).zip(git.base_ahead);
-    let ahead = base
-        .filter(|(_, n)| *n > 0)
-        .map(|(b, n)| format!("{}, not on {b} yet", count(n, "commit")));
-    if git.dirty_files > 0 {
-        let files = count(git.dirty_files, "uncommitted file");
+    let base = here.or(branch.map(|(b, n, _)| (b, n)));
+    let dirty = own
+        .and_then(|o| o.dirty_files)
+        .or(git.map(|g| g.dirty_files))
+        .unwrap_or(0);
+    if dirty > 0 {
+        let files = count(dirty, "uncommitted file");
         return (
             WorkState::Uncommitted,
             match ahead {
@@ -360,6 +412,15 @@ fn work(v: &ThreadView) -> (WorkState, String) {
     }
     if let Some(a) = ahead {
         return (WorkState::Committed, a);
+    }
+    if unsure {
+        let base = own
+            .and_then(|o| o.base.as_deref())
+            .map_or("the base branch", branch_name);
+        return (
+            WorkState::Unknown,
+            format!("twr can't tell whether its commits are on {base}"),
+        );
     }
     // (Asked last: a thread that landed and committed more since has that left to land.)
     if let Some(l) = &v.landed {
@@ -528,7 +589,7 @@ mod tests {
             ..Default::default()
         };
         let of = |g| {
-            let f = fact(&with_git(g), false);
+            let f = fact(&with_git(g), None, false);
             (f.state, f.detail)
         };
         assert_eq!(
@@ -551,12 +612,72 @@ mod tests {
         );
         assert_eq!(of(git(0, None)).0, WorkState::Unknown);
         assert_eq!(
-            fact(&ThreadView::new("t1"), false).state,
+            fact(&ThreadView::new("t1"), None, false).state,
             WorkState::Unknown
         );
-        assert!(fact(&with_git(git(1, None)), true)
+        assert!(fact(&with_git(git(1, None)), None, true)
             .detail
             .ends_with("(the thread was deleted)"));
+    }
+
+    /// The branch decides, wherever the checkout is; what is not known of it is said, a landing
+    /// from before included.
+    #[test]
+    fn a_threads_own_branch_is_what_counts() {
+        let own = |ahead, dirty_files| OwnBranch {
+            branch: "twr/api".into(),
+            base: Some("refs/heads/main".into()),
+            ahead,
+            dirty_files,
+        };
+        let on = |branch: Option<&str>, base_ahead: Option<u64>| GitSnapshot {
+            branch: branch.map(str::to_string),
+            base: base_ahead.map(|_| "refs/heads/main".to_string()),
+            base_ahead,
+            ..Default::default()
+        };
+        let of = |v: &ThreadView, own: &OwnBranch| {
+            let f = fact(v, Some(own), false);
+            (f.state, f.detail)
+        };
+        let detached = with_git(on(None, Some(0)));
+        let left = "1 commit on twr/api, not on main yet".to_string();
+        assert_eq!(
+            of(&detached, &own(Some(1), None)),
+            (WorkState::Committed, left)
+        );
+        assert_eq!(
+            of(&detached, &own(Some(0), None)).0,
+            WorkState::NoChanges,
+            "work elsewhere that main has"
+        );
+        // A checkout of the branch says it too, where the branch could not be asked for.
+        let there = with_git(on(Some("twr/api"), Some(0)));
+        assert_eq!(of(&there, &own(None, None)).0, WorkState::NoChanges);
+
+        let unsure = "twr can't tell whether its commits are on main".to_string();
+        let mut landed = with_git(on(Some("twr/api"), None));
+        landed.landed = Some(crate::reduce::Landed::default());
+        for v in [&detached, &landed] {
+            assert_eq!(
+                of(v, &own(None, None)),
+                (WorkState::Unknown, unsure.clone())
+            );
+        }
+
+        // Parked: its last snapshot is old, or there never was one.
+        let mut parked = there.clone();
+        parked.parked = true;
+        assert_eq!(of(&parked, &own(None, Some(0))).0, WorkState::Unknown);
+        parked.git = None;
+        assert_eq!(
+            of(&parked, &own(Some(2), Some(0))),
+            (WorkState::Committed, "2 commits, not on main yet".into())
+        );
+        assert_eq!(
+            of(&parked, &own(Some(0), Some(1))),
+            (WorkState::Uncommitted, "1 uncommitted file".into())
+        );
     }
 
     #[test]

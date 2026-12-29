@@ -468,6 +468,14 @@ impl Core {
         Some((view.box_name.as_str(), Path::new(view.worktree.as_deref()?)))
     }
 
+    /// The branch of thread `thread`'s own worktree, when the hub manages one.
+    pub(super) fn own_branch(&self, thread: &str) -> Option<&str> {
+        match &self.rt.get(thread)?.workspace {
+            Workspace::Worktree { branch, .. } => Some(branch),
+            _ => None,
+        }
+    }
+
     /// The name of the thread whose hub-managed worktree on box `box_name` is `dir` or
     /// contains it. twr's worktrees belong to their thread: another thread working in one
     /// would lose its directory when that thread is parked (the worktree removed). On the

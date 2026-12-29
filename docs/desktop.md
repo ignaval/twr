@@ -356,7 +356,9 @@ Approval cards render requests literally, including command punctuation and path
 answer names the exact displayed request revision. Requests with unavailable full payloads
 cannot be answered from a preview. As in the TUI, a request's buttons and number keys answer
 only once its options have been on screen for 600 ms: from when the card appears, scrolls
-into view or the window is shown again, and from zero for a request raised again. Until then
+into view or the window is shown again, and from zero for a request raised again. Answers
+too many to show at once (long ones on a phone with its keyboard up) count each by itself, as
+they scroll into view. Until then
 they show dimmed and a click or key does nothing, so the second click of a double click, or a
 key pressed as one card replaces another, can't answer the request that slid into place.
 A delete card, headed **Confirm deletion**, says it in short: the question (**Delete 5

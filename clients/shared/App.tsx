@@ -1130,6 +1130,10 @@ export default function App({
       setDestination(undefined);
       setNeedsYou(false);
       setSelected(undefined);
+      // What a dialog asks about is the workspace's it opened over: confirmed here, it would
+      // act on this one's (a request's id, `r1`, is in both).
+      setConfirmation(undefined);
+      setLandRefused(undefined);
       setEvents([]);
       setInfo(undefined);
       setQueued([]);
