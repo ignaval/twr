@@ -1045,7 +1045,7 @@ hub tests' scripted ACP agent, beside a preset with no review mode and one whose
 `default`): the pickers of the setup card, Settings › Loops and a project's editor, the
 card's warning, a loop on it to its end, and the preset removed from the config. With `TWR_LOOPS_SHOTS=<dir>` it also saves each
 step in both themes, at the default size and the minimum width, with its accessibility tree.
-`TWR_LOOPS_WINDOW=<width>x<height>` runs it in a window of that size, such as a CI runner's
+`TWR_LOOPS_WINDOW=<width>x<height>` (`TWR_LAND_WINDOW` for the landing suite) runs it in a window of that size, such as a CI runner's
 `1024x674`, where the requests in the conversation scroll in their own area and the script
 scrolls to their buttons as a person would. It runs against the debug build only. Debug
 fixtures use the existing debug-only user token inside their own private `TWR_HOME`; release

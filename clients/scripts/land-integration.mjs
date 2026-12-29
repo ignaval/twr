@@ -3,7 +3,8 @@
 // card the hub raises shows what would land, nothing moves before the answer, `main` holds
 // the commit after it, and work that conflicts by then is refused and goes to the thread.
 //
-// `TWR_LAND_SHOTS=<dir>` also saves the window at each step.
+// `TWR_LAND_SHOTS=<dir>` also saves the window at each step. `TWR_LAND_WINDOW=<width>x<height>`
+// runs it in a window of that content size (a CI runner's screen makes one of about 1024x674).
 import { floatTestWindow } from "./hyprland-window.mjs";
 import { stopFixture } from "./fixture-cleanup.mjs";
 import { _electron as electron, expect } from "@playwright/test";
@@ -31,6 +32,9 @@ const shots = process.env.TWR_LAND_SHOTS
   ? resolve(process.env.TWR_LAND_SHOTS)
   : undefined;
 if (shots) mkdirSync(shots, { recursive: true });
+const windowSize = process.env.TWR_LAND_WINDOW?.match(/^(\d+)x(\d+)$/);
+if (process.env.TWR_LAND_WINDOW && !windowSize)
+  throw new Error("TWR_LAND_WINDOW is <width>x<height>, such as 1024x674");
 
 const home = realpathSync(mkdtempSync(join(tmpdir(), "twr-land-")));
 const repo = join(home, "repo");
@@ -151,6 +155,12 @@ try {
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
     .waitFor({ state: "attached", timeout: 30000 });
+  if (windowSize)
+    await application.evaluate(
+      ({ BrowserWindow }, [width, height]) =>
+        BrowserWindow.getAllWindows()[0].setContentSize(width, height),
+      windowSize.slice(1).map(Number),
+    );
   const shot = async (name) => {
     if (shots) await page.screenshot({ path: join(shots, `${name}.png`) });
   };
@@ -162,12 +172,21 @@ try {
     .filter({ hasText: "api" })
     .locator(".thread-card-title")
     .click();
-  await page
-    .getByRole("button", { name: "Show thread details", exact: true })
-    .click();
-  await inspector.waitFor();
-  const ask = () =>
-    inspector.getByRole("button", { name: "Land on main…" }).first().click();
+  // In a narrow window they lie over the conversation, and close for the card to show.
+  const details = async () => {
+    if (!(await inspector.isVisible()))
+      await page
+        .getByRole("button", { name: "Show thread details", exact: true })
+        .click({ timeout: 5000 });
+    await inspector.waitFor();
+  };
+  const ask = async () => {
+    await details();
+    await inspector
+      .getByRole("button", { name: "Land on main…" })
+      .first()
+      .click({ timeout: 10000 });
+  };
   const card = page
     .locator(".attention-card")
     .filter({ hasText: "Land api on main?" })
@@ -196,6 +215,7 @@ try {
   await card.waitFor();
   await answer(/Land$/);
   await until(() => main() === work, "main never got the commit");
+  await details();
   await expect(inspector).toContainText("landed on main");
   await shot("2-landed");
   assert.equal(
