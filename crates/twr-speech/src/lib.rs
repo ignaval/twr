@@ -9,6 +9,8 @@
 //!   [`engine::from_config`] picks the one `[speech] engine` names (`auto`: `say` on macOS,
 //!   `spd-say` on Linux), [`engine::engine_available`] says whether there is one, and
 //!   [`engine::FakeEngine`] makes none (tests).
+//! - [`guard`]: `twr speech guard`, the parent of each engine program, which stops it (its
+//!   process group) when told to, or when its speaker is gone, and says whether it is gone.
 //! - [`neural`]: twr's own voices (`<model>/<voice>`, `twr_neural`) and the `auto` engine
 //!   that sends each chunk to them or to the system's engine by its voice.
 //! - [`player`]: the queue and what is being said ([`player::Machine`], pure), and the driver
@@ -27,6 +29,7 @@
 //! command line.
 
 pub mod engine;
+pub mod guard;
 pub mod link;
 #[cfg(feature = "neural")]
 pub mod neural;
@@ -40,7 +43,7 @@ mod test_support;
 pub use engine::{engine_available, from_config, Engine, Prefs};
 pub use link::{LinkSpec, SshSpec, Workspaces};
 pub use speaker::{
-    config_voices, raw_mode, run, tty_keys, Key, KeyInput, Reporter, SpeakerOpts, StateObserver,
-    Voices, VoicesSource,
+    config_voices, raw_mode, run, run_with, tty_keys, AttachedHook, DetachedHook, Hooks, Key,
+    KeyInput, Reporter, SpeakerOpts, StateObserver, Voices, VoicesSource,
 };
 pub use state::StateStore;

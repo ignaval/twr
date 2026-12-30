@@ -330,6 +330,8 @@ fn permission_deny() {
         ext(&a.ext, "claude")["blocked_path"],
         "/tmp/sandbox-claude/denied.txt"
     );
+    // Outside the folders the session may touch: never confirmed by voice.
+    assert_eq!(ext(&a.ext, "claude")["spoken"]["blocked"], true);
     let res = r.results()[0];
     assert!(!res.ok);
     assert_eq!(res.output_summary, "Host denied: not allowed in this test");

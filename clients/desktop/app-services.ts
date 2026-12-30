@@ -19,6 +19,7 @@ import {
   diagnosticsReport,
 } from "./diagnostics";
 import { Notifier, type Post } from "./notifier";
+import { ReadyGate } from "./ready-gate";
 import { AppTray, statusNotifierAvailable } from "./tray";
 import { attentionSummarySchema } from "./validation";
 import { WORKSPACE_REFRESH_MS } from "../shared/workspaceTree";
@@ -78,6 +79,10 @@ export class AppServices {
   private timer?: ReturnType<typeof setInterval>;
   private poll?: ReturnType<typeof setInterval>;
   private autostartFile = autostartPath(process.env, homedir());
+  /** Events only the page acts on, held until it has connected (`app-ready`). */
+  private pageEvents = new ReadyGate<DesktopEvent>((event) =>
+    this.host.emit(event),
+  );
   constructor(
     private readonly host: AppServiceHost,
     logDirectory: string,
@@ -89,9 +94,20 @@ export class AppServices {
         : resolve(__dirname, "../packaging/tray"),
       {
         open: () => host.showWindow(),
-        newThread: () => {
+        startHandsFree: () => {
           host.showWindow();
-          host.emit({ type: "menu-new" });
+          // A window opened just now has no page listening yet: it waits for one.
+          this.pageEvents.post(
+            { type: "menu-hands-free" },
+            (held) => held.type === "menu-hands-free",
+          );
+        },
+        catchUp: () => {
+          host.showWindow();
+          this.pageEvents.post(
+            { type: "menu-catch-up" },
+            (held) => held.type === "menu-catch-up",
+          );
         },
         openAttention: (thread, workspace) => {
           host.showWindow();
@@ -314,6 +330,12 @@ export class AppServices {
     } else this.tray.hide();
   }
 
+  /** The page is gone or loads again (a new window, a reload, a crash): what is meant for it
+   * waits until it says it is ready. */
+  pageGone() {
+    this.pageEvents.reset();
+  }
+
   setAttention(summary: AttentionSummary) {
     this.tray.setAttention(summary);
     this.notifier.update(summary);
@@ -529,6 +551,8 @@ export class AppServices {
       const error = await shell.openPath(this.log.directory);
       if (error) throw new Error(error);
     });
+    // The page connected its workspace: it acts on what waited for it.
+    listen("app-ready", () => this.pageEvents.open());
     listen("app-attention", (summary) =>
       this.setAttention(attentionSummarySchema.parse(summary)),
     );

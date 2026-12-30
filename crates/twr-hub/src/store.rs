@@ -105,8 +105,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{params, Connection, OptionalExtension, Row};
-use twr_core::blob::{blob_ref, BlobStore};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use twr_core::blob::{blob_ref, has_capped, hydrate_with, BlobStore};
 use twr_core::event::{AttentionReason, DecisionSite, EventBody, Grade, TurnFrom};
 use twr_core::{Event, Source};
 
@@ -368,6 +368,164 @@ pub fn connect_as_is(path: &Path) -> anyhow::Result<Connection> {
     Ok(conn)
 }
 
+// The predicate must match TURN_HAS_PHASE exactly for SQLite to use the partial index.
+macro_rules! codex_phase_row {
+    () => {
+        "kind = 'agent.text' AND CASE WHEN json_valid(data)
+            THEN json_type(data, '$.ext.codex.phase') != 'null' END"
+    };
+}
+
+pub(crate) const PHASE_INDEX: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS events_codex_phase_turn ON events (thread, turn) WHERE ",
+    codex_phase_row!(),
+    ";"
+);
+
+// Keep the index expressions identical to the item-final page predicate.
+macro_rules! codex_item_key {
+    () => {
+        "CASE WHEN json_valid(data) THEN json_extract(data, '$.ext.codex.item') END"
+    };
+}
+
+macro_rules! final_text_row {
+    () => {
+        "kind = 'agent.text' AND CASE WHEN json_valid(data)
+            THEN json_extract(data, '$.final') = 1 END"
+    };
+}
+
+pub(crate) const ITEM_FINAL_INDEX: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS events_item_final ON events (thread, turn, ",
+    codex_item_key!(),
+    ", seq) WHERE ",
+    final_text_row!(),
+    ";"
+);
+
+pub(crate) fn build_item_final_index(path: &Path) -> anyhow::Result<()> {
+    build_optional_index(
+        path,
+        "events_item_final",
+        ITEM_FINAL_INDEX,
+        None,
+        INDEX_BUILD_BUDGET,
+    )
+}
+
+const INDEX_BUILD_BUDGET: Duration = Duration::from_secs(1);
+const INDEX_BUILD_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Builds the optional phase index on a separate connection once the hub is serving.
+pub(crate) fn build_phase_index(path: &Path) -> anyhow::Result<()> {
+    build_optional_index(
+        path,
+        "events_codex_phase_turn",
+        PHASE_INDEX,
+        Some(codex_phase_row!()),
+        INDEX_BUILD_BUDGET,
+    )
+}
+
+pub(crate) const KIND_TURN_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS events_kind_turn ON events(kind, thread, turn);";
+
+pub(crate) fn build_archive_kind_turn_index(path: &Path) -> anyhow::Result<()> {
+    build_optional_index(
+        path,
+        "events_kind_turn",
+        KIND_TURN_INDEX,
+        None,
+        INDEX_BUILD_BUDGET,
+    )
+}
+
+/// Retry transient SQLite contention here, where builds already run off the serving path.
+fn build_optional_index(
+    path: &Path,
+    name: &str,
+    create: &str,
+    predicate: Option<&str>,
+    budget: Duration,
+) -> anyhow::Result<()> {
+    for delay in [50, 100, 200, 400] {
+        let result = try_build_optional_index(path, name, create, predicate, budget);
+        if !matches!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<rusqlite::Error>())
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ) {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+    }
+    try_build_optional_index(path, name, create, predicate, budget)
+}
+
+/// The writer lock is held for a bounded build. Persist a backoff only when the
+/// progress handler interrupts the build for exceeding that budget.
+fn try_build_optional_index(
+    path: &Path,
+    name: &str,
+    create: &str,
+    predicate: Option<&str>,
+    budget: Duration,
+) -> anyhow::Result<()> {
+    let mut conn = connect_as_is(path)?;
+    conn.busy_timeout(Duration::from_millis(100))?;
+    let old: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if old
+        .as_ref()
+        .is_some_and(|sql| predicate.is_none_or(|predicate| sql.contains(predicate)))
+    {
+        return Ok(());
+    }
+    let mut marker = path.as_os_str().to_os_string();
+    marker.push(format!(".{name}.retry"));
+    let marker = std::path::PathBuf::from(marker);
+    if std::fs::metadata(&marker)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < INDEX_BUILD_RETRY)
+    {
+        return Ok(());
+    }
+
+    let until = std::time::Instant::now() + budget;
+    conn.progress_handler(1000, Some(move || std::time::Instant::now() >= until))?;
+    let result = (|| -> rusqlite::Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if old.is_some() {
+            // Keep the old index intact if the replacement is interrupted.
+            tx.execute_batch(&format!("DROP INDEX IF EXISTS {name};"))?;
+        }
+        tx.execute_batch(create)?;
+        tx.commit()
+    })();
+
+    if let Err(error) = result {
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+            if let Err(marker_error) = std::fs::File::create(&marker) {
+                tracing::debug!(%marker_error, path = %marker.display(), "could not record index build backoff");
+            }
+        }
+        return Err(error.into());
+    }
+    let _ = std::fs::remove_file(marker);
+    Ok(())
+}
+
 /// Creates or checks the schema.
 fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
     let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -391,14 +549,18 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
             |r| r.get(0),
         )?;
         if old || !checkpoints {
-            conn.execute_batch(&format!("BEGIN; {SCHEMA_9} {SCHEMA_9_PRUNE} COMMIT;"))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(&format!("{SCHEMA_9} {SCHEMA_9_PRUNE}"))?;
+            tx.commit()?;
         }
         conn.execute_batch(RUNNER_BOXES)?;
         return Ok(());
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if version == 0 {
         tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(PHASE_INDEX)?;
+        tx.execute_batch(ITEM_FINAL_INDEX)?;
     }
     // 1 → 2: `pending_prompts.said_after`. Rows queued before it stay NULL: their turns carry
     // no `said_after`, so the relay guard refuses to relay in them (fail-closed).
@@ -706,7 +868,9 @@ impl Store {
     /// database whose account data was recorded before the fence (the hub's replay finds it,
     /// [`account_dependent`]). Appends raise it themselves.
     pub fn fence_accounts(&mut self) -> anyhow::Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         fence_accounts(&tx)?;
         tx.commit()?;
         Ok(())
@@ -791,7 +955,10 @@ impl Store {
         batch: AppendBatch<'_>,
         data: &[String],
     ) -> anyhow::Result<BatchCommit> {
-        let tx = conn.transaction()?;
+        // Take the WAL writer lock before reading (the account fence or control head).
+        // A background index commit can invalidate a deferred transaction's snapshot,
+        // and SQLite cannot wait out SQLITE_BUSY_SNAPSHOT.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Every statement here runs on most commits: prepared once per connection.
         let exec = |sql: &str, p: &[&dyn rusqlite::ToSql]| tx.prepare_cached(sql)?.execute(p);
         for (r, bytes) in batch.blobs {
@@ -1154,7 +1321,9 @@ impl Store {
     /// Forgets the watermarks of `keys` (`(box, thread)`), in one transaction. Returns how
     /// many there were.
     pub fn forget_runner_acks_of(&mut self, keys: &[(String, String)]) -> anyhow::Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut n = 0;
         {
             let mut st = tx.prepare("DELETE FROM runner_acks WHERE box = ?1 AND thread = ?2")?;
@@ -1225,7 +1394,9 @@ impl Store {
     /// generation `generation` with `forgotten` set, in one transaction (see the module docs).
     /// Returns how many watermarks there were.
     pub fn forget_runner_box(&mut self, box_name: &str, generation: &str) -> anyhow::Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = tx.execute("DELETE FROM runner_acks WHERE box = ?1", [box_name])?;
         tx.execute(
             "INSERT INTO runner_boxes (box, generation, forgotten) VALUES (?1, ?2, 1)
@@ -1854,7 +2025,10 @@ pub(crate) fn write_line(
 
 /// Semantic transcript rows. Hidden streaming text never consumes a page slot. Thinking is
 /// in (one row per block, logged only with `[threads] thinking`): clients show it on request,
-/// and `read_transcript` (twr-mcp) skips it.
+/// and `read_transcript` (twr-mcp) skips it. So are a turn's `turn.withdrawn` and
+/// `turn.interrupted` (small control rows): a client that rebuilds a turn from its transcript
+/// (a gap in its live stream) learns from them that the turn's message was taken back or cut
+/// short, as the live stream told the others.
 pub fn read_transcript_events(
     conn: &Connection,
     thread: &str,
@@ -1864,7 +2038,8 @@ pub fn read_transcript_events(
 ) -> anyhow::Result<Vec<Event>> {
     let mut st = conn.prepare_cached(&format!(
         "SELECT {EVENT_COLS} FROM events WHERE thread = ?1 AND seq > ?2 AND seq < ?3
-         AND (kind IN ('turn.started', 'turn.ended', 'agent.thinking', 'agent.tool_call',
+         AND (kind IN ('turn.started', 'turn.ended', 'turn.withdrawn', 'turn.interrupted',
+              'agent.thinking', 'agent.tool_call',
               'agent.tool_result',
               'attention.raised', 'attention.resolved', 'attention.annotated', 'report.ready',
               'thread.stopped', 'thread.crashed', 'thread.mode_changed', 'thread.model_changed',
@@ -2200,7 +2375,7 @@ pub fn checkpoint_state(conn: &Connection, id: i64) -> anyhow::Result<Option<Vec
 /// [`CHECKPOINT_BUILDS_KEPT`] builds whose newest checkpoint is newest, in one transaction.
 /// Returns its id.
 pub fn insert_checkpoint(conn: &Connection, c: &NewCheckpoint<'_>) -> anyhow::Result<i64> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO checkpoints
              (format, build, config, gseq, last_event, created, checksum, state)
@@ -2550,12 +2725,24 @@ const FIRST_OF_KIND: &str = concat!(
      WHERE kind = ?1 AND thread = ?2 ORDER BY +seq LIMIT 1)"
 );
 
+// Match Rust's Unicode whitespace, and leave blank capped previews for hydration.
+macro_rules! candidate_agent_text {
+    () => {
+        "(trim(json_extract(data, '$.text'), char(9,10,11,12,13,32,133,160,5760,
+         8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) != ''
+         OR EXISTS (SELECT 1 FROM json_each(data, '$._capped') WHERE value = 'text'))"
+    };
+}
+
 /// [`last_final_text`] (`final` survives capping: only long strings move to blobs).
 const LAST_FINAL_TEXT: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
-     AND json_extract(data, '$.final') = 1 ORDER BY +seq DESC LIMIT 1"
+     AND json_extract(data, '$.final') = 1 AND ",
+    candidate_agent_text!(),
+    "
+     ORDER BY +seq DESC"
 );
 
 /// [`latest_final_text`]. Ordered by `turn` first, which `events_kind_turn` gives walking
@@ -2566,7 +2753,10 @@ const LATEST_FINAL_TEXT: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE kind = 'agent.text' AND thread = ?1
-     AND json_extract(data, '$.final') = 1 ORDER BY turn DESC, seq DESC LIMIT 1"
+     AND json_extract(data, '$.final') = 1 AND ",
+    candidate_agent_text!(),
+    "
+     ORDER BY turn DESC, seq DESC"
 );
 
 /// [`speakable_finals`]: the thread's events walked backwards by `seq` from `?2` (the
@@ -2578,8 +2768,64 @@ const FINALS_BEFORE: &str = concat!(
     "SELECT ",
     event_cols!(),
     " FROM events WHERE thread = ?1 AND seq < ?2 AND +kind = 'agent.text' AND turn IS NOT NULL
-     AND json_extract(data, '$.final') = 1 ORDER BY seq DESC LIMIT ?3"
+     AND json_extract(data, '$.final') = 1 AND ",
+    candidate_agent_text!(),
+    "
+     ORDER BY seq DESC LIMIT ?3"
 );
+
+/// Through `events_kind_turn` when available. Filter phase and cutoff before paging.
+const TURN_FINALS: &str = concat!(
+    "SELECT ",
+    event_cols!(),
+    " FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
+     AND seq >= ?3 AND seq <= ?4
+     AND CASE WHEN json_valid(data) THEN json_extract(data, '$.final') = 1 AND ",
+    candidate_agent_text!(),
+    " AND (NOT ?5 OR json_extract(data, '$.ext.codex.phase') = 'final_answer')
+     END ORDER BY +seq DESC LIMIT ?6"
+);
+
+macro_rules! item_finals {
+    ($index:literal, $order:literal) => {
+        concat!(
+            "SELECT ",
+            event_cols!(),
+            " FROM events ",
+            $index,
+            " WHERE thread = ?1 AND turn = ?2 AND seq >= ?3 AND seq <= ?4 AND ",
+            final_text_row!(),
+            " AND (",
+            codex_item_key!(),
+            ") = ?5 AND CASE WHEN json_valid(data) THEN ",
+            candidate_agent_text!(),
+            " AND json_extract(data, '$.ext.codex.phase') = 'final_answer'
+              END ORDER BY ",
+            $order,
+            " LIMIT ?6"
+        )
+    };
+}
+
+const ITEM_FINALS: &str = item_finals!("INDEXED BY events_item_final", "seq");
+// On a legacy store, prefer the turn's text rows over the thread's whole log.
+const ITEM_FINALS_LEGACY: &str = item_finals!("", "+seq");
+
+macro_rules! turn_has_phase_query {
+    ($index:literal) => {
+        concat!(
+            "SELECT EXISTS (SELECT 1 FROM events",
+            $index,
+            " WHERE thread = ?1 AND turn = ?2 AND ",
+            codex_phase_row!(),
+            ")"
+        )
+    };
+}
+
+const TURN_HAS_PHASE: &str = turn_has_phase_query!(" INDEXED BY events_codex_phase_turn");
+// Also works on stores and archives without the optional phase index.
+const TURN_HAS_PHASE_UNINDEXED: &str = turn_has_phase_query!("");
 
 /// [`next_final_text`].
 const NEXT_FINAL_TEXT: &str = concat!(
@@ -2683,25 +2929,46 @@ pub fn first_of_kind(conn: &Connection, thread: &str, kind: &str) -> anyhow::Res
     row.map(|r| r.into_event()).transpose()
 }
 
-/// The latest final `agent.text` of turn `turn` of `thread`, as stored (possibly capped).
+/// The latest nonblank final text of this turn. Hydrates only blank-looking previews.
 pub fn last_final_text(
     conn: &Connection,
     thread: &str,
     turn: u64,
 ) -> anyhow::Result<Option<Event>> {
-    let mut st = conn.prepare_cached(LAST_FINAL_TEXT)?;
-    let row = st
-        .query_row(params![thread, to_i64(turn)?], row_to_raw)
-        .optional()?;
-    row.map(|r| r.into_event()).transpose()
+    first_nonblank_final(conn, LAST_FINAL_TEXT, params![thread, to_i64(turn)?])
 }
 
-/// The latest final `agent.text` of `thread` in any turn (that of its newest turn that has
-/// one: turns follow the log), as stored (possibly capped).
+/// The latest nonblank final text of the thread, ordered by turn then sequence.
+/// Hydrates only blank-looking previews.
 pub fn latest_final_text(conn: &Connection, thread: &str) -> anyhow::Result<Option<Event>> {
-    let mut st = conn.prepare_cached(LATEST_FINAL_TEXT)?;
-    let row = st.query_row(params![thread], row_to_raw).optional()?;
-    row.map(|r| r.into_event()).transpose()
+    first_nonblank_final(conn, LATEST_FINAL_TEXT, params![thread])
+}
+
+fn first_nonblank_final(
+    conn: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+) -> anyhow::Result<Option<Event>> {
+    fn nonblank(ev: &Event) -> bool {
+        matches!(&ev.body, EventBody::AgentText(t) if !t.text.trim().is_empty())
+    }
+
+    let mut st = conn.prepare_cached(sql)?;
+    let rows = st.query_map(args, row_to_raw)?;
+    for row in rows {
+        let ev = row?.into_event()?;
+        if nonblank(&ev) {
+            return Ok(Some(ev));
+        }
+        match try_hydrated(conn, &ev) {
+            Ok(Some((full, _))) if nonblank(&full) => return Ok(Some(full)),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(event = %ev.id, error = %format!("{e:#}"), "cannot hydrate a capped final");
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The final `agent.text`s of `thread` in a turn, newest first, those with `seq < before_seq`
@@ -2722,6 +2989,121 @@ pub fn speakable_finals(
     rows.map(|r| r?.into_event()).collect()
 }
 
+/// Candidate finals, newest first, with phase and sequence filters applied before the limit.
+pub fn turn_final_page(
+    conn: &Connection,
+    thread: &str,
+    turn: u64,
+    seqs: std::ops::RangeInclusive<u64>,
+    answer_only: bool,
+    limit: usize,
+) -> anyhow::Result<Vec<Event>> {
+    let mut st = conn.prepare_cached(TURN_FINALS)?;
+    let rows = st.query_map(
+        params![
+            thread,
+            to_i64(turn)?,
+            to_i64(*seqs.start())?,
+            to_i64(*seqs.end())?,
+            answer_only,
+            limit as i64
+        ],
+        row_to_raw,
+    )?;
+    rows.map(|r| r?.into_event()).collect()
+}
+
+/// A tagged item's first text event at or before the cutoff, if it has one.
+pub fn item_started_by(
+    conn: &Connection,
+    thread: &str,
+    turn: u64,
+    cutoff: u64,
+    item: &str,
+) -> anyhow::Result<bool> {
+    let sql = "SELECT EXISTS (
+        SELECT 1 FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
+        AND seq <= ?3 AND CASE WHEN json_valid(data) THEN
+            json_extract(data, '$.ext.codex.item') = ?4
+            AND (json_extract(data, '$.delta') = 1 OR json_extract(data, '$.final') = 1)
+        END
+    )";
+    Ok(conn.prepare_cached(sql)?.query_row(
+        params![thread, to_i64(turn)?, to_i64(cutoff)?, item],
+        |row| row.get(0),
+    )?)
+}
+
+/// Find the latest preceding itemless final of this phase (or without a phase)
+/// and the latest itemless delta of this phase by the cutoff. Callers can
+/// compare the sequences even when they are in different databases.
+pub fn itemless_text_bounds(
+    conn: &Connection,
+    thread: &str,
+    turn: u64,
+    before: u64,
+    cutoff: u64,
+    phase: Option<&str>,
+) -> anyhow::Result<(Option<i64>, Option<i64>)> {
+    let sql = "SELECT
+        MAX(CASE WHEN json_extract(data, '$.final') = 1
+                 AND json_extract(data, '$.ext.codex.phase') IS ?5 THEN seq END),
+        MAX(CASE WHEN seq <= ?4 AND json_extract(data, '$.delta') = 1
+                 AND json_extract(data, '$.ext.codex.phase') IS ?5 THEN seq END)
+        FROM events WHERE kind = 'agent.text' AND thread = ?1 AND turn = ?2
+        AND seq < ?3 AND CASE WHEN json_valid(data) THEN
+            nullif(json_extract(data, '$.ext.codex.item'), '') IS NULL
+        END";
+    Ok(conn.prepare_cached(sql)?.query_row(
+        params![
+            thread,
+            to_i64(turn)?,
+            to_i64(before)?,
+            to_i64(cutoff)?,
+            phase
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+/// Candidate final answers for the exact item, oldest first. The caller checks blank capped
+/// previews after hydration. Older databases can use the kind/turn or thread/seq index
+/// while the item index is built.
+pub fn item_final_page(
+    conn: &Connection,
+    thread: &str,
+    turn: u64,
+    item: &str,
+    seqs: std::ops::RangeInclusive<u64>,
+    limit: usize,
+) -> anyhow::Result<Vec<Event>> {
+    let mut stmt = conn
+        .prepare_cached(ITEM_FINALS)
+        .or_else(|_| conn.prepare_cached(ITEM_FINALS_LEGACY))?;
+    let rows = stmt.query_map(
+        params![
+            thread,
+            to_i64(turn)?,
+            to_i64(*seqs.start())?,
+            to_i64(*seqs.end())?,
+            item,
+            limit as i64
+        ],
+        row_to_raw,
+    )?;
+    rows.map(|r| r?.into_event()).collect()
+}
+
+/// Whether any text of this turn, including a delta or empty final, carries a Codex phase.
+pub fn turn_has_phase(conn: &Connection, thread: &str, turn: u64) -> anyhow::Result<bool> {
+    let turn = to_i64(turn)?;
+    let query = |sql| {
+        conn.prepare_cached(sql)?
+            .query_row(params![thread, turn], |row| row.get(0))
+    };
+    Ok(query(TURN_HAS_PHASE).or_else(|_| query(TURN_HAS_PHASE_UNINDEXED))?)
+}
+
 /// The `turn.started` of turn `turn` of `thread`, as stored (possibly capped).
 pub fn turn_start(conn: &Connection, thread: &str, turn: u64) -> anyhow::Result<Option<Event>> {
     last_of_kind(conn, thread, Some(turn), "turn.started")
@@ -2729,6 +3111,7 @@ pub fn turn_start(conn: &Connection, thread: &str, turn: u64) -> anyhow::Result<
 
 /// The first final `agent.text` of turn `turn` of `thread` at or after `seq`, as stored
 /// (possibly capped): the message a streamed text from `seq` (a delta of it) became.
+/// A blank final is still the boundary of that message. The caller rejects it as unspeakable.
 pub fn next_final_text(
     conn: &Connection,
     thread: &str,
@@ -2925,6 +3308,25 @@ pub fn latest_of_kind_anywhere(
     rows.map(|r| r?.into_event()).collect()
 }
 
+/// Restore an event's capped fields from this database. Returns whether every field came
+/// back (one whose blob no longer matches its preview stays capped). Missing or unreadable
+/// blobs are errors.
+pub(crate) fn try_hydrated(conn: &Connection, ev: &Event) -> anyhow::Result<Option<(Event, bool)>> {
+    // Most events have nothing moved: told without building their `data` (a hub start asks
+    // this of every control event of the log).
+    if !ev.body.maybe_capped() {
+        return Ok(None);
+    }
+    let mut data = ev.body.data()?;
+    if !has_capped(&data) {
+        return Ok(None);
+    }
+    hydrate_with(&mut data, &mut |r: &str| get_blob(conn, r), false)?;
+    let whole = !has_capped(&data);
+    let body = EventBody::from_kind_data(ev.kind(), data)?;
+    Ok(Some((Event { body, ..ev.clone() }, whole)))
+}
+
 /// [`BlobStore`] over the hub database (its own connection).
 #[derive(Debug)]
 pub struct SqliteBlobStore {
@@ -3021,6 +3423,290 @@ mod tests {
             is_final: true,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn follow_lookups_ignore_malformed_rows_and_use_matching_final_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let archive = crate::archive::path_of(&db);
+        let store = Store::open(&db).unwrap();
+        let archived = crate::archive::open(&archive).unwrap();
+        for conn in [store.conn(), &archived] {
+            conn.execute_batch(
+                r#"INSERT INTO events (thread, seq, id, v, ts, turn, source, kind, data) VALUES
+                     ('t1',  9, 'bad',  1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text', 'malformed'),
+                     ('t1', 10, 'd1',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":"prefix","delta":true,"ext":{"codex":{"phase":"final_answer"}}}'),
+                     ('t1', 11, 'f1',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":"commentary","final":true,"ext":{"codex":{"phase":"commentary"}}}'),
+                     ('t1', 12, 'f2',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":"","final":true,"ext":{"codex":{"phase":"final_answer"}}}'),
+                     ('t1', 13, 'f3',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":"","final":true,"ext":{"codex":{"phase":null}}}'),
+                     ('t1', 14, 'd2',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":"prefix","delta":true,"ext":{"codex":{"phase":"final_answer","item":"A"}}}'),
+                     ('t1', 15, 'f4',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":" \t\u2003","final":true,"ext":{"codex":{"phase":"final_answer","item":"A"}}}'),
+                     ('t1', 16, 'f5',   1, '2026-01-01T00:00:00Z', 1, 'hub', 'agent.text',
+                        '{"text":"answer","final":true,"ext":{"codex":{"phase":"final_answer","item":"A"}}}');"#,
+            )
+            .unwrap();
+            assert!(!item_started_by(conn, "t1", 1, 13, "A").unwrap());
+            assert!(item_started_by(conn, "t1", 1, 14, "A").unwrap());
+            let bounds = |before| {
+                itemless_text_bounds(conn, "t1", 1, before, 10, Some("final_answer")).unwrap()
+            };
+            assert_eq!(bounds(12), (None, Some(10)));
+            assert_eq!(bounds(13), (Some(12), Some(10)));
+            assert_eq!(bounds(14), (Some(12), Some(10)));
+            assert!(item_final_page(conn, "t1", 1, "A", 1..=15, 10)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                item_final_page(conn, "t1", 1, "A", 1..=16, 10).unwrap()[0].seq,
+                16
+            );
+            let finals = turn_final_page(conn, "t1", 1, 1..=i64::MAX as u64, false, 10).unwrap();
+            assert_eq!(finals.iter().map(|ev| ev.seq).collect::<Vec<_>>(), [16, 11]);
+        }
+    }
+
+    #[test]
+    fn item_final_pages_seek_the_item_in_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let store = Store::open(&db).unwrap();
+        let conn = store.conn();
+        let mut plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {ITEM_FINALS}"))
+            .unwrap();
+        let lines: Vec<String> = plan
+            .query_map(params!["t1", 2, 1, 100, "A", 64], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            lines.iter().any(
+                |line| line.contains("SEARCH events USING INDEX events_item_final")
+                    && line.contains("<expr>=?")
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn phase_lookup_tolerates_malformed_json_with_or_without_an_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let archive = crate::archive::path_of(&db);
+        let store = Store::open(&db).unwrap();
+        let archived = crate::archive::open(&archive).unwrap();
+        for conn in [store.conn(), &archived] {
+            conn.execute_batch(
+                r#"DROP INDEX IF EXISTS events_codex_phase_turn;
+                   INSERT INTO events (thread, seq, id, v, ts, turn, source, kind, data) VALUES
+                     ('t1', 1, 'bad', 1, '', 1, '', 'agent.text', 'malformed'),
+                     ('t1', 2, 'phased', 1, '', 2, '', 'agent.text',
+                        '{"text":"","ext":{"codex":{"phase":"final_answer"}}}'),
+                     ('t1', 3, 'phase-null', 1, '', 3, '', 'agent.text',
+                        '{"ext":{"codex":{"phase":null}}}'),
+                     ('t1', 4, 'phase-missing', 1, '', 4, '', 'agent.text', '{}');"#,
+            )
+            .unwrap();
+        }
+        drop(store);
+        drop(archived);
+
+        // Even after reopening, migration and archive reads leave the optional
+        // index deferred, and phase queries can use the kind/thread/turn index.
+        let store = Store::open(&db).unwrap();
+        assert!(crate::archive::open(&archive).is_ok());
+        let archived = crate::archive::open_reader(&archive).unwrap();
+        for (path, conn) in [(&db, store.conn()), (&archive, &archived)] {
+            assert!(conn.prepare(TURN_HAS_PHASE).is_err());
+            let assert_phases = || {
+                for turn in 1..=4 {
+                    assert_eq!(turn_has_phase(conn, "t1", turn).unwrap(), turn == 2);
+                }
+            };
+            assert_phases();
+            conn.execute_batch(
+                "CREATE INDEX events_codex_phase_turn ON events (thread)
+                 WHERE kind = 'turn.started';",
+            )
+            .unwrap();
+            assert!(conn.prepare(TURN_HAS_PHASE).is_err());
+            assert_phases();
+            build_phase_index(path).unwrap();
+            // A reader can still have the old schema cached until it steps a query.
+            assert_phases();
+            assert!(conn.prepare(TURN_HAS_PHASE).is_ok());
+        }
+    }
+
+    #[test]
+    fn optional_index_retries_a_busy_writer_without_persistent_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let store = Store::open(&db).unwrap();
+        let conn = store.conn();
+        conn.execute_batch("DROP INDEX IF EXISTS events_kind_turn; BEGIN IMMEDIATE")
+            .unwrap();
+        let marker = dir.path().join("twr.db.events_kind_turn.retry");
+        let error = try_build_optional_index(
+            &db,
+            "events_kind_turn",
+            KIND_TURN_INDEX,
+            None,
+            INDEX_BUILD_BUDGET,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .unwrap()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(!marker.exists());
+        let result = std::thread::scope(|scope| {
+            let build = scope.spawn(|| build_archive_kind_turn_index(&db));
+            std::thread::sleep(Duration::from_millis(175));
+            conn.execute_batch("ROLLBACK").unwrap();
+            build.join().unwrap()
+        });
+        result.unwrap();
+        assert!(!marker.exists());
+        assert_eq!(
+            conn.query_row(
+                "SELECT name FROM sqlite_schema WHERE name = 'events_kind_turn'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "events_kind_turn"
+        );
+    }
+
+    #[test]
+    fn optional_index_cannot_commit_during_an_account_append() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use twr_core::event::AccountRemoved;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let mut store = Store::open(&db).unwrap();
+        store.fence_accounts().unwrap();
+        store
+            .conn()
+            .execute_batch("DROP INDEX IF EXISTS events_codex_phase_turn")
+            .unwrap();
+
+        let (send, received) = std::sync::mpsc::channel();
+        let mut send = Some(send);
+        let build_path = db.clone();
+        store
+            .conn
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                // The account fence has already read user_version when this INSERT
+                // is prepared. Force the index build into the gap before it runs.
+                let AuthAction::Insert {
+                    table_name: "events",
+                } = ctx.action
+                else {
+                    return Authorization::Allow;
+                };
+                if let Some(send) = send.take() {
+                    send.send(try_build_optional_index(
+                        &build_path,
+                        "events_codex_phase_turn",
+                        PHASE_INDEX,
+                        Some(codex_phase_row!()),
+                        INDEX_BUILD_BUDGET,
+                    ))
+                    .unwrap();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let removed = ev(
+            "hub",
+            1,
+            EventBody::AccountRemoved(AccountRemoved {
+                runtime: "codex".into(),
+                account: "home".into(),
+                native: true,
+                ..Default::default()
+            }),
+        );
+        store.append(&removed, true, Default::default()).unwrap();
+        let error = received.try_recv().unwrap().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::DatabaseBusy
+        ));
+        build_phase_index(&db).unwrap();
+        assert!(connect_as_is(&db).unwrap().prepare(TURN_HAS_PHASE).is_ok());
+    }
+
+    #[test]
+    fn interrupted_index_replacement_keeps_the_old_index_and_backs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("twr.db");
+        let store = Store::open(&db).unwrap();
+        let conn = store.conn();
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS events_codex_phase_turn;
+             CREATE INDEX events_codex_phase_turn ON events (thread) WHERE kind = 'turn.started';
+             WITH RECURSIVE rows(seq) AS (
+                 SELECT 1 UNION ALL SELECT seq + 1 FROM rows WHERE seq < 1000
+             ) INSERT INTO events (thread, seq, id, v, ts, turn, source, kind, data)
+                 SELECT 't1', seq, seq, 1, '', 1, '', 'agent.text',
+                        '{\"ext\":{\"codex\":{\"phase\":\"final_answer\"}}}' FROM rows;",
+        )
+        .unwrap();
+        let name = "events_codex_phase_turn";
+        let error = build_optional_index(
+            &db,
+            name,
+            PHASE_INDEX,
+            Some(codex_phase_row!()),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::OperationInterrupted
+        ));
+        let index_sql = || {
+            conn.query_row::<String, _, _>(
+                "SELECT sql FROM sqlite_schema WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(index_sql().contains("kind = 'turn.started'"));
+        assert!(turn_has_phase(conn, "t1", 1).unwrap());
+
+        let marker = dir.path().join(format!("twr.db.{name}.retry"));
+        assert!(marker.exists());
+        build_phase_index(&db).unwrap();
+        assert!(index_sql().contains("kind = 'turn.started'"));
+
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - INDEX_BUILD_RETRY - Duration::from_secs(1))
+            .unwrap();
+        build_phase_index(&db).unwrap();
+        assert!(index_sql().contains(codex_phase_row!()));
+        assert!(!marker.exists());
     }
 
     /// The lines a replay writes, with their `data` as stored, read back as exactly the items
@@ -3241,6 +3927,43 @@ mod tests {
         );
     }
 
+    /// A transcript page holds a turn's `turn.withdrawn` and `turn.interrupted`: a client that
+    /// rebuilds the turn from it (a gap in its live stream) sees its message taken back, or
+    /// the turn cut short for the next one, where they came.
+    #[test]
+    fn transcript_reads_a_withdrawn_or_interrupted_turn() {
+        use twr_core::event::{TurnInterrupted, TurnWithdrawn};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("twr.db")).unwrap();
+        let reply = ev("t", 1, text("partial answer"));
+        let withdrawn = ev(
+            "t",
+            2,
+            EventBody::TurnWithdrawn(TurnWithdrawn {
+                msg_ref: 7,
+                turn: 1,
+                ..Default::default()
+            }),
+        );
+        let interrupted = ev(
+            "t",
+            3,
+            EventBody::TurnInterrupted(TurnInterrupted {
+                msg_ref: 8,
+                turn: 1,
+                ..Default::default()
+            }),
+        );
+        for event in [&reply, &withdrawn, &interrupted] {
+            store.append(event, false, AppendExtras::default()).unwrap();
+        }
+        let read = read_transcript_events(store.conn(), "t", 0, i64::MAX as u64, 10).unwrap();
+        assert_eq!(
+            read.iter().map(|e| e.kind()).collect::<Vec<_>>(),
+            ["agent.text", "turn.withdrawn", "turn.interrupted"]
+        );
+    }
+
     /// A transcript page holds the thinking and final texts, never the streamed deltas.
     #[test]
     fn transcript_reads_thinking_but_not_deltas() {
@@ -3301,6 +4024,9 @@ mod tests {
             at("t1", 6, 3, started()),
             at("t1", 7, 3, text("three")),
             at("t1", 8, 3, text("three, again")),
+            at("t1", 9, 3, text("")),
+            at("t1", 10, 3, text(" \t\n\u{2003}")),
+            at("t1", 11, 4, text(" \t\n\u{a0}")),
         ];
         for e in &log {
             s.append(e, false, AppendExtras::default()).unwrap();
@@ -3318,17 +4044,23 @@ mod tests {
         assert_eq!(seq(last_final_text(c, "t1", 1).unwrap()), Some(2));
         assert_eq!(seq(last_final_text(c, "t1", 2).unwrap()), None);
         assert_eq!(seq(last_final_text(c, "t1", 3).unwrap()), Some(8));
+        assert_eq!(seq(last_final_text(c, "t1", 4).unwrap()), None);
         assert_eq!(seq(latest_final_text(c, "t1").unwrap()), Some(8));
+        assert_eq!(
+            seqs(turn_final_page(c, "t1", 3, 1..=i64::MAX as u64, false, 9).unwrap()),
+            [8, 7]
+        );
+        assert_eq!(seqs(speakable_finals(c, "t1", None, 9).unwrap()), [8, 7, 2]);
         assert_eq!(seq(latest_final_text(c, "t2").unwrap()), Some(1));
         assert_eq!(seq(latest_final_text(c, "t3").unwrap()), None);
         assert_eq!(seqs(latest_of_kind(c, "t1", kind, 2).unwrap()), [6, 4]);
         assert_eq!(
             seqs(latest_of_kind(c, "t1", "agent.text", 9).unwrap()),
-            [8, 7, 5, 3, 2]
+            [11, 10, 9, 8, 7, 5, 3, 2]
         );
         assert_eq!(seqs_of_kind(c, "t1", kind).unwrap(), [6, 4, 1]);
         assert_eq!(event_at(c, "t1", 7).unwrap(), Some(log[7].clone()));
-        assert_eq!(event_at(c, "t1", 9).unwrap(), None);
+        assert_eq!(event_at(c, "t1", 12).unwrap(), None);
     }
 
     /// `decision.made` items, newest first, before a control position, at most so many; read
@@ -3425,7 +4157,13 @@ mod tests {
                 plan.contains("USING INDEX events_kind_turn (kind=? AND thread=?"),
                 "{sql}:\n{plan}"
             );
-            assert!(!plan.contains("SCAN "), "{sql}:\n{plan}");
+            assert!(
+                !plan
+                    .lines()
+                    .any(|line| line.starts_with("SCAN ")
+                        && !line.contains("json_each VIRTUAL TABLE")),
+                "{sql}:\n{plan}"
+            );
             assert!(!plan.contains("(thread=?)"), "{sql}:\n{plan}");
             // The latest reply in any turn is read off the index's turn order: only the
             // texts of the newest turns are read and sorted (by `seq`, within a turn), never

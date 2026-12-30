@@ -1127,6 +1127,13 @@ async fn the_orchestrator_runs_one_review_pass_in_the_thread_itself() {
         })
         .collect();
     assert_eq!(runs, [("x1".to_string(), "xhigh".to_string())]);
+    let prompts = turn_prompts(&hub, &t);
+    let goal = prompts.iter().find(|p| p.contains(" scope]")).unwrap();
+    assert!(goal.contains("single review pass") && goal.contains("unchanged until triage"));
+    assert!(goal.contains("pre-existing") && !goal.contains("round after round"));
+    assert!(prompts
+        .iter()
+        .all(|p| !p.contains("{{") && !p.contains("review loop is over")));
     assert!(events(&hub, &t)
         .iter()
         .all(|e| !matches!(e.body, EventBody::LoopTransition(_))));
@@ -1240,7 +1247,7 @@ async fn a_first_single_pass_shows_the_card_and_its_answer_starts_one() {
         "{summary}"
     );
     assert!(
-        summary.contains("Reviewer     codex · gpt-6.1-sol · xhigh\n"),
+        summary.contains("Reviewer     claude-code · claude-opus-5-6 · xhigh\n"),
         "{summary}"
     );
     answer(&hub, &r, START, &user()).unwrap();

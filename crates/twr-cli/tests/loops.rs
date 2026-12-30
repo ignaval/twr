@@ -101,7 +101,13 @@ impl Env {
         std::fs::write(&codex, FAKE_CODEX).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // `TWR_HOME`'s config is `<home>/config.toml`: its templates are beside it.
+        // `TWR_HOME`'s config is `<home>/config.toml`: its templates are beside it. The fake
+        // reviewer is Codex's: named, so the first card shows it for a fake thread too.
+        std::fs::write(
+            home.join("config.toml"),
+            "[loops]\nreviewer = \"codex/gpt-6.1-sol\"\n",
+        )
+        .unwrap();
         let templates = home.join("loops").join("templates");
         std::fs::create_dir_all(&templates).unwrap();
         for (name, text) in [("goal", GOAL), ("triage", TRIAGE), ("report", REPORT)] {
@@ -1938,7 +1944,9 @@ impl Env {
         env.template("sweep-verify", SWEEP_VERIFY);
         std::fs::write(
             env.home.join("config.toml"),
-            format!("[loops]\nmax_audit_runs = {max_audit_runs}\n"),
+            format!(
+                "[loops]\nreviewer = \"codex/gpt-6.1-sol\"\nmax_audit_runs = {max_audit_runs}\n"
+            ),
         )
         .unwrap();
         env

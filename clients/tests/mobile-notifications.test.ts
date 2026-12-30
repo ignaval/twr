@@ -7,6 +7,7 @@ const sdk = vi.hoisted(() => ({
   channel: vi.fn(async () => {}),
   clearPush: vi.fn(async () => {}),
   clearLocal: vi.fn(async () => {}),
+  actionTypes: vi.fn(async () => {}),
 }));
 vi.mock("@capacitor/core", () => ({
   Capacitor: { getPlatform: () => "android" },
@@ -37,6 +38,7 @@ vi.mock("@capacitor/local-notifications", () => ({
       return { remove: async () => {} };
     },
     removeAllDeliveredNotifications: sdk.clearLocal,
+    registerActionTypes: sdk.actionTypes,
   },
 }));
 import {
@@ -185,6 +187,49 @@ describe("push token lifecycle", () => {
       callback({ notification: { extra: { event: "test" } } });
     expect(opened).toEqual([{ workspace: "default" }, { event: "test" }]);
     expect(sdk.clearPush).toHaveBeenCalledTimes(2);
+    stop();
+  });
+  it("offers Brief me, which opens the conversation and answers nothing", async () => {
+    const opened: any[] = [];
+    const stop = await notificationListeners((data) => opened.push(data));
+    expect(sdk.actionTypes).toHaveBeenCalledWith({
+      types: [
+        {
+          id: "twr-attention",
+          actions: [{ id: "brief", title: "Brief me", foreground: true }],
+        },
+      ],
+    });
+    for (const callback of sdk.listeners.get(
+      "localNotificationActionPerformed",
+    ) || [])
+      callback({
+        actionId: "brief",
+        notification: { extra: { gateway_id: "g", workspace: "default" } },
+      });
+    // A tap (the system's own `tap` action) opens Needs you as before.
+    for (const callback of sdk.listeners.get(
+      "localNotificationActionPerformed",
+    ) || [])
+      callback({ actionId: "tap", notification: { extra: { event: "test" } } });
+    expect(opened).toEqual([
+      { gateway_id: "g", workspace: "default", action: "brief" },
+      { event: "test" },
+    ]);
+    stop();
+  });
+  it("still opens notifications where action types can't be registered", async () => {
+    sdk.actionTypes.mockRejectedValueOnce(new Error("not implemented"));
+    const opened: any[] = [];
+    const stop = await notificationListeners((data) => opened.push(data));
+    for (const callback of sdk.listeners.get(
+      "pushNotificationActionPerformed",
+    ) || [])
+      callback({
+        actionId: "brief",
+        notification: { data: { twr: { workspace: "default" } } },
+      });
+    expect(opened).toEqual([{ workspace: "default", action: "brief" }]);
     stop();
   });
   it("a store build never registers for remote push, even for a hub opted in before", async () => {

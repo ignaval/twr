@@ -202,6 +202,67 @@ gh attestation verify twr-<version>.AppImage --repo ignaval/twr \
 
 On macOS, check the disk image with `grep ' twr-<version>-arm64.dmg$' desktop-sha256sums.txt | shasum -a 256 -c`.
 
+## The latest dev builds
+
+Pushes to `dev` build twr between releases, and CI republishes each build on a pre-release with a fixed tag, so every package below has one link that always serves the latest build from `dev`: `cli-dev`, `desktop-dev` and `android-dev` on the [releases page](https://github.com/ignaval/twr/releases). Each pre-release's notes name the commit and the CI run it was built by. A build is published only when its own jobs passed, and never over a newer one. None of them are releases: `twr update`, `install.sh` and the desktop app's updater follow the latest release only, and leave a dev build as it is until a newer release is out. A running hub, and a running phone gateway, keep their version until you restart them (`twr hub stop`; `twr phone off`, then `twr phone`).
+
+| | Link | Published by |
+|---|---|---|
+| Linux CLI, x86_64 | <https://github.com/ignaval/twr/releases/download/cli-dev/twr-x86_64-unknown-linux-musl.tar.gz> | `ci.yml`, `Publish the dev CLI` |
+| Linux CLI, aarch64 | <https://github.com/ignaval/twr/releases/download/cli-dev/twr-aarch64-unknown-linux-musl.tar.gz> | ditto |
+| Desktop, macOS (Apple silicon) | <https://github.com/ignaval/twr/releases/download/desktop-dev/twr-arm64.dmg> | `desktop-dev-release.yml`, after a passing Desktop run |
+| Desktop, Arch package | <https://github.com/ignaval/twr/releases/download/desktop-dev/twr-desktop-x86_64.pkg.tar.zst> | ditto |
+| Desktop, Debian package | <https://github.com/ignaval/twr/releases/download/desktop-dev/twr-desktop_amd64.deb> | ditto |
+| Desktop, AppImage | <https://github.com/ignaval/twr/releases/download/desktop-dev/twr-x86_64.AppImage> | ditto |
+| Desktop, portable Linux | <https://github.com/ignaval/twr/releases/download/desktop-dev/twr-desktop-linux-x64.tar.gz> | ditto |
+| Android app | <https://github.com/ignaval/twr/releases/download/android-dev/twr-dev.apk> | `mobile.yml`, `Publish the dev APK` |
+
+`.github/scripts/dev-release.sh` does the publishing for all three. There is no iOS dev build: an iPhone installs only builds signed by an Apple team, and `mobile-release.yml` sends store builds to TestFlight by hand ([mobile.md](mobile.md#publishing)). The CI runs also keep the same files as artifacts (`twr-cli-<target>`, `twr-desktop-*`, `twr-android-build`), which need a GitHub sign-in and come zipped.
+
+### Linux CLI
+
+This installs the latest dev CLI into `~/.local/bin`, without a Rust toolchain:
+
+```sh
+d=$(mktemp -d) && curl -fsSL "https://github.com/ignaval/twr/releases/download/cli-dev/twr-$(uname -m)-unknown-linux-musl.tar.gz" | tar -xz -C "$d" twr && install -Dm755 "$d/twr" ~/.local/bin/twr && twr --version
+```
+
+These builds are unsigned: unlike a release's, their checksums carry no signature, so you trust GitHub's CI. Like the release's Linux builds, they leave out twr's own voices.
+
+### Desktop app
+
+On Arch (Omarchy included), with the `twr` CLI the app bundles:
+
+```sh
+f=$(mktemp -d)/twr-desktop-x86_64.pkg.tar.zst && curl -fL -o "$f" https://github.com/ignaval/twr/releases/download/desktop-dev/twr-desktop-x86_64.pkg.tar.zst && sudo pacman -U --noconfirm "$f" && install -Dm755 /opt/twr-desktop/resources/bin/twr ~/.local/bin/twr
+```
+
+On Debian or Ubuntu, `dpkg -i` installs it even when the version is the one already installed, which a dev build's usually is:
+
+```sh
+f=$(mktemp -d)/twr-desktop_amd64.deb && curl -fL -o "$f" https://github.com/ignaval/twr/releases/download/desktop-dev/twr-desktop_amd64.deb && sudo dpkg -i "$f"
+```
+
+On macOS, quit twr first. The disk image is ad hoc signed, not notarized: downloaded with a browser, macOS quarantines it and refuses to open the app. `curl` doesn't mark it, so this installs it and the CLI:
+
+```sh
+d=$(mktemp -d) && curl -fL -o "$d/twr.dmg" https://github.com/ignaval/twr/releases/download/desktop-dev/twr-arm64.dmg && hdiutil attach -nobrowse -mountpoint "$d/mnt" "$d/twr.dmg" && rm -rf /Applications/twr.app && ditto "$d/mnt/twr.app" /Applications/twr.app && hdiutil detach "$d/mnt" && mkdir -p ~/.local/bin && install -m755 /Applications/twr.app/Contents/Resources/bin/twr ~/.local/bin/twr
+```
+
+Each ad hoc signed build has a signature of its own, so macOS may ask again for what it granted the last one, such as the microphone.
+
+### Android app
+
+Open the link on the phone itself (no GitHub sign-in, no zip):
+
+<https://github.com/ignaval/twr/releases/download/android-dev/twr-dev.apk>
+
+- It is the debug APK, application id `tools.twr.mobile.dev`, installed beside the store app with its own hubs and data.
+- `mobile.yml` builds it on each push to `dev` that changes `clients/`, the crates or the workflow, and publishes it only when the Android job passed and signed the APK with the shared debug key; a failed or stuck iOS job doesn't hold it back.
+- Every dev build is signed with one key, the repository secret `ANDROID_DEBUG_KEYSTORE` ([mobile.md](mobile.md#local-development)), which is also the maintainer's Mac's own `~/.android/debug.keystore`. So each one installs over the last and keeps its pairing, and that Mac's local builds and CI's builds update each other.
+- Android refuses an APK signed with another key over an installed one, with only "App not installed". A dev build installed before 2026-12-10 (each CI run then had a throwaway key) or built on another machine has to be uninstalled once first, which removes its data and pairing.
+- A pull request's Mobile run keeps its APK as the `twr-android-build` artifact.
+
 ## From source
 
 You need a stable Rust toolchain, 1.98 or newer, and git. The repository's `rust-toolchain.toml` pins the Rust that CI and the releases use (1.98.1). With rustup, cargo installs that version and uses it in the repository. To build with another toolchain, run `cargo +<toolchain> ...`.

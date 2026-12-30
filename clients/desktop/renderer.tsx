@@ -13,6 +13,7 @@ import type { DesktopAPI } from "../shared/types";
 import type {} from "../shared/connections";
 import { Connections } from "./Connections";
 import { routeRunnerControls } from "./runner-controls";
+import { remoteHubApi, type RemoteHubApi } from "./remote-hub-api";
 import { Dialog } from "../shared/ui";
 import { errorMessage } from "../shared/errors";
 import { withLocalUploads } from "../shared/local-uploads";
@@ -53,34 +54,47 @@ const local = withInboxCache(
 );
 let hostEpoch = 0;
 function fenced(api: DesktopAPI, epoch: number): DesktopAPI {
+  // One wrapper per method: components key effects on these functions (Settings ›
+  // Cloud replies reloaded its saved choice whenever a new one arrived).
+  const wrappers = new Map<
+    PropertyKey,
+    { value: Function; wrapper: unknown }
+  >();
   return new Proxy(api, {
     get(target, key) {
       const value = Reflect.get(target, key);
       if (typeof value !== "function") return value;
-      if (key === "rpc")
-        return routeRunnerControls(
-          local.rpc,
-          value.bind(target),
-          () => epoch === hostEpoch,
-        );
-      return (...args: unknown[]) => {
-        if (epoch !== hostEpoch) {
-          if (
-            [
-              "terminalWrite",
-              "terminalResize",
-              "terminalFocus",
-              "terminalAck",
-            ].includes(String(key))
-          )
-            return;
-          if (key === "onEvent") return () => {};
-          return Promise.reject(new Error("This hub connection was closed"));
-        }
-        return value.apply(target, args);
-      };
+      const cached = wrappers.get(key);
+      if (cached && cached.value === value) return cached.wrapper;
+      const wrapper = wrap(target, key, value);
+      wrappers.set(key, { value, wrapper });
+      return wrapper;
     },
   });
+  function wrap(target: DesktopAPI, key: PropertyKey, value: Function) {
+    if (key === "rpc")
+      return routeRunnerControls(
+        local.rpc,
+        value.bind(target),
+        () => epoch === hostEpoch,
+      );
+    return (...args: unknown[]) => {
+      if (epoch !== hostEpoch) {
+        if (
+          [
+            "terminalWrite",
+            "terminalResize",
+            "terminalFocus",
+            "terminalAck",
+          ].includes(String(key))
+        )
+          return;
+        if (key === "onEvent") return () => {};
+        return Promise.reject(new Error("This hub connection was closed"));
+      }
+      return value.apply(target, args);
+    };
+  }
 }
 window.twr = fenced(local, 0);
 document.documentElement.dataset.hub = "local";
@@ -105,6 +119,8 @@ function Desktop() {
   const remote = useRef<RemoteHost | undefined>(undefined);
   const tail = useRef<Promise<unknown>>(Promise.resolve());
   const starting = useRef<RemoteHost | undefined>(undefined);
+  // The remote hub's API shown: its speaker there stops as the app leaves that hub.
+  const remoteApi = useRef<RemoteHubApi | undefined>(undefined);
   const selection = useRef(0);
 
   const pendingNavigation = useRef<
@@ -121,12 +137,17 @@ function Desktop() {
         setError("");
         const previous = remote.current;
         let candidate: RemoteHost | undefined;
+        let candidateApi: RemoteHubApi | undefined;
         let epoch = hostEpoch;
         // A remote transport has one native socket. Fence its old view before replacing it.
         if (previous) {
           epoch = ++hostEpoch;
           setMounted(false);
           remote.current = undefined;
+          // Nothing more is read aloud of the hub left: its speaker for this app stops there.
+          const leaving = remoteApi.current;
+          remoteApi.current = undefined;
+          await leaving?.dispose().catch(() => {});
           await previous.stop();
         }
         try {
@@ -166,33 +187,17 @@ function Desktop() {
               throw new Error("Hub switch cancelled");
             // Keep local terminals intact until the destination handshake/bootstrap succeeds.
             if (!previous) await window.twrRemote.deactivateLocal();
-            const remoteApi = host.api();
-            api = {
-              ...remoteApi,
-              onEvent: (callback) => {
-                const offRemote = remoteApi.onEvent(callback);
-                const offLocal = local.onEvent((event) => {
-                  if (
-                    [
-                      "menu-new",
-                      "menu-palette",
-                      "menu-text-larger",
-                      "menu-text-smaller",
-                      "menu-text-reset",
-                      "menu-attention",
-                      "menu-settings",
-                      "inbox-poll",
-                      "theme",
-                    ].includes(event.type)
-                  )
-                    callback(event);
-                });
-                return () => {
-                  offRemote();
-                  offLocal();
-                };
-              },
-            };
+            // The remote hub's API, with this computer's menus, screen reader and voice, and
+            // a speaker the hub's gateway runs for this app, which plays here.
+            const remoteHub = host.api();
+            const shown = remoteHubApi(remoteHub, local, {
+              request: (method, params, timeout) =>
+                host.request(method, params, timeout),
+              onEvent: remoteHub.onEvent,
+            });
+            candidateApi = shown;
+            remoteApi.current = shown;
+            api = shown;
           }
           if (token !== selection.current)
             throw new Error("Hub switch cancelled");
@@ -214,6 +219,9 @@ function Desktop() {
           setManager(false);
           setMounted(true);
         } catch (error) {
+          if (candidateApi && remoteApi.current === candidateApi)
+            remoteApi.current = undefined;
+          await candidateApi?.dispose().catch(() => {});
           await candidate?.stop().catch(() => {});
           if (starting.current === candidate) starting.current = undefined;
           if (previous) {
@@ -301,6 +309,7 @@ function Desktop() {
             </button>
           }
           onReady={() => {
+            window.twrApp?.pageReady();
             const navigation = pendingNavigation.current;
             pendingNavigation.current = undefined;
             if (navigation?.workspace || navigation?.attention)

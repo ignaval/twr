@@ -13,6 +13,8 @@ use tokio::sync::Mutex;
 /// Every push says only this: what changed is read from the hub once the app opens.
 const TITLE: &str = "twr";
 const BODY: &str = "Your agents have an update";
+/// The mobile app's notification category, which holds its Brief me action.
+const ATTENTION_CATEGORY: &str = "twr-attention";
 
 #[derive(Default, Deserialize)]
 pub struct Config {
@@ -266,9 +268,17 @@ impl Push {
             ("apns-collapse-id", group),
         ]
     }
+    /// The app's notification category (`ATTENTION_ACTIONS` in clients/mobile/src/notifications.ts):
+    /// iOS shows its one action, Brief me, on a remote push that names it. The action opens
+    /// the app; it never answers a request.
     fn apns_payload(data: &Value, group: &str) -> Value {
-        json!({"aps":{"alert":{"title":TITLE,"body":BODY},"sound":"default","thread-id":group},"twr":data})
+        json!({"aps":{"alert":{"title":TITLE,"body":BODY},"sound":"default","thread-id":group,"category":ATTENTION_CATEGORY},"twr":data})
     }
+    /// An FCM notification message: Android shows it itself while the app is in the
+    /// background or not running, which a data-only message would need the app's code (a
+    /// running bridge) to do, so it would go unseen once the app was killed. A notification
+    /// shown that way carries no action buttons, so Brief me is on the app's own relay of a
+    /// push received in the foreground (and its local notifications) only.
     fn fcm_message(token: &str, data: &Value, group: &str) -> Value {
         let values = data
             .as_object()
@@ -603,7 +613,17 @@ mod tests {
         let payload = Push::apns_payload(&data, &group);
         assert_eq!(payload["aps"]["thread-id"], group.as_str());
         assert_eq!(payload["aps"]["alert"]["body"], BODY);
+        // Brief me's category, as the app registers it; still nothing of the request.
+        assert_eq!(payload["aps"]["category"], "twr-attention");
+        assert_eq!(
+            payload["aps"].as_object().unwrap().len(),
+            4,
+            "aps holds only alert, sound, thread-id and category: {payload}"
+        );
+        assert_eq!(payload["aps"]["alert"]["title"], TITLE);
         let message = Push::fcm_message("token", &data, &group);
+        // A notification message, so Android shows it while the app is not running.
+        assert_eq!(message["message"]["notification"]["body"], BODY);
         assert_eq!(
             message["message"]["android"]["notification"]["tag"],
             group.as_str()

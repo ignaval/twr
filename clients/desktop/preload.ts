@@ -17,11 +17,18 @@ const api: DesktopAPI = {
   setAppearance: (appearance) =>
     ipcRenderer.invoke("twr:set-appearance", appearance),
   voiceStatus: () => ipcRenderer.invoke("twr:voice-status"),
+  voiceReplies: (request) => ipcRenderer.invoke("twr:voice-replies", request),
+  voiceCloud: (request) => ipcRenderer.invoke("twr:voice-cloud", request),
+  voiceCorrections: (edit) => ipcRenderer.invoke("twr:voice-corrections", edit),
+  voicePair: () => ipcRenderer.invoke("twr:voice-pair"),
   voiceSetup: () => ipcRenderer.invoke("twr:voice-setup"),
-  voiceArm: (on) => ipcRenderer.invoke("twr:voice-arm", on),
-  voiceTranscribe: (recording, hint) =>
-    ipcRenderer.invoke("twr:voice-transcribe", recording, hint),
+  voiceArm: (on, mode) => ipcRenderer.invoke("twr:voice-arm", on, mode),
+  voiceTranscribe: (recording, hint, options) =>
+    ipcRenderer.invoke("twr:voice-transcribe", recording, hint, options),
   voiceSpeaker: (op) => ipcRenderer.invoke("twr:voice-speaker", op),
+  voiceSay: (text) => ipcRenderer.invoke("twr:voice-say", text),
+  voiceSayStop: () => ipcRenderer.invoke("twr:voice-say-stop"),
+  screenReader: () => ipcRenderer.invoke("twr:screen-reader"),
   readAloudVoices: {
     list: () => ipcRenderer.invoke("twr:voices-list"),
     select: (lang, voice) =>
@@ -127,6 +134,7 @@ const application: DesktopAppAPI = {
   checkForUpdates: () => ipcRenderer.invoke("twr:app-update-check"),
   downloadUpdate: () => ipcRenderer.invoke("twr:app-update-download"),
   installUpdate: () => ipcRenderer.invoke("twr:app-update-install"),
+  pageReady: () => ipcRenderer.send("twr:app-ready"),
   setAttention: (summary) => ipcRenderer.send("twr:app-attention", summary),
   reportError: (report) => ipcRenderer.send("twr:app-error", report),
   diagnostics: () => ipcRenderer.invoke("twr:app-diagnostics"),

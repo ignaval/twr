@@ -181,7 +181,7 @@ async function launch() {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor({ timeout: 30000 });
+    .waitFor({ state: "attached", timeout: 30000 });
   return page;
 }
 async function closeApp() {
@@ -212,7 +212,21 @@ async function closeApp() {
   );
 }
 
+// The sidebar is a drawer, closed until the header's ≡ opens it; going somewhere closes it.
+async function drawer(page) {
+  if (!(await page.locator("#twr-sidebar").isVisible()))
+    await page
+      .getByRole("button", { name: "Show sidebar", exact: true })
+      .click();
+}
+async function undrawer(page) {
+  if (await page.locator("#twr-sidebar").isVisible())
+    await page
+      .getByRole("button", { name: "Hide sidebar", exact: true })
+      .click();
+}
 async function talk(page, name) {
+  await drawer(page);
   await page
     .locator(".thread-list .thread-card")
     .filter({ hasText: name })
@@ -279,7 +293,7 @@ async function pauseHub(page) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Disconnected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
 }
 async function resumeHub(page) {
   processes[0].kill("SIGCONT");
@@ -287,7 +301,7 @@ async function resumeHub(page) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor({ timeout: 30000 });
+    .waitFor({ state: "attached", timeout: 30000 });
 }
 
 async function exerciseReviewControls(page, history) {
@@ -305,7 +319,7 @@ async function exerciseReviewControls(page, history) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   const outbox = page
     .locator(".outbox-message")
     .filter({ hasText: message.params.prompt });
@@ -337,7 +351,7 @@ async function exerciseReviewControls(page, history) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   await outbox
     .getByRole("button", { name: "Retry with same ID", exact: true })
     .click();
@@ -382,7 +396,7 @@ async function exerciseDefiniteRejection(page) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   const outbox = page
     .locator(".outbox-message")
     .filter({ hasText: message.params.prompt });
@@ -433,6 +447,7 @@ async function openConfigEditor(page) {
     await unfold.click();
 }
 async function checkConfigDraftIsMemoryOnly(page) {
+  await drawer(page);
   await page
     .locator(".sidebar-footer")
     .getByRole("button", { name: "Settings", exact: true })
@@ -468,7 +483,8 @@ async function checkConfigDraftIsMemoryOnly(page) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
+  await drawer(page);
   await page
     .locator(".sidebar-footer")
     .getByRole("button", { name: "Settings", exact: true })
@@ -497,6 +513,7 @@ async function exerciseStorageRecovery() {
   const original = readFileSync(historyFile);
   writeFileSync(historyFile, "CORRUPTED_FIXTURE_CACHE", { mode: 0o600 });
   let page = await launch();
+  await drawer(page);
   await page
     .locator(".sidebar-footer")
     .getByRole("button", { name: "Settings", exact: true })
@@ -519,6 +536,7 @@ async function exerciseStorageRecovery() {
   await closeApp();
   writeFileSync(historyFile, "CORRUPTED_FIXTURE_CACHE_AGAIN", { mode: 0o600 });
   page = await launch();
+  await drawer(page);
   await page
     .locator(".sidebar-footer")
     .getByRole("button", { name: "Settings", exact: true })
@@ -664,7 +682,7 @@ async function exerciseRemoteForget(page, history) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor({ timeout: 30000 });
+    .waitFor({ state: "attached", timeout: 30000 });
   const hub = (
     await page.evaluate(() => window.twrRemote.listHubs())
   ).hubs.find((hub) => hub.name === "Disposable forget QA");
@@ -702,7 +720,7 @@ async function exerciseRemoteForget(page, history) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   await page.getByRole("button", { name: /^Computer: .+ — switch$/ }).click();
   dialog = page.getByRole("dialog", {
     name: "Computers",
@@ -719,7 +737,7 @@ async function exerciseRemoteForget(page, history) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   await talk(page, "history");
   await expect(page.locator(".composer textarea")).toHaveValue(
     "REMOTE_FORGET_DRAFT_MARKER",
@@ -728,7 +746,7 @@ async function exerciseRemoteForget(page, history) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Disconnected" })
-    .waitFor({ timeout: 15000 });
+    .waitFor({ state: "attached", timeout: 15000 });
   await page
     .locator(".composer textarea")
     .fill("REMOTE_FORGET_QUEUE_MUST_NOT_SEND");
@@ -749,7 +767,7 @@ async function exerciseRemoteForget(page, history) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   await page.getByRole("button", { name: /^Computer: .+ — switch$/ }).click();
   dialog = page.getByRole("dialog", {
     name: "Computers",
@@ -820,6 +838,7 @@ try {
     console.log("PASS: focused paired remote Forget recovery");
   } else {
     const sidebar = page.locator(".sidebar");
+    await drawer(page);
     const resize = page.getByRole("separator", {
       name: "Resize sidebar",
       exact: true,
@@ -857,24 +876,30 @@ try {
       afterLeft: 296,
       aria: Number(await resize.getAttribute("aria-valuenow")),
     };
+    await drawer(page);
     await page
       .locator(".sidebar-footer")
       .getByRole("button", { name: "Settings", exact: true })
       .click();
     await page.getByRole("tab", { name: "General", exact: true }).click();
     const options = page.locator(".layout-options");
+    // The cards are in the drawer, over the settings: it opens to measure them.
     const card = page
       .locator(".thread-list .thread-card")
       .filter({ hasText: "history" });
+    await drawer(page);
     await card.waitFor();
     const comfortable = (await card.boundingBox()).height;
+    await undrawer(page);
     await options
       .getByRole("switch", { name: "Compact layout", exact: true })
       .check();
+    await drawer(page);
     await expect
       .poll(async () => (await card.boundingBox()).height)
       .toBeLessThan(comfortable);
     const compact = (await card.boundingBox()).height;
+    await undrawer(page);
     assert(compact >= 48);
     metrics.density = { comfortable, compact };
     console.log(
@@ -893,14 +918,18 @@ try {
       .locator(".block-assistant")
       .filter({ hasText: "CACHED_HISTORY_MARKER" })
       .waitFor();
-    await expect
-      .poll(() =>
-        page
-          .locator(".block-assistant .markdown")
-          .first()
-          .evaluate((node) => parseFloat(getComputedStyle(node).fontSize)),
-      )
-      .toBe(22);
+    // Extra large sets the interface size. Both sides of the conversation
+    // use the larger reading scale (16 px at the default 13 px setting).
+    await expect(page.locator("html")).toHaveCSS("font-size", "22px");
+    for (const role of ["user", "assistant"])
+      await expect
+        .poll(() =>
+          page
+            .locator(`.block-${role} .markdown`)
+            .first()
+            .evaluate((node) => parseFloat(getComputedStyle(node).fontSize)),
+        )
+        .toBeCloseTo(22 * 1.23, 1);
     await expect
       .poll(() =>
         page
@@ -909,6 +938,35 @@ try {
           .evaluate((node) => parseFloat(getComputedStyle(node).fontSize)),
       )
       .toBe(24);
+    for (const width of [420, 600, 800, 900, 1101, 1360]) {
+      await page.setViewportSize({ width, height: 900 });
+      const bounds = await page.locator(".topbar-left").evaluate((bar) => {
+        const title = bar.querySelector(".topbar-title");
+        const details = bar.querySelector('[aria-controls="twr-inspector"]');
+        const range = document.createRange();
+        range.selectNodeContents(title);
+        return {
+          width: title.clientWidth,
+          text: range.getBoundingClientRect().right,
+          button: details.getBoundingClientRect().left,
+          end: details.getBoundingClientRect().right,
+          limit: bar.getBoundingClientRect().right,
+          overflow: getComputedStyle(title).overflow,
+        };
+      });
+      assert(
+        bounds.width > 0 && bounds.end <= bounds.limit + 1,
+        JSON.stringify({ width, bounds }),
+      );
+      assert(
+        bounds.text <= bounds.button || bounds.overflow === "hidden",
+        JSON.stringify({ width, bounds }),
+      );
+      if (width >= 900)
+        assert(bounds.text <= bounds.button, JSON.stringify({ width, bounds }));
+    }
+    await page.setViewportSize({ width: 900, height: 900 });
+    await drawer(page);
     metrics.typography = await page.evaluate(() => {
       const reading = document.querySelector(".block-assistant .markdown");
       const code = document.querySelector(".block-assistant .code-block pre");
@@ -958,6 +1016,7 @@ try {
           metrics.typography.blocks[i].top + 2,
         "Virtual transcript rows overlap at large text size",
       );
+    await undrawer(page);
     mkdirSync("test-results", { recursive: true });
     await page.screenshot({ path: "test-results/preferences-large-text.png" });
     const draft = "NATIVE_DRAFT_RELOAD_MARKER";
@@ -976,7 +1035,7 @@ try {
     await page
       .locator(".connection-status")
       .filter({ hasText: "Hub connected" })
-      .waitFor();
+      .waitFor({ state: "attached" });
     await talk(page, "history");
     await expect(page.locator(".composer textarea")).toHaveValue(draft);
     assert.equal(
@@ -1031,6 +1090,7 @@ try {
         .locator(".block-assistant")
         .filter({ hasText: "CACHED_HISTORY_MARKER" }),
     ).toBeVisible();
+    await drawer(page);
     await page
       .locator(".thread-list .thread-card")
       .filter({ hasText: "permission" })
@@ -1065,6 +1125,7 @@ try {
     await expect(
       page.locator(".outbox-message").filter({ hasText: queuedText }),
     ).toContainText(queuedText);
+    await drawer(page);
     await page
       .locator(".workspace-entry.current .workspace-orchestrator")
       .click();

@@ -37,6 +37,7 @@ import {
   pairErrorText,
   requestFromAddress,
   requestFromInvitation,
+  restoredScan,
 } from "../../shared/pair-form";
 import {
   LINK_PREFIX,
@@ -45,6 +46,7 @@ import {
   looksLikeInvitation,
 } from "../../shared/phone-pairing";
 import { HubKeyDetails } from "../../shared/HubKey";
+import { handleBack } from "./back";
 import {
   notificationListeners,
   clearDeliveredNotifications,
@@ -114,6 +116,8 @@ function Mobile() {
   const folderGeneration = useRef(0);
   const host = useRef<RemoteHost>(null);
   const voice = useRef<ReturnType<typeof mobileVoice>>(undefined);
+  /** The app is on screen (Capacitor's `appStateChange`). */
+  const appActive = useRef(true);
   const switchTail = useRef<Promise<unknown>>(Promise.resolve());
   function queueSwitch<T>(job: () => Promise<T>): Promise<T> {
     const pending = switchTail.current.catch(() => {}).then(job);
@@ -239,9 +243,16 @@ function Mobile() {
       // for their save's delay are saved now.
       if (!isActive) void saveNow();
       if (isActive) void clearDeliveredNotifications();
+      appActive.current = isActive;
       if (host.current) {
-        host.current.setForeground(isActive);
-        if (isActive) {
+        // Voice kept on in the background (docs/mobile.md) needs the hub: its connection
+        // stays as on screen until voice ends there (`onBackground` below, which also
+        // corrects this guess when the plugin decides otherwise), and the hub hears that
+        // nobody is looking.
+        const kept = !isActive && !!voice.current?.phone.keepsInBackground();
+        host.current.setForeground(isActive || kept);
+        if (kept) host.current.setLooking(false);
+        else if (isActive) {
           const remote = host.current;
           const hubId = activeHub.current?.id;
           void remote
@@ -269,6 +280,20 @@ function Mobile() {
     };
   }, []);
   useEffect(() => {
+    // Android's back steps back as Esc does (back.ts): the top dialog or sheet, a peek, Needs
+    // you, a worker's conversation, another page; with nothing to step back from it leaves
+    // the app, as back does by default.
+    const listener = NativeApp.addListener("backButton", ({ canGoBack }) => {
+      handleBack(document, canGoBack, {
+        back: () => window.history.back(),
+        minimize: () => void NativeApp.minimizeApp().catch(() => {}),
+      });
+    });
+    return () => {
+      void listener.then((handle) => handle.remove());
+    };
+  }, []);
+  useEffect(() => {
     // A twr://pair# link (the system camera, a tapped link) opens the pairing form with
     // its invitation. The secret is in the fragment; nothing is sent until Pair.
     const open = (url: string | undefined) => {
@@ -285,8 +310,21 @@ function Mobile() {
     const listener = NativeApp.addListener("appUrlOpen", ({ url }) =>
       open(url),
     );
+    // Android may stop the app while the QR scanner is open; the scan then comes back
+    // with the restored app, not to the call that opened the camera.
+    const restored = NativeApp.addListener("appRestoredResult", (event) => {
+      const text = restoredScan(event);
+      if (!text) return;
+      try {
+        setIncoming(parseInvitation(text));
+      } catch (error) {
+        setPairing(true);
+        setError(pairErrorText(error));
+      }
+    });
     return () => {
       void listener.then((handle) => handle.remove());
+      void restored.then((handle) => handle.remove());
     };
   }, []);
   useEffect(() => {
@@ -429,6 +467,16 @@ function Mobile() {
       if (voice.current) {
         api.nativeVoice = voice.current;
         api.readAloudVoices = voice.current.voices;
+        // The plugin's word on voice in the background, which may come before or after
+        // `appStateChange`: the connection follows it. Voice that ended there closes the
+        // connection after its grace, as when twr leaves the screen; voice that goes on
+        // keeps it, with the hub hearing nobody is looking.
+        voice.current.phone.onBackground(({ background, kept }) => {
+          if (!background || appActive.current || host.current !== started)
+            return;
+          started.setForeground(kept);
+          if (kept) started.setLooking(false);
+        });
       }
       window.twr = api;
       document.documentElement.dataset.mobile = "true";
@@ -466,7 +514,9 @@ function Mobile() {
       setPairing(false);
       await connect(hub);
     } catch (e) {
-      setError(pairErrorText(e));
+      setError(
+        pairErrorText(e, scanned?.version === 2 ? undefined : pairAddress),
+      );
     } finally {
       setBusy(false);
     }
@@ -691,7 +741,7 @@ function Mobile() {
         Follow your work, answer requests, and talk to your threads wherever you
         are.
       </p>
-      {error && (
+      {error && !pairing && (
         <p role="alert" className="error-banner">
           {error}
         </p>
@@ -787,10 +837,12 @@ function Mobile() {
             </div>
           ) : (
             <>
-              <label>
-                Hub address
+              <div className="pair-address">
+                <label htmlFor="twr-pair-address">Hub address</label>
                 <input
+                  id="twr-pair-address"
                   name="address"
+                  aria-describedby="twr-pair-address-hint"
                   value={pairAddress}
                   onChange={(e) => {
                     const text = e.target.value;
@@ -813,11 +865,11 @@ function Mobile() {
                   inputMode="url"
                   placeholder="192.168.1.20 or workstation.local"
                 />
-                <small className="form-note">
+                <small className="form-note" id="twr-pair-address-hint">
                   A name or IP address, with :port if it isn't 47321. For a hub
                   with its own certificate, its https:// address.
                 </small>
-              </label>
+              </div>
               <label>
                 Pairing code
                 <input
@@ -855,6 +907,13 @@ function Mobile() {
               }
             />
           </label>
+          {/* In the form, beside its buttons: a scan's or a pairing's error, where the
+              person is looking, not at the top of a scrolled page. */}
+          {error && (
+            <p role="alert" className="error-banner">
+              {error}
+            </p>
+          )}
           <div className="button-row">
             <button
               type="button"

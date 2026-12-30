@@ -16,6 +16,7 @@ use twr_adapters::fake::FakeAdapter;
 use twr_core::adapter::{Adapter, Answer};
 use twr_core::config::Config;
 use twr_core::event::*;
+use twr_core::loops::config::ReviewerChoice;
 use twr_core::loops::settings::LoopSettings;
 use twr_core::loops::ControlAction;
 use twr_core::proto::codes;
@@ -370,6 +371,14 @@ fn first_card() -> LoopSettings {
     LoopSettings::first_card(&Default::default())
 }
 
+/// What the card shows a fake thread, whose model family twr can't tell: [`first_card`]
+/// reviewed by Claude Code.
+fn other_family_card() -> LoopSettings {
+    let mut s = first_card();
+    s.reviewer = ReviewerChoice::parse("claude-code/claude-opus-5-6").unwrap();
+    s
+}
+
 // ---------------------------------------------------------------------------------------------
 // The driver's harness: a scripted thread and fake reviewers
 // ---------------------------------------------------------------------------------------------
@@ -486,7 +495,8 @@ fn goal_reply() -> String {
     "Gates are green.\n```twr-goal\nHarden the change against bad input.\n```".into()
 }
 
-/// A triage block: per finding `fixed:<class>[:<rule>]`, `dismissed:<reason>` or `dup:<L>`.
+/// A triage block: per finding `fixed:<class>[:<rule>]`, `dismissed:<reason>`, `open:<reason>`
+/// (dismissed as an open risk) or `dup:<L>`.
 fn triage_reply(items: &[(&str, &str)], gates: &str) -> String {
     let items: Vec<Value> = items
         .iter()
@@ -496,6 +506,8 @@ fn triage_reply(items: &[(&str, &str)], gates: &str) -> String {
                 "fixed" => json!({"id": id, "verdict": "fixed", "class": parts[1],
                     "rule": parts.get(2).copied().unwrap_or("r1")}),
                 "dismissed" => json!({"id": id, "verdict": "dismissed", "reason": parts[1]}),
+                "open" => json!({"id": id, "verdict": "dismissed", "reason": parts[1],
+                    "open_risk": true}),
                 _ => json!({"id": id, "verdict": "duplicate", "of": parts[1]}),
             }
         })
@@ -697,14 +709,15 @@ async fn the_first_loop_needs_the_card_and_later_ones_start_on_its_answer() {
     assert_eq!(hub.get_thread(&t).unwrap()["status"], "idle");
     let s = setup(&hub, &t, &card["attn_id"]);
     assert!(s.first_run);
-    assert_eq!(s.settings, first_card());
+    let want = other_family_card();
+    assert_eq!(s.settings, want);
     assert_eq!(s.scope.as_ref().unwrap().to_string(), "uncommitted");
     assert_eq!(s.scope_summary.as_deref(), Some("uncommitted · 0 files"));
     assert_eq!(s.bases.len(), 1);
     assert!(it["summary"]
         .as_str()
         .unwrap()
-        .contains("Reviewer     codex · gpt-6.1-sol · medium → xhigh"));
+        .contains("Reviewer     claude-code · claude-opus-5-6 · medium → xhigh"));
     // A request while the card is open raises it again: the same item, a new revision.
     let again = request(&hub, &t, json!({})).await.unwrap();
     assert_eq!(again["attn_id"], card["attn_id"]);
@@ -729,7 +742,7 @@ async fn the_first_loop_needs_the_card_and_later_ones_start_on_its_answer() {
         unreachable!()
     };
     assert_eq!(p.project, None);
-    assert_eq!(p.settings, first_card());
+    assert_eq!(p.settings, want);
     assert_eq!(saved[0].source, Source::User("test".into()));
     let st = started(&evs)[0];
     assert_eq!(
@@ -738,7 +751,10 @@ async fn the_first_loop_needs_the_card_and_later_ones_start_on_its_answer() {
     );
     assert_eq!(st.settings_id, card["attn_id"].as_str().unwrap());
     assert_eq!(st.profile.name, "high");
-    assert_eq!(st.settings.reviewer.to_string(), "codex/gpt-6.1-sol");
+    assert_eq!(
+        st.settings.reviewer.to_string(),
+        "claude-code/claude-opus-5-6"
+    );
     let view = hub.thread_view(&t).unwrap();
     let l = view.r#loop.as_ref().unwrap();
     assert_eq!(l.phase, twr_core::loops::Phase::Scope);
@@ -843,11 +859,11 @@ async fn saved_settings_that_no_longer_hold_bring_the_card_back() {
     let s = setup(&hub, &t, &card["attn_id"]);
     assert_eq!(
         s.settings.reviewer.to_string(),
-        "claude-code/claude-opus-5-5"
+        "claude-code/claude-opus-5-6"
     );
     assert_eq!(
         s.warnings[0],
-        "codex isn't logged in: reviewing with claude-code · claude-opus-5-5 instead"
+        "codex isn't logged in: reviewing with claude-code · claude-opus-5-6 instead"
     );
     // Saving settings that do not hold is refused, naming the problem.
     let e = hub
@@ -949,7 +965,7 @@ async fn project_settings_win_and_overrides_last_one_run() {
     assert_eq!(got["source"], "project");
     assert_eq!(got["id"], own["id"]);
     assert_eq!(got["projects"], json!(["api"]));
-    assert_eq!(got["presets"].as_array().unwrap().len(), 4);
+    assert_eq!(got["presets"].as_array().unwrap().len(), 5);
     assert_eq!(got["runtimes"][1]["runtime"], "codex");
     assert_eq!(got["runtimes"][1]["login"], true);
     assert_eq!(got["first_card"]["profile"], "high");
@@ -1149,7 +1165,7 @@ async fn a_hub_without_an_agent_probe_starts_a_loop() {
         "{:?}",
         s.warnings
     );
-    assert_eq!(s.settings.reviewer.runtime, "codex");
+    assert_eq!(s.settings.reviewer.runtime, "claude-code");
     let it = item(&hub, &card["attn_id"]).unwrap();
     assert!(
         !it["summary"].as_str().unwrap().contains("Change first"),
@@ -1644,6 +1660,7 @@ async fn loops_are_controlled_and_shown() {
 #[tokio::test]
 async fn clean_loops_run_to_their_report() {
     let mut env = Env::drive();
+    env.config.loops.round_timeout_span = "2m".into();
     env.config.orchestrator.runtime = Some("claude-code".into());
     env.config.orchestrator.cwd = Some(env.path().to_path_buf());
     let hub = env.hub().await;
@@ -1760,6 +1777,7 @@ async fn clean_loops_run_to_their_report() {
         );
         let prompt = std::fs::read_to_string(r0["prompt"].as_str().unwrap()).unwrap();
         assert!(prompt.contains("You are a rigorous staff engineer reviewing a code DIFF."));
+        assert!(prompt.contains("120 seconds from launch"), "{prompt}");
         assert!(prompt.contains(r0["diffs"][0].as_str().unwrap()));
         assert!(prompt
             .contains("Report an\nEMPTY `findings` list if and only if you found zero issues."));
@@ -1923,7 +1941,13 @@ async fn findings_are_triaged_until_the_ladder_converges() {
         ));
         b.replies.push((
             "triage m2]".into(),
-            triage_reply(&[("m2.1", "dup:L1")], "pass"),
+            format!(
+                "Reusing m1.\n```twr-triage\n{}\n```",
+                json!({
+                    "items":[{"id":"m2.1","verdict":"duplicate","of":"L1"}],
+                    "gates":{"ran":[],"result":"pass","reused":true}
+                })
+            ),
         ));
         b.replies.push((
             "sweep]".into(),
@@ -1946,6 +1970,7 @@ async fn findings_are_triaged_until_the_ladder_converges() {
         .collect();
     assert_eq!(ids, ["m1", "m2", "x1", "v1"]);
     assert_eq!(g["rounds"][1]["triage"]["items"][0]["of"], "L1");
+    assert_eq!(g["rounds"][1]["triage"]["gates"]["reused"], true);
     let ledger: Vec<&str> = g["ledger"]
         .as_array()
         .unwrap()
@@ -1990,6 +2015,12 @@ async fn findings_are_triaged_until_the_ladder_converges() {
         "{triage}"
     );
     assert!(triage.contains("(m1.1, m1.2)"));
+    assert!(triage.contains("If unsure, run the gates"));
+    assert!(triage.contains("fully passing run") && triage.contains("Never reuse a run with"));
+    assert!(triage.contains("reproduced on the baseline") && !triage.contains("{{gate_rule}}"));
+    let goal = seen.iter().find(|p| p.contains(" scope]")).unwrap();
+    assert!(goal.contains("review loop") && goal.contains("in rounds"));
+    assert!(!goal.contains("single review pass"));
     // The thread had not been committing its work (no commits of its own, changes in its
     // worktree): `match` commits nothing, and the prompt says so.
     assert!(
@@ -2003,6 +2034,10 @@ async fn findings_are_triaged_until_the_ladder_converges() {
     );
     assert!(report.contains("- m1: `cargo test` (pass)"), "{report}");
     assert!(
+        report.contains("- m2: reused previous checks (pass)"),
+        "{report}"
+    );
+    assert!(
         report.contains("  - m1: 2 findings (1 fixed, 1 dismissed, 0 duplicate)"),
         "{report}"
     );
@@ -2010,6 +2045,216 @@ async fn findings_are_triaged_until_the_ladder_converges() {
         report.contains("After x1: the last tier converged."),
         "{report}"
     );
+    hub.shutdown().await;
+}
+
+/// A real defect the thread leaves unfixed is named wherever the loop's ending is: its report
+/// and that report's headline and mark, `loop.get`, the thread's view and the orchestrator's
+/// line. The outcome stays `clean`. A finding dismissed as no defect is not one.
+#[tokio::test]
+async fn an_ending_names_its_open_risks() {
+    let mut env = Env::drive();
+    env.config.orchestrator.runtime = Some("claude-code".into());
+    env.config.orchestrator.cwd = Some(env.path().to_path_buf());
+    env.answer(1, findings(2));
+    env.brain.lock().unwrap().replies.push((
+        "triage m1]".into(),
+        triage_reply(
+            &[
+                ("m1.1", "open:pre-existing, not this change's"),
+                ("m1.2", "dismissed:it is intended"),
+            ],
+            "pass",
+        ),
+    ));
+    let hub = env.hub().await;
+    hub.say_to_orchestrator("hello", None, &user()).unwrap();
+    until(&hub, "the orchestrator", |h| {
+        h.orchestrator_thread().is_some()
+    })
+    .await;
+    let t = looping(&env, &hub, "api", settings("low", "codex/gpt-6.1-sol")).await;
+    let last = ended(&hub, &t).await;
+    let risk = "problem 1 (src/lib.rs:1)";
+    assert_eq!(last.outcome, twr_core::loops::Outcome::Clean);
+    assert_eq!(last.open_risks, [risk]);
+    let view = hub.thread_view(&t).unwrap();
+    assert_eq!(view.open_risks(), [risk]);
+    let g = get(&hub, &t);
+    assert_eq!(g["open_risks"], json!([risk]));
+    assert_eq!(g["ended"]["open_risks"], json!([risk]));
+    let report = std::fs::read_to_string(g["files"]["report"].as_str().unwrap()).unwrap();
+    let headline = report.lines().nth(2).unwrap();
+    assert!(
+        headline.starts_with("Review loop clean after")
+            && headline.contains(&format!(", 1 open risk: {risk}")),
+        "{headline}"
+    );
+    assert!(
+        report.contains("## Open risks\n") && report.contains(&format!("\n- {risk}\n")),
+        "{report}"
+    );
+    let ready = view.last_report.unwrap();
+    assert!(
+        ready.summary.contains(&format!("1 open risk: {risk}")),
+        "{}",
+        ready.summary
+    );
+    let mark = &ready.ext.as_ref().unwrap()["twr"]["loop"];
+    assert_eq!(mark["open_risks"], json!([risk]));
+    until(&hub, "the orchestrator's line", |h| {
+        loop_lines(h)
+            .iter()
+            .any(|(l, _)| l.contains(&format!("1 open risk: {risk}")))
+    })
+    .await;
+    hub.shutdown().await;
+}
+
+/// A land card raised before a review does not say what the review then found: confirmed, it
+/// lands nothing, and the card asked for next says it.
+#[tokio::test]
+async fn a_land_card_from_before_a_risk_was_found_lands_nothing() {
+    let env = Env::drive();
+    env.answer(1, findings(1));
+    env.brain.lock().unwrap().replies.push((
+        "triage m1]".into(),
+        triage_reply(&[("m1.1", "open:pre-existing, not this change's")], "pass"),
+    ));
+    let hub = env.hub().await;
+    let repo = env.repo("api");
+    let t = thread(&hub, &repo, "api").await;
+    let wt = hub.thread_view(&t).unwrap().worktree.unwrap();
+    std::fs::write(Path::new(&wt).join("lib.rs"), "fn changed() {}\n").unwrap();
+    twr_core::testkit::git::commit_all(Path::new(&wt), "change it");
+    let threads = [t.clone()];
+    let old = hub.land_threads(&threads, &user()).await.unwrap()["card"].clone();
+    save(&hub, None, settings("low", "codex/gpt-6.1-sol")).await;
+    let r = request(&hub, &t, json!({})).await.unwrap();
+    assert_eq!(r["status"], "started", "{r}");
+    let risk = "problem 1 (src/lib.rs:1)";
+    assert_eq!(ended(&hub, &t).await.open_risks, [risk]);
+
+    let ev = hub
+        .respond_land_card(
+            old["attn_id"].as_str().unwrap(),
+            Answer::new("Land"),
+            None,
+            &user(),
+        )
+        .await
+        .unwrap();
+    let landed = json!(ev).to_string();
+    assert!(
+        landed.contains("open risk this card did not show") && landed.contains(risk),
+        "{landed}"
+    );
+    assert!(hub.thread_view(&t).unwrap().landed.is_none());
+    let new = hub.land_threads(&threads, &user()).await.unwrap();
+    assert_eq!(new["threads"][0]["open_risks"], json!([risk]), "{new}");
+    hub.shutdown().await;
+}
+
+/// Each turn the loop starts carries which loop and step it is (`ext.twr.loop`), a
+/// correction's saying so; a turn of the user's carries none.
+#[tokio::test]
+async fn a_loops_turns_carry_their_step() {
+    let env = Env::drive();
+    env.answer(1, findings(1));
+    {
+        let mut b = env.brain.lock().unwrap();
+        b.replies
+            .push(("triage m1]".into(), "I forgot the block.".into()));
+        b.replies.push((
+            "triage m1 correction]".into(),
+            triage_reply(&[("m1.1", "fixed:new-class")], "pass"),
+        ));
+    }
+    let hub = env.hub().await;
+    let t = looping(&env, &hub, "api", settings("low", "codex/gpt-6.1-sol")).await;
+    ended(&hub, &t).await;
+    let id = get(&hub, &t)["id"].clone();
+    hub.send(&t, "thanks", TurnFrom::User, Source::User("test".into()))
+        .unwrap();
+    until(&hub, "the user's turn", |h| {
+        events(h, &t)
+            .iter()
+            .any(|e| matches!(&e.body, EventBody::TurnStarted(p) if p.prompt.contains("thanks")))
+    })
+    .await;
+    let marks: Vec<Value> = events(&hub, &t)
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EventBody::TurnStarted(p) => Some(
+                p.ext
+                    .as_ref()
+                    .and_then(|x| x.get("twr"))
+                    .and_then(|x| x.get(LOOP_TURN_KEY))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            ),
+            _ => None,
+        })
+        .collect();
+    let step = |s: &str| json!({"id": id, "kind": "review", "step": s});
+    let mut again = step("triage m1");
+    again["correction"] = json!(true);
+    assert_eq!(marks[..3], [step("scope"), step("triage m1"), again]);
+    assert_eq!(marks[marks.len() - 2..], [step("report"), Value::Null]);
+    hub.shutdown().await;
+}
+
+/// The first card's reviewer is of another model family than the thread's model; a request
+/// that names one keeps it, and so do saved settings.
+#[tokio::test]
+async fn the_first_cards_reviewer_is_of_another_family() {
+    let env = Env::new();
+    let hub = env.hub().await;
+    let repo = env.repo("api");
+    for (name, model, reviewer) in [
+        ("a", "claude-opus-5-6", "codex/gpt-6.3-astra"),
+        ("b", "gpt-6.3-astra", "claude-code/claude-opus-5-6"),
+    ] {
+        let t = hub
+            .new_thread(
+                NewThread {
+                    project: repo.to_string_lossy().into_owned(),
+                    runtime: Some("fake".into()),
+                    name: Some(name.into()),
+                    model: Some(model.into()),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .await
+            .unwrap();
+        let t = t["id"].as_str().unwrap().to_string();
+        let card = request(&hub, &t, json!({})).await.unwrap();
+        let s = setup(&hub, &t, &card["attn_id"]);
+        assert_eq!(s.settings.reviewer.to_string(), reviewer);
+        assert_eq!(s.warnings, Vec::<String>::new());
+        let got = hub
+            .loop_settings_get(LoopSettingsFor {
+                thread: Some(t.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            got["first_card"]["reviewer"],
+            json!(s.settings.reviewer),
+            "{got}"
+        );
+        answer(&hub, &card, "cancel", &user()).unwrap();
+        let named = json!({"overrides": {"reviewer": "claude-code/claude-sonnet-5-6"}});
+        let card = request(&hub, &t, named).await.unwrap();
+        let s = setup(&hub, &t, &card["attn_id"]);
+        assert_eq!(
+            s.settings.reviewer.to_string(),
+            "claude-code/claude-sonnet-5-6"
+        );
+        answer(&hub, &card, "cancel", &user()).unwrap();
+    }
     hub.shutdown().await;
 }
 

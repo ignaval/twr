@@ -215,6 +215,12 @@ impl Core {
                 act(a, "thinking".into());
                 a.action = Some("thinking".into());
             }
+            EventBody::AgentText(t) if t.is_final && t.text.is_empty() => {
+                if let Some(a) = self.activity.get_mut(&ev.thread) {
+                    a.note_intent();
+                    a.text.clear();
+                }
+            }
             EventBody::AgentText(t) => {
                 let a = self.activity.entry(ev.thread.clone()).or_default();
                 // A message starts with what streams after the last one ended.

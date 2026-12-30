@@ -26,7 +26,7 @@ impl Hub {
     /// not parked is at work ([`working`]); retired orchestrators count as no work.
     /// `orchestrator` is null without one, else `{id,
     /// name, status, preview, preview_seq}`: `preview` is its latest final `agent.text` of any
-    /// turn as stored (a capped one's preview, no blob read), cut to
+    /// turn (hydrating blank-looking capped previews), cut to
     /// [`GLANCE_PREVIEW_CHARS`] characters with nothing added, and `preview_seq` that event's
     /// seq; both null until it replied. `workers` lists the worker threads `threads` counts,
     /// oldest first, each `{id, name, status, color, parked}`, for the rows under the
@@ -68,7 +68,9 @@ impl Hub {
                 let reply = store::latest_final_text(core.store.conn(), &v.id)
                     .map_err(internal)?
                     .and_then(|e| match e.body {
-                        EventBody::AgentText(t) => Some((preview(&t.text).to_string(), e.seq)),
+                        EventBody::AgentText(t) => {
+                            Some((preview(t.text.trim_start()).to_string(), e.seq))
+                        }
                         _ => None,
                     });
                 json!({
@@ -497,6 +499,21 @@ mod tests {
         let o = orch(&hub);
         assert_eq!(o["preview"], "é".repeat(256));
         assert_eq!(o["preview_seq"], fourth[0].seq);
+        let visible = format!("{}{}", " ".repeat(600), "Found the reply. ".repeat(300));
+        let blank = " ".repeat(5000);
+        let fifth = turn(&hub, 5, &[(&visible, true), (&blank, true)]);
+        assert!(matches!(&fifth[0].body, EventBody::AgentText(t) if t.text.trim().is_empty()));
+        turn(&hub, 6, &[(&blank, true)]);
+        let o = orch(&hub);
+        assert_eq!(o["preview"], preview(visible.trim_start()));
+        assert_eq!(o["preview_seq"], fifth[0].seq);
+        assert_eq!(
+            store::last_final_text(hub.inner.core().store.conn(), "o1", 5)
+                .unwrap()
+                .unwrap()
+                .seq,
+            fifth[0].seq,
+        );
         hub.shutdown().await;
     }
 }

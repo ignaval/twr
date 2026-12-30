@@ -21,11 +21,15 @@ export async function captureUI(page, { hubPids } = {}) {
       method,
       params,
     });
+  // The sidebar is a drawer, closed until the header's ≡ opens it; going somewhere closes it.
+  const drawer = async () => {
+    if (!(await page.locator("#twr-sidebar").isVisible()))
+      await page
+        .getByRole("button", { name: "Show sidebar", exact: true })
+        .click();
+  };
   const nav = async (name) => {
-    const legacy = page
-      .locator(".utility-nav")
-      .getByRole("button", { name, exact: true });
-    if (await legacy.isVisible()) return legacy.click();
+    await drawer();
     if (name === "Settings")
       return page
         .locator(".sidebar-footer")
@@ -36,11 +40,38 @@ export async function captureUI(page, { hubPids } = {}) {
       await manage.locator("summary").click();
     return manage.getByRole("button", { name, exact: true }).click();
   };
-  const primary = (name) =>
-    (String(name) === String(/^Orchestrator/)
-      ? page.locator(".workspace-entry.current .workspace-orchestrator")
-      : page.locator(".primary-nav").getByRole("button", { name })
-    ).click();
+  // The orchestrator from the drawer; the thread grid with ⌘G (its own toggle); Needs you is
+  // the attention dock expanded, from the command palette.
+  const primary = async (name) => {
+    if (String(name) === String(/^Orchestrator/)) {
+      await drawer();
+      return page
+        .locator(".workspace-entry.current .workspace-orchestrator")
+        .click();
+    }
+    if (String(name) === String(/^Thread grid/)) {
+      if (!(await page.locator(".thread-grid").isVisible()))
+        await page.keyboard.press("ControlOrMeta+g");
+      return page.locator(".thread-grid").waitFor();
+    }
+    await page.keyboard.press("ControlOrMeta+k");
+    await page
+      .getByRole("textbox", { name: "Search commands", exact: true })
+      .fill("Needs you");
+    await page.getByRole("option", { name: /^Needs you/ }).click();
+    return page.locator(".attention-dock.expanded").waitFor();
+  };
+  // An item of the header's ⋯ menu.
+  const more = async (name) => {
+    const menu = page.locator(".topbar .conversation-menu");
+    if ((await menu.getAttribute("open")) === null)
+      await menu.locator("summary").first().click();
+    await menu
+      .locator(".actions-menu-items button")
+      .filter({ hasText: name })
+      .first()
+      .click();
+  };
   const closeDialog = () =>
     page
       .getByRole("dialog")
@@ -131,7 +162,7 @@ export async function captureUI(page, { hubPids } = {}) {
   };
   const palette = async (appearance) => {
     await page
-      .locator(".sidebar-footer")
+      .locator(".topbar")
       .getByRole("button", { name: "Commands", exact: true })
       .click();
     await page
@@ -141,10 +172,7 @@ export async function captureUI(page, { hubPids } = {}) {
     await closeDialog();
   };
   const newThread = async (appearance, captureError = false) => {
-    await page
-      .getByRole("button", { name: "New thread", exact: true })
-      .first()
-      .click();
+    await more("New thread");
     const create = page.getByRole("dialog", {
       name: "New thread",
       exact: true,
@@ -176,9 +204,6 @@ export async function captureUI(page, { hubPids } = {}) {
   };
   const conversation = async () => {
     await primary(/^Orchestrator/);
-    const manage = page.locator(".manage-nav");
-    if ((await manage.count()) && (await manage.getAttribute("open")) !== null)
-      await manage.locator("summary").click();
     await page
       .locator(".block-assistant")
       .filter({ hasText: "Search is ready for review" })
@@ -198,6 +223,7 @@ export async function captureUI(page, { hubPids } = {}) {
   };
 
   // A separate real workspace keeps earlier QA history and benchmark dumps out of the shots.
+  await drawer();
   await page
     .getByRole("button", { name: "New workspace", exact: true })
     .click();
@@ -220,7 +246,7 @@ export async function captureUI(page, { hubPids } = {}) {
   await page
     .locator(".connection-status")
     .filter({ hasText: "Hub connected" })
-    .waitFor();
+    .waitFor({ state: "attached" });
   hubPids.add((await rpc("hub.info")).pid);
   for (const name of ["search-api", "web-ui", "release-notes"])
     await rpc("thread.new", {
@@ -277,6 +303,18 @@ export async function captureUI(page, { hubPids } = {}) {
         .locator(".thread-card-summary"),
     ).toHaveText(summary);
   await snap("dark-conversation");
+  // A crew chip opens the worker's drawer beside the orchestrator, on its transcript; ✕
+  // gives focus back to the chip.
+  const chip = page
+    .locator(".crew .crew-chip")
+    .filter({ hasText: "search-api" });
+  await chip.click();
+  await page.locator("#twr-inspector .worker-tail").waitFor();
+  await snap("dark-worker-drawer");
+  await page
+    .getByRole("button", { name: "Close thread details", exact: true })
+    .click();
+  await expect(chip).toBeFocused();
   // Responsive viewport checks run inside the real native client and Chromium engine.
   for (const width of [1000, 1440]) {
     await page.setViewportSize({ width, height: 900 });
@@ -303,7 +341,7 @@ export async function captureUI(page, { hubPids } = {}) {
     .click();
   await primary(/^Needs you/);
   await page
-    .locator(".manager .attention-card")
+    .locator(".attention-dock.expanded .attention-card")
     .filter({ hasText: "npm run test:integration" })
     .waitFor();
   await snap("dark-permission");
@@ -333,7 +371,7 @@ export async function captureUI(page, { hubPids } = {}) {
     .click();
   await primary(/^Needs you/);
   await page
-    .locator(".manager .attention-card")
+    .locator(".attention-dock.expanded .attention-card")
     .filter({ hasText: "npm run test:integration" })
     .waitFor();
   await snap("light-permission");
@@ -458,14 +496,12 @@ export async function captureUI(page, { hubPids } = {}) {
     longPrompt,
   );
   await user.locator(".message-expand").click();
-  const conversationMenu = page.locator(".conversation-heading .actions-menu");
+  const conversationMenu = page.locator(".topbar .conversation-menu");
   const showTools = conversationMenu.locator(".actions-menu-items > button", {
     hasText: "Show tool calls",
   });
-  if ((await showTools.getAttribute("aria-pressed")) !== "true") {
-    await conversationMenu.locator(":scope > summary").click();
-    await showTools.click();
-  }
+  if ((await showTools.getAttribute("aria-pressed")) !== "true")
+    await more("Show tool calls");
   const tool = page
     .locator(".block-tool")
     .filter({ hasText: "src/search.test.ts" });

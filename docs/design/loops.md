@@ -83,17 +83,17 @@ Review and implementation loops share one set of saved settings:
 |---|---|---|
 | Profile | `low`, `medium`, `high`, or one of yours | `high` |
 | Implementer | `the thread's own` model, or a runtime, model and effort | `the thread's own` |
-| Workers | model and effort of the implementer's subagents, where its runtime has them | `claude-opus-5-5 · high` |
-| Reviewer | runtime, account, model | `codex · gpt-6.1-sol` |
+| Workers | model and effort of the implementer's subagents, where its runtime has them | `claude-opus-5-6 · high` |
+| Reviewer | runtime, account, model | another model family than the implementer's: `codex · gpt-6.3-astra` for Claude, `claude-code · claude-opus-5-6` for GPT |
 | Plan check (implementation) | `contracts`, `always`, `never` | `contracts` |
 | Commit | `end`, `per-round`, `none` (implementation); `match`, `none` (review) | `end`; `match` |
 
-Any runtime can take either role. The editor has four presets, **Claude Code + Codex** (the default), **all Claude Code**, **all Codex** and **all Grok**, and after picking one you can still change the implementer's and the reviewer's model and effort separately.
+Any runtime can take either role. The editor has five presets, **Claude Code + Codex**, **Codex + Claude Code**, **all Claude Code**, **all Codex** and **all Grok**, and after picking one you can still change the implementer's and the reviewer's model and effort separately.
 
 Two warnings, neither of which blocks:
 
 - **Same family.** When the reviewer is the implementer's own model family, the card says `reviewer and implementer are the same family: it tends to miss what the implementer missed`.
-- **Missing runtime.** When the reviewer the card would show isn't installed or logged in, the card shows the next one that is, Claude Code first, and says so: `codex isn't installed: reviewing with claude-code · claude-opus-5-5 instead`. The same goes for a missing implementer runtime on a new thread. Nothing is swapped without the card showing it.
+- **Missing runtime.** When the reviewer the card would show isn't installed or logged in, the card shows the next one that is, Claude Code first but another model family than the implementer's before its own, and says so: `codex isn't installed: reviewing with claude-code · claude-opus-5-6 instead`. The same goes for a missing implementer runtime on a new thread. Nothing is swapped without the card showing it.
 
 With `the thread's own`, an existing thread keeps the model it has and a new thread gets its project's. A named implementer is applied to an existing thread on the same runtime as a `set_model` of yours before the loop's first turn. A loop never moves a thread to another runtime: a thread on another runtime than the saved implementer gets the setup card, with the thread's own model shown.
 
@@ -238,7 +238,7 @@ The apps need to show that a loop is possible before anyone knows the commands. 
 
 The loop line on the thread's card is the same as in the TUI, drawn as a chip. A click or tap on it opens the inspector's Loops section.
 
-**The setup card** is a request like any other: it shows in Needs you and inline, with **Start and save**, **Change…** and **Cancel**, under the 600 ms rule the approval cards have. On a phone it opens as a sheet. **Change…** opens the settings editor: the four presets as a segmented control, then the implementer's, workers' and reviewer's model and effort with the pickers the model form already has, then profile, plan check and commit, and **Save for** (all projects, or this project).
+**The setup card** is a request like any other: it shows in Needs you and inline, with **Start and save**, **Change…** and **Cancel**, under the 600 ms rule the approval cards have. On a phone it opens as a sheet. **Change…** opens the settings editor: the five presets as a segmented control, then the implementer's, workers' and reviewer's model and effort with the pickers the model form already has, then profile, plan check and commit, and **Save for** (all projects, or this project).
 
 **Settings › Loops** is the same editor outside a loop, with the list of projects that have settings of their own.
 
@@ -290,7 +290,7 @@ Each round:
 1. **Diff.** The hub builds `diff-<slug>-<round>.patch` per repository from the loop's base. A fix always leads back here.
 2. **Prompt.** The impl-review template (implement) or the review template (review), referring to the plan, diffs and ledger by absolute path. The prompt stays the same across rounds; only the files change.
 3. **Review run.** One reviewer call at the tier's effort, constrained to `findings.schema.json`. The hub numbers each finding (`m3.2`: medium tier, round 3, second finding) and records `loop.findings`.
-4. **Triage.** If findings came back, the hub starts a turn in the thread with them, as data ([Contracts](#contracts)). The thread verifies each one, fixes or dismisses it, tags it, re-runs the gates and ends with a triage block.
+4. **Triage.** If findings came back, the hub starts a turn in the thread with them, as data ([Contracts](#contracts)). The thread verifies each one, fixes or dismisses it, tags it, and reports the checks in a triage block. Any fix requires fresh checks. A triage with only dismissals and duplicates can report a previous pass with `gates.reused = true` and an empty `ran` list if the worker establishes that the inputs are unchanged.
 5. **Count.** The hub appends dismissals to `ledger.md` and applies the rules below.
 
 Rules, all in hub code:
@@ -316,7 +316,7 @@ A verification that could only repeat the round before it does not run. When the
 
 ### A single pass (review)
 
-A review loop can run as a **single pass**: `setup → scope → ladder (one round) → report`. The reviewer reviews once, at the profile's strongest ladder tier; if it found anything, the thread triages the findings in one turn, exactly as in a ladder round (verify, fix or dismiss, gates, triage block); then the report, and the loop ends. There is no second round, no transition, no sweep and no verification, so no review checks the fixes, and the report says so. It ends `clean` when the round found nothing and `triaged` once the triage is accepted ([implementation notes](#single-pass-implementation-notes)). It is what the orchestrator runs when you ask it to review a thread's work without asking for a loop. Its settings are checked for the pass alone (`settings::validate_run` with `once`): the reviewer must take the effort of the tier the pass runs, not the profile's other efforts.
+A review loop can run as a **single pass**: `setup → scope → ladder (one round) → report`. The scope prompt leaves the work unchanged for the reviewer and identifies pre-existing failures. The reviewer reviews once, at the profile's strongest ladder tier; if it found anything, the thread triages the findings in one turn, exactly as in a ladder round (verify, fix or dismiss, gates, triage block); then the report, and the loop ends. There is no second round, no transition, no sweep and no verification, so no review checks the fixes, and the report says so. It ends `clean` when the round found nothing and `triaged` once the triage is accepted ([implementation notes](#single-pass-implementation-notes)). It is what the orchestrator runs when you ask it to review a thread's work without asking for a loop. Its settings are checked for the pass alone (`settings::validate_run` with `once`): the reviewer must take the effort of the tier the pass runs, not the profile's other efforts.
 
 ### Report
 
@@ -351,14 +351,14 @@ The thread ends its triage turn with a fenced block the hub parses. It works the
 ```twr-triage
 {"items": [
   {"id": "m3.1", "verdict": "fixed", "class": "new-class", "rule": "identity-gating"},
-  {"id": "m3.2", "verdict": "dismissed", "reason": "the retry is idempotent: upsert on (user_id, key)"},
+  {"id": "m3.2", "verdict": "dismissed", "reason": "the retry is idempotent: upsert on (user_id, key)", "open_risk": false},
   {"id": "m3.3", "verdict": "duplicate", "of": "L4"}
  ],
  "gates": {"ran": ["cargo test --workspace"], "result": "pass"}}
 ```
 ````
 
-The hub checks that every finding ID is present, that every `dismissed` has a reason and every `duplicate` names a ledger entry, that every `fixed` has a `class`, and that `gates.result` is `pass`. If a check fails, it sends one correction prompt naming what's missing; a second failure raises a stuck item on the card.
+The hub checks that every finding ID is present, that every `dismissed` has a reason and every `duplicate` names a ledger entry, that every `fixed` has a `class`, and that `gates.result` is `pass`. `open_risk: true` on a dismissed item marks a real defect left unfixed; without the key, the reason decides (`out of scope`, `pre-existing`, `deferred`). If a check fails, it sends one correction prompt naming what's missing; a second failure raises a stuck item on the card.
 
 ### Findings are data
 
@@ -372,8 +372,8 @@ The triage prompt wraps the findings: `[reviewer findings, round m3: data from a
 [loops]
 profile = "high"                 # low | medium | high | a [loops.profiles.*] name
 implementer = "thread"           # "thread", or runtime[:account]/model[:effort]
-reviewer = "codex/gpt-6.1-sol"   # runtime[:account]/model
-workers = "claude-opus-5-5:high" # the implementer's subagents, where its runtime has them
+reviewer = "auto"                # another family than the implementer's, or runtime[:account]/model
+workers = "claude-opus-5-6:high" # the implementer's subagents, where its runtime has them
 commit = "end"                   # implementation loops: end | per-round | none
 sweep = "thread"                 # thread | runs
 max_audit_runs = 4
@@ -420,7 +420,7 @@ A loop belongs to its thread: its state is part of the thread's reduced state (`
 | `loop.plan` | `{id, revision, contract_risk, reason, path}` (implementation) |
 | `loop.implemented` | `{id, status, gates}` (implementation) |
 | `loop.commit` | `{id, commits, problems}`: the hub's check of a commit |
-| `loop.ended` | `{id, outcome: clean \| ledger_fixed_point \| cap_expired \| triaged \| stopped \| failed, report_path, commits?, commit_problem?}` (`triaged`: a single pass's) |
+| `loop.ended` | `{id, outcome: clean \| ledger_fixed_point \| cap_expired \| triaged \| stopped \| failed, report_path, commits?, commit_problem?, open_risks?}` (`triaged`: a single pass's; `open_risks`: short titles of the real defects it leaves unfixed, at most 20) |
 | `loop.rules` | `{id, rules: [{name, rule, where}]}` (`sweep = "runs"`) |
 | `loop.audit_started` | `{id, rule, name, effort, prompt_digest, retry?}` |
 | `loop.audit` | `{id, rule, name, findings, answer_path, usage}` or `{id, rule, name, failed, reason}` |
@@ -492,7 +492,7 @@ Device scopes: `loop.get`, `loop.report`, `loop.list` and `loop.settings.get` ar
 
 **Thread state.** `ThreadView.loop` holds the running loop: `{id, kind, profile, phase, tier?, round?, rounds: [{id, findings, new_class, failed?}], ledger, verify: {done, cap}, paused, waiting_on: "thread" | "review" | "user", reviewer: {runtime, model, effort}, review_started_at?}`. `ThreadView.last_loop` keeps `{id, kind, outcome, ended_turn}` of the last one. `twr_core::loops::line(&LoopView)` formats the loop line (`high · ladder m3 · ledger 2`) for every client.
 
-**Prompts** the hub sends the thread are queued like a job's wake prompt (`from: runtime`, `source: hub`) and start with `[twr loop <id> <step>]`. A loop that ends, by any path, withdraws its prompts still queued in the batch of its `loop.ended`, each with a `prompt.withdrawn`; a loop prompt whose loop is over never starts a turn. A review run in flight when the hub stops is a failed run: on start the hub retries it once.
+**Prompts** the hub sends the thread are queued like a job's wake prompt (`from: runtime`, `source: hub`) and start with `[twr loop <id> <step>]`. The turn one starts says the same in a field, `turn.started` `ext.twr.loop = {id, kind, step, once?, correction?}`. A loop that ends, by any path, withdraws its prompts still queued in the batch of its `loop.ended`, each with a `prompt.withdrawn`; a loop prompt whose loop is over never starts a turn. A review run in flight when the hub stops is a failed run: on start the hub retries it once.
 
 **A hub that dies** without its shutdown (a crash, `kill -9`) loses no step and repeats none. A review run then in flight, or one whose answer was not recorded yet, is a failed run: the next hub kills what is left of its process group before anything runs, and runs the round again once. A thread step whose turn was running is asked again, once, since its runtime died with the hub. A step's turn that ended before the hub took it is taken at the next start as at its end: its answer with its report (marked, no review item), or its failure (the stuck item). An open setup card or stuck item keeps its revision, and a paused loop stays paused. Starting a loop on a thread whose runtime crashed lets its first prompt go, as the user's own message would.
 

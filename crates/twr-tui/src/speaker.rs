@@ -85,7 +85,13 @@ impl OwnSpeaker {
             place,
             notices,
             move |cfg| twr_speech::engine_available(cfg, &data),
-            move |cfg| twr_speech::from_config(cfg, None, &data2),
+            move |cfg| {
+                // A stop waits for the programs it killed before it cancels the engine.
+                if !data2.as_os_str().is_empty() {
+                    twr_speech::engine::track(&data2)?;
+                }
+                twr_speech::from_config(cfg, None, &data2)
+            },
         )
     }
 
@@ -131,6 +137,7 @@ impl OwnSpeaker {
                 // A voice chosen meanwhile (the desktop app's settings, an edit of
                 // `[speech]`) is heard from the next sentence on.
                 voices_source: Some(twr_speech::config_voices(root.config_file.clone())),
+                request_only: false,
                 name: speaker_name(&crate::speech::host()),
                 config,
                 voice: None,

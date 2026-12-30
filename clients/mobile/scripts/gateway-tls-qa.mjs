@@ -110,7 +110,7 @@ try {
     assert.equal(gateway.exitCode, null, err);
     await new Promise((r) => setTimeout(r, 100));
   }
-  const code = out.match(/Pairing code[^:]+: (\w+)/)?.[1];
+  const code = out.match(/Pairing code[^:]+: ([\w-]+)/)?.[1];
   assert(code, err);
   await new Promise((r) => setTimeout(r, 200));
   assert.equal((await request("/health")).status, 200);

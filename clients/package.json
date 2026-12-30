@@ -1,6 +1,6 @@
 {
   "name": "twr-desktop",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "description": "One conversation for all your coding agents",
   "author": "twr contributors",
@@ -14,7 +14,8 @@
     "start": "electron .",
     "test": "vitest run",
     "test:conversation-scroll": "node scripts/conversation-scroll-qa.mjs",
-    "test:integration": "node scripts/integration.mjs && node scripts/loops-integration.mjs",
+    "test:decision-feed": "node scripts/decision-feed-qa.mjs",
+    "test:integration": "node scripts/integration.mjs && node scripts/loops-integration.mjs && node scripts/land-integration.mjs",
     "test:voice": "node scripts/voice-qa.mjs",
     "package": "npm run build:rust && npm run build && node scripts/notices.mjs && electron-builder --publish never",
     "package:mac": "npm run package -- --mac --arm64 --config.mac.identity=- --config.mac.hardenedRuntime=false",
@@ -88,7 +89,7 @@
     "sharp": "^0.35.0",
     "typescript": "^6.0.0",
     "unified": "^11.0.5",
-    "vite": "8.3.6",
+    "vite": "8.3.8",
     "vitest": "^4.0.0",
     "zod": "^4.3.0"
   },

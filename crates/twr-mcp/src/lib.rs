@@ -16,14 +16,16 @@
 //! The stdio transport reads lines of at most [`MAX_LINE`] bytes: a longer line (no MCP
 //! message is anywhere near it) ends the session instead of being buffered.
 //!
-//! `spawn_thread` has no `mode`: the thread gets the user's permission mode. Its `runtime` (and
+//! `spawn_thread` takes a `mode` only to give a thread fewer permissions than the user's default
+//! (the hub refuses any other: `set_mode` puts it on the confirm card). Its `runtime` (and
 //! `set_model`'s) may only be a built-in agent runtime or a `[runtimes.<name>]` preset the user
 //! configured, never a command line (the hub refuses anything else from the orchestrator);
 //! without one the thread gets the project's runtime. Its `box` may be any box the hub has
 //! (`thread.new`'s, with its errors); `hub_info` shows the orchestrator each box's state and
 //! agent CLIs, nothing more (the hub's projection). `delete_thread` deletes nothing itself:
 //! the hub raises one delete card for all the threads named, which only the user answers;
-//! confirmed, the threads go to the trash. `list_trash` lists the trash (read only: only the
+//! confirmed, the threads go to the trash. `land_thread` merges nothing itself either: the hub
+//! checks the workers' branches and raises one land card, which only the user answers. `list_trash` lists the trash (read only: only the
 //! user restores or purges items). `get_usage` says how much of each subscription's usage
 //! windows is left (`usage.get`, read only). `list_accounts` lists the runtimes' accounts
 //! (`account.list`, which gives the orchestrator no directories; read only), and
@@ -90,9 +92,26 @@ pub const TOKEN_ENV: &str = "TWR_ORCH_TOKEN";
 /// them the same).
 pub const SERVER_NAME: &str = "twr";
 
+/// The tools nearly every request needs. Claude Code defers MCP tools behind a tool search, a
+/// step of its own before the first call: these are marked `anthropic/alwaysLoad`, so the
+/// orchestrator has them from its first turn. The rest stay deferred.
+pub const EVERYDAY_TOOLS: &[&str] = &[
+    "spawn_thread",
+    "send",
+    "list_threads",
+    "get_thread",
+    "read_transcript",
+    "respond_attention",
+    "watch_thread",
+    "track_request",
+    "close_request",
+    "land_thread",
+    "start_loop",
+];
+
 /// Actual tool schemas and descriptions, sorted for a stable prompt identity.
 pub fn tool_manifest() -> String {
-    let mut tools = TwrMcp::tool_router().list_all();
+    let mut tools = TwrMcp::router().list_all();
     tools.sort_by(|a, b| a.name.cmp(&b.name));
     serde_json::to_string(&tools).expect("MCP tools are serializable")
 }
@@ -261,6 +280,15 @@ pub struct SpawnThreadParams {
     /// Reasoning effort (defaults to the runtime's own); the values set_model lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Permission mode, only when the user asks for one that allows less than their default
+    /// ("in manual mode", "read-only"). For any other mode they ask for, leave it out and call
+    /// set_mode on the new thread in this same turn: that goes on their confirm card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The user's request this thread works on: an open request's id (`r3`), or for a new one
+    /// its title, what the user asked for in a few words ("Add rate limits to the API").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
     /// The box (machine) to run it on: `local` (the hub's own) or a configured box as hub_info
     /// lists it. Defaults to the project's box, else `local`.
     #[serde(default, rename = "box", skip_serializing_if = "Option::is_none")]
@@ -380,6 +408,56 @@ pub struct SendParams {
     /// becomes that thread's report. If one doesn't finish well, a card asks the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Vec<String>>,
+    /// The user's request this prompt is for: an open request's id (`r3`), or a new one's
+    /// title. Leave it out when the thread already works on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
+}
+
+/// `track_request` parameters.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct TrackRequestParams {
+    /// An open request's id (`r3`), or a new one's title: what the user asked for in a few
+    /// words.
+    pub request: String,
+    /// The thread that works on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+}
+
+/// How the orchestrator says a request ended.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "snake_case")]
+pub enum RequestOutcome {
+    /// The work is finished.
+    Done,
+    /// The user no longer wants it.
+    Dropped,
+}
+
+/// `close_request` parameters.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct CloseRequestParams {
+    /// The request's id (`r3`).
+    pub id: String,
+    /// `done` or `dropped`.
+    pub outcome: RequestOutcome,
+    /// How it ended, in a sentence or two, for someone who hasn't followed the work.
+    #[serde(default)]
+    pub summary: String,
+    /// What changed, a short line each, as the user would notice it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<String>,
+    /// What was really checked and its result ("the test suite passes"), never what should
+    /// work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked: Vec<String>,
+    /// What is left for the user or not verified. The hub adds what it finds itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<String>,
 }
 
 /// `respond_attention` parameters.
@@ -513,6 +591,15 @@ pub struct ParkParams {
 pub struct DeleteThreadParams {
     /// The worker threads to delete, all in one call: ids, names, aliases or unique id
     /// prefixes (parked and stopped threads too).
+    pub threads: Vec<String>,
+}
+
+/// `land_thread` parameters.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct LandThreadParams {
+    /// The worker threads to land, all in one call (1 to 8), in the order they land: ids,
+    /// names, aliases or unique id prefixes.
     pub threads: Vec<String>,
 }
 
@@ -1041,8 +1128,21 @@ impl TwrMcp {
                 slots: Arc::new(tokio::sync::Semaphore::new(8)),
                 control_cursor: std::sync::Mutex::new(None),
             }),
-            tool_router: Self::tool_router(),
+            tool_router: Self::router(),
         })
+    }
+
+    /// Every tool, the [`EVERYDAY_TOOLS`] marked to be loaded up front.
+    fn router() -> ToolRouter<Self> {
+        let mut router = Self::tool_router();
+        for name in EVERYDAY_TOOLS {
+            if let Some(route) = router.map.get_mut(*name) {
+                let mut meta = rmcp::model::MetaObject::default();
+                meta.0.insert("anthropic/alwaysLoad".into(), json!(true));
+                route.attr.meta = Some(meta);
+            }
+        }
+        router
     }
 
     /// Lease a connection without serializing unrelated tool calls.
@@ -1312,8 +1412,8 @@ impl TwrMcp {
                           {thread_name, thread, send?, machine_load?, warning?}: the \
                           thread's name, the thread, with a prompt the send result, and when \
                           this machine is busy or saturated, machine_load saying how loaded. Its \
-                          permission mode (threads.default_mode) is the user's setting; you \
-                          cannot choose it. Its runtime is the project's unless the user asks for \
+                          permission mode is the user's default (threads.default_mode); pass \
+                          `mode` only when they ask for one that allows less. Its runtime is the project's unless the user asks for \
                           another: then pass `runtime` (claude-code, codex, grok-build or a \
                           [runtimes.<name>] preset the user configured; never a command line), \
                           with `model` and `effort` as that runtime names them. `project` is a \
@@ -1338,7 +1438,8 @@ impl TwrMcp {
                           Without one the thread gets the project's account, else the \
                           runtime's own login. A project pinned to accounts keeps its threads \
                           on them: the hub refuses another one, and you cannot override that \
-                          (tell the user, who can). ",
+                          (tell the user, who can). `request` tracks the user's request it works \
+                          on (track_request). ",
         "With `loop: {kind: \"implement\", setup?, profile?, ...}`, only when the user asks ",
         "for an implementation loop (\"start a thread on api to add rate limiting, with an ",
         "implementation loop\"), the thread runs `prompt` as an implementation loop's task ",
@@ -1406,12 +1507,16 @@ impl TwrMcp {
                           With `after` (threads to wait for), it is held until each of them \
                           finished its next turn, and goes out then without a turn of yours: \
                           `rebase on twr/web: {report:web}` after [web]. Returns \
-                          {thread_name, thread, queued_after, after}."
+                          {thread_name, thread, queued_after, after}. With `request`, the \
+                          thread works on that request from then on (track_request)."
     )]
     async fn send(&self, Parameters(p): Parameters<SendParams>) -> Result<String, String> {
         let mut params = json!({ "thread": p.thread, "prompt": p.prompt, "from": "orchestrator" });
         if let Some(after) = &p.after {
             params["after"] = json!(after);
+        }
+        if let Some(request) = &p.request {
+            params["request"] = json!(request);
         }
         self.call_thread("thread.send", params).await
     }
@@ -1596,6 +1701,35 @@ impl TwrMcp {
         Parameters(p): Parameters<DeleteThreadParams>,
     ) -> Result<String, String> {
         self.call_text("thread.delete", to_params(&p)?).await
+    }
+
+    #[tool(
+        description = "Ask to land worker threads' finished work: merge each one's branch into \
+                       its base (the local branch it was made from, or its project's `base`). \
+                       This is the only way to merge a worker's branch: never commit, merge, \
+                       rebase or push it yourself, with a shell or another thread. Nothing is \
+                       merged yet: the hub checks each branch and raises one land card that \
+                       only the user can confirm (Land or Cancel); asking again for the same \
+                       work returns the open card (existing: true). Name all the threads in \
+                       `threads` (at most 8), in the order they should land. Returns {status: \
+                       \"needs_confirmation\", card: {attn_id, revision, summary}, existing, \
+                       threads: [{thread, name, project, branch, base, tip, base_tip, commits: \
+                       [{id, subject}], commit_count, files, insertions, deletions, \
+                       open_risks?}], message}. Tell the user in a sentence what lands where, \
+                       with any open_risks, and that the card waits for them. When a thread \
+                       can't land, no card is raised and the error says why and what to do for \
+                       each one: for uncommitted work or conflicts, send that worker the \
+                       instruction and watch_thread it, then ask again when it is done. Only \
+                       clean merges land: a fast-forward, or a merge commit. Nothing is pushed: \
+                       a thread whose base is a remote branch needs a pull request instead. \
+                       Never answer or annotate the card (relay_forbidden), and never say a \
+                       thread landed until its thread.landed shows up."
+    )]
+    async fn land_thread(
+        &self,
+        Parameters(p): Parameters<LandThreadParams>,
+    ) -> Result<String, String> {
+        self.call_text("thread.land", to_params(&p)?).await
     }
 
     #[tool(
@@ -1938,6 +2072,52 @@ impl TwrMcp {
     )]
     async fn list_watches(&self) -> Result<String, String> {
         self.call_text("orchestrator.watches", json!({})).await
+    }
+
+    #[tool(
+        description = "Track what the user asked for to one ending: `request` is an open \
+                       request's id or a new one's title, `thread` one that works on it. \
+                       spawn_thread and send do the same with their `request`; use this for a \
+                       thread already at work, or a request you do yourself. You are woken by \
+                       every final report of a thread that works on an open request, with \
+                       request=<id> on the [twr notice] line. Returns {request: {id, title, \
+                       state, threads}}."
+    )]
+    async fn track_request(
+        &self,
+        Parameters(p): Parameters<TrackRequestParams>,
+    ) -> Result<String, String> {
+        self.call_text("request.track", to_params(&p)?).await
+    }
+
+    #[tool(
+        description = "End a request, once all its work is finished: outcome done, or dropped \
+                       when the user no longer wants it. The user reads this ending, so say \
+                       plainly what changed, what was really checked, and what is still open \
+                       (asked for and not done, or a problem or decision the user needs to \
+                       know of; never a step nobody asked for, such as a push). \
+                       The hub refuses done (`conflict`, naming the thread) while a thread that \
+                       works on it is busy or waits for the user, and adds to `open` what it \
+                       finds itself: uncommitted files, commits not on the base branch, a \
+                       review's open risks. With anything open the request ends as open_points. \
+                       Returns {request: {id, title, state, summary, changed, checked, open, \
+                       facts}}: your reply must not say more is done than it says."
+    )]
+    async fn close_request(
+        &self,
+        Parameters(p): Parameters<CloseRequestParams>,
+    ) -> Result<String, String> {
+        self.call_text("request.close", to_params(&p)?).await
+    }
+
+    #[tool(
+        description = "List the user's requests: the open ones, then the newest that ended: \
+                       {requests: [{id, title, state, threads: [{thread, name, status}], \
+                       summary, changed, checked, open, facts}]}.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_requests(&self) -> Result<String, String> {
+        self.call_text("request.list", json!({})).await
     }
 
     #[tool(

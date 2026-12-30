@@ -52,7 +52,10 @@ a code once.
 On iOS or Android, choose **Pair a hub → Scan QR code**, confirm the hub/device
 names, and pair. You can still enter the address and code manually: a hub's address or
 IP (with `:port` if it isn't 47321) pairs by its key, checked against the code before the
-code is sent; an `https://` address pairs in certificate mode. The scanner
+code is sent; an `https://` address pairs in certificate mode, and against a hub with its
+own key (whose certificate no phone trusts) the app says to type the address without
+`https://` or scan the QR code instead of showing the TLS error. Errors show in the form,
+beside its buttons. The scanner
 uses native camera capture; Android keeps its minimum API level at 24.
 
 Under **Connect to another computer**, paste that invitation (the link, or either
@@ -75,7 +78,11 @@ encrypted native store. On Omarchy, the app selects GNOME Secret Service unless 
 Switching hosts fences old callbacks and removes their transport listeners.
 Switching hosts preserves local and remote terminals. Return to the original host to resume their views; quitting the desktop app still asks before closing its local terminals. Agents running in independent hubs continue. Permissions are
 checked by the hub for each operation; a read-only device cannot mutate threads,
-change settings or open a terminal. Without terminal access a device cannot start or
+change settings or open a terminal. With operate, a device changes the model and reasoning
+effort of a thread or of the orchestrator, from the model button in the message box or, for
+the orchestrator, from Settings › Agents, with the same checks as on the hub's computer;
+switching the orchestrator to another runtime, a fresh orchestrator conversation, its
+access level and the hub's configuration need admin. Without terminal access a device cannot start or
 move a thread onto a command line runtime (`pty:` or `acp:`), only onto an agent
 runtime or a configured preset; without admin access it cannot change a thread's
 permission mode or move it to another runtime by any path, including a typed command,
@@ -88,6 +95,7 @@ Any other refusal (403, a 5xx while the hub is busy) and network loss keep
 retrying with backoff, up to 30 seconds apart.
 
 Validation: `npm test -- tests/connections.test.ts tests/desktop-remote.test.ts
- tests/gateway-setup.test.ts tests/desktop-inbox.test.ts tests/mobile-transport.test.ts`.
+ tests/gateway-setup.test.ts tests/desktop-inbox.test.ts tests/mobile-transport.test.ts
+ tests/remote-hub-voice.test.ts`.
 Native camera checks require an actual camera-enabled iOS/Android device; the
 manual code path works in simulators.

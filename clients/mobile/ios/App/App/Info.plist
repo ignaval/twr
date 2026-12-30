@@ -74,6 +74,15 @@
 	</array>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
 	<true/>
+	<!-- Voice in the background (docs/mobile.md): opt-in, off by default. A hands-free session
+	     started on screen, or the phone reading aloud, goes on when the screen locks. -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
+	<!-- The hands-free Live Activity (TwrWidgets): a count and a state, never content. -->
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<!-- Export compliance: the app's only encryption is the system's (HTTPS, the Keychain,
 	     CryptoKit's AES-GCM for its own files), which is exempt. -->
 	<key>ITSAppUsesNonExemptEncryption</key>

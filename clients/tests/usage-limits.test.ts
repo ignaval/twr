@@ -242,12 +242,17 @@ describe("the header's usage popover", () => {
       return css.slice(at, css.indexOf("}", at));
     };
     expect(rule(".usage-popover-anchor")).not.toContain("position");
-    expect(
-      rule(".conversation-heading:has(> .conversation-actions .usage-popover)"),
-    ).toContain("position: relative");
+    expect(rule(".topbar:has(> .topbar-actions .usage-popover)")).toContain(
+      "position: relative",
+    );
     const popover = rule(".usage-popover");
     expect(popover).toContain("position: absolute");
     expect(popover).toContain("right: 16px");
     expect(popover).toContain("width: min(320px, calc(100% - 32px))");
+    // Under the one header, at its right edge, out of the window's drag region.
+    const inHeader = rule(".topbar .usage-popover");
+    expect(inHeader).toContain("top: calc(100% + 4px)");
+    expect(inHeader).toContain("right: 12px");
+    expect(inHeader).toContain("-webkit-app-region: no-drag");
   });
 });

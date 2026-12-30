@@ -545,6 +545,9 @@ pub fn status_text(t: &twr_core::reduce::ThreadView) -> String {
                 },
                 outcome_words(last.outcome)
             );
+            if let Some(r) = twr_core::loops::open_risks_words(&last.open_risks) {
+                out.push_str(&format!(", {r}"));
+            }
             if let Some(c) = commit_words(last, true) {
                 out.push_str(&format!("; {c}"));
             }
@@ -639,13 +642,22 @@ pub fn ended_due(t: &twr_core::reduce::ThreadView) -> Option<&twr_core::reduce::
 /// The line a card shows in its loop line's place once the loop ended, until the thread's
 /// next turn: the badge, how it ended and what it committed (`IMPLEMENT LOOP  ended clean ·
 /// committed abc1234`, `ended clean · not committed`, `ended clean · committed abc1234 · not
-/// committed in web`). Too narrow, it drops `ended`, then shortens the commit to its sha
-/// (`clean · abc1234`, `clean · abc1234 · not all committed`), then is cut with `…`.
+/// committed in web`). A loop that left open risks never reads `clean` alone: `ended clean, 1
+/// open risk: login() accepts unknown users (auth.py:12) · committed abc1234`. Too narrow, it
+/// names the risks by their count, drops `ended`, then shortens the commit to its sha
+/// (`clean · abc1234`, `clean, 1 open risk · abc1234 · not all committed`), then is cut with
+/// `…`.
 pub fn ended_line(last: &twr_core::reduce::LastLoop, width: usize) -> Line<'static> {
     let width = width.max(1);
     let badge = kind_badge(last.kind);
     let room = width.saturating_sub(crate::edit::width(&badge.content) + 1);
-    let outcome = outcome_short(last.outcome);
+    let short = outcome_short(last.outcome);
+    let with = |risks: Option<String>| match risks {
+        Some(r) => format!("{short}, {r}"),
+        None => short.to_string(),
+    };
+    let named = with(twr_core::loops::open_risks_words(&last.open_risks));
+    let outcome = with(twr_core::loops::open_risks_count(&last.open_risks));
     let commit = commit_words(last, false);
     let short_commit = match (&last.commit_problem, last.commits.as_slice()) {
         (Some(_), []) => Some("not committed".to_string()),
@@ -656,6 +668,7 @@ pub fn ended_line(last: &twr_core::reduce::LastLoop, width: usize) -> Line<'stat
     let join =
         |parts: [Option<String>; 2]| parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let forms = [
+        join([Some(format!("ended {named}")), commit.clone()]),
         join([Some(format!("ended {outcome}")), commit.clone()]),
         join([Some(outcome.to_string()), commit]),
         join([Some(outcome.to_string()), short_commit]),
@@ -663,7 +676,7 @@ pub fn ended_line(last: &twr_core::reduce::LastLoop, width: usize) -> Line<'stat
     let text = forms
         .iter()
         .find(|f| crate::edit::width(f) <= room)
-        .unwrap_or(&forms[2])
+        .unwrap_or(&forms[3])
         .clone();
     let spans = vec![badge, Span::raw(" "), Span::raw(text)];
     Line::from(crate::ui::cut_spans(spans, width))
@@ -998,7 +1011,12 @@ fn verdict_words(t: &TriageItem) -> String {
             }
         }
         Verdict::Dismissed => format!(
-            "dismissed: {}",
+            "{}: {}",
+            if t.open_risk {
+                "left open"
+            } else {
+                "dismissed"
+            },
             first_line(t.reason.as_deref().unwrap_or("-"))
         ),
         Verdict::Duplicate => format!("duplicate of {}", t.of.as_deref().unwrap_or("?")),

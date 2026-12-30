@@ -2555,8 +2555,9 @@ pub(crate) mod tests {
             }
         };
         for (bad, why) in [
-            ("Bad_Name", "invalid workspace name"),
+            (" Bad Name", "invalid workspace name"),
             ("client-x", "already exists"),
+            ("Client-X", "already exists"),
             ("default", "already exists"),
             ("-x", "invalid workspace name"),
         ] {
@@ -2594,7 +2595,11 @@ pub(crate) mod tests {
         let a = st.handle_key(crate::app::tests::key(KeyCode::Enter));
         assert_eq!(workspace_action(&a), Some(("api".into(), true)));
         let mut st = in_workspaces("default");
-        st.view.input.set("/ws new Nope");
+        st.view.input.set("/ws new My Project");
+        let a = st.handle_key(crate::app::tests::key(KeyCode::Enter));
+        assert_eq!(workspace_action(&a), Some(("My Project".into(), true)));
+        let mut st = in_workspaces("default");
+        st.view.input.set("/ws new -nope");
         let a = st.handle_key(crate::app::tests::key(KeyCode::Enter));
         assert!(workspace_action(&a).is_none());
         assert!(st
@@ -3222,7 +3227,7 @@ pub(crate) mod tests {
         let mut st = in_workspaces("default");
         st.open_new_ws(None);
         let name = "abcdefghijklmnopqrstuvwxyz012345";
-        assert_eq!(name.len(), twr_core::paths::MAX_WORKSPACE_NAME);
+        assert_eq!(name.len(), twr_core::paths::MAX_WORKSPACE_ID);
         for c in name.chars() {
             st.handle_key(crate::app::tests::key(KeyCode::Char(c)));
         }

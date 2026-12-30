@@ -50,12 +50,18 @@ export const SETTINGS_TABS: { id: SettingsTab; label: string }[] = [
   { id: "advanced", label: "Advanced" },
 ];
 
-/** The tabs a device sees. Without `admin` the hub's settings are out of reach: no Agents
- * tab, and Voice only when this device has voices of its own to choose. Advanced stays for
- * this device's offline history and diagnostics. */
-export function settingsTabs(admin: boolean, voicePrefs: boolean) {
+/** The tabs a device sees. Without `admin` the hub's settings are out of reach: Agents only
+ * with `operate` (the orchestrator's model and effort, which it may change), and Voice only
+ * when this device has voices of its own to choose. Advanced stays for this device's offline
+ * history and diagnostics. */
+export function settingsTabs(
+  admin: boolean,
+  voicePrefs: boolean,
+  operate = admin,
+) {
   return SETTINGS_TABS.filter(
-    (t) => admin || (t.id !== "agents" && (t.id !== "voice" || voicePrefs)),
+    (t) =>
+      admin || (t.id === "agents" ? operate : t.id !== "voice" || voicePrefs),
   );
 }
 

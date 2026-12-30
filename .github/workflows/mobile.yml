@@ -96,6 +96,9 @@ jobs:
     name: Android native build
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      # The shared debug key's SHA-256 when the APK is signed with it, else empty.
+      debug-key: ${{ steps.debug-key.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -111,14 +114,51 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      # Gradle's dependencies come from a cache (written by runs on dev, read by pull
+      # requests), not from Maven Central on every run: a cold download of every plugin and
+      # library from GitHub's shared runners gets refused with 429 Too Many Requests.
+      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
       - name: Build the mobile UI and sync it into the native projects
         working-directory: clients
         run: |
           npm ci
           npm run mobile:build
+      # The debug APK is signed with one key on every run, the ANDROID_DEBUG_KEYSTORE secret (a
+      # base64 debug.keystore: password and alias are Android's defaults, `android` and
+      # `androiddebugkey`), which build.gradle takes from TWR_ANDROID_DEBUG_KEYSTORE. A phone then
+      # takes each run's build as an update of the last and keeps its pairing. Without the secret
+      # (a fork's pull request) Gradle makes a throwaway key, and a phone has to uninstall the
+      # previous build first (docs/mobile.md).
+      - name: Use the shared debug key
+        id: debug-key
+        env:
+          DEBUG_KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
+        run: |
+          if [ -z "$DEBUG_KEYSTORE" ]; then
+            echo "::notice::No ANDROID_DEBUG_KEYSTORE: the debug APK gets a throwaway key"
+            exit 0
+          fi
+          keystore="$RUNNER_TEMP/debug.keystore"
+          printf '%s' "$DEBUG_KEYSTORE" | base64 -d > "$keystore"
+          sha=$(keytool -list -v -keystore "$keystore" -storepass android -alias androiddebugkey \
+            | sed -n 's/^[[:space:]]*SHA256: //p' | tr -d ':' | tr 'A-F' 'a-f')
+          [ -n "$sha" ] || { echo "::error::ANDROID_DEBUG_KEYSTORE has no androiddebugkey with password android"; exit 1; }
+          echo "TWR_ANDROID_DEBUG_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
       - name: Assemble the debug APK
         working-directory: clients/mobile/android
         run: ./gradlew --no-daemon assembleDebug
+      - name: Check the debug APK's signer
+        if: steps.debug-key.outputs.sha256 != ''
+        env:
+          WANT: ${{ steps.debug-key.outputs.sha256 }}
+        run: |
+          apksigner=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          certs=$("$apksigner" verify --print-certs clients/mobile/android/app/build/outputs/apk/debug/app-debug.apk)
+          echo "$certs"
+          # "Signer #1 certificate SHA-256 digest: …" or, from newer apksigners, "V2 Signer: certificate …".
+          got=$(printf '%s\n' "$certs" | sed -n 's/^.*[Ss]igner.*certificate SHA-256 digest: //p' | head -1)
+          [ "$got" = "$WANT" ] || { echo "::error::the debug APK isn't signed with the shared debug key (want $WANT)"; exit 1; }
       # The store build (application id tools.twr.mobile), unsigned here: mobile-release.yml
       # signs it. Compiled so a change that breaks only the release variant fails in review.
       - name: Assemble the release bundle (unsigned)
@@ -141,3 +181,36 @@ jobs:
           path: |
             clients/mobile/android/app/build/outputs/apk/debug/*.apk
             clients/mobile/android/app/build/reports/
+
+  android-dev-release:
+    # Republishes dev's debug APK as `twr-dev.apk` on the `android-dev` pre-release, a fixed
+    # link to the latest dev build (.github/scripts/dev-release.sh; docs/install.md, The latest
+    # dev builds). Only when the Android job passed and signed with the shared debug key, so
+    # each one installs over the last; a failed iOS job doesn't hold it back.
+    name: Publish the dev APK
+    needs: android
+    if: >-
+      github.ref == 'refs/heads/dev' && github.event_name != 'pull_request' &&
+      needs.android.outputs.debug-key != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: twr-android-build
+          path: ${{ runner.temp }}/build
+      - name: Publish on the android-dev pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          .github/scripts/dev-release.sh android-dev "Android dev build" \
+            "The Android app's debug APK (\`tools.twr.mobile.dev\`, beside the store app), signed with the shared debug key so it installs over the previous dev build and keeps its data" \
+            "$RUNNER_TEMP/build/outputs/apk/debug/app-debug.apk=twr-dev.apk"

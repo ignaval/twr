@@ -308,9 +308,64 @@ pub(in crate::hub) fn one_line(s: &str) -> String {
         .join(" ")
 }
 
+/// The runner starts the timer when it runs the reviewer, after any transfer to a box.
+pub(super) fn review_timeout(timeout: std::time::Duration) -> String {
+    format!("{} seconds from launch", timeout.as_secs())
+}
+
+/// Apply the same standard to every turn that reports code checks.
+pub(super) const GATE_RULE: &str = "\
+Report pass only when checks covering this work passed. If a broader suite fails solely for \
+unrelated reasons reproduced on the baseline, run the relevant checks separately. List only \
+those passing commands in a pass block and describe the failing suite and baseline evidence \
+in your reply and final report. A regression, unexplained failure or blocked required check \
+means fail.";
+
+/// Local jobs wake an interim turn. A remote worker must run the checks itself.
+pub(super) fn gate_job(remote: Option<&str>) -> String {
+    match remote {
+        Some(b) => format!("Run any needed checks in this turn (twr jobs don't run on box {b})."),
+        None => {
+            "For a long suite, use `twr job run -- <command>`. If it is still running at turn end, \
+             omit the final block until its result wakes you. If it finished, use the result and \
+             include the block now."
+                .into()
+        }
+    }
+}
+
+/// The selected worker model applies only when the thread delegates.
+pub(super) fn workers_words(
+    which: &str,
+    applies: bool,
+    model: &str,
+    effort: Option<&str>,
+) -> String {
+    if !applies {
+        return if which == "implement" {
+            "Your runtime runs no subagents of its own.".into()
+        } else {
+            String::new()
+        };
+    }
+    let effort = effort
+        .map(|e| format!(" at {e} effort"))
+        .unwrap_or_default();
+    match which {
+        "plan" => format!("Subagents on {model}{effort} are optional during implementation.\n"),
+        "implement" => format!(
+            "Subagents can help with independent work that needs little shared context. Working alone is fine. \
+             If delegating, set the Agent tool's model to {model}{effort}. Keep parallel edits disjoint \
+             and check the delegated diff against the plan before reporting done."
+        ),
+        "sweep" => format!("Set each audit subagent's model to {model}{effort}.\n"),
+        _ => String::new(),
+    }
+}
+
 /// `body` for a thread on remote box `box_name`, where twr jobs don't run (`hub::jobs`): each
 /// "run a long suite as a twr job (`twr job run -- <command>`) and wait for its result" of the
-/// built-in templates says to run the gates in the turn instead. Whitespace in the sentence
+/// older templates says to run the gates in the turn instead. Whitespace in the sentence
 /// may be wrapped anywhere; a template of the user's that words it otherwise is kept as it is.
 pub(in crate::hub) fn without_jobs(body: &str, box_name: &str) -> String {
     const START: &[&str] = &["Run", "a", "long", "suite", "as", "a", "twr", "job"];
@@ -415,19 +470,47 @@ mod tests {
 
     #[test]
     fn a_remote_thread_is_told_to_run_its_gates_itself() {
-        for name in ["goal", "implement", "triage", "sweep-verify"] {
+        for name in ["goal", "implement", "triage", "sweep-verify", "sweep"] {
             let body = template(None, name);
-            assert!(body.contains("twr job run"), "{name}");
-            let shown = without_jobs(&body, "devbox");
+            if name != "goal" {
+                assert!(body.contains("{{gate_rule}}"), "{name}");
+            }
+            let local = render(&body, &[("gate_job", gate_job(None))]);
+            assert!(
+                local.contains("twr job run")
+                    && local.contains("wakes you")
+                    && local.contains("include the block now"),
+                "{name}"
+            );
+            let shown = render(&body, &[("gate_job", gate_job(Some("devbox")))]);
             assert!(!shown.contains("twr job run"), "{name}: {shown}");
             assert!(
                 shown.contains("twr jobs don't run on box devbox"),
                 "{name}: {shown}"
             );
         }
+        let legacy =
+            "Run a long suite as a twr job (`twr job run -- <command>`) and wait for its result.";
+        assert!(!without_jobs(legacy, "b").contains("twr job run"));
         assert_eq!(without_jobs("plain", "b"), "plain");
     }
     use twr_core::loops::contract::{last_block, Severity};
+
+    #[test]
+    fn optional_delegation_keeps_the_selected_model_and_effort() {
+        let words = |step| workers_words(step, true, "claude-fable-5-2", Some("medium"));
+        assert!(words("plan").contains("optional"));
+        assert!(words("implement").contains("Working alone is fine"));
+        assert!(words("implement").contains("check the delegated diff"));
+        for step in ["implement", "sweep"] {
+            assert!(words(step).contains("model to claude-fable-5-2"));
+        }
+        for step in ["plan", "implement", "sweep"] {
+            assert!(words(step).contains("claude-fable-5-2 at medium effort"));
+            assert!(!workers_words(step, false, "unused", None).contains("unused"));
+        }
+        assert!(!workers_words("implement", true, "custom", None).contains("effort"));
+    }
 
     #[test]
     fn placeholders_fill_once() {

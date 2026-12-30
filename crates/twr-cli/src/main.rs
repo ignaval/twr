@@ -4,11 +4,14 @@
 mod term;
 mod accounts;
 mod boxes;
+#[cfg(feature = "neural")]
+mod desktop_audio;
 mod dial_in;
 mod loops;
 mod phone;
 mod pretty;
 mod relay;
+mod requests;
 mod runner_link;
 mod runner_update;
 mod speech;
@@ -30,6 +33,7 @@ use twr_core::client::Client;
 use twr_core::config::{BoxesFile, Config};
 use twr_core::event::{Event, DELETE_KEY, HUB_THREAD};
 use twr_core::git::human_bytes;
+use twr_core::land::{counted, short_id, LandResult, LANDED_KEY};
 use twr_core::paths::{check_socket_path, sh_word, Paths, DEFAULT_WORKSPACE, WORKSPACE_ENV};
 use twr_core::proto::{codes, RpcError, StreamItem};
 use twr_hub::HubOptions;
@@ -188,9 +192,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: OrchestratorCmd,
     },
-    /// Say something: the hub routes it (a thread named with `@thread` / `on thread,`, the
-    /// only thread, `new <project>: ...`, else the orchestrator, else it asks you which
-    /// thread). It never answers a permission or question (it cannot tell which ones you had
+    /// Say something: the hub routes it (a thread named with `@thread` / `on thread,`,
+    /// `new <project>: ...`, else the orchestrator; with no orchestrator, your only thread, or
+    /// it asks you which one). It never answers a permission or question (it cannot tell which ones you had
     /// seen): a message that looks like an answer while one is pending is not sent, and the
     /// pending items are listed; answer those with `twr respond`.
     Say {
@@ -419,10 +423,27 @@ enum Cmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+    /// Land threads: merge each one's branch into its base, the local branch it was made from
+    /// (or its project's `base`). The hub checks each branch, raises one land card for them,
+    /// and nothing is merged until you confirm it: on a terminal this asks y/N (n answers
+    /// Cancel; an empty reply leaves the card open); without one the card waits for `twr
+    /// respond` or the TUI. Once confirmed, the threads land in the order given: a
+    /// fast-forward where possible, else a merge commit, only ever without conflicts. The
+    /// base's checkout moves along when it has no changes of its own. Nothing is pushed.
+    Land {
+        /// Thread ids, names, aliases or unique prefixes (1 to 8).
+        #[arg(required = true, num_args = 1..)]
+        threads: Vec<String>,
+    },
     /// List, purge or restore deleted threads in the trash.
     Trash {
         #[command(subcommand)]
         cmd: TrashCmd,
+    },
+    /// What you asked the orchestrator for, each tracked to its ending.
+    Request {
+        #[command(subcommand)]
+        cmd: requests::RequestCmd,
     },
     /// The hub's log: its size, and moving old agent events out of it (`[log]`).
     Log {
@@ -494,8 +515,14 @@ enum Cmd {
         control: Option<String>,
         /// Also say when something needs you ("api needs your permission"), as `"attention"`
         /// in `[speech] read` does.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "request_only")]
         announce: bool,
+        /// Say only what a request or follow naming this speaker sends (by its name, device or
+        /// attachment): live reading off from the start and on every attach, whatever was
+        /// saved (`/read on`, a `live` control: ignored), and nothing caught up or announced
+        /// (docs/read-aloud.md#request-only).
+        #[arg(long)]
+        request_only: bool,
     },
     /// Speech to text for talking to the orchestrator (docs/voice.md): what the desktop app
     /// runs on the machine with the microphone, with `[voice]` of this machine's config.
@@ -968,9 +995,9 @@ enum VoiceCmd {
     },
     /// Download a pinned whisper.cpp model to the data directory (no config changes).
     Setup {
-        /// Catalogue model: base.en, base (multilingual), or small.en and small (more accurate,
-        /// 488 MB, slower). Omit for base.en; explicit selection ignores [voice] model.
-        #[arg(long, value_parser = ["base.en", "base", "small.en", "small"])]
+        /// English or multilingual Base (148 MB), Small (488 MB), or quantized multilingual
+        /// Turbo (574 MB). Omit for base.en. Explicit selection ignores [voice] model.
+        #[arg(long, value_parser = ["base.en", "base", "small.en", "small", "large-v3-turbo-q5_0"])]
         model: Option<String>,
     },
     /// The text of one recording: a 16 kHz mono 16-bit WAV on stdin (at most two minutes),
@@ -980,9 +1007,25 @@ enum VoiceCmd {
         #[arg(long)]
         json: bool,
         /// Words to expect (thread names), space- or comma-separated: plain words of
-        /// `[A-Za-z0-9._-]` only, the rest left out.
+        /// Latin letters, digits, dots, underscores and dashes, at most 64 UTF-8 bytes each.
         #[arg(long = "expect", value_name = "WORDS")]
         hint: Vec<String>,
+        /// Only with a recognizer that keeps the audio on this machine (whisper): with
+        /// `[voice] engine = "command"` it fails ("not local") and runs nothing.
+        #[arg(long)]
+        local_only: bool,
+    },
+    /// `transcribe` for a program that recognizes many recordings (the desktop apps): JSON
+    /// lines on stdin and stdout, the model kept loaded by whisper.cpp's `whisper-server`
+    /// (docs/voice.md#a-recognizer-kept-warm). Ends at the end of stdin.
+    Serve {
+        /// Requests on stdin, answers on stdout (the only way it serves).
+        #[arg(long, required = true)]
+        stdio: bool,
+        /// Never start whisper-server: whisper.cpp's CLI for each recording, as `transcribe`
+        /// (also `TWR_VOICE_NO_SERVER=1`).
+        #[arg(long)]
+        no_server: bool,
     },
 }
 
@@ -1089,9 +1132,12 @@ enum WsCmd {
         #[arg(long, requires = "json")]
         detail: bool,
     },
-    /// Create a workspace (1-32 of [a-z0-9-], starting and ending with a letter or digit).
-    /// Its hub starts on first use: `twr -w <name>`. `default` makes the workspace in twr's
-    /// own data directory again once it was removed.
+    /// Create a workspace. Its name may hold letters in either case, digits, spaces and
+    /// punctuation (up to 64 characters); its id, which its data directory, socket and
+    /// branches are named by, is the name when that is 1-32 of [a-z0-9-], else one made from
+    /// it (`My Project`: `my-project`). Either selects it. Its hub starts on first use:
+    /// `twr -w <name>`. `default` makes the workspace in twr's own data directory again once
+    /// it was removed.
     New {
         /// The workspace's name.
         name: String,
@@ -1194,6 +1240,25 @@ enum SpeechCmd {
         /// Every workspace of this machine, not only the current one (`-w`).
         #[arg(long)]
         all_workspaces: bool,
+    },
+    /// Stop what the engine a speaker played with may still be playing outside it, for a
+    /// program whose `twr speak` was killed: with `--speaker`, first it waits until the guard
+    /// of every utterance of that speaker confirmed its program gone (it signals nothing);
+    /// then, with speech-dispatcher (`spd`), `spd-say -C`, waited for. Within 3 seconds;
+    /// exits 0 once silent, non-zero with why when it could not be confirmed
+    /// (docs/read-aloud.md#silence).
+    Silence {
+        /// The engine the speaker played with (`engine` of its `--control stdio` first
+        /// line); without it, `[speech] engine`'s.
+        #[arg(long, value_name = "ENGINE", value_parser = ["say", "avspeech", "spd", "command", "neural"])]
+        engine: Option<String>,
+        /// The speaker (`instance` of its `--control stdio` first line): none of its
+        /// programs is left when the engine is cancelled.
+        #[arg(long, value_name = "INSTANCE")]
+        speaker: Option<String>,
+        /// Recover free records across all speakers and report remaining paths.
+        #[arg(long, conflicts_with_all = ["engine", "speaker"])]
+        all: bool,
     },
 }
 
@@ -1524,6 +1589,17 @@ fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(twr_hub::job_gate::GATE_ARG.as_ref()) {
         twr_hub::job_gate_main(std::env::args_os().skip(1).collect());
     }
+    // An utterance's guard (`twr speech guard`, hidden: a speaker runs it as the parent of
+    // each of its programs, `twr_speech::guard`): before anything else, so nothing of twr's
+    // (arguments, logging, a runtime) touches the program it starts.
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new("speech"))
+            && args.next().as_deref() == Some(std::ffi::OsStr::new("guard"))
+        {
+            twr_speech::guard::main(args.collect());
+        }
+    }
     // The bundled desktop validates form arguments with this exact clap grammar before
     // opening a terminal. No configuration, hub, runtime or user operation is started.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--desktop-validate")) {
@@ -1563,7 +1639,13 @@ fn main() -> ExitCode {
     // its deadline, without a walk of the box's folders that hangs (a dead network mount). And
     // so does `twr speech feed`, whose proxy reads stdin the same way: once its output is gone
     // (or its speaker went quiet) it ends with stdin still open. Every line it wrote was
-    // flushed as it was written.
+    // flushed as it was written. And so does `twr voice serve` on SIGTERM, with its stdin
+    // still open: the app giving up on it waits for nothing (`serve` returned only once its
+    // recognitions were dropped, their CLIs' groups killed and copies of the recording
+    // removed, and its whisper-server's group killed; the watchdog's pipe ends with this
+    // process). And so does `twr speak --control stdio` on SIGTERM with its control input
+    // still open: `speak` returned once its voice was silenced and its state saved, and its
+    // read of stdin would hold its exit up for good.
     let relaying = matches!(
         cli.cmd,
         Some(
@@ -1574,6 +1656,13 @@ fn main() -> ExitCode {
                 }
                 | Cmd::Speech {
                     cmd: SpeechCmd::Feed { .. }
+                }
+                | Cmd::Voice {
+                    cmd: VoiceCmd::Serve { .. }
+                }
+                | Cmd::Speak {
+                    control: Some(_),
+                    ..
                 }
         )
     );
@@ -2199,6 +2288,18 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 ExitCode::SUCCESS
             });
         }
+        // The root's `[speech]`, as a speaker's: no hub.
+        Some(Cmd::Speech {
+            cmd:
+                SpeechCmd::Silence {
+                    engine,
+                    speaker,
+                    all,
+                },
+        }) => {
+            speech::silence(engine.as_deref(), speaker.as_deref(), all, &paths).await?;
+            return Ok(ExitCode::SUCCESS);
+        }
         // Workspaces are the root's: these work from any workspace, existing or not.
         Some(Cmd::Ws { cmd }) => {
             ws(cmd, &paths).await?;
@@ -2217,6 +2318,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             print_service,
             control,
             announce,
+            request_only,
         }) => {
             refuse_agent_action("start a speaker")?;
             if cli.socket.is_some() {
@@ -2235,6 +2337,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     print_service,
                     control_stdio: control.is_some(),
                     announce,
+                    request_only,
                 },
                 &paths,
             )
@@ -2746,10 +2849,16 @@ async fn run_simple(cmd: Cmd, paths: Paths, socket: PathBuf) -> anyhow::Result<(
             let mut ask = ask_on_stderr;
             delete(&socket, &threads, consent(yes, &mut ask)).await
         }
+        Cmd::Land { threads } => {
+            // Only a terminal can confirm: there is no --yes.
+            let mut ask = ask_on_stderr;
+            land(&socket, &threads, consent(false, &mut ask)).await
+        }
         Cmd::Trash {
             cmd: TrashCmd::List { json },
         } => trash_list(&socket, json).await,
         Cmd::Job { cmd } => job_cmd(&socket, cmd).await,
+        Cmd::Request { cmd } => requests::run(&socket, cmd).await,
         Cmd::Log {
             cmd: LogCmd::Checkpoint { all, json },
         } => log_checkpoint(&paths, all, json).await,
@@ -6234,7 +6343,8 @@ async fn respond(
     {
         outln!("nothing deleted: {}", str_of(why));
     }
-    Ok(())
+    // A land card: what landed, and what did not.
+    print_landed(&ev)
 }
 
 // --- delete ------------------------------------------------------------------------------------
@@ -6588,6 +6698,101 @@ async fn delete(socket: &Path, threads: &[String], consent: Consent<'_>) -> anyh
         bail!("{}", failures.join("\n"));
     }
     Ok(())
+}
+
+// --- land --------------------------------------------------------------------------------------
+
+/// The reply to the land card of `names`: on a terminal `y`/`yes` lands (`Some(true)`),
+/// `n`/`no` cancels (`Some(false)`), and anything else leaves the card open, as does no
+/// terminal.
+fn land_reply(names: &str, consent: Consent<'_>) -> anyhow::Result<Option<bool>> {
+    let Consent::Ask(ask) = consent else {
+        return Ok(None);
+    };
+    let reply = ask(&format!("Land {names}? [y/N] "))?;
+    Ok(match reply.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Some(true),
+        "n" | "no" => Some(false),
+        _ => None,
+    })
+}
+
+/// What the answer `ev` (an `attention.resolved`) to a land card landed, a line each, and why
+/// the others did not land; both empty for any other item's.
+fn landed_lines(ev: &Value) -> (Vec<String>, Vec<String>) {
+    let r: LandResult =
+        serde_json::from_value(ev["data"]["ext"]["twr"][LANDED_KEY].clone()).unwrap_or_default();
+    let landed = r.landed.iter().map(|l| {
+        format!(
+            "landed {} on {}: {} ({})",
+            l.name,
+            l.base,
+            counted(l.commit_count, "commit"),
+            short_id(&l.commit)
+        )
+    });
+    let refused = r
+        .refused
+        .iter()
+        .map(|x| format!("{} did not land: {}", x.name, x.why));
+    (landed.collect(), refused.collect())
+}
+
+/// Prints what `ev` landed ([`landed_lines`]); fails with what did not land, if anything.
+fn print_landed(ev: &Value) -> anyhow::Result<()> {
+    let (landed, refused) = landed_lines(ev);
+    for l in landed {
+        outln!("{l}");
+    }
+    if !refused.is_empty() {
+        bail!("{}", refused.join("\n"));
+    }
+    Ok(())
+}
+
+/// `twr land`: raises (or finds) the land card of `threads`, prints what it lands, answers it
+/// as `consent` allows ([`land_reply`]) and, once it answered Land, prints what landed and
+/// fails with what did not.
+async fn land(socket: &Path, threads: &[String], consent: Consent<'_>) -> anyhow::Result<()> {
+    let mut c = connect(socket).await?;
+    let r = c.call("thread.land", json!({ "threads": threads })).await?;
+    let names: Vec<String> = r["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| str_of(&t["name"]).to_string())
+        .collect();
+    let names = names_text(&names);
+    let card = &r["card"];
+    let id = revisioned_id(card);
+    if r["existing"].as_bool() == Some(true) {
+        outln!("a land card for {names} was already open ({id})");
+    }
+    outln!("{}", str_of(&card["summary"]));
+    std::io::stdout().flush()?;
+    let Some(land) = land_reply(&names, consent)? else {
+        outln!(
+            "not landed: the card stays open until you answer it (`twr{w} respond {id} {LAND}`, \
+             or {CANCEL}), or on the TUI",
+            LAND = twr_hub::hub::LAND_OPTION,
+            CANCEL = twr_hub::hub::LAND_CANCEL,
+            w = workspace_hint()
+        );
+        return Ok(());
+    };
+    let answer = match land {
+        true => twr_hub::hub::LAND_OPTION,
+        false => twr_hub::hub::LAND_CANCEL,
+    };
+    let mut params = json!({ "attn_id": card["attn_id"], "answer": answer });
+    if let Some(r) = card["revision"].as_u64().filter(|r| *r > 0) {
+        params["revision"] = json!(r);
+    }
+    let ev = c.call("attention.respond", params).await?;
+    if !land {
+        outln!("nothing landed (answered {answer})");
+    }
+    print_landed(&ev)
 }
 
 // --- trash -------------------------------------------------------------------------------------
@@ -8454,8 +8659,8 @@ fn renamed_line(r: &twr_core::workspaces::Renamed) -> String {
         format!("renamed workspace {} back to {}", r.from, r.to)
     } else {
         format!(
-            "renamed workspace {} to {}; nothing in it moved, and `-w {}`, its original name, \
-             still selects it",
+            "renamed workspace {} to {}; nothing in it moved, and `-w {}`, its id, still \
+             selects it",
             r.from, r.to, r.id
         )
     }
@@ -8690,13 +8895,16 @@ async fn ws_new(paths: &Paths, name: &str) -> anyhow::Result<()> {
 
 /// What `twr ws new` (and the TUI) says it made.
 fn created_line(name: &str, made: &twr_core::workspaces::Created) -> String {
+    let id = made.paths.workspace_id();
     let mut line = if made.root_slot {
         format!(
             "created workspace {name} again, in twr's own data directory (its hub serves the \
-             boxes and `hub.listen`); open it with `twr -w {name}`"
+             boxes and `hub.listen`); open it with `twr -w {id}`"
         )
+    } else if id == name {
+        format!("created workspace {name}; open it with `twr -w {id}`")
     } else {
-        format!("created workspace {name}; open it with `twr -w {name}`")
+        format!("created workspace {name} (id {id}); open it with `twr -w {id}`")
     };
     if made.made_default {
         line.push_str("; it is the default workspace (there was none): `twr` opens it");
@@ -8744,8 +8952,15 @@ async fn voice(cmd: VoiceCmd, paths: &Paths) -> anyhow::Result<()> {
                 (false, None) => println!("voice: unavailable"),
             }
         }
-        VoiceCmd::Transcribe { json, hint } => {
+        VoiceCmd::Transcribe {
+            json,
+            hint,
+            local_only,
+        } => {
             let kind = twr_voice::resolve(&config.voice, &root.data_dir, path.as_deref())?;
+            if local_only {
+                twr_voice::engine::require_local(&kind)?;
+            }
             let mut recording = Vec::new();
             std::io::stdin()
                 .lock()
@@ -8769,6 +8984,52 @@ async fn voice(cmd: VoiceCmd, paths: &Paths) -> anyhow::Result<()> {
             } else {
                 writeln!(out, "{text}")?;
             }
+        }
+        VoiceCmd::Serve {
+            stdio: _,
+            no_server,
+        } => {
+            // `[voice]` is read again for each request: a new model or language applies to
+            // the next recording.
+            let load = move || {
+                let config = Config::load_from(&root)?;
+                Ok(twr_voice::serve::Setup {
+                    voice: config.voice,
+                    data_dir: root.data_dir.clone(),
+                    path: std::env::var_os("PATH"),
+                })
+            };
+            // `TWR_VOICE_NO_SERVER=1`: the same, for an app's `twr` (docs/voice.md).
+            let no_server =
+                no_server || std::env::var_os("TWR_VOICE_NO_SERVER").is_some_and(|v| v == "1");
+            let options = twr_voice::serve::Options {
+                server: !no_server,
+                warm_fixed: std::env::var_os("TWR_VOICE_WARM_FIXED").is_some_and(|v| v == "1"),
+                ..Default::default()
+            };
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .context("handling SIGTERM")?;
+            // SIGTERM or SIGINT, or stdout's reader gone with nothing written (a client
+            // that closed it, stdin still open): at once. `serve` returns only once each
+            // recognition under way was dropped (a CLI's process group killed, its copy of
+            // the recording removed) and the server's group killed: this process then exits
+            // without waiting for its read of stdin, leaving nothing behind.
+            let shutdown = async move {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                    () = twr_voice::serve::hung_up(libc::STDOUT_FILENO) => {}
+                }
+            };
+            twr_voice::serve::run_until(
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                load,
+                options,
+                shutdown,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -9262,9 +9523,11 @@ fn trash_items(ws: &Paths) -> anyhow::Result<usize> {
 /// Why workspace `name` can't be removed with `threads` (by name) and `trash` deleted threads
 /// in its trash, and what to do first; `None` when it can.
 fn removal_refusal(name: &str, threads: &[String], trash: usize) -> Option<String> {
+    // As a shell takes it, in the commands shown (a name may hold spaces).
+    let w = twr_core::paths::sh_word(name);
     if !threads.is_empty() {
         return Some(format!(
-            "workspace {name} still has {} thread{} ({}): delete them first (`twr -w {name} \
+            "workspace {name} still has {} thread{} ({}): delete them first (`twr -w {w} \
              delete <thread>...`, with its hub running), then stop its hub",
             threads.len(),
             if threads.len() == 1 { "" } else { "s" },
@@ -9274,7 +9537,7 @@ fn removal_refusal(name: &str, threads: &[String], trash: usize) -> Option<Strin
     if trash > 0 {
         return Some(format!(
             "the trash of workspace {name} holds {trash} deleted thread{}, whose commits stay \
-             referenced in their repositories until purged: empty it first (`twr -w {name} \
+             referenced in their repositories until purged: empty it first (`twr -w {w} \
              trash empty --all`, with its hub running), then stop its hub",
             if trash == 1 { "" } else { "s" }
         ));
@@ -9338,11 +9601,10 @@ async fn remove_workspace_deferring(
         .as_ref()
         .map_or_else(|| ws.socket.clone(), |c| c.socket_path(&ws));
     let running = || {
-        anyhow!(
-            "the hub of workspace {name} is running: stop it first with `twr -w {name} hub stop`"
-        )
+        let w = twr_core::paths::sh_word(&name);
+        anyhow!("the hub of workspace {name} is running: stop it first with `twr -w {w} hub stop`")
     };
-    if probe_hub(&socket).await? != Probe::Absent {
+    if probe_hub_settled(&socket).await? != Probe::Absent {
         return Err(running());
     }
     // The rest blocks (locks, the log read, the deletion): off the async workers. The
@@ -9376,9 +9638,10 @@ async fn remove_checked(
         }
         Consent::NoTerminal => bail!(
             "not removing workspace {name} without confirmation (no terminal to ask on). {}Run \
-             `twr ws rm {name} --yes` to remove it",
+             `twr ws rm {w} --yes` to remove it",
             ws_rm_listing(&checked.name, &checked.ws.data_dir, &checked.goes),
-            name = checked.name
+            name = checked.name,
+            w = twr_core::paths::sh_word(&checked.name)
         ),
     }
     tokio::task::spawn_blocking(move || checked.remove()).await?
@@ -9430,9 +9693,8 @@ fn check_locked(
     registry: twr_core::workspaces::RegistryLock,
 ) -> anyhow::Result<CheckedRemoval> {
     let running = || {
-        anyhow!(
-            "the hub of workspace {name} is running: stop it first with `twr -w {name} hub stop`"
-        )
+        let w = twr_core::paths::sh_word(&name);
+        anyhow!("the hub of workspace {name} is running: stop it first with `twr -w {w} hub stop`")
     };
     // Again under the lock: removed, or renamed into another's name, meanwhile.
     if !ws.exists() || ws.display_name() != name {
@@ -9641,9 +9903,10 @@ fn runner_in_root_why(root: &Paths) -> Option<String> {
 /// Why workspace `name` can't be removed while messages are queued for its orchestrator:
 /// its next hub would send them.
 fn queued_why(name: &str) -> String {
+    let w = twr_core::paths::sh_word(name);
     format!(
         "messages are queued for the orchestrator of workspace {name}, which its next hub sends: \
-         start it (`twr -w {name}`) and let them run, or take them back, then remove the \
+         start it (`twr -w {w}`) and let them run, or take them back, then remove the \
          workspace"
     )
 }
@@ -9814,21 +10077,23 @@ fn log_schema_why(ws: &Paths) -> Option<String> {
 /// Why workspace `name` can't be removed while its log shows threads being made when its hub
 /// stopped, and how to end them.
 fn spawning_why(name: &str) -> String {
+    let w = twr_core::paths::sh_word(name);
     format!(
         "the log of workspace {name} shows threads being made when its hub stopped (a spawn \
-         that never finished): start its hub (`twr -w {name} hub`, then Ctrl-C; or open it with \
-         `twr -w {name}`), which ends them and says what they left, then remove the workspace"
+         that never finished): start its hub (`twr -w {w} hub`, then Ctrl-C; or open it with \
+         `twr -w {w}`), which ends them and says what they left, then remove the workspace"
     )
 }
 
 /// Why workspace `name` can't be removed while its log shows orchestrator work that never
 /// ended ([`ws_threads`]), and how to end it.
 fn unfinished_why(name: &str) -> String {
+    let w = twr_core::paths::sh_word(name);
     format!(
         "the log of workspace {name} shows its orchestrator's work that never ended (its hub \
          stopped without ending it, a crash say), whose processes may still run: start its hub \
-         (`twr -w {name} hub`, then Ctrl-C; or open it with `twr -w {name}` and stop it with \
-         `twr -w {name} hub stop`), which finds and ends them, then remove the workspace"
+         (`twr -w {w} hub`, then Ctrl-C; or open it with `twr -w {w}` and stop it with \
+         `twr -w {w} hub stop`), which finds and ends them, then remove the workspace"
     )
 }
 
@@ -9995,6 +10260,8 @@ async fn probe_hub(socket: &Path) -> anyhow::Result<Probe> {
         Ok(c) => c,
         Err(e) if nothing_listens(&e) => return Ok(Probe::Absent),
         Err(e) if backlog_full(&e) => return Ok(Probe::Busy),
+        // Closed on us before its owner could be read.
+        Err(e) if e.is::<twr_core::client::HubClosed>() => return Ok(Probe::Busy),
         Err(e) => return Err(e),
     };
     Ok(
@@ -10004,6 +10271,23 @@ async fn probe_hub(socket: &Path) -> anyhow::Result<Probe> {
             Ok(Err(_)) | Err(_) => Probe::Busy,
         },
     )
+}
+
+/// How long [`probe_hub_settled`] looks again at a hub that is [`Probe::Busy`].
+const PROBE_SETTLE: Duration = Duration::from_secs(2);
+
+/// [`probe_hub`], looking again for up to [`PROBE_SETTLE`] while something takes the connection
+/// and doesn't answer. A hub that was just killed leaves such a socket for a moment: a program it
+/// was starting has its files open until it runs.
+async fn probe_hub_settled(socket: &Path) -> anyhow::Result<Probe> {
+    let deadline = tokio::time::Instant::now() + PROBE_SETTLE;
+    loop {
+        let probe = probe_hub(socket).await?;
+        if probe != Probe::Busy || tokio::time::Instant::now() >= deadline {
+            return Ok(probe);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Why workspace `paths` (by id, which does not exist) can't be used, `from` saying where
@@ -10190,11 +10474,11 @@ impl twr_tui::Workspaces for TuiWorkspaces {
         })
     }
 
-    fn create(&self, name: &str) -> anyhow::Result<()> {
+    fn create(&self, name: &str) -> anyhow::Result<String> {
         // The TUI switches to it without waiting for what stale removals left to be deleted.
         let (asides, made) = create_workspace_deferring(&self.root, name);
         twr_core::workspaces::delete_asides_later(asides);
-        made.map(|_| ())
+        made.map(|m| m.paths.workspace_id().to_string())
     }
 
     fn rename(&self, id: &str, to: &str) -> anyhow::Result<String> {
@@ -10485,9 +10769,10 @@ fn stops_if_idle(hello: &Value) -> bool {
 
 /// Why the TUI can't stop workspace `name`'s hub for its removal: it is older than this twr.
 fn older_hub_why(name: &str) -> String {
+    let w = twr_core::paths::sh_word(name);
     format!(
         "its hub is older than this twr and can't be stopped safely from here: stop it with \
-         `twr -w {name} hub stop`, then delete it"
+         `twr -w {w} hub stop`, then delete it"
     )
 }
 
@@ -10741,11 +11026,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn speak_request_only_cli_contract() {
+        let parsed = Cli::try_parse_from(["twr", "speak", "--control", "stdio", "--request-only"]);
+        assert!(
+            matches!(
+                parsed.map(|c| c.cmd),
+                Ok(Some(Cmd::Speak {
+                    request_only: true,
+                    announce: false,
+                    ..
+                }))
+            ),
+            "request-only, combinable with --control stdio"
+        );
+        // It announces nothing: the two are refused together.
+        assert!(Cli::try_parse_from(["twr", "speak", "--request-only", "--announce"]).is_err());
+    }
+
+    #[test]
+    fn voice_serve_cli_contract() {
+        assert!(Cli::try_parse_from(["twr", "voice", "serve", "--stdio"]).is_ok());
+        assert!(Cli::try_parse_from(["twr", "voice", "serve", "--stdio", "--no-server"]).is_ok());
+        // stdio is the only way it serves, and is said.
+        assert!(Cli::try_parse_from(["twr", "voice", "serve"]).is_err());
+    }
+
+    #[test]
     fn voice_setup_selection_and_cli_contract() {
         use twr_core::config::VoiceConfig;
         let mut cfg = VoiceConfig::default();
         assert_eq!(setup_model(&cfg, None).unwrap().name, "base.en");
-        for name in ["base", "base.en"] {
+        for name in twr_voice::engine::MODELS.map(|m| m.name) {
             assert_eq!(setup_model(&cfg, Some(name)).unwrap().name, name);
             assert!(Cli::try_parse_from(["twr", "voice", "setup", "--model", name]).is_ok());
             let args = ["voice", "setup", "--model", name].map(String::from);
@@ -13619,6 +13930,29 @@ mod tests {
             delete_reply("a", Consent::NoTerminal).unwrap(),
             DeleteReply::Open
         );
+        // Landing asks the same way, and no answer but the terminal's lands.
+        let mut ask = |q: &str| {
+            assert_eq!(q, "Land a? [y/N] ");
+            Ok("yes".to_string())
+        };
+        assert_eq!(land_reply("a", Consent::Ask(&mut ask)).unwrap(), Some(true));
+        let mut no = |_: &str| Ok("n".to_string());
+        assert_eq!(land_reply("a", Consent::Ask(&mut no)).unwrap(), Some(false));
+        let mut empty = |_: &str| Ok(String::new());
+        assert_eq!(land_reply("a", Consent::Ask(&mut empty)).unwrap(), None);
+        assert_eq!(land_reply("a", Consent::NoTerminal).unwrap(), None);
+        let ev = json!({"data": {"ext": {"twr": {"landed": {
+            "landed": [{"thread": "T1", "name": "a", "base": "main", "commit": "1a2b3c4d5e",
+                "commit_count": 1}],
+            "refused": [{"thread": "T2", "name": "b", "why": "b is working"}]}}}}});
+        assert_eq!(
+            landed_lines(&ev),
+            (
+                vec!["landed a on main: 1 commit (1a2b3c4)".to_string()],
+                vec!["b did not land: b is working".to_string()]
+            )
+        );
+        assert_eq!(landed_lines(&json!({"data": {}})), (vec![], vec![]));
         assert_eq!(
             deleted_outcome(
                 "b",
@@ -14364,6 +14698,24 @@ mod tests {
         let sock2 = dir.path().join("hub2.sock");
         slow_hub(&sock2, Duration::ZERO);
         assert_eq!(probe_hub(&sock2).await.unwrap(), Probe::Answers);
+    }
+
+    /// What a killed hub leaves for a moment (its socket, open in a program it was starting) is
+    /// looked at again; a hub that stays busy is one.
+    #[tokio::test]
+    async fn a_socket_that_goes_away_is_no_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hub.sock");
+        let left = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let gone = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(left);
+        });
+        assert_eq!(probe_hub_settled(&sock).await.unwrap(), Probe::Absent);
+        gone.join().unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        slow_hub(&sock, Duration::from_secs(60));
+        assert_eq!(probe_hub_settled(&sock).await.unwrap(), Probe::Busy);
     }
 
     /// Only a socket nothing listens on counts as no hub. One that can't be used for another

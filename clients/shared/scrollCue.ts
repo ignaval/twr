@@ -56,3 +56,61 @@ export function scrollCue(node: HTMLElement | null) {
     changed?.disconnect();
   };
 }
+
+/** How far to scroll an area down for `target` to show in full, from both boxes on screen:
+ * nothing when it already does, and never so far that `target`'s top passes the area's. */
+export function revealBy(
+  area: { top: number; bottom: number },
+  target: { top: number; bottom: number },
+) {
+  if (target.bottom <= area.bottom + 1) return 0;
+  return Math.max(
+    0,
+    Math.min(target.bottom - area.bottom, target.top - area.top),
+  );
+}
+
+/** A ref for Needs you's scrolling area: as it opens, it scrolls just far enough for the
+ * first request's answers to show in full. In a short window its heading and filters with
+ * the request's own header and body fill the area, and its answers sat below the fold,
+ * where they never arm (shared/useArming.ts) until scrolled to. It waits for a request
+ * still to come, does it once, and not after the person has scrolled or moved in it. The
+ * returned cleanup stops it. */
+export function revealFirstAnswers(node: HTMLElement | null) {
+  if (!node) return;
+  let frame = 0;
+  let done = false;
+  const stop = () => {
+    done = true;
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    changed?.disconnect();
+    for (const event of USER_SCROLL) node.removeEventListener(event, stop);
+  };
+  const reveal = () => {
+    frame = 0;
+    if (done) return;
+    const answers = node.querySelector(".attention-options");
+    if (!answers) return;
+    stop();
+    node.scrollTop += revealBy(
+      node.getBoundingClientRect(),
+      answers.getBoundingClientRect(),
+    );
+  };
+  const schedule = () => {
+    if (!frame && !done) frame = requestAnimationFrame(reveal);
+  };
+  const changed =
+    typeof MutationObserver === "undefined"
+      ? undefined
+      : new MutationObserver(schedule);
+  changed?.observe(node, { childList: true, subtree: true });
+  for (const event of USER_SCROLL)
+    node.addEventListener(event, stop, { passive: true });
+  schedule();
+  return stop;
+}
+
+/** What the person does to scroll an area themselves. */
+const USER_SCROLL = ["wheel", "touchstart", "pointerdown", "keydown"];

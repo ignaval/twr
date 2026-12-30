@@ -530,6 +530,11 @@ pub struct Inventory {
     /// saying to update it), and ignored by an older hub. Additive within protocol 8.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loops: Option<LoopsSupport>,
+    /// The version of the landing ops the runner takes ([`crate::land::LAND_VERSION`]). Absent
+    /// from an older runner (the hub then lands nothing on its box, saying to update it), and
+    /// ignored by an older hub. Additive within protocol 8.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub land: Option<u32>,
 }
 
 /// The loop ops ([`Op::LoopGit`], [`Op::LoopFiles`], [`Op::LoopRun`], [`Op::LoopRunWait`],
@@ -1121,8 +1126,13 @@ pub mod hub_errors {
 /// | `loop_files` | `{dir, missing: [name], read: [{name, data, bytes, truncated}]}` |
 /// | `loop_run`, `loop_run_wait`, `loop_run_cancel` | [`LoopRunStatus`] |
 /// | `loop_forget` | `null` |
+/// | `land_plan` | [`crate::land::LandCheck`] |
+/// | `land_apply` | [`crate::land::LandOutcome`] |
+/// | `land_find` | [`crate::land::LandFound`] |
+/// | `land_ahead` | [`crate::land::BranchAhead`] |
 ///
-/// The `loop_*` ops go only to a runner whose [`Inventory::loops`] names them.
+/// The `loop_*` ops go only to a runner whose [`Inventory::loops`] names them, the `land_*`
+/// ops only to one whose [`Inventory::land`] does.
 ///
 /// `git_common_dir`, `worktree_trash`, `branch_only_commits`, `worktree_inventory` and the
 /// `trash_*` ops came with protocol 3 ([`PROTOCOL_VERSION`]): a runner from before them is refused at its hello, so it is never
@@ -1394,6 +1404,26 @@ pub enum Op {
         /// The loop ([`valid_loop_id`]).
         loop_id: String,
     },
+    /// `GitOps::land_plan`.
+    LandPlan {
+        /// What to land.
+        request: crate::land::LandRequest,
+    },
+    /// `GitOps::land_apply`.
+    LandApply {
+        /// What to land, as confirmed.
+        apply: crate::land::LandApply,
+    },
+    /// `GitOps::land_find`.
+    LandFind {
+        /// What to look for.
+        find: crate::land::LandFind,
+    },
+    /// `GitOps::branch_ahead`.
+    LandAhead {
+        /// The branch and its base.
+        ask: crate::land::BranchAsk,
+    },
 }
 
 impl Op {
@@ -1446,6 +1476,7 @@ impl Op {
                 | Op::TrashPurge { .. }
                 | Op::TrashRestore { .. }
                 | Op::TrashRestoreUndo { .. }
+                | Op::LandApply { .. }
         )
     }
 
@@ -1481,6 +1512,10 @@ impl Op {
             Op::LoopRunWait { .. } => "loop_run_wait",
             Op::LoopRunCancel { .. } => "loop_run_cancel",
             Op::LoopForget { .. } => "loop_forget",
+            Op::LandPlan { .. } => "land_plan",
+            Op::LandApply { .. } => "land_apply",
+            Op::LandFind { .. } => "land_find",
+            Op::LandAhead { .. } => "land_ahead",
         }
     }
 
@@ -1967,6 +2002,16 @@ mod tests {
         assert_eq!(back, m, "{s}");
     }
 
+    fn land_request() -> crate::land::LandRequest {
+        crate::land::LandRequest {
+            thread: "x".into(),
+            repo: "/r".into(),
+            worktree: "/w".into(),
+            branch: "twr/x".into(),
+            base: "refs/heads/main".into(),
+        }
+    }
+
     fn cfg() -> WireSpawnConfig {
         WireSpawnConfig {
             thread: "t1".into(),
@@ -2030,6 +2075,7 @@ mod tests {
                 version: LOOPS_VERSION,
                 dir: "/data/loops".into(),
             }),
+            land: Some(crate::land::LAND_VERSION),
         }));
         round_trip_runner(RunnerMsg::Event {
             thread: "t1".into(),
@@ -2238,6 +2284,34 @@ mod tests {
             },
             Op::Agents { refresh: true },
             Op::Agents { refresh: false },
+            Op::LandPlan {
+                request: land_request(),
+            },
+            Op::LandApply {
+                apply: crate::land::LandApply {
+                    request: land_request(),
+                    tip: "a".repeat(40),
+                    base_tip: "b".repeat(40),
+                    card: "01J00000000000000000000000".into(),
+                },
+            },
+            Op::LandFind {
+                find: crate::land::LandFind {
+                    repo: "/r".into(),
+                    branch: "twr/x".into(),
+                    base: "main".into(),
+                    tip: "a".repeat(40),
+                    base_tip: "b".repeat(40),
+                    card: "01J00000000000000000000000".into(),
+                },
+            },
+            Op::LandAhead {
+                ask: crate::land::BranchAsk {
+                    repo: "/r".into(),
+                    branch: "twr/x".into(),
+                    base: "refs/heads/main".into(),
+                },
+            },
         ];
         for op in ops {
             let name = op.name();

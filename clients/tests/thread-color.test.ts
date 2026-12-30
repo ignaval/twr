@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -25,7 +25,13 @@ import {
 
 const root = join(import.meta.dirname, "..");
 const css = readFileSync(join(root, "shared/style.css"), "utf8");
-const app = readFileSync(join(root, "shared/App.tsx"), "utf8");
+// Every shared component, so a part split out of App can't slip a raw thread colour past
+// the checks below.
+const app = readdirSync(join(root, "shared"))
+  .filter((file) => file.endsWith(".tsx"))
+  .sort()
+  .map((file) => readFileSync(join(root, "shared", file), "utf8"))
+  .join("\n");
 const themes: Theme[] = ["light", "dark"];
 
 /** The declarations of the first rule whose selector is exactly `selector`. */
@@ -112,16 +118,21 @@ describe("thread colours", () => {
   });
 
   it("knows the tints a name sits on", () => {
-    // A dived card, the "To:" chip, the conversation's symbol.
+    // A dived card, the "To:" chip, a worker's header and its crew chip.
     expect(rule(css, ".thread-card.dived")).toContain(
       "color-mix(in srgb, var(--thread-color) 8%, var(--panel))",
     );
     expect(rule(css, ".destination-chip")).toContain(
       "color-mix(in srgb, var(--destination) 12%, transparent)",
     );
-    expect(rule(css, ".destination-symbol.worker")).toContain(
-      "color-mix(in srgb, var(--destination) 12%, transparent)",
-    );
+    for (const tinted of [
+      ".topbar.diving",
+      ".crew-chip.current",
+      ".crew-chip:hover",
+    ])
+      expect(rule(css, tinted), tinted).toContain(
+        "color-mix(in srgb, var(--thread-color) 8%, var(--panel))",
+      );
     expect(TINTS).toEqual([0.08, 0.12]);
   });
 
@@ -252,15 +263,12 @@ describe("where a thread's name is drawn in its colour", () => {
     expect(rule(css, ".thread-ink")).toMatch(
       /var\(--thread-ink-light, var\(--text\)\) var\(--light-share\),\s*var\(--thread-ink-dark, var\(--text\)\)/,
     );
-    // "To:" and the conversation's symbol: a thread's ink, or the orchestrator's accent.
+    // "To:": a thread's ink, or the orchestrator's accent.
     const shell = rule(css, ".app");
     expect(shell).toMatch(
       /--destination-ink: color-mix\(\s*in srgb,\s*var\(--destination-ink-light, var\(--destination-mix\)\) var\(--light-share\),\s*var\(--destination-ink-dark, var\(--destination-mix\)\)/,
     );
     expect(rule(css, ".composer-label b")).toContain("var(--destination-ink)");
-    expect(rule(css, ".destination-symbol")).toContain(
-      "var(--destination-ink)",
-    );
     // --light-share: 0% in the dark theme, 100% in both light ones (explicit and system).
     expect(css.slice(0, css.indexOf("}"))).toContain("--light-share: 0%;");
     expect(rule(css, ':root[data-theme="light"]')).toContain(
@@ -284,12 +292,16 @@ describe("where a thread's name is drawn in its colour", () => {
   it("draws every coloured name through threadStyle and .thread-ink", () => {
     expect(app).not.toMatch(/style=\{\{\s*color:/);
     expect(app).not.toMatch(/"--thread-color":/);
-    // Latest thread reports, a thread's details, a dived card's marker.
+    // A crew chip (its button carries the thread's style), a worker's header (tinted by
+    // its thread's style), a thread's details, a dived card's marker.
     expect(app).toMatch(
-      /<span\s+className="thread-ink"\s+style=\{threadStyle\(t\.accent\)\}\s*>\s*\{t\.name\}/,
+      /style=\{threadStyle\(thread\.accent\)\}[\s\S]*?<span className="crew-name thread-ink">\{thread\.name\}/,
     );
+    expect(app).toMatch(/style=\{diving \? threadStyle\(target\?\.accent\)/);
+    expect(app).toContain('<h1 className="topbar-title thread-ink">');
+    // The worker drawer carries its thread's style; its name is drawn in its ink.
     expect(app).toMatch(
-      /<h2\s+className="thread-ink"\s+style=\{threadStyle\(selectedThread\.accent\)\}\s*>\s*\{selectedThread\.name\}/,
+      /id="twr-inspector"[\s\S]*?style=\{threadStyle\(thread\.accent\)\}[\s\S]*?<h2 className="thread-ink">\{thread\.name\}<\/h2>/,
     );
     expect(app).toContain('className="dive-marker thread-ink"');
     // The "To:" chip's conversation.

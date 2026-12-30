@@ -258,6 +258,27 @@ fn plural(n: u64, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
+/// What came of a confirmed land card (`ext.twr.landed`, [`twr_core::land::LandResult`]).
+fn land_result(l: &Value, clip: &mut Clip) -> String {
+    let r: twr_core::land::LandResult = serde_json::from_value(l.clone()).unwrap_or_default();
+    let landed = r.landed.iter().map(|t| {
+        format!(
+            "{} landed on {} ({})",
+            t.name,
+            t.base,
+            twr_core::land::short_id(&t.commit)
+        )
+    });
+    let refused = r
+        .refused
+        .iter()
+        .map(|t| format!("{} did not land: {}", t.name, t.why));
+    landed
+        .chain(refused)
+        .map(|x| format!("; {}", clip.text(&x, FIELD_CAP)))
+        .collect()
+}
+
 /// `thread.deleted` `d`: what went with the thread.
 fn deleted(d: &Value) -> String {
     let n = |k: &str| d.get(k).and_then(Value::as_u64);
@@ -337,7 +358,7 @@ pub fn transcript_line(ev: &Value) -> Option<String> {
             s
         }
         "agent.text" => {
-            if !d.get("final").and_then(Value::as_bool).unwrap_or(false) {
+            if d["final"].as_bool() != Some(true) || str_of(&d, "text").is_empty() {
                 return None;
             }
             format!("text: {}", clip.field(&d, "text", FIELD_CAP))
@@ -377,6 +398,7 @@ pub fn transcript_line(ev: &Value) -> Option<String> {
                     | "thread.model_changed"
                     | "thread.renamed"
                     | "thread.deleted"
+                    | "thread.landed"
                     | "thread.restored"
             ) =>
         {
@@ -454,6 +476,11 @@ fn control_line(ev: &Value, clip: &mut Clip) -> String {
             {
                 s.push_str(" (delete card: only the user answers it)");
             }
+            if d.pointer(&format!("/ext/twr/{}", twr_core::land::LAND_KEY))
+                .is_some_and(|v| !v.is_null())
+            {
+                s.push_str(" (land card: only the user answers it)");
+            }
             s
         }
         "attention.annotated" => format!(
@@ -473,6 +500,9 @@ fn control_line(ev: &Value, clip: &mut Clip) -> String {
                 if !str_of(a, "message").is_empty() {
                     s.push_str(&format!(" ({})", clip.field(a, "message", SHORT_CAP)));
                 }
+            }
+            if let Some(l) = d.pointer(&format!("/ext/twr/{}", twr_core::land::LANDED_KEY)) {
+                s.push_str(&land_result(l, clip));
             }
             s
         }
@@ -550,6 +580,13 @@ fn control_line(ev: &Value, clip: &mut Clip) -> String {
             str_of(&d, "name")
         ),
         "thread.deleted" => deleted(&d),
+        "thread.landed" => twr_core::land::landed_line(
+            "thread",
+            &clip.field(&d, "base", SHORT_CAP),
+            str_of(&d, "commit"),
+            d.get("commit_count").and_then(Value::as_u64).unwrap_or(0),
+            d.get("files").and_then(Value::as_u64).unwrap_or(0),
+        ),
         "thread.restored" => {
             let mut s = format!(
                 "thread {} restored from the trash (parked; resume continues it)",
@@ -843,6 +880,12 @@ pub fn event_page(
     preview_note: Option<&str>,
 ) -> Result<String, String> {
     let seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    if str_of(ev, "kind") == "agent.text"
+        && ev["data"]["final"] == true
+        && ev["data"]["text"].as_str() == Some("")
+    {
+        return Err(format!("event #{seq} of {thread} has no message text"));
+    }
     let (field, text) = main_text(ev);
     let n = text.len();
     // The full text could not be read: the preview, from its start (an offset into the full
@@ -1647,7 +1690,8 @@ const LOOP_ROUNDS: usize = 30;
 
 /// `get_loop`: `loop.get`'s answer in a few lines: the loop, where it is and what it waits on,
 /// the settings it runs on and who asked, its rounds with their findings, the ledger, the
-/// plan, how it ended (with its commits, or `not committed`) and its report.
+/// plan, how it ended (with the open risks it leaves, its commits, or `not committed`) and its
+/// report.
 pub fn loop_state(r: &Value) -> String {
     let name = str_of(r, "thread_name");
     let kind = str_of(r, "kind");
@@ -1662,6 +1706,12 @@ pub fn loop_state(r: &Value) -> String {
     let running = r.get("running").and_then(Value::as_bool) == Some(true);
     let mut out = Vec::new();
     let state = &r["state"];
+    let risks: Vec<String> = r["open_risks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
     if running {
         out.push(format!(
             "{name}: {words_of_kind} {} running: {}",
@@ -1688,9 +1738,18 @@ pub fn loop_state(r: &Value) -> String {
         out.push(format!("{at}; waits on {}", waits_on(state)));
     } else {
         out.push(format!(
-            "{name}: {words_of_kind} {} ended {}",
+            "{name}: {words_of_kind} {} ended {}{}",
             str_of(r, "id"),
-            str_of(r, "outcome")
+            str_of(r, "outcome"),
+            twr_core::loops::open_risks_count(&risks)
+                .map(|c| format!(", {c}"))
+                .unwrap_or_default()
+        ));
+    }
+    if !risks.is_empty() {
+        out.push(format!(
+            "open risks (real defects left unfixed): {}",
+            risks.join("; ")
         ));
     }
     let started = &r["started"];
@@ -1793,6 +1852,9 @@ pub fn loop_stopped(r: &Value) -> Value {
         out["line"] = r["line"].clone();
     } else {
         out["outcome"] = r["last"]["outcome"].clone();
+        if let Some(risks) = r["last"].get("open_risks").filter(|r| r.is_array()) {
+            out["open_risks"] = risks.clone();
+        }
     }
     out
 }
@@ -1876,17 +1938,20 @@ mod tests {
     }
 
     #[test]
-    fn transcript_skips_deltas_and_thinking() {
-        let r = json!({"thread": "t1", "last_seq": 3, "events": [
+    fn transcript_skips_deltas_thinking_and_empty_finals() {
+        let r = json!({"thread": "t1", "last_seq": 4, "events": [
             {"seq": 1, "turn": 1, "kind": "agent.text", "data": {"text": "par", "delta": true}},
             {"seq": 2, "turn": 1, "kind": "agent.thinking", "data": {"text": "hmm"}},
             {"seq": 3, "turn": 1, "kind": "agent.text", "data": {"text": "done", "final": true}},
+            {"seq": 4, "turn": 1, "kind": "agent.text", "data": {"text": "", "final": true}},
         ]});
         let s = transcript(&r, 0, None, OUTPUT_CAP);
         assert!(s.contains("#3 text: done"), "{s}");
         assert!(!s.contains("par"));
         assert!(!s.contains("hmm"));
-        assert!(s.ends_with("next since_seq=3\n"));
+        assert!(!s.contains("#4"), "{s}");
+        assert!(s.ends_with("next since_seq=4\n"));
+        assert!(event_page("t1", &r["events"][3], 0, TEXT_PAGE, None).is_err());
     }
 
     fn control_line(kind: &str, data: Value) -> String {
@@ -2187,6 +2252,7 @@ mod tests {
             "thread.model_changed",
             "thread.renamed",
             "thread.deleted",
+            "thread.landed",
             "thread.restored",
         ] {
             let event = json!({"seq":10, "kind":kind, "data":{"name":"api", "mode":"plan"}});
@@ -2553,6 +2619,35 @@ mod tests {
             card.ends_with("options: 0=Delete, 1=Cancel (delete card: only the user answers it)"),
             "{card}"
         );
+        let card = line(
+            &json!({"thread": "hub", "kind": "attention.raised", "data": {
+            "attn_id": "A2", "reason": "question", "summary": "Land api on main?",
+            "options": ["Land", "Cancel"], "ext": {"twr": {"land": {"by": "user", "threads": []}}}}}),
+        );
+        assert!(
+            card.ends_with("options: 0=Land, 1=Cancel (land card: only the user answers it)"),
+            "{card}"
+        );
+        assert_eq!(
+            line(
+                &json!({"thread": "hub", "kind": "attention.resolved", "data": {
+                "attn_id": "A2", "by": "user", "answer": {"decision": "Land"},
+                "ext": {"twr": {"landed": {
+                    "landed": [{"thread": "T1", "name": "api", "base": "main",
+                        "commit": "1a2b3c4d5e", "commit_count": 3}],
+                    "refused": [{"thread": "T2", "name": "web", "why": "web is working"}]}}}}})
+            ),
+            "attention A2 resolved by user: Land; api landed on main (1a2b3c4); web did not land: \
+             web is working"
+        );
+        assert_eq!(
+            line(&ev(
+                "thread.landed",
+                json!({"branch": "twr/api", "base": "main", "commit": "1a2b3c4d5e",
+                    "previous": "0", "commit_count": 3, "files": 5, "by": "user"})
+            )),
+            "thread landed on main: 3 commits, 5 files (1a2b3c4)"
+        );
         let started = json!({"thread": "T1", "turn": 4, "kind": "turn.started", "data": {
             "prompt": "go on", "from": "user",
             "ext": {"twr": {"runtime_handoff": "<twr-handoff>...</twr-handoff>"}}}});
@@ -2619,6 +2714,24 @@ mod tests {
              committed: 0123456789ab (/w/export)\n\
              report: /d/loops/L2/report.md"
         );
+        // Open risks: counted beside the outcome, then listed.
+        let mut risky = detail(json!({"outcome": "clean", "commits": []}));
+        risky["open_risks"] = json!(["login() accepts unknown users (auth.py:12)"]);
+        let out = loop_state(&risky);
+        assert!(
+            out.starts_with("export: implementation loop L2 ended clean, 1 open risk\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "\nopen risks (real defects left unfixed): login() accepts unknown users \
+                 (auth.py:12)"
+            ),
+            "{out}"
+        );
+        let stopped = loop_stopped(&json!({"thread": "T1", "id": "L2", "running": false,
+            "last": {"outcome": "stopped", "open_risks": ["a (b.rs:1)"]}}));
+        assert_eq!(stopped["open_risks"], json!(["a (b.rs:1)"]));
         let out = loop_state(&detail(json!({
             "outcome": "cap_expired", "report_path": "/d/loops/L2/report.md",
             "commit_problem": "2 files left uncommitted",

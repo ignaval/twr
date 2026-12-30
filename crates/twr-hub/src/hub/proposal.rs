@@ -620,8 +620,16 @@ impl Core {
                     &item,
                     attn_id,
                 )?;
-                self.stage_answer(hub, batch, &item, answer, false, caller, Some(card))
-                    .map(Staged::Answer)
+                self.stage_answer(
+                    hub,
+                    batch,
+                    &item,
+                    answer,
+                    false,
+                    caller,
+                    super::attention::Provenance::Card(card),
+                )
+                .map(Staged::Answer)
             }
             Proposed::Mode {
                 thread,

@@ -17,8 +17,8 @@ For each rule:
 - A rule whose audit did not run: audit it yourself now (then report it as above), or
   report it not audited, with the reason.
 
-Then re-run the gates (green). Run a long suite as a twr job (`twr job run -- <command>`)
-and wait for its result: the loop goes on once you end your answer, not before.
+Run the gates and confirm they pass. {{gate_job}}
+{{gate_rule}}
 {{commit_rule}}
 
 End your final message with one fenced block, info string `twr-sweep`, and nothing after

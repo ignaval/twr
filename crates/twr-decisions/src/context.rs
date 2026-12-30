@@ -134,7 +134,8 @@ pub struct RouteContext {
     pub message: String,
     /// Every thread (the reserved `hub` thread excluded), oldest first.
     pub threads: Vec<ThreadInfo>,
-    /// Focused thread id (the client's focus, else the leftmost in the stack).
+    /// Focused thread id (the client's focus, else, without an orchestrator, the leftmost in the
+    /// stack).
     pub focused: Option<String>,
     /// Whether an orchestrator is configured (it may be spawned lazily), so the message can be
     /// delegated.
@@ -162,7 +163,8 @@ impl RouteContext {
     }
 
     /// Builds the context from the hub's reducers. `focused` (thread id) defaults to the
-    /// leftmost thread of [`stack_order`].
+    /// leftmost thread of [`stack_order`], but to none when an orchestrator can take the message:
+    /// a reply nobody addressed ("ok, go ahead") is said to it, not to whichever thread is first.
     pub fn from_registry(
         registry: &Registry,
         attention: &AttentionStack,
@@ -178,6 +180,7 @@ impl RouteContext {
             .collect();
         let focused = match focused {
             Some(f) => Some(f.to_string()),
+            None if orchestrator_available => None,
             // The most urgent, else the most recently active: not the TUI's stable order.
             None => stack_order(registry, attention, pins, CardOrder::Attention)
                 .into_iter()
@@ -425,7 +428,10 @@ mod tests {
         assert_eq!(top.options, vec!["allow", "deny"]);
         assert!(ctx.thread("t2").unwrap().last_report.is_some());
         assert!(ctx.thread("t3").unwrap().stopped);
-        // Default focus: the leftmost stack thread, the one with attention.
+        // No default focus: what names no thread is the orchestrator's.
+        assert_eq!(ctx.focused, None);
+        // Without an orchestrator: the leftmost stack thread, the one with attention.
+        let ctx = RouteContext::from_registry(&reg, &attn, &pins, None, "hi", false);
         assert_eq!(ctx.focused.as_deref(), Some("t1"));
         assert_eq!(ctx.focused_thread().unwrap().name, "api");
         let ctx = RouteContext::from_registry(&reg, &attn, &pins, Some("t2"), "hi", true);

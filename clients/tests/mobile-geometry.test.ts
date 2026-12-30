@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  contentFit,
   topOcclusionInset,
   usableViewportHeight,
 } from "../mobile/src/geometry";
@@ -120,5 +121,23 @@ describe("camera occlusions and horizontal safe areas", () => {
   });
   it("uses no extra margin when the native bridge reports no occlusion", () => {
     expect(topOcclusionInset({ ...posture, occlusions: [] }, 0, 466)).toBe(0);
+  });
+});
+
+describe("content fit", () => {
+  it("is short and tiny by height at the default text size or smaller", () => {
+    expect(contentFit(401, 13)).toEqual({ short: false, tiny: false });
+    expect(contentFit(400, 13)).toEqual({ short: true, tiny: false });
+    expect(contentFit(300, 13)).toEqual({ short: true, tiny: true });
+    expect(contentFit(401, 10)).toEqual({ short: false, tiny: false });
+    expect(contentFit(401, Number.NaN)).toEqual({ short: false, tiny: false });
+  });
+  it("counts lines of text at a larger text size", () => {
+    // A closed fold (644 px of content) at the largest text holds fewer lines than 400 px
+    // at the default size: the conveniences step aside for the message box.
+    expect(contentFit(644, 44)).toEqual({ short: true, tiny: true });
+    expect(contentFit(644, 26)).toEqual({ short: true, tiny: false });
+    expect(contentFit(801, 26)).toEqual({ short: false, tiny: false });
+    expect(contentFit(644, 13)).toEqual({ short: false, tiny: false });
   });
 });

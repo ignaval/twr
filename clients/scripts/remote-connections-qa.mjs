@@ -99,6 +99,22 @@ try {
       secureRead: async (key) => vault.get(key) || null,
       secureWrite: async (key, value) => vault.set(key, value),
       secureDelete: async (key) => vault.delete(key),
+      // This computer's voice (desktop/preload.ts): kept on a remote hub, but for its speaker.
+      voiceStatus: async () => ({ available: true, local: true }),
+      voiceSetup: async () => ({ available: true, local: true }),
+      voiceArm: async () => {},
+      voiceTranscribe: async () => ({ text: "" }),
+      voiceSpeaker: async () => ({
+        running: false,
+        active: false,
+        name: "fixture desktop",
+        playing: false,
+        paused: false,
+        queued: 0,
+      }),
+      voiceSay: async () => "completed",
+      voiceSayStop: async () => {},
+      screenReader: async () => false,
     };
     window.twrRemote = {
       settings: async () => null,
@@ -164,12 +180,60 @@ try {
           };
         if (call.method === "cli")
           result = { stdout: '[{"name":"default"}]', stderr: "", code: 0 };
-        if (call.method === "rpc") result = await rpc(call.params.method);
+        if (call.method === "rpc") {
+          // What is asked of the hub's speakers, as asked (desktop/remote-hub-api.ts).
+          if (call.params.method.startsWith("speech."))
+            window.fixtureSpeech.push({
+              method: call.params.method,
+              params: call.params.params || {},
+            });
+          result = await rpc(call.params.method);
+        }
+        // The gateway's speaker for this app (desktop/remote-speaker.ts): attached at once.
+        if (call.method === "voice-speaker") {
+          window.fixtureSpeakerOps.push(call.params);
+          const op = call.params.op;
+          if (op === "start")
+            window.fixtureSpeaker = {
+              ...window.fixtureSpeaker,
+              running: true,
+              workspace: "default",
+              device: "dev-qa",
+              attachment: "a-qa",
+            };
+          if (op === "stop")
+            window.fixtureSpeaker = {
+              ...window.fixtureSpeaker,
+              running: false,
+              attachment: undefined,
+            };
+          result = window.fixtureSpeaker;
+          if (op === "start" || op === "stop")
+            setTimeout(() => {
+              for (const listener of listeners)
+                listener({
+                  message: {
+                    type: "voice-device-speaker",
+                    speaker: window.fixtureSpeaker,
+                  },
+                });
+            }, 0);
+        }
         for (const listener of listeners)
           listener({ message: { id: call.id, result } });
       },
     };
     window.fixtureListeners = listeners;
+    window.fixtureSpeech = [];
+    window.fixtureSpeakerOps = [];
+    window.fixtureSpeaker = {
+      running: false,
+      playing: false,
+      paused: false,
+      queued: 0,
+      live: false,
+      name: "qa desktop",
+    };
   });
   await page.goto(`http://127.0.0.1:${server.address().port}/index.html`);
   await page.getByRole("button", { name: /^Computer: .+ — switch$/ }).click();
@@ -263,6 +327,54 @@ try {
     .filter({ hasText: "Saved workstation" })
     .waitFor();
   assert.equal(await page.evaluate(() => window.fixtureListeners.size), 1);
+  // The voice dock on the remote hub, in the message box: this computer's microphone and
+  // recognizer (push to talk beside Send, Hands-free among its tools), and a speaker the
+  // hub's gateway runs for this app.
+  const composer = page.locator("form.composer");
+  const voiceDock = composer.getByRole("button", {
+    name: "Dictate a message",
+    exact: true,
+  });
+  await voiceDock.waitFor();
+  assert.equal(
+    await composer
+      .locator(".composer-voice-tools")
+      .getByRole("button", { name: "Hands-free voice" })
+      .count(),
+    1,
+  );
+  assert.deepEqual(
+    await page.evaluate(() => ({
+      transcribe: typeof window.twr.voiceTranscribe,
+      say: typeof window.twr.voiceSay,
+      speaker: typeof window.twr.voiceSpeaker,
+    })),
+    { transcribe: "function", say: "function", speaker: "function" },
+  );
+  // A message's play button names no speaker: it reaches this app's speaker of the hub's
+  // gateway (started with live reading as it was), never every speaker of the hub.
+  await page.evaluate(() =>
+    window.twr.rpc("speech.request", { thread: "T", seq: 1 }),
+  );
+  assert.deepEqual(
+    await page.evaluate(() =>
+      window.fixtureSpeech.filter((c) => c.method === "speech.request"),
+    ),
+    [
+      {
+        method: "speech.request",
+        params: { thread: "T", seq: 1, attachment: "a-qa" },
+      },
+    ],
+  );
+  assert.ok(
+    await page.evaluate(() =>
+      window.fixtureSpeakerOps.some(
+        (op) =>
+          op.op === "start" && op.keep_live === true && op.kind === "desktop",
+      ),
+    ),
+  );
   await page.evaluate(() => {
     window.fixtureOldRemote = window.twr;
   });
@@ -275,6 +387,17 @@ try {
     .filter({ hasText: "This computer" })
     .waitFor();
   assert.equal(await page.evaluate(() => window.fixtureListeners.size), 0);
+  // Leaving the hub stopped this app's speaker there: nothing more of it is read here.
+  assert.equal(
+    await page.evaluate(() => window.fixtureSpeakerOps.at(-1)?.op),
+    "stop",
+  );
+  // Back on this computer's hub: the dock, and its own speaker, as before.
+  await voiceDock.waitFor();
+  assert.equal(
+    await page.evaluate(() => typeof window.twr.voiceSpeaker),
+    "function",
+  );
   assert.match(
     await page.evaluate(async () => {
       try {
@@ -288,7 +411,7 @@ try {
   );
   assert.deepEqual(errors, []);
   console.log(
-    "Connection UI passed: expiring QR, read-only hub selection, local return, listener cleanup, stale API fencing.",
+    "Connection UI passed: expiring QR, read-only hub selection, voice dock and read-aloud on the remote hub and back, local return, listener cleanup, stale API fencing.",
   );
 } finally {
   await browser?.close();

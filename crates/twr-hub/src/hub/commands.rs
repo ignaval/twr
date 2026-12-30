@@ -56,6 +56,7 @@ impl Core {
                         || item.thread == HUB_THREAD
                         || self.hub_cards.contains_key(&item.attn_id)
                         || self.delete_cards.contains_key(&item.attn_id)
+                        || self.land.cards.contains_key(&item.attn_id)
                     {
                         return Ok(None);
                     }
@@ -66,7 +67,7 @@ impl Core {
                         Answer::new(&label),
                         false,
                         caller,
-                        None,
+                        super::attention::Provenance::Direct,
                     ) {
                         Ok(s) => s,
                         Err(_) => return Ok(None),

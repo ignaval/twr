@@ -722,6 +722,21 @@ impl Core {
         (out, rows)
     }
 
+    /// `turn.started` `ext.twr.loop` ([`LOOP_TURN_KEY`]) of a turn the hub starts with `prompt`
+    /// on thread `thread`, when it is a prompt of the loop the thread runs.
+    pub(in crate::hub) fn loop_turn_mark(&self, thread: &str, prompt: &str) -> Option<Value> {
+        let (id, step) = prompts::parse_marker(prompt)?;
+        let state = self.loop_state(thread).filter(|s| s.id == id)?;
+        let mut mark = json!({"id": id, "kind": state.kind, "step": step});
+        if state.once {
+            mark["once"] = json!(true);
+        }
+        if prompt.starts_with(&prompts::marker(&id, &step, true)) {
+            mark["correction"] = json!(true);
+        }
+        Some(mark)
+    }
+
     /// The loop whose prompt queued prompt `prompt` of thread `thread` (queued by `source`)
     /// is, when that is not the loop the thread runs now (it ended, or another one runs): one
     /// such never starts a turn ([`Core::dispatch_next`] withdraws it).
@@ -841,6 +856,13 @@ impl Core {
                         },
                     ),
                     ("repos", repos_list(log)),
+                    ("review_mode", if state.once {
+                        "This is a single review pass. One reviewer run, triage if needed, then the report. \
+                         Nothing reviews the fixes. Leave the work unchanged until triage."
+                    } else {
+                        "This is a review loop. The reviewer checks the work in rounds. Fix regressions \
+                         caused by this change before the first round."
+                    }.into()),
                 ],
             ),
             Action::AskPlan => (
@@ -1048,7 +1070,18 @@ impl Core {
         values.push(("folder", folder.display().to_string()));
         values.push(("loop_id", state.id.clone()));
         values.push(("thread", self.thread_name(thread)));
-        let template = prompts::template(dir, name);
+        let mut template = prompts::template(dir, name);
+        let remote = self
+            .registry
+            .get(thread)
+            .map(|v| v.box_name.as_str())
+            .filter(|b| *b != LOCAL_BOX);
+        if let Some(b) = remote {
+            // Older custom templates can still contain the literal job instructions.
+            template = prompts::without_jobs(&template, b);
+        }
+        values.push(("gate_job", prompts::gate_job(remote)));
+        values.push(("gate_rule", prompts::GATE_RULE.into()));
         let mut body = prompts::render(&template, &values);
         // What a template must carry, whatever it says.
         let commit_correction = matches!(
@@ -1074,15 +1107,6 @@ impl Core {
         if commit_correction {
             body.push_str("\n\n");
             body.push_str(prompts::COMMIT_AGAIN);
-        }
-        // A thread on a remote box runs its gates itself: twr jobs run only on the hub's box.
-        if let Some(b) = self
-            .registry
-            .get(thread)
-            .map(|v| v.box_name.clone())
-            .filter(|b| b != LOCAL_BOX)
-        {
-            body = prompts::without_jobs(&body, &b);
         }
         if (matches!(ask, Action::AskReport) && state.asks_commit() || commit_correction)
             && !template.contains("{{commit}}")
@@ -1160,33 +1184,8 @@ impl Core {
         let view = self.registry.get(thread);
         let avail = super::availability(hub, &self.accounts, view);
         let w = &started.settings.workers;
-        let model = match &w.effort {
-            Some(e) => format!("{} at {e} effort", w.model),
-            None => w.model.clone(),
-        };
         let applies = twr_core::loops::settings::workers_apply(&started.settings, &avail);
-        match (which, applies) {
-            ("plan", true) => format!(
-                "\nThe implement step delegates well-scoped work items to your own subagents on \
-                 {model} (the loop's workers model): plan work items they can take.\n"
-            ),
-            ("implement", true) => format!(
-                "- Delegate well-scoped work items to your own subagents (your Agent tool), each \
-                 with a precise prompt (the plan's slice, the exact files, the constraints), and \
-                 wait for each. Run them on {model}: the loop's workers model (pass it as the \
-                 subagent's model). Keep architectural and cross-cutting items yourself."
-            ),
-            ("sweep", true) => format!(
-                "Run the audit subagents on {model}, the loop's workers model (pass it as the \
-                 subagent's model).\n"
-            ),
-            ("implement", false) => {
-                "- Your runtime runs no subagents of its own: work through the items yourself, \
-                 one after another."
-                    .into()
-            }
-            _ => String::new(),
-        }
+        prompts::workers_words(which, applies, &w.model, w.effort.as_deref())
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1335,6 +1334,7 @@ impl Core {
                         mark["kind"] = json!(state.kind);
                         mark["fixed"] = json!(log.fixed().len().max(state.fixed as usize));
                         mark["commits"] = json!(state.commits);
+                        mark["open_risks"] = json!(log.open_risks());
                         Input::ReportWritten { report_path: shown }
                     }
                     Err(e) => Input::Fail {
@@ -2084,6 +2084,7 @@ impl Core {
                         "report_path": shown,
                         "commits": committed.commits,
                         "commit_problem": committed.problem,
+                        "open_risks": log.open_risks(),
                     }})),
                     ..Default::default()
                 }),
@@ -3025,6 +3026,7 @@ pub(super) async fn build_round(
 fn review_prompt(hub: &Inner, prep: &Prep, diffs: &[String], notes: &[String]) -> String {
     let dir = prompts::templates_dir(hub.config_file.as_deref());
     let mut values = vec![
+        ("timeout", prompts::review_timeout(prep.call.timeout)),
         (
             "diffs",
             diffs

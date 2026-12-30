@@ -441,6 +441,14 @@ fn single_worker_thread() {
         route(&ctx("add a health check", threads, None)),
         send("t1", "add a health check")
     );
+    // With an orchestrator to take it, what names no thread is its to route.
+    let mut c = ctx(
+        "add a health check",
+        vec![orchestrator(), thread("t1", "api")],
+        None,
+    );
+    c.orchestrator_available = true;
+    assert_eq!(route(&c), None);
     // Two live workers: abstain.
     assert_eq!(route(&ctx("add a health check", two(), None)), None);
     // Zero workers: abstain.

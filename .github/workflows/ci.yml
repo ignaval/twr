@@ -3,7 +3,8 @@ name: CI
 # Every push to dev and main and every pull request (`pull_request`, never
 # `pull_request_target`: a fork's code runs without the repository's secrets and with a
 # read-only token). `gh workflow run ci.yml` also runs the four release builds, before tagging a
-# release (docs/development.md).
+# release, and each push to dev runs the two Linux ones and keeps their archives as artifacts
+# (docs/development.md).
 on:
   push:
     branches: [dev, main]
@@ -360,18 +361,27 @@ jobs:
     # The release builds (release.yml), without publishing: the musl cross builds with
     # cargo-zigbuild and both macOS builds from the arm64 runner. Setup, commands, flags and
     # checks are release.yml's; keep them in step. A failure here would otherwise first show
-    # on the tag push. Only on a manual run (`gh workflow run ci.yml`), before tagging: they
-    # are the slow jobs.
-    if: github.event_name == 'workflow_dispatch' && inputs.release-builds
+    # on the tag push. All four on a manual run (`gh workflow run ci.yml`), before tagging:
+    # they are the slow jobs. Each push to dev runs the two Linux ones and keeps their archives
+    # as artifacts (`twr-cli-<target>`), so a box can install the latest dev CLI without
+    # building it (docs/install.md). Never on pull requests, and never a required check.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.release-builds) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/dev')
     name: release build ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[
+            {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-latest", "zig": true},
+            {"target": "aarch64-unknown-linux-musl", "os": "ubuntu-latest", "zig": true},
+            {"target": "aarch64-apple-darwin", "os": "macos-latest"},
+            {"target": "x86_64-apple-darwin", "os": "macos-latest"}
+          ]' || '[
+            {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-latest", "zig": true},
+            {"target": "aarch64-unknown-linux-musl", "os": "ubuntu-latest", "zig": true}
+          ]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -547,3 +557,47 @@ jobs:
             echo "::error::$archive holds docs/tools"
             exit 1
           fi
+
+      # The dev branch's CLI, for a box to install without building it (docs/install.md):
+      # unsigned, unlike a release, and kept for two weeks.
+      - name: Keep the archive (dev pushes)
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: twr-cli-${{ matrix.target }}
+          path: dist/twr-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  cli-dev-release:
+    # Republishes dev's two Linux archives on the `cli-dev` pre-release, so each has a fixed
+    # link to the latest dev build (.github/scripts/dev-release.sh; docs/install.md, The latest
+    # dev builds). Only when both release builds passed; the other jobs don't hold it back.
+    name: Publish the dev CLI
+    needs: release-build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: twr-cli-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+      - name: Publish on the cli-dev pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          .github/scripts/dev-release.sh cli-dev "CLI dev build" \
+            "The static Linux CLI (unsigned, without twr's own voices)" \
+            "$RUNNER_TEMP/dist/twr-x86_64-unknown-linux-musl.tar.gz=twr-x86_64-unknown-linux-musl.tar.gz" \
+            "$RUNNER_TEMP/dist/twr-aarch64-unknown-linux-musl.tar.gz=twr-aarch64-unknown-linux-musl.tar.gz"
+

@@ -247,8 +247,9 @@ pub(super) enum LoopSettingsCmd {
         #[arg(long)]
         project: Option<String>,
         /// A preset's implementer, workers and reviewer first: claude-codex (Claude Code
-        /// implements, Codex reviews), claude, codex or grok.
-        #[arg(long, value_parser = ["claude-codex", "claude", "codex", "grok"])]
+        /// implements, Codex reviews), codex-claude (Codex implements, Claude Code reviews),
+        /// claude, codex or grok.
+        #[arg(long, value_parser = ["claude-codex", "codex-claude", "claude", "codex", "grok"])]
         preset: Option<String>,
         /// The profile: low, medium, high, or one of your [loops.profiles].
         #[arg(long, value_parser = profile_arg)]
@@ -444,6 +445,7 @@ fn read_task(
 fn preset_id(word: &str) -> &str {
     match word {
         "claude-codex" => "claude-code+codex",
+        "codex-claude" => "codex+claude-code",
         "claude" => "claude-code",
         "grok" => "grok-build",
         other => other,
@@ -992,7 +994,10 @@ fn control_text(action: &str, r: &Value) -> String {
     let name = str_of(&r["thread_name"]);
     if r["running"] == false {
         let how = r["last"]["outcome"].as_str().unwrap_or("stopped");
-        return format!("{name}'s loop ended: {}", outcome_words(how));
+        return format!(
+            "{name}'s loop ended: {}",
+            ended_words(how, &r["last"]["open_risks"])
+        );
     }
     let done = match action {
         "pause" => "paused",
@@ -1632,6 +1637,26 @@ fn outcome_words(outcome: &str) -> &str {
     }
 }
 
+/// [`outcome_words`] with the open risks the loop leaves (`open_risks`, of `loop.get` or a
+/// thread's `last_loop`): `clean, 1 open risk: login() accepts unknown users (auth.py:12)`.
+fn ended_words(outcome: &str, open_risks: &Value) -> String {
+    let how = outcome_words(outcome);
+    match twr_core::loops::open_risks_words(&risks_of(open_risks)) {
+        Some(r) => format!("{how}, {r}"),
+        None => how.to_string(),
+    }
+}
+
+/// The titles of `open_risks` (none for a hub from before them).
+fn risks_of(open_risks: &Value) -> Vec<String> {
+    open_risks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.as_str().map(str::to_string))
+        .collect()
+}
+
 /// Why the ladder ended (`loop.transition` `reason`), in words.
 fn transition_words(reason: &str) -> &str {
     match reason {
@@ -1926,7 +1951,7 @@ fn show_text(d: &Value) -> String {
             "{name}: {} {} (ended: {})",
             loop_words(&d["kind"], &d["started"]),
             str_of(&d["id"]),
-            outcome_words(d["outcome"].as_str().unwrap_or("-"))
+            ended_words(d["outcome"].as_str().unwrap_or("-"), &d["open_risks"])
         ));
     }
     let started = &d["started"];
@@ -2014,7 +2039,11 @@ fn show_text(d: &Value) -> String {
             out.push(format!(
                 "    gates: {} ({})",
                 g.get("result").and_then(Value::as_str).unwrap_or("-"),
-                ran.join(", ")
+                if g.get("reused") == Some(&Value::Bool(true)) {
+                    "reused previous checks".to_string()
+                } else {
+                    ran.join(", ")
+                }
             ));
         }
     }
@@ -2034,6 +2063,11 @@ fn show_text(d: &Value) -> String {
             first_line(str_of(&e["problem"])),
             first_line(str_of(&e["reason"]))
         ));
+    }
+    let risks = risks_of(&d["open_risks"]);
+    if !risks.is_empty() {
+        out.push("open risks (real defects left unfixed):".into());
+        out.extend(risks.iter().map(|r| format!("  {r}")));
     }
     if let Some(reason) = d["transition"]["reason"].as_str() {
         out.push(format!(
@@ -2064,7 +2098,7 @@ fn show_text(d: &Value) -> String {
         let e = &d["ended"];
         out.push(format!(
             "ended: {} at {}{}",
-            outcome_words(e["outcome"].as_str().unwrap_or("-")),
+            ended_words(e["outcome"].as_str().unwrap_or("-"), &e["open_risks"]),
             clock(&e["at"]),
             e["reason"]
                 .as_str()
@@ -2272,7 +2306,12 @@ fn verdict_words(item: &Value) -> String {
             }
         }
         Some("dismissed") => format!(
-            " — dismissed: {}",
+            " — {}: {}",
+            if item["open_risk"] == true {
+                "left open"
+            } else {
+                "dismissed"
+            },
             first_line(item["reason"].as_str().unwrap_or("-"))
         ),
         Some("duplicate") => format!(" — duplicate of {}", str_of(&item["of"])),
@@ -2672,6 +2711,7 @@ mod tests {
         }
         assert!(parse(&["loop", "settings", "set", "--preset", "gemini"]).is_err());
         assert_eq!(preset_id("claude-codex"), "claude-code+codex");
+        assert_eq!(preset_id("codex-claude"), "codex+claude-code");
         assert_eq!(preset_id("grok"), "grok-build");
     }
 
@@ -2683,7 +2723,7 @@ mod tests {
         let got = json!({
             "profiles": ["high", "low", "medium"],
             "runtimes": [
-                {"runtime": "codex", "found": true, "login": true, "models": ["gpt-6.1-sol"],
+                {"runtime": "codex", "found": true, "login": true, "models": ["gpt-6.3-astra"],
                  "efforts": ["medium", "xhigh"], "accounts": [], "subagents": false},
                 {"runtime": "grok-build", "found": false},
                 {"runtime": "ex", "found": true, "login": true, "models": ["ex-large"],
@@ -2703,7 +2743,7 @@ mod tests {
         );
         assert!(doc.contains("profile = \"high\""), "{doc}");
         assert!(doc.contains("implementer = \"thread\""), "{doc}");
-        assert!(doc.contains("#   codex: logged in; models gpt-6.1-sol; efforts medium, xhigh"));
+        assert!(doc.contains("#   codex: logged in; models gpt-6.3-astra; efforts medium, xhigh"));
         assert!(doc.contains("#   grok-build: not installed"));
         assert!(
             doc.contains("#   ex: acp preset, reviews in its \"read-only\" mode; models ex-large")
@@ -2731,8 +2771,8 @@ mod tests {
         let edited = doc
             .replace("profile = \"high\"", "profile = \"low\"")
             .replace(
-                "reviewer = \"codex/gpt-6.1-sol\"",
-                "reviewer = \"claude-code/claude-opus-5-5\"",
+                "reviewer = \"codex/gpt-6.3-astra\"",
+                "reviewer = \"claude-code/claude-opus-5-6\"",
             )
             .replace("plan_check = \"profile\"", "plan_check = \"always\"");
         let e = parse_doc(&edited, &base, false).unwrap().unwrap();
@@ -2929,6 +2969,23 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want:?} missing:\n{text}");
         }
+        assert!(!text.contains("open risk"), "{text}");
+        // An open risk: beside the outcome wherever it is shown, listed, and in its verdict.
+        let mut risky = detail.clone();
+        risky["open_risks"] = json!(["it breaks (src/a.rs:1)"]);
+        risky["ended"]["open_risks"] = risky["open_risks"].clone();
+        risky["rounds"][0]["triage"]["items"][0]["open_risk"] = json!(true);
+        let text = show_text(&risky);
+        for want in [
+            "api: review loop L1 (ended: clean, 1 open risk: it breaks (src/a.rs:1))",
+            "open risks (real defects left unfixed):\n  it breaks (src/a.rs:1)",
+            "it breaks — left open: intended",
+        ] {
+            assert!(text.contains(want), "{want:?} missing:\n{text}");
+        }
+        let mut reused = detail.clone();
+        reused["rounds"][0]["triage"]["gates"] = json!({"result":"pass","ran":[],"reused":true});
+        assert!(show_text(&reused).contains("gates: pass (reused previous checks)"));
         let mut skipped = detail.clone();
         skipped["transition"] =
             json!({"reason": "converged", "round": "x1", "verify_skipped": true});
@@ -3012,7 +3069,16 @@ mod tests {
             ),
             "api's loop ended: stopped"
         );
+        assert_eq!(
+            control_text(
+                "stop",
+                &json!({"thread_name": "api", "running": false,
+                "last": {"outcome": "stopped", "open_risks": ["a (b.rs:1)"]}})
+            ),
+            "api's loop ended: stopped, 1 open risk: a (b.rs:1)"
+        );
     }
+
     /// `twr loop show` lists a sweep audited by runs: each rule, its audit and the thread's
     /// verdict; nothing for a sweep the thread audited itself.
     #[test]

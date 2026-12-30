@@ -34,6 +34,12 @@ pub const HUB_THREAD: &str = "hub";
 /// actions (`twr-hub` `hub::proposal`). Only the user answers a confirm card.
 pub const PROPOSAL_KEY: &str = "proposal";
 
+/// `attention.resolved` `ext.twr` key of an answer the user gave by a spoken confirmation
+/// (`twr-hub` `hub::voice`, `docs/voice.md`): `{heard, phrase, confirm_phrase, readback,
+/// verb}`, what the hub proposed and what the device heard. The answer is the user's
+/// (`by: user`, the device's source) as a tap on the option would be.
+pub const VOICE_KEY: &str = "voice";
+
 /// `ext.twr` key of a delete card: the hub's own question on [`HUB_THREAD`] asking the user to
 /// confirm deleting one or more threads (`thread.delete`): for each, its runtime, its worktree
 /// (even with uncommitted, hidden or ignored files), its `twr/<name>` branch and the thread
@@ -45,11 +51,12 @@ pub const PROPOSAL_KEY: &str = "proposal";
 pub const DELETE_KEY: &str = "delete";
 
 /// Whether an `attention.raised` on `thread` with `ext` is a card only the user answers: a
-/// confirm card ([`PROPOSAL_KEY`]) or a delete card ([`DELETE_KEY`]).
+/// confirm card ([`PROPOSAL_KEY`]), a delete card ([`DELETE_KEY`]) or a land card
+/// ([`crate::land::LAND_KEY`]).
 pub fn is_confirm_card(thread: &str, ext: &Option<JsonMap>) -> bool {
     let twr = ext.as_ref().and_then(|e| e.get("twr"));
     thread == HUB_THREAD
-        && [PROPOSAL_KEY, DELETE_KEY]
+        && [PROPOSAL_KEY, DELETE_KEY, crate::land::LAND_KEY]
             .iter()
             .any(|k| twr.and_then(|t| t.get(*k)).is_some_and(|v| !v.is_null()))
 }
@@ -154,6 +161,24 @@ pub fn routine_of(ext: &Option<JsonMap>) -> Option<&str> {
         .and_then(|e| e.get("twr"))
         .and_then(|t| t.get(ROUTINE_KEY))
         .and_then(Value::as_str)
+}
+
+/// `conversation.update` `ext.twr` key (`true`) of an update that only tells of work going on
+/// or of a request dealt with: a loop set up or started, a watch set, a request answered. The
+/// apps fold consecutive ones, and every routine one ([`ROUTINE_KEY`]), into one line, so the
+/// conversation keeps what was said, what waits for the user and what finished. Unlike a
+/// routine update it still reaches the orchestrator's background facts.
+pub const ACTIVITY_KEY: &str = "activity";
+
+/// Whether a `conversation.update` with `ext` is activity ([`ACTIVITY_KEY`] or
+/// [`ROUTINE_KEY`]).
+pub fn is_activity(ext: &Option<JsonMap>) -> bool {
+    routine_of(ext).is_some()
+        || ext
+            .as_ref()
+            .and_then(|e| e.get("twr"))
+            .and_then(|t| t.get(ACTIVITY_KEY))
+            == Some(&Value::Bool(true))
 }
 
 /// `ext.twr.`[`DELETE_KEY`] key of a delete card's short form ([`DeleteBrief`]).
@@ -2311,6 +2336,37 @@ pub struct WorktreeTrimmed {
     pub extra: JsonMap,
 }
 
+/// `thread.landed` (on the thread, by whoever confirmed the land card): its branch was merged
+/// into its base in its repository (`thread.land`, [`crate::land`]). Nothing was pushed, and
+/// the thread's own branch and worktree did not change.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThreadLanded {
+    /// The thread's branch (`twr/api`).
+    pub branch: String,
+    /// The local branch it landed on (`main`).
+    pub base: String,
+    /// The base's new commit: the branch's own when the base was fast-forwarded, else the
+    /// merge commit.
+    pub commit: String,
+    /// The base's commit before.
+    pub previous: String,
+    /// The commits the base gained from the branch (the merge commit itself not counted).
+    pub commit_count: u64,
+    /// Files it changed on the base.
+    pub files: u64,
+    /// Who confirmed it: always `user`.
+    pub by: String,
+    /// The land card.
+    pub attn_id: String,
+    /// Runtime-specific extras.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ext: Option<JsonMap>,
+    /// Unknown keys, including `<field>_ref` blob pointers.
+    #[serde(flatten, default, skip_serializing_if = "JsonMap::is_empty")]
+    pub extra: JsonMap,
+}
+
 /// `trash.purged` (on the hub's own thread, source `hub`): trash item `item` of deleted thread
 /// `thread` is gone from its box. The hub purged it (`[trash] keep_days`, `trash.empty`), or
 /// found it gone when its box listed the trash after its purge time (`gone`: a purge before
@@ -2396,9 +2452,14 @@ pub fn is_loop_stuck_item(ext: &Option<JsonMap>) -> bool {
 /// corrects and ends `correction`). The hub knows a loop's turn by it.
 pub const LOOP_PROMPT_START: &str = "[twr loop ";
 
+/// `turn.started` `ext.twr` key of a turn a loop's prompt started: `{id, kind, step}`, with
+/// `once: true` for a single pass and `correction: true` for a step's correction prompt.
+/// `step` is the prompt's marker line's (`scope`, `triage m3`, `sweep`, `report`).
+pub const LOOP_TURN_KEY: &str = "loop";
+
 /// `report.ready` `ext.twr` key of a turn a loop took as its step's answer (`twr-hub`
 /// `hub::loops`): `{id, step}`, and on the loop's last report (`step: "report"`) also
-/// `outcome` and `report_path`. A report of a step other than `report` tells of the loop going
+/// `outcome`, `report_path` and `open_risks` ([`LoopEnded::open_risks`]). A report of a step other than `report` tells of the loop going
 /// on: no watch fires on it and the orchestrator gets no notice of it; the loop's last report
 /// is the thread's report of the loop.
 pub const LOOP_REPORT_KEY: &str = "loop";
@@ -2871,6 +2932,13 @@ pub struct LoopEnded {
     /// end notification say `not committed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_problem: Option<String>,
+    /// The real defects the loop leaves unfixed: findings the thread confirmed and did not fix
+    /// (out of scope, pre-existing, deferred) and sites its sweep left, as short titles with
+    /// where (`login() accepts unknown users (auth.py:12)`), at most
+    /// [`crate::loops::contract::MAX_OPEN_RISKS`]. A finding dismissed as no defect is not one.
+    /// (Written empty too: a long list moved to a blob leaves an empty one, which reading it
+    /// back needs, [`crate::blob::hydrate`].)
+    pub open_risks: Vec<String>,
     /// Why it failed (`failed`).
     pub reason: Option<String>,
     /// Runtime-specific extras.
@@ -3170,8 +3238,16 @@ event_body! {
     WorktreeDisk(WorktreeDiskMeasured) => "worktree.disk",
     /// `worktree.trimmed`
     WorktreeTrimmed(WorktreeTrimmed) => "worktree.trimmed",
+    /// `thread.landed`
+    ThreadLanded(ThreadLanded) => "thread.landed",
     /// `trash.purged`
     TrashPurged(TrashPurged) => "trash.purged",
+    /// `request.opened`
+    RequestOpened(crate::request::RequestOpened) => "request.opened",
+    /// `request.linked`
+    RequestLinked(crate::request::RequestLinked) => "request.linked",
+    /// `request.closed`
+    RequestClosed(crate::request::RequestClosed) => "request.closed",
     /// `loop.settings_saved`
     LoopSettingsSaved(Box<LoopSettingsSaved>) => "loop.settings_saved",
     /// `loop.settings_reset`
@@ -3234,7 +3310,8 @@ impl EventBody {
 /// `project.read` (an orchestrator read, shown to the user), `memory.changed` (a note of the
 /// orchestrator's memory saved or forgotten, shown too), `config.changed` (a key of the config
 /// file set through the hub, shown too), `worktree.*`, `trash.*` (the hub's
-/// `trash.purged`) and `loop.*` (a loop's steps and the saved loop settings: clients fold only
+/// `trash.purged`), `request.*` (what the user asked for, tracked to its ending:
+/// [`crate::request`]) and `loop.*` (a loop's steps and the saved loop settings: clients fold only
 /// the control stream). `agent.*` never goes on the control stream.
 pub fn is_control_kind(kind: &str) -> bool {
     kind.starts_with("thread.")
@@ -3259,6 +3336,7 @@ pub fn is_control_kind(kind: &str) -> bool {
         || kind == "config.changed"
         || kind.starts_with("worktree.")
         || kind.starts_with("trash.")
+        || kind.starts_with("request.")
         || kind.starts_with("loop.")
 }
 
@@ -3635,10 +3713,47 @@ mod tests {
                 freed: 6 << 30,
                 ..Default::default()
             }),
+            EventBody::ThreadLanded(ThreadLanded {
+                branch: "twr/api".into(),
+                base: "main".into(),
+                commit: "a".repeat(40),
+                previous: "b".repeat(40),
+                commit_count: 3,
+                files: 5,
+                by: "user".into(),
+                attn_id: "01J".into(),
+                ..Default::default()
+            }),
             EventBody::TrashPurged(TrashPurged {
                 item: "01JTRASHITEM".into(),
                 thread: "t1".into(),
                 gone: true,
+                ..Default::default()
+            }),
+            EventBody::RequestOpened(crate::request::RequestOpened {
+                id: "r1".into(),
+                title: "Add rate limits".into(),
+                ..Default::default()
+            }),
+            EventBody::RequestLinked(crate::request::RequestLinked {
+                id: "r1".into(),
+                thread: "t1".into(),
+                ..Default::default()
+            }),
+            EventBody::RequestClosed(crate::request::RequestClosed {
+                id: "r1".into(),
+                outcome: crate::request::RequestState::OpenPoints,
+                summary: "Rate limits are in.".into(),
+                changed: vec!["100 requests a minute per key".into()],
+                checked: vec!["the test suite passes".into()],
+                open: vec!["api: 1 commit, not on main yet".into()],
+                facts: vec![crate::request::RequestFact {
+                    thread: "t1".into(),
+                    name: "api".into(),
+                    state: crate::request::WorkState::Committed,
+                    detail: "1 commit, not on main yet".into(),
+                    ..Default::default()
+                }],
                 ..Default::default()
             }),
             EventBody::LoopSettingsSaved(Box::new(LoopSettingsSaved {
@@ -3736,6 +3851,7 @@ mod tests {
                 gates: Some(crate::loops::contract::Gates {
                     ran: vec!["cargo test".into()],
                     result: crate::loops::contract::GateResult::Pass,
+                    reused: false,
                 }),
                 problems: vec!["m3.2 has no item".into()],
                 ..Default::default()
@@ -3749,6 +3865,7 @@ mod tests {
                     location: "b.rs:9".into(),
                     problem: "q".into(),
                     reason: "intended".into(),
+                    open_risk: true,
                 }],
                 ..Default::default()
             }),
@@ -3776,6 +3893,7 @@ mod tests {
                 }],
                 commit_problem: Some("1 path is uncommitted".into()),
                 reason: Some("why".into()),
+                open_risks: vec!["q (b.rs:9)".into()],
                 ..Default::default()
             }),
             EventBody::LoopPlan(LoopPlanned {
@@ -3792,6 +3910,7 @@ mod tests {
                 gates: crate::loops::contract::Gates {
                     ran: vec!["cargo test".into()],
                     result: crate::loops::contract::GateResult::Fail,
+                    reused: false,
                 },
                 ..Default::default()
             }),
@@ -4138,6 +4257,10 @@ mod tests {
         let null = ext(json!({"twr": {"delete": null}}));
         assert!(!is_delete_card(HUB_THREAD, &null) && !is_confirm_card(HUB_THREAD, &null));
         assert!(!is_confirm_card(HUB_THREAD, &None));
+        // So is a land card.
+        let land = ext(json!({"twr": {"land": {"by": "user", "threads": []}}}));
+        assert!(!is_delete_card(HUB_THREAD, &land) && is_confirm_card(HUB_THREAD, &land));
+        assert!(!is_confirm_card("t1", &land));
     }
 
     #[test]
@@ -4302,7 +4425,11 @@ mod tests {
             "account.status",
             "worktree.disk",
             "worktree.trimmed",
+            "thread.landed",
             "trash.purged",
+            "request.opened",
+            "request.linked",
+            "request.closed",
             "loop.settings_saved",
             "loop.settings_reset",
             "loop.started",

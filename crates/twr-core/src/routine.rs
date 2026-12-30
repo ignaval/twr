@@ -19,9 +19,18 @@ pub enum Routine {
     Loop,
     /// A kind a newer hub marks routine that this TUI doesn't know.
     Other,
+    /// Any other line that says only that work goes on ([`crate::event::ACTIVITY_KEY`]): a
+    /// watch set, a request opened.
+    Activity,
 }
 
 impl Routine {
+    /// [`Routine::of`], or [`Routine::Activity`] for an update the hub marks as activity: what
+    /// a conversation folds. The caller leaves out what [`Routine::of`]'s does.
+    pub fn folded(ext: &Option<JsonMap>, text: &str) -> Option<Routine> {
+        Routine::of(ext, text).or(crate::event::is_activity(ext).then_some(Routine::Activity))
+    }
+
     /// The kind of routine update `text` with `ext` is, if it is one: as the hub marks it
     /// (`ext.twr.routine`), else, for an update of an older hub (no mark), by its text. The
     /// caller leaves out the updates of an attention item and the acknowledgments of a

@@ -1913,6 +1913,14 @@ impl Translator {
                     claude.insert("question_index".into(), json!(i));
                     claude.insert("question_count".into(), json!(n));
                 }
+                // What a spoken confirmation may say of it: that it is a question, never its
+                // body (`twr_core::spoken`).
+                let several =
+                    n > 1 || spec.get("multiSelect").and_then(Value::as_bool) == Some(true);
+                claude.insert(
+                    twr_core::spoken::SPOKEN_KEY.into(),
+                    json!({"tool": tool, "kind": "question", "several": several}),
+                );
                 let text = if q.is_empty() {
                     format!("{tool} asks a question")
                 } else {
@@ -1957,6 +1965,15 @@ impl Translator {
         // item's context when the summary shows only its start ([`render_request`]). The tool
         // name is the runtime's too: marked the same way.
         let (subject, extras) = card_input(&tool, &input);
+        claude.insert(
+            twr_core::spoken::SPOKEN_KEY.into(),
+            spoken_request(
+                &tool,
+                &input,
+                extras.is_some(),
+                req.get("blocked_path").is_some_and(|v| !v.is_null()),
+            ),
+        );
         let what = render_request(&subject, extras.as_ref(), PERMISSION_INPUT_MAX);
         if let Some(full) = &what.full {
             claude.insert(FULL_INPUT_KEY.into(), json!(full));
@@ -2756,6 +2773,51 @@ pub fn card_input(tool: &str, input: &Value) -> (String, Option<Value>) {
     (subject, (!rest.is_empty()).then_some(Value::Object(rest)))
 }
 
+/// What a spoken confirmation may say of a `can_use_tool` request
+/// ([`twr_core::spoken::SpokenRequest`]), from its structured input only: the tool, and for a
+/// tool whose input names what an allow grants, that command, file, pattern or URL (none
+/// past [`twr_core::spoken::TARGET_MAX`] bytes), and a search's folder (`path`, which the hub
+/// checks is inside the worker's). `extras`: the input has fields the card shows beside the
+/// subject ([`card_input`]); for `Bash` those change what runs (a sandbox bypass, a background
+/// run), so the request is `unusual`. `blocked`: the request names a `blocked_path` (Claude
+/// Code asks because it reaches outside the folders it may touch), so it is `blocked`. Never a
+/// description or any other text the agent wrote about the call.
+pub fn spoken_request(tool: &str, input: &Value, extras: bool, blocked: bool) -> Value {
+    let (kind, field) = match tool {
+        "Bash" => ("command", "command"),
+        "Read" | "Write" | "Edit" | "MultiEdit" => ("path", "file_path"),
+        "NotebookEdit" => ("path", "notebook_path"),
+        "Glob" | "Grep" => ("pattern", "pattern"),
+        "WebFetch" => ("url", "url"),
+        _ => return json!({"tool": tool, "kind": "command"}),
+    };
+    let mut out = json!({"tool": tool, "kind": kind});
+    if let Some(t) = input
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|t| t.len() <= twr_core::spoken::TARGET_MAX)
+    {
+        out["target"] = json!(t);
+    }
+    if matches!(tool, "Glob" | "Grep") {
+        // A folder too long to record is no folder twr can place: the hub says so.
+        match input.get("path") {
+            Some(Value::String(p)) if p.len() <= twr_core::spoken::TARGET_MAX => {
+                out["path"] = json!(p);
+            }
+            Some(Value::Null) | None => {}
+            Some(_) => out["blocked"] = json!(true),
+        }
+    }
+    if tool == "Bash" && extras {
+        out["unusual"] = json!(true);
+    }
+    if blocked {
+        out["blocked"] = json!(true);
+    }
+    out
+}
+
 /// A request as a permission card shows it: `subject` marked ([`render_command`], its line
 /// cut at `max_chars`), then, when the input has fields the subject does not show
 /// ([`card_input`]), those fields as compact JSON, marked too (cut at [`INPUT_EXTRAS_MAX`]),
@@ -3177,6 +3239,28 @@ pub fn usage_read_windows(limits: &Value) -> Vec<UsageWindow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a spoken read-back may say: the target and a search's folder, from the input's
+    /// structured fields; a blocked path or a folder that is no string makes it `blocked`.
+    #[test]
+    fn spoken_requests() {
+        let grep = json!({"pattern": "fn main", "path": "/etc", "output_mode": "content"});
+        assert_eq!(
+            spoken_request("Grep", &grep, true, false),
+            json!({"tool": "Grep", "kind": "pattern", "target": "fn main", "path": "/etc"})
+        );
+        assert_eq!(
+            spoken_request("Glob", &json!({"pattern": "*.rs", "path": 3}), false, false)["blocked"],
+            true
+        );
+        let edit = json!({"file_path": "/x/a.rs", "old_string": "a", "new_string": "b"});
+        assert_eq!(
+            spoken_request("Edit", &edit, true, true),
+            json!({"tool": "Edit", "kind": "path", "target": "/x/a.rs", "blocked": true})
+        );
+        let bash = json!({"command": "ls", "dangerouslyDisableSandbox": true});
+        assert_eq!(spoken_request("Bash", &bash, true, false)["unusual"], true);
+    }
 
     #[test]
     fn summaries() {

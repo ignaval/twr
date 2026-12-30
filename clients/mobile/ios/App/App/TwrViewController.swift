@@ -1,12 +1,54 @@
 import Capacitor
 import UIKit
+import WebKit
 
 final class TwrViewController: CAPBridgeViewController {
+    private let voice = TwrVoicePlugin()
+    private var pageWatch: TwrPageWatch?
+
     override func capacitorDidLoad() {
         bridge?.registerPluginInstance(TwrTransportPlugin())
         bridge?.registerPluginInstance(TwrLayoutPlugin())
         bridge?.registerPluginInstance(TwrOfflinePlugin())
-        bridge?.registerPluginInstance(TwrVoicePlugin())
+        bridge?.registerPluginInstance(voice)
+        // Voice belongs to the page that started it: a new page (a reload) or WebKit's
+        // process ending leaves nobody to own it, so it ends (docs/mobile.md).
+        if let webView = bridge?.webView {
+            let watch = TwrPageWatch(inner: webView.navigationDelegate) { [weak voice] in voice?.pageReset() }
+            webView.navigationDelegate = watch
+            pageWatch = watch
+        }
+    }
+}
+
+/// Stands in front of Capacitor's navigation delegate, passing everything on, to hear when the
+/// page goes: a main-frame navigation starts (a reload; the first load too, when nothing runs)
+/// or the web content process ends.
+private final class TwrPageWatch: NSObject, WKNavigationDelegate {
+    private weak var inner: WKNavigationDelegate?
+    private let gone: () -> Void
+
+    init(inner: WKNavigationDelegate?, gone: @escaping () -> Void) {
+        self.inner = inner
+        self.gone = gone
+    }
+
+    override func responds(to selector: Selector!) -> Bool {
+        super.responds(to: selector) || (inner?.responds(to: selector) ?? false)
+    }
+
+    override func forwardingTarget(for selector: Selector!) -> Any? {
+        inner?.responds(to: selector) == true ? inner : nil
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        gone()
+        inner?.webView?(webView, didStartProvisionalNavigation: navigation)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        gone()
+        inner?.webViewWebContentProcessDidTerminate?(webView)
     }
 }
 

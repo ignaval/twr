@@ -118,6 +118,7 @@ mod bench;
 mod box_agents;
 mod box_switch;
 mod boxes;
+pub mod briefing;
 mod checkpoint;
 mod linked;
 pub use checkpoint::{build_key as checkpoint_build, prewarm as prewarm_checkpoint, Prewarm};
@@ -142,6 +143,8 @@ mod handoff;
 mod hook;
 mod idle_compact;
 mod jobs;
+mod land;
+pub use land::{CANCEL as LAND_CANCEL, LAND as LAND_OPTION};
 mod lifecycle;
 mod limits;
 mod loops;
@@ -163,6 +166,7 @@ mod prune;
 mod queue;
 mod reactions;
 mod rename;
+mod requests;
 mod restart;
 mod retry;
 mod route;
@@ -174,6 +178,12 @@ mod shell;
 mod spawn;
 mod speech;
 pub use speech::SpeechAttachment;
+/// Items a speaker's stream holds before what is sent to it waits (tests fill it).
+#[doc(hidden)]
+pub use speech::QUEUE as SPEECH_QUEUE;
+/// How long a send to a speaker waits for room (tests wait it out).
+#[doc(hidden)]
+pub use speech::SEND_WAIT as SPEECH_SEND_WAIT;
 mod stall;
 mod subscribe;
 mod suggest;
@@ -188,6 +198,7 @@ mod trash;
 mod updates;
 mod uploads;
 mod usage;
+pub mod voice;
 mod wake;
 mod watches;
 mod withdraw;
@@ -229,6 +240,7 @@ pub use lifecycle::SHUTDOWN_LONGEST;
 pub use model::ModelRequest;
 pub use net::{own_net_probe, probe_targets, NetProbe, NetTiming, Probed};
 pub use project_read::{ReadParams, Tool as ReadTool};
+pub use requests::RequestClose;
 pub use retry::RETRY_PROMPT;
 pub use runners::SealedEnd;
 pub use shell::ShellRun;
@@ -742,6 +754,10 @@ pub struct NewThread {
     /// answers the setup card `run without a loop`. The orchestrator's too, under its rule.
     #[serde(rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_req: Option<NewThreadLoop>,
+    /// The request the thread works on (`hub::requests`): an open one's id, or a new one's
+    /// title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
     /// Internal atomic creation bookkeeping, never accepted by `thread.new`.
     #[serde(skip)]
     pub spawn_operation: Option<String>,
@@ -912,6 +928,8 @@ struct Inner {
     /// [`HubOptions::ack_batch_delay`].
     ack_batch_delay: Duration,
     started_at: DateTime<Utc>,
+    /// This hub process's own identity, random at its start ([`Hub::session`]).
+    session: String,
     /// What is wrong with the configuration but does not stop the hub (`hub.info`'s
     /// `warnings`; logged): [`Config::warnings`] at start, and the warnings of the boxes added
     /// since (`Inner::warn`).
@@ -1770,6 +1788,9 @@ struct Core {
     /// Delete cards (`attention.raised` on [`HUB_THREAD`] with `ext.twr.delete`) still open,
     /// with the threads each one deletes once confirmed (`hub::delete`).
     delete_cards: HashMap<String, delete::DeleteCard>,
+    /// The open land cards (`attention.raised` on [`HUB_THREAD`] with `ext.twr.land`), with
+    /// what each lands once confirmed (`hub::land`).
+    land: land::LandState,
     /// The saved loop settings and the open loop setup cards (`hub::loops`).
     loops: loops::LoopsState,
     /// What the hub knows of its boxes' disks: free space, worktree measurements, the open
@@ -1790,6 +1811,9 @@ struct Core {
     /// What the user did with each resolved confirm card ("the user confirmed it. Applied:
     /// ..."), so that answering it again reports the original outcome (`hub::proposal`).
     card_outcomes: HashMap<String, String>,
+    /// Spoken approvals: the open proposals, the sessions they are bound to and the
+    /// connections that keep those sessions (`hub::voice`). Memory only.
+    voice: voice::VoiceState,
     /// Last `context.updated` hash per context file (`hub::context`).
     context_hashes: HashMap<String, String>,
     /// Last `context.updated` hash per project: remote threads' context.
@@ -2330,6 +2354,10 @@ impl Core {
         if view.current_turn.is_some() || view.attached.is_some() || view.parked || view.retired {
             return false;
         }
+        // A landing is moving the files it works on (`hub::land`), which dispatches it after.
+        if self.landing_under(view) {
+            return false;
+        }
         // Being deleted: nothing more runs. Being trimmed: nothing runs until that is over.
         if self
             .rt
@@ -2587,6 +2615,13 @@ impl Core {
         let memory = self.memory_for_turn(hub, thread);
         if let Some(m) = memory.as_ref().and_then(|m| m.ext.clone()) {
             twr.insert("memory".into(), m);
+        }
+        // A loop's prompt: which loop and step, so a client can draw the turn as one line
+        // instead of its prompt.
+        if source == Source::Hub {
+            if let Some(mark) = self.loop_turn_mark(thread, &prompt) {
+                twr.insert(LOOP_TURN_KEY.into(), mark);
+            }
         }
         let ext = if twr.is_empty() {
             None
@@ -3031,6 +3066,13 @@ impl Hub {
         view
     }
 
+    /// This hub process's identity: random, made as it starts, never another hub's (`hello`'s
+    /// and `hub.info`'s `hub_session`). A client that must reach the very hub it saw (the
+    /// desktop bridge's `hub` check) compares it on the connection it sends over.
+    pub fn session(&self) -> &str {
+        &self.inner.session
+    }
+
     /// The id of the workspace this hub serves ([`HubOptions::workspace`]; `default` for
     /// none).
     pub fn workspace(&self) -> &str {
@@ -3143,6 +3185,28 @@ impl Hub {
         self.inner.workspace_name()
     }
 
+    pub(crate) fn start_optional_index_builds(&self) {
+        let db = self.inner.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let archive = crate::archive::path_of(&db);
+            for path in [&db, &archive] {
+                if path.exists() {
+                    if let Err(error) = store::build_phase_index(path) {
+                        tracing::debug!(db = %path.display(), %error, "phase index unavailable");
+                    }
+                    if let Err(error) = store::build_item_final_index(path) {
+                        tracing::debug!(db = %path.display(), %error, "item final index unavailable");
+                    }
+                }
+            }
+            if archive.exists() {
+                if let Err(error) = store::build_archive_kind_turn_index(&archive) {
+                    tracing::debug!(db = %archive.display(), %error, "archive kind index unavailable");
+                }
+            }
+        });
+    }
+
     /// `hub.info` as a user sees it ([`Hub::info_for`]).
     pub fn info(&self) -> Value {
         self.info_for(BoxView::Full)
@@ -3191,6 +3255,7 @@ impl Hub {
             "workspace": self.workspace(),
             "workspace_name": workspace_name,
             "started_at": self.inner.started_at,
+            "hub_session": self.inner.session,
             "threads": core.registry.len(),
             "control_head": core.gseq,
             "open_attention": core.attention.len(),

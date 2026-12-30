@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { moreBelow, scrollCue } from "../shared/scrollCue";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  moreBelow,
+  revealBy,
+  revealFirstAnswers,
+  scrollCue,
+} from "../shared/scrollCue";
 
 /** A scrolling area's metrics and the parts of an element `scrollCue` uses. */
 function area(scrollTop: number, clientHeight: number, scrollHeight: number) {
@@ -53,5 +58,118 @@ describe("the cue that a request goes on below its area's fold", () => {
     scrollCue(short as unknown as HTMLElement)?.();
     expect(short.dataset.more).toBeUndefined();
     expect(scrollCue(null)).toBeUndefined();
+  });
+});
+
+/** Needs you's scrolling area as it opens: its box on screen, the first request's answers
+ * (none yet with `answers` null) at `answersTop` in its content, 34 px tall. */
+function needsYou(height: number, answersTop: number | null) {
+  const listeners = new Map<string, () => void>();
+  const node = {
+    scrollTop: 0,
+    answersTop,
+    getBoundingClientRect: () => ({ top: 100, bottom: 100 + height }),
+    querySelector: (selector: string) =>
+      selector === ".attention-options" && node.answersTop !== null
+        ? {
+            getBoundingClientRect: () => {
+              const top = 100 + node.answersTop! - node.scrollTop;
+              return { top, bottom: top + 34 };
+            },
+          }
+        : null,
+    addEventListener: (event: string, listener: () => void) =>
+      listeners.set(event, listener),
+    removeEventListener: (event: string) => listeners.delete(event),
+    listeners,
+  };
+  return node;
+}
+
+describe("Needs you opening on the first request's answers", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const frames: (() => void)[] = [];
+  const nextFrame = () => frames.splice(0).forEach((run) => run());
+  const stubFrames = () => {
+    vi.stubGlobal("requestAnimationFrame", (run: () => void) =>
+      frames.push(run),
+    );
+    vi.stubGlobal("cancelAnimationFrame", () => frames.splice(0));
+  };
+
+  it("scrolls just far enough for the answers to show, never past their card's top", () => {
+    // A 283 px area in a 700 px window; the answers 370 px down its content.
+    expect(revealBy({ top: 177, bottom: 460 }, { top: 547, bottom: 581 })).toBe(
+      121,
+    );
+    // Already in full on screen, or a pixel's rounding short of it: no scroll.
+    expect(revealBy({ top: 177, bottom: 700 }, { top: 547, bottom: 581 })).toBe(
+      0,
+    );
+    expect(revealBy({ top: 0, bottom: 580.5 }, { top: 547, bottom: 581 })).toBe(
+      0,
+    );
+    // An area shorter than the answers: their top at its top, not their bottom at its bottom.
+    expect(revealBy({ top: 0, bottom: 20 }, { top: 100, bottom: 134 })).toBe(
+      100,
+    );
+  });
+
+  it("brings below-the-fold answers into view as it opens, once", () => {
+    stubFrames();
+    const area = needsYou(283, 370);
+    const stop = revealFirstAnswers(area as unknown as HTMLElement);
+    nextFrame();
+    expect(area.scrollTop).toBe(121);
+    // Done: it no longer follows the person's own scrolling.
+    expect(area.listeners.size).toBe(0);
+    area.scrollTop = 0;
+    nextFrame();
+    expect(area.scrollTop).toBe(0);
+    stop?.();
+    expect(revealFirstAnswers(null)).toBeUndefined();
+  });
+
+  it("leaves a tall window's area where it is", () => {
+    stubFrames();
+    const area = needsYou(600, 370);
+    revealFirstAnswers(area as unknown as HTMLElement);
+    nextFrame();
+    expect(area.scrollTop).toBe(0);
+  });
+
+  it("waits for a request still to come, and not once the person has scrolled", () => {
+    stubFrames();
+    // The area's contents changing: what a request drawn into it reports.
+    const reports: (() => void)[] = [];
+    vi.stubGlobal(
+      "MutationObserver",
+      class {
+        constructor(report: () => void) {
+          reports.push(report);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const drawn = () => reports.forEach((report) => report());
+    const waiting = needsYou(283, null);
+    revealFirstAnswers(waiting as unknown as HTMLElement);
+    nextFrame();
+    expect(waiting.scrollTop).toBe(0);
+    waiting.answersTop = 370;
+    drawn();
+    nextFrame();
+    expect(waiting.scrollTop).toBe(121);
+    reports.length = 0;
+    const moved = needsYou(283, null);
+    revealFirstAnswers(moved as unknown as HTMLElement);
+    nextFrame();
+    moved.listeners.get("wheel")?.();
+    expect(moved.listeners.size).toBe(0);
+    moved.answersTop = 370;
+    drawn();
+    nextFrame();
+    expect(moved.scrollTop).toBe(0);
   });
 });

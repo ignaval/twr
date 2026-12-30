@@ -365,12 +365,19 @@ async fn the_orchestrator_calls_only_its_methods() {
         .filter(|m| !server::ORCHESTRATOR_METHODS.contains(m))
         .copied()
         .collect();
+    // Spoken approvals too: the orchestrator's connection never opens a session, confirms or
+    // cancels one (`hub::voice`).
     for m in [
         "hub.shutdown",
         "say",
         "attach.begin",
         "job.start",
         "trash.empty",
+        "voice.session",
+        "voice.listen",
+        "voice.confirm",
+        "voice.cancel",
+        "voice.session_end",
     ] {
         assert!(outside.contains(&m), "{m}");
     }

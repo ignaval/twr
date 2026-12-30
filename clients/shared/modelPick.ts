@@ -352,7 +352,7 @@ export function switchDetail(queued: number): string {
   let detail =
     "This starts a new orchestrator session that begins with a handoff: what the log " +
     "shows, and with the summary, the current orchestrator's own (it is asked first, " +
-    "and waited for up to 60 seconds while it is busy). Workers are not touched.";
+    "and waited for up to 60 seconds while it is busy). Threads are not touched.";
   if (queued > 0)
     detail +=
       ` ${messages(queued)} to the orchestrator ${queued === 1 ? "is" : "are"} dropped: ` +

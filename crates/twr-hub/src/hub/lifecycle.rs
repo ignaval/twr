@@ -230,6 +230,7 @@ impl Hub {
             job_members_hook: opts.job_members_hook,
             loop_record_hook: opts.loop_record_hook,
             started_at: Utc::now(),
+            session: ulid::Ulid::generate().to_string(),
             warnings: Mutex::new(warnings),
             fatal: Mutex::new(None),
             ladder: Ladder::standard(),
@@ -346,6 +347,8 @@ impl Hub {
         // What a crash left the log and the local box's trash disagreeing on, before anything
         // else can touch those threads.
         hub.reconcile_boxes(Some(LOCAL_BOX)).await;
+        // A landing a crash left unrecorded (`hub::land`).
+        hub.reconcile_land_cards(LOCAL_BOX).await;
         twr_core::trace::mark("hub: local box reconciled");
         // Jobs a stopped hub ran and did not see end (what is left of them is gone already):
         // recorded lost.
@@ -766,6 +769,7 @@ impl Core {
             hub_questions: HashMap::new(),
             hub_cards: HashMap::new(),
             delete_cards: HashMap::new(),
+            land: Default::default(),
             disk: Default::default(),
             jobs: Default::default(),
             loop_runs: Default::default(),
@@ -773,6 +777,7 @@ impl Core {
             after: Default::default(),
             idle_offers: HashMap::new(),
             card_outcomes: HashMap::new(),
+            voice: Default::default(),
             context_hashes: HashMap::new(),
             usage: Default::default(),
             client: Default::default(),
@@ -1113,15 +1118,16 @@ impl Core {
         // Older versions paused queues on a compaction question. Retire every such card,
         // including cards of blocked/parked threads, before the recovered queues continue.
         self.retire_idle_offers(inner, None);
+        // The orchestrator's recorded mode follows a level changed in the file meanwhile, or
+        // a default that changed with the upgrade (`hub::orch_access`): before its queued
+        // prompt is dispatched below, so its runtime starts in that mode, not the old one.
+        if let Err(e) = self.sync_orchestrator_mode(inner, Source::Hub) {
+            tracing::warn!(error = %format!("{e:#}"), "cannot record the orchestrator's mode for its access");
+        }
         for thread in self.store.threads_with_pending()? {
             self.try_dispatch(inner, &thread)?;
         }
         mark("queues dispatched");
-        // The orchestrator's recorded mode follows a level changed in the file meanwhile
-        // (`hub::orch_access`).
-        if let Err(e) = self.sync_orchestrator_mode(inner, Source::Hub) {
-            tracing::warn!(error = %format!("{e:#}"), "cannot record the orchestrator's mode for its access");
-        }
         self.autostart_orchestrator(inner);
         // Notices rebuilt from the log wait for the orchestrator like new ones.
         if std::mem::take(&mut self.orch.wake) || !self.orch.notices.is_empty() {

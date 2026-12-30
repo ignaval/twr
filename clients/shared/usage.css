@@ -171,7 +171,7 @@
 .usage-popover-anchor {
   display: flex;
 }
-.conversation-heading:has(> .conversation-actions .usage-popover) {
+.topbar:has(> .topbar-actions .usage-popover) {
   position: relative;
 }
 .usage-popover {
@@ -190,9 +190,14 @@
   background: var(--overlay);
   box-shadow: var(--shadow-pop);
 }
-/* The popover sits in the conversation's header, whose own lines are one monospace line cut
- * with an ellipsis: its sentences wrap in the app's font. */
-.conversation-heading .usage-popover p {
+/* The popover sits in the header, whose own lines are one line cut with an ellipsis: its
+ * sentences wrap in the app's font. It opens just under the header. */
+.topbar .usage-popover {
+  top: calc(100% + 4px);
+  right: 12px;
+  -webkit-app-region: no-drag;
+}
+.topbar .usage-popover p {
   margin-top: 0;
   overflow: visible;
   font-family: var(--font-ui);

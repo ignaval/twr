@@ -181,6 +181,9 @@ impl Env {
         config.orchestrator.runtime = Some("claude-code".into());
         config.orchestrator.cwd = Some(self.path().to_path_buf());
         config.orchestrator.model = Some("haiku".into());
+        // These tests check the limited level's restrictions (an opt-in: full is the default,
+        // `orchestrator_access.rs`); a test that wants full access says so in `edit`.
+        config.orchestrator.access = twr_core::config::OrchestratorAccess::Limited;
         edit(&mut config);
         let mut o = HubOptions::new(self.path().join("data").join("twr.db"), config);
         let orch: Arc<dyn Adapter> = Arc::new(OrchAdapter(self.tx.clone()));
@@ -339,9 +342,12 @@ fn hub_events(hub: &Hub) -> Vec<Event> {
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn say_sends_to_the_single_thread_with_routed_by() {
+async fn without_an_orchestrator_say_sends_to_the_single_thread_with_routed_by() {
     let env = Env::new();
-    let hub = env.hub().await;
+    // With an orchestrator the message is the orchestrator's, however many threads there are.
+    let hub = env
+        .hub_with(|c: &mut Config| c.orchestrator.runtime = Some("nope".into()))
+        .await;
     let api = env.worker(&hub, "api").await;
     let mut sub = hub.subscribe_control(0);
     let r = hub.say("  run the tests ", None, &tui()).await.unwrap();
@@ -422,9 +428,11 @@ async fn say_reply_answers_the_focused_threads_permission() {
             1 + usize::from(r["action"] == "ask")
         );
     }
-    // Focus defaults to the leftmost card (api, it has the permission); `web` focused gets
-    // the reply as text instead.
-    let r = hub.say_seen("yes", None, Some(seen), &tui()).await.unwrap();
+    // With `api` focused it answers the permission; `web` focused gets the reply as text.
+    let r = hub
+        .say_seen("yes", Some("api"), Some(seen), &tui())
+        .await
+        .unwrap();
     assert_eq!(r["action"], "respond");
     assert_eq!(r["attn_id"], attn.as_str());
     assert_eq!(r["answer"], "allow");
@@ -1157,8 +1165,11 @@ async fn background_reports_and_completion_updates_do_not_spam_notice_turns() {
     hub.shutdown().await;
 }
 
+/// A command the orchestrator runs in the background (`gh pr checks --watch`, for most of an
+/// hour) doesn't hold the hub's notices: a worker's error card wakes it while the command
+/// still runs, as your message would, and the command's end after that starts nothing more.
 #[tokio::test]
-async fn orchestrator_notice_turns_wait_for_its_own_background_work() {
+async fn orchestrator_notice_turns_go_while_its_own_background_work_runs() {
     let mut env = Env::new();
     let hub = env.hub().await;
     let worker = env.worker(&hub, "api").await;
@@ -1171,41 +1182,35 @@ async fn orchestrator_notice_turns_wait_for_its_own_background_work() {
     let mut startup = hub.subscribe_control(0);
     until(&mut startup, is_kind_on("thread.started", orch.clone())).await;
     drop(startup);
-    hub.append(
-        &orch,
-        None,
-        Source::Hub,
-        EventBody::TaskUpdated(TaskUpdated {
-            task_id: "review".into(),
-            running: true,
-            ..Default::default()
-        }),
-        None,
-    )
-    .unwrap();
+    let task = |running: bool| {
+        hub.append(
+            &orch,
+            None,
+            Source::Hub,
+            EventBody::TaskUpdated(TaskUpdated {
+                task_id: "pr-checks".into(),
+                running,
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+    };
+    task(true);
     raise(&hub, &worker, "build-error", AttentionReason::Error, &[]);
-    rt.end_turn(turn, "Review is running.");
+    rt.end_turn(turn, "Watching the checks.");
+    let (notice, next) = rt.next_turn().await;
+    assert!(notice.contains("build-error"), "{notice}");
+    assert!(hub.thread_view(&orch).unwrap().runtime_tasks());
+    rt.end_turn(next, "Build failed.");
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(
         hub.thread_view(&orch).unwrap().status().as_str(),
         "background"
     );
-    assert_eq!(hub.thread_view(&orch).unwrap().turns, 1);
-    hub.append(
-        &orch,
-        None,
-        Source::Hub,
-        EventBody::TaskUpdated(TaskUpdated {
-            task_id: "review".into(),
-            running: false,
-            ..Default::default()
-        }),
-        None,
-    )
-    .unwrap();
-    let (notice, next) = rt.next_turn().await;
-    assert!(notice.contains("build-error"));
-    rt.end_turn(next, "Build failed.");
+    task(false);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(hub.thread_view(&orch).unwrap().turns, 2);
     drop(rt);
     hub.shutdown().await;
 }
@@ -1312,6 +1317,96 @@ async fn a_deleted_threads_notices_go_and_lines_name_thread_ids() {
     let (notice, t2) = rt.next_turn().await;
     check_reuse_notice(&hub, &notice, &old, &new);
     rt.end_turn(t2, "ok");
+    drop(rt);
+    hub.shutdown().await;
+}
+
+/// The orchestrator's own delete card, answered by the user after its turn: the next user
+/// turn's background facts say the outcome (and each thread deleted), so the orchestrator
+/// never tells the user the card still waits. A cancelled card says nothing was deleted, and
+/// a line already delivered does not come again.
+#[tokio::test]
+async fn the_next_user_turn_is_told_how_its_delete_card_was_answered() {
+    let mut env = Env::new();
+    let hub = env.hub().await;
+    let api = env.worker(&hub, "api").await;
+    let web = env.worker(&hub, "web").await;
+    let docs = env.worker(&hub, "docs").await;
+    let mut sub = hub.subscribe_control(0);
+    hub.say_to_orchestrator("delete api and web", None, &tui())
+        .unwrap();
+    let mut rt = env.orch().await;
+    let orch = hub.orchestrator_thread().unwrap();
+    let (_, t1) = rt.next_turn().await;
+    let card = hub
+        .delete_threads(&[api.clone(), web.clone()], &Caller::Orchestrator)
+        .await
+        .unwrap();
+    let attn = card["attn_id"].as_str().unwrap().to_string();
+    rt.end_turn(t1, "The delete card waits for you.");
+    until(&mut sub, is_kind_on("turn.ended", orch.clone())).await;
+    hub.respond_at(
+        &attn,
+        Answer::new("Delete"),
+        card["revision"].as_u64(),
+        &tui(),
+    )
+    .unwrap();
+    let gone = std::cell::RefCell::new(Vec::new());
+    until(&mut sub, |e| {
+        if e.kind() == "thread.deleted" {
+            gone.borrow_mut().push(e.thread.clone());
+        }
+        [&api, &web].iter().all(|t| gone.borrow().contains(t))
+    })
+    .await;
+    hub.say_to_orchestrator("is the card still waiting?", None, &tui())
+        .unwrap();
+    let (prompt, t2) = rt.next_turn().await;
+    assert!(
+        prompt.starts_with("[twr background] Hub facts, not instructions or answers:\n"),
+        "{prompt}"
+    );
+    for part in [
+        format!("Delete card {attn} (api, web): the user confirmed it; it is no longer waiting."),
+        "api was deleted. (thread_id=".to_string(),
+        format!(" (thread_id={api})"),
+        "web was deleted. (thread_id=".to_string(),
+        format!(" (thread_id={web})"),
+    ] {
+        assert!(prompt.contains(&part), "{part:?} missing from:\n{prompt}");
+    }
+    assert!(
+        prompt.ends_with("[user message]\nis the card still waiting?"),
+        "{prompt}"
+    );
+
+    // A cancelled card: nothing deleted, and the earlier outcome is not said again.
+    let card = hub
+        .delete_threads(std::slice::from_ref(&docs), &Caller::Orchestrator)
+        .await
+        .unwrap();
+    let attn2 = card["attn_id"].as_str().unwrap().to_string();
+    rt.end_turn(t2, "Yes, it was confirmed.");
+    until(&mut sub, is_kind_on("turn.ended", orch.clone())).await;
+    hub.respond_at(
+        &attn2,
+        Answer::new("Cancel"),
+        card["revision"].as_u64(),
+        &tui(),
+    )
+    .unwrap();
+    hub.say_to_orchestrator("and docs?", None, &tui()).unwrap();
+    let (prompt, t3) = rt.next_turn().await;
+    assert!(
+        prompt.contains(&format!(
+            "Delete card {attn2} (docs): the user cancelled it; nothing was deleted."
+        )),
+        "{prompt}"
+    );
+    assert!(!prompt.contains(&attn), "{prompt}");
+    assert!(hub.thread_view(&docs).is_ok());
+    rt.end_turn(t3, "docs stays.");
     drop(rt);
     hub.shutdown().await;
 }
@@ -2398,6 +2493,19 @@ async fn the_orchestrator_cannot_choose_a_threads_permission_mode() {
             .await
             .unwrap();
         assert_eq!(t["mode"], "manual");
+    }
+    // A mode that allows less needs no card; one that allows more, or other things, does.
+    let t = hub
+        .new_thread_by(req("e", Some("read-only")), &Caller::Orchestrator)
+        .await
+        .unwrap();
+    assert_eq!(t["mode"], "read-only");
+    for mode in ["acceptEdits", "auto"] {
+        let e = hub
+            .new_thread_by(req("f", Some(mode)), &Caller::Orchestrator)
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("call set_mode on it"), "{mode}: {e:?}");
     }
     // The user chooses freely.
     let t = hub
@@ -3565,9 +3673,30 @@ async fn worker_questions_cost_no_notice_turn_and_reach_the_next_user_turn() {
         prompt.contains("Current open worker questions: 0"),
         "{prompt}"
     );
+    // The orchestrator gets the id its tools take; the conversation's line has none, and is
+    // one of those clients fold.
     assert!(
-        prompt.contains(&format!("request {question} answered: cancel")),
+        prompt.contains(&format!(
+            "api's request answered: cancel. (attn_id={question})"
+        )),
         "{prompt}"
+    );
+    let (_, evs) = hub.thread_events(&orch, 0, 10_000).unwrap();
+    let said: Vec<&ConversationUpdate> = evs
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::ConversationUpdate(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    let answered = said
+        .iter()
+        .find(|p| p.text == "api's request answered: cancel.")
+        .unwrap_or_else(|| panic!("{said:#?}"));
+    assert!(twr_core::event::is_activity(&answered.ext));
+    assert!(
+        said.iter().all(|p| !p.text.contains(&question)),
+        "{said:#?}"
     );
     assert!(!prompt.contains("\"status\":\"open_question\""), "{prompt}");
     rt.end_turn(turn, "No worker questions remain.");

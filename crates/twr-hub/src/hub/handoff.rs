@@ -105,6 +105,10 @@ pub struct SwitchOptions {
     /// takes, or `default` (or blank) for the runtime's own. `None`: not asked, so a switch
     /// gets the runtime's default and the first orchestrator `[orchestrator] effort`.
     pub effort: Option<String>,
+    /// Only the first orchestrator (`orchestrator.use` `first`): refused once the workspace
+    /// has one, so it never replaces one. What a device without `admin` may ask for
+    /// (`hub::device_scope`): choosing what a new workspace starts is `operate`'s.
+    pub first: bool,
 }
 
 impl Default for SwitchOptions {
@@ -113,6 +117,7 @@ impl Default for SwitchOptions {
             summary: true,
             wait: SUMMARY_WAIT,
             effort: None,
+            first: false,
         }
     }
 }
@@ -550,6 +555,17 @@ impl Core {
             for line in watches {
                 body.push_str(&line);
                 body.push('\n');
+            }
+        }
+
+        let requests = self.request_lines();
+        if !requests.is_empty() {
+            body.push_str(
+                "\n## Open requests: what the user asked for, yours to close with close_request \
+                 once the work is finished\n",
+            );
+            for line in requests {
+                body.push_str(&format!("- {line}\n"));
             }
         }
 

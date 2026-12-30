@@ -1117,6 +1117,45 @@ impl DeleteCard {
         })
     }
 
+    /// What the orchestrator's conversation is told when card `attn_id` is resolved (`p`), as
+    /// a fact for its next user turn (`hub::updates`): the user's answer and what it does.
+    /// `None` for a card another one replaces or a reset withdraws ([`SUPERSEDED`]): the
+    /// replacement is a card of its own, and a reset's old orchestrator is gone.
+    pub(super) fn outcome_text(&self, p: &AttentionResolved) -> Option<String> {
+        let decision = p.answer.as_ref().map(|a| a.decision.as_str());
+        if decision == Some(SUPERSEDED) {
+            return None;
+        }
+        let names = shown(
+            self.threads
+                .iter()
+                .map(|t| self.names.get(t).cloned().unwrap_or_else(|| t.clone())),
+            self.threads.len() as u64,
+        );
+        let card = format!("Delete card {} ({names})", p.attn_id);
+        let changed: Vec<&str> = twr_ext(&p.ext)
+            .and_then(|t| t.get(CHANGED_KEY))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        Some(match decision {
+            Some(d) if d.eq_ignore_ascii_case(DELETE) && !changed.is_empty() => format!(
+                "{card}: the user confirmed it, but {}; nothing on it was deleted (a new card \
+                 asks again for the others, if any are left).",
+                changed.join("; ")
+            ),
+            Some(d) if d.eq_ignore_ascii_case(DELETE) => format!(
+                "{card}: the user confirmed it; it is no longer waiting. The hub is deleting \
+                 them now (each deleted thread goes to the trash, and one it cannot delete \
+                 raises an error item)."
+            ),
+            Some(d) if d.eq_ignore_ascii_case(CANCEL) => {
+                format!("{card}: the user cancelled it; nothing was deleted.")
+            }
+            _ => format!("{card}: the user dismissed it; nothing was deleted."),
+        })
+    }
+
     /// Whether the orchestrator asked for it.
     fn asked_by_orchestrator(&self) -> bool {
         self.asked_by.as_deref() == Some(&Source::Orchestrator.to_string())

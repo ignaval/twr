@@ -40,13 +40,16 @@ struct Env {
 
 impl Env {
     /// An `Env` whose loops run: the thread answers each step, and the reviewers each round.
+    /// (The fake reviewers answer as Codex does: `[loops]` names it.)
     fn new() -> Env {
+        let mut config = Config {
+            default_runtime: "fake".into(),
+            ..Default::default()
+        };
+        config.loops.reviewer = "codex/gpt-6.1-sol".into();
         let env = Env {
             dir: tempfile::tempdir().unwrap(),
-            config: Config {
-                default_runtime: "fake".into(),
-                ..Default::default()
-            },
+            config,
             brain: Arc::new(Mutex::new(Brain {
                 auto: true,
                 ..Default::default()
@@ -828,11 +831,14 @@ async fn an_implementation_loop_runs_on_each_profile() {
         assert!(plan_prompt.contains("```twr-plan"));
         let implement = env.seen(" implement]").pop().unwrap();
         assert!(implement.contains("plan.md"), "{implement}");
-        assert!(implement.contains("Gates must be green before review"));
+        assert!(implement.contains("required tests, lints and type checks"));
+        assert!(implement.contains("green gates"));
+        assert!(!implement.contains("Review every change") && !implement.contains("Decompose"));
         assert!(implement.contains("Commits: do not commit yet."));
         assert!(implement.contains("runs no subagents of its own"));
         // The reviewer reads the impl-review template, the plan by path.
         let review = env.run_prompt(1);
+        assert!(review.contains("3600 seconds from launch"));
         assert!(
             review.contains("reviewing a code DIFF that implements a plan"),
             "{review}"
@@ -923,6 +929,7 @@ async fn the_plan_check_runs_by_its_setting() {
             assert_eq!(g["rounds"][0]["effort"], "medium");
             let p = env.run_prompt(1);
             assert!(p.contains("reviewing an implementation PLAN"), "{p}");
+            assert!(p.contains("3600 seconds from launch"));
             assert!(p.contains("plan.md"));
             assert!(report_of(&hub, &t).contains("Ran (one review at medium, round p1)"));
         } else {

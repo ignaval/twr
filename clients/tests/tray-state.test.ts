@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { attentionKey, trayEntries } from "../desktop/tray-state";
+import {
+  attentionKey,
+  trayEntries,
+  trayVoiceItems,
+} from "../desktop/tray-state";
 import type { AttentionSummary } from "../shared/types";
 
 const item = (
@@ -101,5 +105,88 @@ describe("tray entries", () => {
     expect(entries[0].label).toHaveLength(60);
     expect(entries[0].label).not.toContain("\n");
     expect(entries[0].label.endsWith("…")).toBe(true);
+  });
+});
+
+describe("the tray's voice items", () => {
+  it("starts hands-free where New thread was, and catches up", () => {
+    const started: string[] = [];
+    const items = trayVoiceItems({
+      startHandsFree: () => started.push("hands-free"),
+      catchUp: () => started.push("catch-up"),
+    });
+    expect(items.map((item) => item.label)).toEqual([
+      "Start Hands-Free",
+      "Catch Me Up",
+    ]);
+    items[0].click();
+    items[1].click();
+    expect(started).toEqual(["hands-free", "catch-up"]);
+    expect(items.some((item) => /new thread/i.test(item.label))).toBe(false);
+  });
+
+  it("routes Catch Me Up through the page gate like Start Hands-Free", async () => {
+    const { ReadyGate } = await import("../desktop/ready-gate");
+    const sent: string[] = [];
+    const gate = new ReadyGate<{ type: string }>((event) =>
+      sent.push(event.type),
+    );
+    // As desktop/app-services.ts posts them: each held once until the page is ready.
+    const post = (type: string) =>
+      gate.post({ type }, (held) => held.type === type);
+    const items = trayVoiceItems({
+      startHandsFree: () => post("menu-hands-free"),
+      catchUp: () => post("menu-catch-up"),
+    });
+    items[1].click();
+    items[1].click();
+    items[0].click();
+    expect(sent).toEqual([]);
+    gate.open();
+    expect(sent).toEqual(["menu-catch-up", "menu-hands-free"]);
+    // The app's own handler: shared/App.tsx opens the conversation and reads a briefing.
+    const { readFileSync } = await import("node:fs");
+    const services = readFileSync(
+      new URL("../desktop/app-services.ts", import.meta.url),
+      "utf8",
+    );
+    expect(services).toMatch(
+      /catchUp: \(\) => \{[\s\S]*?showWindow\(\)[\s\S]*?pageEvents\.post\(\s*\{ type: "menu-catch-up" \}/,
+    );
+    const app = readFileSync(
+      new URL("../shared/App.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(app).toMatch(
+      /event\.type === "menu-catch-up"[\s\S]*?catchUpRef\.current\?\.\(\)/,
+    );
+  });
+});
+
+describe("the tray's Start Hands-Free for a window it opens", () => {
+  it("waits for the page to say it is ready, once, and not for ever", async () => {
+    const { ReadyGate, READY_WAIT_MS } = await import("../desktop/ready-gate");
+    let now = 0;
+    const sent: string[] = [];
+    const gate = new ReadyGate<{ type: string }>(
+      (event) => sent.push(event.type),
+      () => now,
+    );
+    const same = (held: { type: string }) => held.type === "menu-hands-free";
+    // No page listens yet (the window was just made): held, and asked twice is once.
+    gate.post({ type: "menu-hands-free" }, same);
+    gate.post({ type: "menu-hands-free" }, same);
+    expect(sent).toEqual([]);
+    gate.open();
+    expect(sent).toEqual(["menu-hands-free"]);
+    // Ready: at once.
+    gate.post({ type: "menu-hands-free" }, same);
+    expect(sent).toHaveLength(2);
+    // Reloading: held again; a request from long before is dropped.
+    gate.reset();
+    gate.post({ type: "menu-hands-free" }, same);
+    now += READY_WAIT_MS + 1;
+    gate.open();
+    expect(sent).toHaveLength(2);
   });
 });

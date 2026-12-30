@@ -8,10 +8,13 @@ use std::path::Path;
 
 use twr_core::event::*;
 use twr_core::loops::contract::{
-    render_ledger_entries, Commit, Finding, FindingClass, Gates, ImplementStatus, LedgerEntry,
-    SweepItem, SweepResult, TriageItem, Verdict, PLAN_CHECK_TAG,
+    add_open_risks, render_ledger_entries, Commit, Finding, FindingClass, Gates, ImplementStatus,
+    LedgerEntry, SweepItem, SweepResult, TriageItem, Verdict, PLAN_CHECK_TAG,
 };
-use twr_core::loops::{CommitMode, LoopKind, Outcome, TransitionReason, PLAN_CHECK_ROUND};
+use twr_core::loops::{
+    open_risks_count, open_risks_words, CommitMode, LoopKind, Outcome, TransitionReason,
+    PLAN_CHECK_ROUND,
+};
 
 /// The suffixes of a reviewer run's files in the loop folder (`round-m1.prompt.md`,
 /// `audit-s2.log`).
@@ -309,14 +312,31 @@ impl LoopLog {
         self.started.as_ref().is_some_and(|s| s.once)
     }
 
+    /// The real defects it leaves unfixed, from its ledger ([`add_open_risks`]).
+    pub(in crate::hub) fn open_risks(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        add_open_risks(&mut out, &self.ledger);
+        out
+    }
+
     /// How the loop that ended (or will end) `outcome` is said: [`pass_words`] for a single
-    /// pass, else [`outcome_words`].
+    /// pass, else [`outcome_words`], with its open risks ([`with_open_risks`]).
     pub(in crate::hub) fn outcome_words(&self, outcome: Outcome) -> String {
-        if self.once() {
+        let words = if self.once() {
             pass_words(self, outcome)
         } else {
             outcome_words(self.kind(), outcome, self.answered_rounds())
-        }
+        };
+        with_open_risks(words, &self.open_risks())
+    }
+}
+
+/// `words`, how a loop ended, with the open risks it leaves: `review loop clean after 6
+/// rounds, 1 open risk: login() accepts unknown users (auth.py:12)`.
+pub(in crate::hub) fn with_open_risks(words: String, risks: &[String]) -> String {
+    match open_risks_words(risks) {
+        Some(r) => format!("{words}, {r}"),
+        None => words,
     }
 }
 
@@ -514,6 +534,17 @@ pub(in crate::hub) fn report(
         );
     }
     let _ = writeln!(out, "- Files: {folder}");
+    let risks = log.open_risks();
+    if !risks.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## Open risks\n\nReal defects this loop leaves unfixed (their reasons are in the \
+             ledger below):\n"
+        );
+        for r in &risks {
+            let _ = writeln!(out, "- {r}");
+        }
+    }
     if let Some(goal) = &log.goal {
         let _ = writeln!(out, "\n## Goal\n\n{}", goal.trim());
     }
@@ -681,6 +712,9 @@ pub(in crate::hub) fn report(
             );
         }
     }
+    if let Some(count) = open_risks_count(&risks) {
+        let _ = writeln!(out, "\nIt leaves {count}, listed under Open risks.");
+    }
     if outcome == Outcome::CapExpired {
         if let Some(last) = verify.last() {
             let _ = writeln!(out, "\nThe last round's findings, verbatim:\n");
@@ -710,7 +744,9 @@ pub(in crate::hub) fn report(
                 out,
                 "- {}: {} ({})",
                 r.id,
-                if g.ran.is_empty() {
+                if g.reused {
+                    "reused previous checks".to_string()
+                } else if g.ran.is_empty() {
                     "no command named".to_string()
                 } else {
                     g.ran
@@ -984,7 +1020,12 @@ fn plan_check_section(out: &mut String, log: &LoopLog) {
             .map(|t| match t.verdict {
                 Verdict::Fixed => "fixed in the plan".to_string(),
                 Verdict::Dismissed => format!(
-                    "dismissed: {}",
+                    "{}: {}",
+                    if t.open_risk {
+                        "left open"
+                    } else {
+                        "dismissed"
+                    },
                     super::prompts::one_line(t.reason.as_deref().unwrap_or(""))
                 ),
                 Verdict::Duplicate => format!(

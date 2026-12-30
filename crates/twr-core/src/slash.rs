@@ -207,6 +207,9 @@ pub enum Slash {
     /// raises one delete card for all of them, and nothing goes until the user answers Delete
     /// on it; then they go to the trash.
     Delete(Vec<String>),
+    /// `/land [thread]`: ask the hub to merge a thread's branch into its base
+    /// (`thread.land`); it raises a land card, and nothing merges until the user answers Land.
+    Land(Option<String>),
     /// `/trash ...`: list the trash, purge items now, or restore a deleted thread.
     Trash(TrashCmd),
     /// `/attach [thread]`.
@@ -1049,6 +1052,12 @@ pub const COMMANDS: &[(&str, &str, &str, &[ArgKind])] = &[
         &[ArgKind::Threads],
     ),
     (
+        "/land",
+        "/land [thread]",
+        "merge a thread's branch into its base (asks on a card)",
+        &[ArgKind::Thread],
+    ),
+    (
         "/trash",
         "/trash [empty <item>...|--all] [restore <item> [as <name>]]",
         "show the trash, purge items now (asks y) or restore a deleted thread (copied)",
@@ -1505,6 +1514,7 @@ pub fn parse(line: &str) -> Result<Slash, String> {
             [] => bad(),
             threads => Ok(Slash::Delete(threads.to_vec())),
         },
+        "/land" => one(args).map(Slash::Land),
         "/trash" => {
             let words: Vec<&str> = args.iter().map(String::as_str).collect();
             match words.as_slice() {
@@ -1534,7 +1544,8 @@ pub fn parse(line: &str) -> Result<Slash, String> {
         "/read" => parse_read(args, usage),
         "/ws" => match args {
             [new] if new == "new" => Ok(Slash::WsNew(None)),
-            [new, name] if new == "new" => Ok(Slash::WsNew(Some(name.clone()))),
+            // A name may hold spaces: the words after `new` are one (quoted, or not).
+            [new, name @ ..] if new == "new" => Ok(Slash::WsNew(Some(name.join(" ")))),
             [menu] if menu == "menu" => Ok(Slash::WsMenu(None)),
             [menu, name] if menu == "menu" => Ok(Slash::WsMenu(Some(name.clone()))),
             [rename, to] if rename == "rename" => Ok(Slash::WsRename(None, to.clone())),
@@ -3036,6 +3047,8 @@ mod tests {
         assert_eq!(parse("/resume web"), Ok(Slash::Resume(Some("web".into()))));
         assert_eq!(parse("/trim web"), Ok(Slash::Trim(Some("web".into()))));
         assert_eq!(parse("/trim"), Ok(Slash::Trim(None)));
+        assert_eq!(parse("/land web"), Ok(Slash::Land(Some("web".into()))));
+        assert_eq!(parse("/land"), Ok(Slash::Land(None)));
         // The context's compaction is no layout: `/compact` stays the phone layout's.
         assert_eq!(
             parse("/compact-context web"),
@@ -3056,6 +3069,14 @@ mod tests {
         assert!(parse("/settings x").is_err());
         assert_eq!(parse("/ws new"), Ok(Slash::WsNew(None)));
         assert_eq!(parse("/ws new api"), Ok(Slash::WsNew(Some("api".into()))));
+        assert_eq!(
+            parse("/ws new My Project"),
+            Ok(Slash::WsNew(Some("My Project".into())))
+        );
+        assert_eq!(
+            parse("/ws new 'My  Project'"),
+            Ok(Slash::WsNew(Some("My  Project".into())))
+        );
         assert_eq!(parse("/ws api"), Ok(Slash::Ws(Some("api".into()))));
         assert_eq!(parse("/ws menu"), Ok(Slash::WsMenu(None)));
         assert_eq!(parse("/ws menu api"), Ok(Slash::WsMenu(Some("api".into()))));

@@ -5,6 +5,7 @@ import {
   armsIn,
   hidden,
   mayAnswer,
+  pressAllows,
   shown,
 } from "../shared/arming";
 
@@ -69,5 +70,43 @@ describe("attention answer arming", () => {
         readOnly: false,
       }),
     ).toBe(false);
+  });
+
+  it("counts a tap only from a press that came down armed, on that button and revision", () => {
+    const allow = { name: "allow" };
+    const deny = { name: "deny" };
+    // Down at 550 ms (not yet armed), up at 650: the click answers nothing.
+    expect(
+      pressAllows(
+        { button: allow, identity: "a1:1", armed: false },
+        allow,
+        "a1:1",
+      ),
+    ).toBe(false);
+    // Down once armed: it does.
+    expect(
+      pressAllows(
+        { button: allow, identity: "a1:1", armed: true },
+        allow,
+        "a1:1",
+      ),
+    ).toBe(true);
+    // Down on the request before it was raised again: not this revision's.
+    expect(
+      pressAllows(
+        { button: allow, identity: "a1:1", armed: true },
+        allow,
+        "a1:2",
+      ),
+    ).toBe(false);
+    // No press of its own (Enter, a screen reader): the arming alone decides.
+    expect(pressAllows(undefined, allow, "a1:1")).toBe(true);
+    expect(
+      pressAllows(
+        { button: deny, identity: "a1:1", armed: false },
+        allow,
+        "a1:1",
+      ),
+    ).toBe(true);
   });
 });

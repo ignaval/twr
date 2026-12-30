@@ -61,34 +61,28 @@ export async function captureMobileUI(page, { label, thread }) {
   };
   const openDrawer = async () => {
     if (await page.locator(".sidebar").isVisible()) return;
-    const more = page
-      .locator(".mobile-tabs")
-      .getByRole("button", { name: "More", exact: true });
+    const more = page.locator(".topbar-more");
     const show = page.getByRole("button", {
       name: "Show sidebar",
       exact: true,
     });
+    // A phone's ⋯ (the sidebar as a sheet); a tablet's header ≡.
     if (await more.isVisible()) await more.click();
-    else if (await show.isVisible()) await show.click();
-    else
-      await page
-        .locator(".compact-nav")
-        .getByRole("button", { name: "More", exact: true })
-        .click();
+    else await show.click();
     await expect(page.locator(".sidebar")).toBeVisible();
   };
   const returnThread = async () => {
     await dismissKeyboard();
-    const tab = page
-      .locator(".mobile-tabs")
-      .getByRole("button", { name: "Threads", exact: true });
-    if (await tab.isVisible()) await tab.click();
-    else {
-      await openDrawer();
-      await page
-        .locator(".primary-nav")
-        .getByRole("button", { name: /^Thread grid/ })
-        .click();
+    if (!(await page.locator(".thread-grid").isVisible())) {
+      // A phone: ⋯, then the sheet's Thread grid; a tablet: ⌘/Ctrl G (the grid's toggle).
+      const more = page.locator(".topbar-more");
+      if (await more.isVisible()) {
+        await more.click();
+        await page
+          .locator("#twr-sidebar .sidebar-action")
+          .filter({ hasText: "Thread grid" })
+          .click();
+      } else await page.keyboard.press("ControlOrMeta+g");
     }
     await page
       .locator(".thread-grid .thread-card")
@@ -151,8 +145,11 @@ export async function captureMobileUI(page, { label, thread }) {
   };
 
   await theme("Dark");
+  // A phone's header (the place, Needs you, ⋯) and its Talk row, or a tablet's header controls.
   const mainNavigation = page.locator(
-    ".mobile-tabs:visible button, .sidebar:visible .primary-nav > button",
+    (await page.locator(".app.phone").count())
+      ? ".topbar button:visible, .topbar summary:visible, .phone-voice-row > button:visible"
+      : ".topbar-left > button:visible, .topbar-actions > button:visible",
   );
   await targets(mainNavigation, "main-navigation");
   const hub = page.getByRole("button", { name: /^Remote hub settings:/ });
@@ -182,14 +179,24 @@ export async function captureMobileUI(page, { label, thread }) {
   checks.push({ name: "hub-title", ...hubGeometry });
   await snap("dark-chat");
   await openDrawer();
-  const phoneDrawer = await page.locator(".mobile-tabs").isVisible();
+  const phoneDrawer = await page.locator(".app.phone").count();
   if (phoneDrawer) {
-    const drawer = await page.evaluate(() => ({
-      footer: document.querySelector(".sidebar-footer").getBoundingClientRect()
-        .bottom,
-      tabs: document.querySelector(".mobile-tabs").getBoundingClientRect().top,
-    }));
-    expect(drawer.footer).toBeLessThanOrEqual(drawer.tabs + 1);
+    // The ⋯ sheet scrolls within the screen: its footer reachable above the bottom edge.
+    const drawer = await page.evaluate(() => {
+      const sheet = document.querySelector("#twr-sidebar");
+      sheet.scrollTop = sheet.scrollHeight;
+      return {
+        footer: document
+          .querySelector(".sidebar-footer")
+          .getBoundingClientRect().bottom,
+        bottom: Math.min(
+          innerHeight,
+          visualViewport?.height || innerHeight,
+          sheet.getBoundingClientRect().bottom,
+        ),
+      };
+    });
+    expect(drawer.footer).toBeLessThanOrEqual(drawer.bottom + 1);
     checks.push({ name: "drawer-footer", ...drawer });
     await snap("dark-drawer");
   } else {
@@ -218,12 +225,28 @@ export async function captureMobileUI(page, { label, thread }) {
   await sheet.getByRole("button", { name: "Done", exact: true }).click();
   await theme("Light");
   await snap("light-chat");
-  const menu = page.locator(".conversation-menu");
-  await targets(menu.locator(":scope > summary"), "thread-more-trigger");
-  await menu.locator(":scope > summary").click();
-  await targets(menu.locator("button"), "thread-more-actions");
-  await snap("light-thread-menu");
-  await menu.locator(":scope > summary").click();
+  // The header's ⋯: a sheet of actions on a phone, a menu wider.
+  const more = page.locator(".topbar .topbar-more");
+  if (await more.isVisible()) {
+    await targets(more, "thread-more-trigger");
+    await more.click();
+    await targets(
+      page.locator("#twr-sidebar .sidebar-action"),
+      "thread-more-actions",
+    );
+    await snap("light-thread-menu");
+    await page
+      .locator("#twr-sidebar")
+      .getByRole("button", { name: "Hide sidebar", exact: true })
+      .click();
+  } else {
+    const menu = page.locator(".conversation-menu");
+    await targets(menu.locator(":scope > summary"), "thread-more-trigger");
+    await menu.locator(":scope > summary").click();
+    await targets(menu.locator("button"), "thread-more-actions");
+    await snap("light-thread-menu");
+    await menu.locator(":scope > summary").click();
+  }
 
   // Empty-shell validation exercises the app's real error path without executing a command.
   await input().fill("!");

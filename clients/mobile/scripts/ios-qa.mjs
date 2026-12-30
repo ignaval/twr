@@ -157,10 +157,15 @@ const selected = requestedKinds.map((family) => {
     "IOS_SIMULATOR_RUNTIME_SELECTED",
     JSON.stringify({ kind: family, ...runtimeDescription(runtime) }),
   );
-  const template = available.find(
+  // TWR_IOS_DEVICE picks a device by name (e.g. "iPad (A16)", CI's tablet, which has the
+  // desktop layout); otherwise the first of this kind.
+  const ofKind = available.filter(
     (device) =>
       device.runtime === runtime.identifier && deviceKind(device) === family,
   );
+  const wanted = process.env.TWR_IOS_DEVICE;
+  const template =
+    (wanted && ofKind.find((device) => device.name === wanted)) || ofKind[0];
   assert(
     template,
     `No ${family} Simulator device template exists under requested runtime '${runtime.identifier}'. Install a compatible ${family} Simulator device in Xcode for this runtime. Inspect: xcrun simctl list devices available --json. A template from another runtime will not be substituted.`,
@@ -315,7 +320,7 @@ for (const [
   writeFileSync(token, randomUUID(), { mode: 0o600 });
   writeFileSync(
     join(fixture, "config.toml"),
-    `default_runtime = "fake"\n[projects.demo]\nrepo = ${JSON.stringify(repo)}\n[orchestrator]\nruntime = "fake"\nautostart = false\n[tui]\nsuggest = false\nsummaries = false\n`,
+    `default_runtime = "fake"\n[projects.demo]\nrepo = ${JSON.stringify(repo)}\n[orchestrator]\nruntime = "fake"\nautostart = false\naccess = "limited"\n[loops]\nreviewer = "codex/gpt-6.3-astra"\n[tui]\nsuggest = false\nsummaries = false\n`,
     { mode: 0o600 },
   );
   // A fake reviewer and loop templates, for the review-loop QA (loop-qa.mjs).

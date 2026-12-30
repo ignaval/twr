@@ -191,6 +191,8 @@ impl Env {
         };
         config.orchestrator.runtime = Some("claude-code".into());
         config.orchestrator.cwd = Some(self.path("orch"));
+        // The limited level these tests check (an opt-in; full is the default).
+        config.orchestrator.access = twr_core::config::OrchestratorAccess::Limited;
         let mut account = |name: &str, share: Share| {
             config
                 .accounts

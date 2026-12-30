@@ -35,21 +35,15 @@ export async function performanceAudit(page, label, application) {
     name: "performance-audit",
     runtime: "fake",
   });
-  const tabs = page
-    .locator(".mobile-tabs, .compact-nav")
-    .getByRole("button", { name: "Threads", exact: true });
-  if (await tabs.isVisible()) await tabs.click();
-  else {
-    const show = page.getByRole("button", {
-      name: "Show sidebar",
-      exact: true,
-    });
-    if (await show.isVisible()) await show.click();
+  // The thread grid: a phone's ⋯ sheet's Thread grid, else ⌘/Ctrl G.
+  const more = page.locator(".topbar-more");
+  if (await more.isVisible()) {
+    await more.click();
     await page
-      .locator(".primary-nav")
-      .getByRole("button", { name: /^Thread grid/ })
+      .locator("#twr-sidebar .sidebar-action")
+      .filter({ hasText: "Thread grid" })
       .click();
-  }
+  } else await page.keyboard.press("ControlOrMeta+g");
   await page
     .locator(".thread-grid .thread-card")
     .filter({ hasText: "performance-audit" })
@@ -239,9 +233,9 @@ export async function performanceAudit(page, label, application) {
   }
   expect(report.renderedBlocks).toBeLessThan(80);
   // Verify virtualization with all 1,000 tool calls visible as well as the default view.
-  // Show tool calls, in the conversation's ⋯ menu (clicked without opening the menu).
+  // Show tool calls, in the header's ⋯ menu (clicked without opening the menu).
   const tools = page.locator(
-    ".conversation-heading .actions-menu-items > button",
+    ".topbar .conversation-menu .actions-menu-items > button",
     {
       hasText: "Show tool calls",
     },

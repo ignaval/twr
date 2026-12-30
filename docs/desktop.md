@@ -23,6 +23,8 @@ and companion from `clients/bin`, `target/debug`, or `target/release`. An explic
 `TWR_DESKTOP_BINARY_DIR` is accepted only in development. Packaged builds always use the
 three bundled executables (CLI, companion and mobile gateway). `TWR_HOME` remains useful for an independent test installation.
 
+`npm run test:decision-feed` checks a phone's request card with the keyboard up, the
+[decision feed](#the-decision-feed), open requests and landing over a test host.
 `npm run test:conversation-scroll` checks reading position during delayed history loads,
 scroll-relative user-message shortcuts, repeated keyboard jumps, short histories,
 history paging (including responses during jump settlement), live updates, and thread
@@ -43,7 +45,14 @@ with the environment it was launched with.
 
 ## Sidebar
 
-The sidebar lists every workspace of the hub by its name, as the TUI's does: the default
+The sidebar is a drawer over the conversation, closed when the app starts: the header's
+**≡** or Ctrl/Cmd-B opens it (on a phone, the **More** tab). While it is open, focus stays in
+it; Esc, Ctrl/Cmd-B, a click beside it or going somewhere from it (a thread, an
+orchestrator, a page of Manage, Settings) closes it, and focus goes back to what opened it.
+It never opens by itself: the conversation, its [threads](#threads-and-attention-dock) and its
+requests are what a window opens on. On a foldable's left pane it stays in place as a pane.
+
+It lists every workspace of the hub by its name, as the TUI's does: the default
 workspace first, each with
 `⚠` (requests waiting on you) and `●` (threads at work) counts, or `○` when its hub isn't
 running. Under each workspace are its **Orchestrator** and its threads. The current
@@ -56,10 +65,11 @@ never starts a stopped hub to read it.
 
 Choosing an orchestrator or a thread in another workspace switches to that workspace and
 opens it there, with no separate switch. A single click opens a thread's conversation,
-and `+N more` opens that workspace's grid. Each workspace's
-`+` starts a new thread in it. Its name collapses or expands it, and the app remembers
-that on this device. **New workspace** at the end of the list creates or removes
-workspaces. Needs you and the thread grid stay at the top.
+and `+N more` opens that workspace's grid. A workspace's name collapses or expands it, and
+the app remembers that on this device. **New workspace** at the end of the list creates or
+removes workspaces. New thread is in the header's **⋯** menu (and Ctrl/Cmd-N); the thread
+grid is Ctrl/Cmd-G, and Needs you is the [attention dock](#threads-and-attention-dock)
+expanded.
 
 The app opens the workspace `TWR_WORKSPACE` names when it is set, else the one it showed
 last while it still exists (by its id: not another workspace renamed into it since), else the default workspace (`twr ws default`), and with no
@@ -78,23 +88,195 @@ command palette and **Settings** the settings, Read aloud and Hub & storage amon
 
 Drag the sidebar's right edge to resize it (200 to 440 px, default 260, and at most
 about a third of the window). Double-click the edge to reset it. With the edge focused,
-Left/Right change it by 10 px and Home/End jump to the limits. The width is saved with
+Left/Right change it by 10 px (50 px with Shift) and Home/End jump to the limits. The width is saved with
 the other layout settings (Settings › General › Layout & text) and restored on the next launch.
+
+## The header
+
+The window has one header row: **≡** (the [sidebar](#sidebar)), the workspace menu, who you
+talk to, then the [usage gauge](#usage-limits), **Commands** (Cmd/Ctrl-K) and
+**⋯**.
+
+- **The workspace menu** shows the workspace's name and, beside it, `⚠` with how many
+  requests wait on you there. It lists every workspace with its status (the current one
+  checked) to switch to, and **Workspaces…** to create or remove them. Its accessible name
+  also says how many wait in the other workspaces.
+- **Who you talk to.** In the orchestrator's conversation: **Orchestrator · model**. In a
+  thread's conversation (opened from its card, the grid, a mention or `/open`) the header
+  takes the thread's colour, as a tint with its dot and name in its ink, and shows its
+  runtime and model, **Show thread details** (its inspector) and **Orchestrator (Esc)**,
+  which brings you back. On a page (Settings, Manage's pages, the grid) the same button
+  goes back to the conversation.
+- **⋯** holds **New thread**, **Thread details** (in a thread's conversation), **Show tool
+  calls** and **Show reasoning** (each checked while on), **Export conversation**, **Model &
+  runtime…** (which opens the message box's [model picker](#model-and-effort)), **Usage
+  limits**, in a thread's conversation **Land on `<base>`…** (when its work
+  [can land](#landing-a-thread)), **Rename…**, **Park…**, **Compact…** and **Move to
+  trash…**, then **Search conversations**, **Thread grid** and **Open shell**. Each action
+  has one place. The command palette also lists the grid, Needs you and the sidebar first,
+  under View.
+
+In a narrow window the header keeps its controls and drops their words (the live dot, the
+model, the back button's word and the shortcut hints); on a phone, which has
+[one screen](mobile.md#one-screen), it also drops the **≡**, **Commands** and the usage gauge
+(the **⋯** opens the sidebar as a sheet, with this menu's actions at its top) and shows what
+needs you as a badge.
+
+## Threads and attention dock
+
+**The thread strip** has a chip for each
+thread of the workspace: its colour's dot, its name and a few words of what it is
+doing (`needs you: permission`, `working`, `review round 2` with a `↻` while a loop runs on
+it, `failed`). Each chip's accessible name says the same in words; the state is never
+colour alone, and its icon only spins when motion is allowed. What waits on you comes
+first, then what works, then what failed, then what finished in the last 30 minutes. Idle,
+parked and long-finished threads fold into a `+N` chip that opens the sidebar's thread
+list; while fewer than three chips would show, the most recently active of them fill the
+row first. A click on a chip opens (or closes) that thread's drawer beside the
+conversation ([below](#the-thread-drawer)). Choose **Open full** to talk to that thread.
+Under Settings › General › Layout & text, **Thread strip** defaults to a rail on desktop
+windows wider than 1100 px and a scrolling row elsewhere. You can keep the row or choose
+the rail whenever the window is wider than 800 px.
+
+**While you were away** shows a silent recap in the orchestrator conversation if thread
+activity or requests changed while the app was hidden. After five minutes away it starts
+folded, after 20 minutes it shows a summary, and after an hour it shows thread details.
+The recap is a snapshot of the workspace on return. **Review** opens the pending requests
+and **Peek** opens a thread's drawer. Dismissing the recap leaves requests open.
+Turn it off in Settings › General › Layout & text.
+
+**The attention dock**, between the conversation and the message box, shows every open
+request of the workspace (the orchestrator's and every thread's, whichever conversation you
+are in) one at a time: what blocks an agent first (a permission or a question), then the
+hub's confirmations and loops' setup cards, then the rest, each the longest waiting first.
+`‹ 1 of N ›` steps through them (also ← and → with the focus in the dock, outside a field).
+**1** and **2** answer the request shown with its first and second option, from anywhere
+outside a text field, a dialog or an open menu, and only once its options have been on
+screen for 600 ms (the same guard as a click); stepping to another request starts that
+guard again. The dock's expand button shows **Needs you**: every request of every
+workspace as cards (see [Needs you across workspaces](#needs-you-across-workspaces)); Esc,
+or the same button, folds it back, and opening a thread's conversation does too. With
+nothing waiting the dock isn't there. A request's card takes at most part of the column and
+the conversation above keeps a few lines. Its answers stay at the card's foot, always in
+view, and only what is above them scrolls; when you need more of the
+conversation to decide, **Minimize** (˅, beside the expand button) folds the dock to one
+line: how many requests wait, "N new" for those that came since, and the newest's thread and
+summary. Click the line to show the card again. The dock stays minimized for the window's
+session, per hub and workspace (another page, workspace or hub and back finds it still
+minimized), until every request it was minimized over is answered; what waits then shows in
+full. A spoken approval
+waiting for its confirmation always shows its card. On a phone, the **Needs you** tab is the same expanded
+view.
+
+**The voice dock** sits at the top right of the message box, just before the status.
+After Upload come **Catch me up**, **What needs me**, hands-free, read aloud
+and **Voice settings** (including **Spoken approvals**). The microphone sits just left of **Send**.
+The header shows when voice is listening, thinking, speaking or waiting for confirmation.
+See [voice.md](voice.md). A briefing shows in the
+conversation as a block of its own, a row per thread that opens its drawer, until a new
+orchestrator conversation starts (`/clear`, a reset or a switch) ([briefings](voice.md#briefings)). While a spoken approval waits, the attention dock shows its
+request as **Confirm by voice**, with the read-back, the countdown, **Confirm allow** and
+**Never mind**, and the next request as one line; a request the hub answers on screen only
+carries a 🔒 **Screen only** badge ([confirming a spoken
+answer](voice.md#confirming-a-spoken-answer)).
+
+**A thread in the conversation.** A branch symbol and a name identify each thread's
+reports and the sections about it in orchestrator replies. Click the report or **⤢**
+to open its drawer. Links, controls and text selection still work inside the report.
+When a thread has several replies in the loaded history, use the chevron beside its
+name to move between them with **Previous** and **Next**. The latest report shows
+the thread's current activity. Every user instruction scrolls with the conversation.
+The shortcut above the transcript brings earlier instructions to the top in turn.
+
+**To** switches the conversation and restores the draft for that destination, including
+any attachments. An @mention in the orchestrator conversation leaves the recipient
+unchanged. Press Escape to return from a thread to the orchestrator.
+
+### The decision feed
+
+The orchestrator's conversation shows three things at full size: what you said and its
+replies, what needs you, and what finished. Every other update from the hub is activity (a
+thread started, a loop began, a request was answered). Consecutive activity, whichever
+threads it is about, folds into one quiet line such as **6 updates · api, web**; a single
+update shows its own text on that line. Click the line, or press Enter with it focused, to
+read each update with its time and thread, under any small-model summaries of them. An
+open line stays open as updates join it and when you scroll away and back.
+
+The hub decides which updates are activity (`event.activity`, or `event.routine` from an
+older hub); the app never goes by their text. An update about a request that still waits on
+you keeps its size until the request is answered, and one that says a thread failed or seems
+hung keeps it for good.
+
+What finished has a card of its own:
+
+- **A landing**: the thread, the branch it landed on, how many commits and files, and the
+  commit.
+- **A request's ending**: how it ended (**Done**, **Done with open points** or
+  **Dropped**), its summary, **Changed**, **Checked** and **Still open** (a list longer than
+  six lines shows five and folds the rest), then a line per thread with what the hub found
+  in git, its review, and any open risk marked as a warning.
+
+In a thread's own conversation, a prompt the hub sent for a step of a loop is one line,
+such as **Review loop · scope**; open it to read the whole prompt. In the orchestrator's, what
+the hub tells it after an update is one too: **Hub update to the orchestrator**.
+
+### Open requests
+
+While something you asked for is still open, a strip above the orchestrator's conversation
+shows its title and the status of each thread working on it. Click it to list the threads,
+each a button that opens its drawer. Its **⋯** has **Drop request…**, which asks first:
+twr then stops tracking the request, and its threads go on. Without an open request, or
+with a hub that has none, there is no strip.
+
+### Landing a thread
+
+**Land on `<base>`…** is in the thread drawer, in its details and in the thread's **⋯** menu while the
+thread is idle, has commits its base lacks, has nothing uncommitted and its base is a local
+branch. It asks the hub to merge them (`thread.land`), which raises a request in the
+attention dock: **Land api on main?**, with the branch and its base, how many commits, files
+and lines, any open risk its last review left, and the newest five commits (**and N more**
+shows the others the hub listed, at most 20). Nothing is merged before you choose **Land**;
+**Cancel** leaves everything as it is.
+
+When the hub can't land it, then or as you answer, a dialog shows the hub's reason, and
+**Send to thread** puts that sentence in the thread's message box for you to send. Once
+landed, the thread's card says **landed on main** and offers no review, until it has new
+commits or changes.
+
+### The thread drawer
+
+A thread's drawer, beside the conversation (a sheet from the bottom on a phone or a window
+narrower than 640 px), shows the thread while you stay in the orchestrator's conversation.
+Its header has the thread's colour, name, state and branch, **⤢** (open its whole
+conversation) and **✕**. Two tabs:
+
+- **Transcript**: the end of the thread's conversation, kept up to date (every 2 s while it
+  works, every 10 s otherwise). Queued messages appear here for reference. Choose
+  **Open full · Message** to type, take back a queued message or send it immediately. **Review loop** (when no loop runs on it), **Land on `<base>`…** (when its work [can land](#landing-a-thread)) and **Attach** are also available.
+- **Details & loops**: what the inspector showed: runtime, mode, model, git, its loops, its
+  requests and its actions.
+
+Drag the drawer's left edge (the grip halfway down it) to make it wider or narrower: from
+280 px to as wide as the window allows while the conversation keeps 360 px (a pinned thread
+rail keeps its own width too; the drawer never gets narrower than 280 px, so in a window
+just over 1100 px with a wide sidebar and a pinned rail the conversation can have less); where the drawer lies over the conversation, in a window
+from 801 to 1100 px wide, up to nine tenths of the window. In a window 800 px wide or less
+it can't be resized. Double-click the edge to reset it to 320 px.
+With the edge focused, Left/Right change it by 10 px (50 px with Shift) and Home/End jump to
+the limits. The width is saved per device with the other layout settings, and a window made
+narrower takes it in without hiding the conversation.
+
+Esc (outside a field with text) or ✕ closes it, and focus goes back to what opened it: the
+thread chip or the box's ⤢, in the orchestrator's conversation too. **Show thread details**
+in a thread's own conversation opens the same drawer on Details & loops, without the tabs.
 
 ## Workflows and CLI coverage
 
-The orchestrator conversation is primary. Selecting a thread opens its conversation; the
-**Show thread details** button beside its heading toggles its inspector. Beside it are
-read aloud, the [usage gauge](#usage-limits) and the conversation's **⋯** menu: **Show tool
-calls** and **Show reasoning** (each checked while on), **Export conversation**, **Model &
-runtime…** (which opens the message box's [model picker](#model-and-effort)), **Usage
-limits** and, in a thread's conversation, **Rename…**, **Park…**, **Compact…** and **Move
-to trash…**. The header above has search, **Open shell** and **New thread**; each action
-has one place. On a phone the conversation's header is hidden, and the same menu, with New
-thread and Open shell, is the **⋯** at the top.
+The orchestrator conversation is primary. Selecting a thread opens its conversation, under
+the [header](#the-header) in its colour; **Show thread details** toggles its inspector.
 
-The composer always names its destination; **Back to orchestrator** in the conversation's
-header (the back arrow on a phone) returns to the orchestrator. Mentions reference threads
+The composer always names its destination; **Back to orchestrator** in the header (or Esc
+outside a field) returns to the orchestrator. Mentions reference threads
 without changing it. Enter sends, Shift-Enter inserts a line, `/` offers commands, and `//`
 sends a literal slash. The hints under the box show while it is empty. A message that
 starts with `!` runs a shell command (in the thread's worktree, or the workspace's folder),
@@ -112,7 +294,9 @@ The app's notices share one strip under the header and show one at a time, the m
 pressing first: the connection (connecting, or why it dropped, with **Reconnect**, and
 what this device saved meanwhile), offline, a hub running another engine than the
 app's (**Stop hub…**, and **Stop all hubs…** when other workspaces' hubs do too), the
-first-use notice for small-model suggestions and summaries (it asks you to decide), an update (**Restart to update**, **Download**,
+first-use notice for small-model suggestions and summaries (one line with **Continue** and
+**Turn both off**; **Details** says what is sent, to whom and how often, and nothing is
+sent before you choose), an update (**Restart to update**, **Download**,
 **Dismiss**), a problem with this device's encrypted storage (such as no unlocked keyring
 on Linux), then assistance errors. **+N** shows the others under it; dismissing the one shown
 brings up the next.
@@ -173,7 +357,9 @@ Approval cards render requests literally, including command punctuation and path
 answer names the exact displayed request revision. Requests with unavailable full payloads
 cannot be answered from a preview. As in the TUI, a request's buttons and number keys answer
 only once its options have been on screen for 600 ms: from when the card appears, scrolls
-into view or the window is shown again, and from zero for a request raised again. Until then
+into view or the window is shown again, and from zero for a request raised again. Answers
+too many to show at once (long ones on a phone with its keyboard up) count each by itself, as
+they scroll into view. Until then
 they show dimmed and a click or key does nothing, so the second click of a double click, or a
 key pressed as one card replaces another, can't answer the request that slid into place.
 A delete card, headed **Confirm deletion**, says it in short: the question (**Delete 5
@@ -264,11 +450,13 @@ only for what isn't on a row.
 Settings is in tabs, and opens on the one used last on this device: **General** (appearance,
 layout and text, accessibility, and on the desktop the application and its updates),
 **Agents** (the orchestrator, and **New thread defaults**), **Loops**, **Voice** (this
-device's read-aloud voice and the speakers connected to the hub, each with its own pause,
-resume, skip and stop, **Read new messages** and reading speed) and **Advanced** (offline
+device's read-aloud voice, on a computer **Hands-free › Listen while speaking**
+(`[voice] listen_while_speaking`), and the speakers connected to the hub, each with its own
+pause, resume, skip and stop, **Read new messages** and reading speed) and **Advanced** (offline
 history, diagnostics, **Hub & storage**, the config file and the effective configuration).
 Arrow keys move between the tabs. A device without admin access sees General, Loops, Voice
-(its own voice only) and Advanced (its own offline history). New thread defaults are
+(its own voice only) and Advanced (its own offline history); one with operate access also
+sees Agents, with only the orchestrator's model and effort, which it changes in place. New thread defaults are
 switches and lists of the values the config takes, in words: each saves as you change it and
 says **Saved** (changes made quickly save one at a time, the last one winning, and the file
 is read again once they end); a hub setting adds that it applies after the hub restarts. The rarer ones
@@ -290,11 +478,11 @@ shows greyed as the empty message box's placeholder: `Tab` or `→` puts it in t
 it has been on screen 300 ms, so a key pressed as it appears isn't taken for it), typing
 types over it, and it is sent only when you press Enter. Only visible routine-update groups receive summaries; permission/question
 updates remain visible and summaries are bound to their conversation and covered update.
-In the orchestrator's conversation, an update the hub wrote about one worker (a report, a
-request, a run of routine updates) is drawn in that worker's box, as the orchestrator's own
-`<thread>` sections are: framed in its color and titled with its name. The thread is the one
-the hub names by id (`about_thread`), never by name; an update about no thread, or about one
-this client doesn't list, stays unboxed.
+In the orchestrator's conversation, an update the hub wrote about one thread carries the
+same thread label as the orchestrator's own `<thread>` sections. The hub identifies the
+thread by id (`about_thread`). An update about a thread this client doesn't list appears
+without a label. What folds and what keeps its size is in
+[the decision feed](#the-decision-feed).
 
 Settings › Agents › Orchestrator shows the orchestrator's runtime, model and effort as
 lists. On the runtime it runs, **Apply** changes the model and effort in place, as the
@@ -315,10 +503,27 @@ conversation shows each change of a setting made through the hub as a line, as t
 Right-click offers Cut, Copy, Paste and Select All in text fields, Copy for selected text,
 and Copy Link Address on a link (links are copied, not opened).
 macOS uses Command shortcuts; Linux uses Control. Terminal keys pass to the terminal,
-including Ctrl-K/Ctrl-W. Ctrl/Cmd-K opens the palette outside terminals; Ctrl/Cmd-B toggles
-the sidebar; Ctrl/Cmd-G toggles the grid. The focus filter is Cmd-Shift-F on macOS
-and Ctrl-Shift-F on Linux, preserving normal text-editing Control keys. Narrow windows expose Chat / Needs you / Threads / More;
-all manager pages remain accessible through More. In short windows, expanding a terminal
+including Ctrl-K/Ctrl-W. Outside terminals:
+
+| Key | Does |
+| --- | --- |
+| Ctrl/Cmd-K | the command palette |
+| Ctrl/Cmd-B | open or close the sidebar drawer |
+| Ctrl/Cmd-G | the thread grid, or back from it |
+| Ctrl/Cmd-N | New thread |
+| Ctrl/Cmd-F | search saved conversations |
+| Cmd-Shift-F (macOS), Ctrl-Shift-F (Linux) | the focus filter (normal text-editing Control keys are kept) |
+| Ctrl/Cmd-, | Settings |
+| 1, 2 | answer the attention dock's request with its first or second option (outside fields, dialogs and menus, 600 ms after it showed) |
+| ←, → | the dock's previous or next request (focus in the dock) |
+| Esc | close what is open (a menu, the sidebar, the usage popover); else fold Needs you back into the dock, close the thread drawer (focus back on what opened it), and go back to the orchestrator from a thread's conversation or a page |
+| Cmd-Shift-Space (macOS), Ctrl-Shift-Space (Linux) | dictate into the message box ([voice](voice.md)) |
+| Cmd-Shift-L (macOS), Ctrl-Shift-L (Linux) | start or stop hands-free conversation |
+| Space | while a reply is read aloud, Quiet (outside fields and controls) |
+
+A phone has [one screen](mobile.md#one-screen), the conversation: Needs you is the header's
+badge and the attention dock, threads are the thread strip, and the **⋯** opens the sidebar
+(with every manager page) as a sheet. In short windows, expanding a terminal
 temporarily gives it the main area. Dark is the default. Light and System are available in Appearance; System follows
 the selected Omarchy theme on Linux. In every theme, every control's edge and state reads
 at 3:1 against what is beside it: the edges of fields, search boxes, the message field,
@@ -346,7 +551,7 @@ theme.
 The message field grows with what you write, wrapped lines included, at every text size,
 up to 240 px or 40% of the window, then scrolls inside. In a window with less room than
 that (a short one at a large text size, or with a notice above the conversation) it stops
-where the composer still fits, so Send, the microphone and Upload stay in view. It shrinks
+where the composer still fits, so Send and Upload, and the voice dock's microphone above it, stay in view. It shrinks
 again when the text is deleted or sent.
 
 Files you attach with the paperclip show inside the message box, above the text: an image as
@@ -364,7 +569,7 @@ app saves it as it goes to the background.
 
 ### Model and effort
 
-The message box's footer row shows, at its right before the microphone and Send, what its
+The message box's footer row shows, at its right before Send, what its
 destination runs: the orchestrator, or the thread you opened. It names the runtime by a
 short mark (`Cl` Claude Code, `Cx` Codex, `Gk` Grok Build), the model (the one the runtime
 reports it runs, else the one you asked for, else **Default**) and the reasoning effort
@@ -472,11 +677,10 @@ says `(native login)`). With no window to show (no session has reported one yet,
   its rows scroll inside it, so Send stays on screen. On a phone with very little height
   left (300 points or less, the keyboard open) it steps aside while you type and comes back
   when the keyboard closes.
-- **The gauge** in the conversation's header, beside read aloud, opens them in a popover
-  under the header's right edge, kept inside the conversation however narrow the window.
-  Escape (in the popover or on the gauge), a click outside it or the focus leaving it closes
-  it. **Usage limits** in the conversation's **⋯** menu opens the panel (on a phone, where
-  the header is hidden, the **⋯** at the top).
+- **The gauge** in the header, beside read aloud, opens them in a popover under the
+  header's right edge, kept inside the window however narrow it is. Escape (in the popover
+  or on the gauge), a click outside it or the focus leaving it closes it. **Usage limits**
+  in the header's **⋯** menu opens the panel.
 - **The Activity page** (Manage › Activity) shows them in full in its Usage section, with
   the usage by thread, project or runtime. The panel and the popover link to it.
 
@@ -514,9 +718,8 @@ machine.
   under that, the settings a loop would run on (profile,
   implementer, reviewer, and whether they are this project's) or `first run: you will be
   asked to choose models`, with **Change…**. When a thread's turn ends with changes in its worktree (files not committed, or
-  commits ahead of its base) and no loop has reviewed them, its sidebar card, its
-  conversation and the orchestrator's **Latest thread reports** also show **Review once** and
-  **Review loop** buttons (the grid's tiles do too in a narrow window such as a phone's, where the grid is
+  commits ahead of its base) and no loop has reviewed them, its sidebar card and its
+  conversation also show **Review once** and **Review loop** buttons (the grid's tiles do too in a narrow window such as a phone's, where the grid is
   the thread list).
   `[loops] offer_review = false` turns those buttons off, and it hides while the thread's setup
   card is open and on a thread someone stopped (send it a message first; a thread stopped
@@ -536,8 +739,8 @@ machine.
   it exists. `/new <project> --implement <task>` opens the form with the switch on.
 - **The setup card.** The first loop of either kind, a loop you ask to check
   (`/review --setup`, `/implement --setup`), or one whose saved settings no longer hold,
-  raises a setup card instead of starting. It shows in Needs you, in the thread's
-  conversation and in its inspector, ordered with questions, titled for its kind
+  raises a setup card instead of starting. It shows in the attention dock (and Needs you)
+  and in the thread's inspector, ordered with questions, titled for its kind
   (**Implementation loop setup**). It lists what the loop would run on (an implementation
   loop's card adds its plan check and commit rows; there is no Workers row when the
   implementer's runtime runs no subagents), the hub's warnings, and anything to change
@@ -575,7 +778,9 @@ machine.
   settings)`), and a screen reader hears a setup card, a stuck loop and a loop that ends
   (`api's review loop ended: clean`; `api's implementation loop ended: clean; committed
   abc1234`, `not committed: …`, or both when some repositories were committed and others
-  not), in any thread.
+  not), in any thread. A loop that left [open risks](usage.md#the-report) says them after
+  how it ended, here and in the inspector, the report dialog, the card's line and its
+  notification: `clean, 1 open risk: login() accepts unknown users (auth.py:12)`.
   Once it ended, the inspector shows how, an implementation loop's commits (a short sha per
   repository), then why any other repository was not committed, and what the last commit
   check noted that is no problem (the thread wrote no `twr-commit` block, say) in quiet
@@ -583,11 +788,11 @@ machine.
   dialog (a sheet on a phone), with where the hub wrote it, small, and a copy button; a
   report over 256 KiB ends with the hub's marker line, and a running loop's says it is not
   written yet. A `read` device can open it. While the loop's turn is the thread's last, its
-  sidebar card and **Latest thread reports** show the same in a line (`IMPLEMENT LOOP
+  sidebar card shows the same in a line (`IMPLEMENT LOOP
   clean · committed abc1234`, `clean · committed abc1234 · not committed: …`).
 - **On a remote box.** A loop in a thread on a remote box runs as on the hub's own. Its
   setup card checks what the box has and names it (`codex isn't installed on box devbox:
-  reviewing with claude-code · claude-opus-5-5 instead`), and the editor says `Runtimes as
+  reviewing with claude-code · claude-opus-5-6 instead`), and the editor says `Runtimes as
   found on box devbox`. The box runs every runtime on its own login, so a saved reviewer
   account other than that brings the card back on the default account and says why (`box
   devbox runs codex on its own login, not account work`). When the box goes away during a
@@ -598,7 +803,7 @@ machine.
   offers to start a loop on its threads: the buttons wait and say `Box devbox is away: a
   loop can start once it is back.`
 - **Settings.** **Change…** in the Loops section and `/loop settings` open the editor:
-  the four presets first; the rest sits behind **Customize**, which is open when the
+  the five presets first; the rest sits behind **Customize**, which is open when the
   settings match no preset (or there are no presets, or the hub names a problem): the implementer (the thread's own, or a runtime, model and effort), its
   workers where its runtime has subagents, the reviewer (runtime, model, and account where
   it has several), the profile, an implementation loop's plan check and commits, what a
@@ -624,7 +829,10 @@ device sees the chip, the progress and the report path, with the actions disable
 The app adds a menu bar item on macOS and a tray icon on Linux. It shows how many
 items need you in every workspace of the connected hub, lists up to five of them (the
 shown workspace's first, under their workspace's name when there are several) and has
-quick actions for a new thread, Launch at Login, background mode, updates and Quit.
+quick actions for **Start Hands-Free** (it brings the window forward, opens the
+conversation and starts a [hands-free conversation](voice.md) with the orchestrator), **Catch
+Me Up** (it brings the window forward and shows a [briefing](voice.md#briefings) in the
+orchestrator's conversation, read aloud), Launch at Login, background mode, updates and Quit.
 Choosing an item shows the window, switches to its workspace and opens it in Needs you.
 The Dock icon (macOS) and Unity-style launchers (Linux) show the same count as a badge.
 The shown workspace's items are live; the others' are read every 15 seconds, as the
@@ -717,6 +925,44 @@ log. Tokens, keys, URL credentials and your home folder path are removed first.
   `ClientFold` snapshots and gap-free subscriptions. Snapshot fold mismatches fall back
   to replay. Missing blobs leave a visibly incomplete, non-actionable request, rather than
   repeatedly breaking the entire stream. A mutation is retried only when the hub protocol proves it was not executed; uncertain outcomes are never blindly replayed.
+  The companion reads one JSON request per stdin line with `id`, `method` and `params`.
+  Optional fields go alongside them.
+
+  | Field | Forwarding rule |
+  |---|---|
+  | `once: true` | Use at most one hub connection for the call, even if the hub proves it never executed the request. Once writing starts, a connection-level refusal preserves the hub's error. A lost reply leaves execution uncertain. |
+  | `hub: "<session>"` | Send only on a connection whose `hello` reported this `hub_session`. Use the session from the `connection` or `state` line the request acts on. A changed or missing session returns `not sent: hub changed (…)` before writing. |
+  | `deadline_ms: N` | Make one delivery attempt within a positive integer number of milliseconds, capped at 600,000. The deadline starts at receipt and includes connection setup and reply hydration. On expiry the bridge releases the call slot and discards the connection. The error is `not sent: deadline exceeded` before writing or `delivery unknown: deadline exceeded` once writing starts. |
+
+  A forwarded-call error starts with `not sent: ` when no request bytes were accepted.
+  This includes a full call pool (`not sent: too many pending operations`) and duplicate
+  pending IDs (`not sent: a request with this ID is still pending`). Request-level hub
+  errors retain `rpc_error`. Bridge-local methods use their usual error text. Older
+  companions ignore `once` and `hub`. The bridge clears its idle RPC pool when the control
+  connection comes up or is lost, and discards connections whose reply hydration failed.
+
+  `desktop.cancel` takes the forwarded call's ID in `params.id`. It returns
+  `{"cancelled":true}` for a pending call whose write has yet to start, and the original call
+  returns `not sent: request cancelled`. An unknown, finished or already written call
+  returns `{"cancelled":false}`. The bridge checks cancellation before each write, after
+  acquiring the connection and verifying the hub session.
+
+  `desktop.subscribe {thread, since?, subscription}` streams one visible transcript.
+  Its `{"ok":true,"head":N}` reply gives the hub head at subscription time, when supported.
+  Events after `since` through `head` are replayed, followed by live events. Each event
+  line has `type: "thread"`, `thread`, `subscription` and `event`. The last line for the
+  subscription has `ended: "replaced"` when a later-arriving subscription takes over, or
+  `ended: "error"` and `error` on failure. Failure also emits `transcript-error` for older
+  clients. Replacement can arrive before the ack. If it names the client's current
+  subscription, the client subscribes again.
+
+  Control streams use a monotonically increasing `generation`, starting at 1. A
+  `connection` line with `connected: true` opens a generation. Its first `state` line is
+  the snapshot, followed by updates until the `connected: false` line. A disconnect
+  reports the last connected generation (0 before any connection) and `error`. Connected
+  and state lines carry `hub` when the hub reports a session. Clients waiting for a
+  snapshot match the generation of the last `connected: true` line. Older companions
+  omit `generation`.
 - `twr-core::slash`, `routine`, `card_order`, `config_edit`, `blob::hydrate_item` and `paths::project_param`:
   behavior shared by TUI and graphical clients. Rendering is separate from reducers.
 - `clients/desktop`: window lifecycle, isolated and validated IPC, terminal processes,
@@ -799,11 +1045,16 @@ hub tests' scripted ACP agent, beside a preset with no review mode and one whose
 `default`): the pickers of the setup card, Settings › Loops and a project's editor, the
 card's warning, a loop on it to its end, and the preset removed from the config. With `TWR_LOOPS_SHOTS=<dir>` it also saves each
 step in both themes, at the default size and the minimum width, with its accessibility tree.
-`TWR_LOOPS_WINDOW=<width>x<height>` runs it in a window of that size, such as a CI runner's
+`TWR_LOOPS_WINDOW=<width>x<height>` (`TWR_LAND_WINDOW` for the landing suite) runs it in a window of that size, such as a CI runner's
 `1024x674`, where the requests in the conversation scroll in their own area and the script
 scrolls to their buttons as a person would. It runs against the debug build only. Debug
 fixtures use the existing debug-only user token inside their own private `TWR_HOME`; release
 builds ignore that token. No real account or existing workspace is used.
+
+The third script, `scripts/land-integration.mjs`, lands a fake thread's commits in a throwaway
+repository: the land card's counts and commits, Cancel and Land, `main` and its checkout after
+each, and a conflict that came up while the card was open, refused and put into the thread's
+message box. `TWR_LAND_SHOTS=<dir>` saves each step. It runs against the debug build only.
 
 The hub the app starts for the main suite's second workspace (`side`) doesn't take that
 token: like a real hub, it tells the app from an agent by its processes
@@ -940,7 +1191,9 @@ by `codesign`, `spctl` and `stapler` in `desktop.yml`.
 
 ### Needs you across workspaces
 
-The Needs you inbox groups requests by hub and workspace. Filter it to permissions,
+Needs you is the [attention dock](#threads-and-attention-dock) expanded (its expand button, the
+palette's **Needs you**, a phone's Needs you badge, the tray and notifications). It groups
+requests by hub and workspace. Filter it to permissions,
 questions, completed work that needs review, or other issues. J/K and the up/down arrow
 keys move between current requests outside text fields and dialogs; Previous and Next provide
 the same controls on touch screens. Number keys answer only the focused request's
@@ -959,7 +1212,7 @@ workspace over a short-lived read-only connection, as it does with a CLI too old
 
 ### Search saved conversations
 
-Use the search button in the header or Cmd/Ctrl-F. Search matches saved messages,
+Use **Search conversations** in the header's **⋯** menu or Cmd/Ctrl-F. Search matches saved messages,
 tool input and output summaries, reports, and recorded decisions in the active
 workspace, including archived agent output and text moved to the blob store. Filter
 by conversation to narrow the results. Search older events continues through older
@@ -981,7 +1234,7 @@ it was last moved, resized or closed (saved in the app's `desktop.json`). It is 
 shrunk to fit the display that shows most of it; if that display is gone, it keeps its size
 and opens in the default place.
 
-Settings › General › Layout & text has a **Compact layout** switch and the interface and code text sizes (Small, Default, Large, Extra large; a size an earlier version saved shows as Custom). Drag the sidebar's right edge or the inspector's header edge, or focus the separator and use Left/Right, Home or End. Widths are constrained to fit a tiled window and saved on this device. Ctrl/⌘ with + or = makes both text sizes a pixel larger, Ctrl/⌘ with - a pixel smaller and Ctrl/⌘+0 resets them (also the View menu's **Larger Text**, **Smaller Text** and **Actual Text Size**, which replace page zoom), within the same bounds and saved the same way. Mobile conversation text follows the system text-size setting; chrome and terminal sizes use a bounded scale so their controls remain usable.
+Settings › General › Layout & text has a **Compact layout** switch, **[Thread strip](#threads-and-attention-dock)**, **While you were away** and the interface and code text sizes (Small, Default, Large, Extra large; a size an earlier version saved shows as Custom). Drag the sidebar's right edge or the inspector's header edge, or focus the separator and use Left/Right, Home or End. Widths are constrained to fit a tiled window and saved on this device. Ctrl/⌘ with + or = makes both text sizes a pixel larger, Ctrl/⌘ with - a pixel smaller and Ctrl/⌘+0 resets them (also the View menu's **Larger Text**, **Smaller Text** and **Actual Text Size**, which replace page zoom), within the same bounds and saved the same way. Mobile conversation text follows the system text-size setting; chrome and terminal sizes use a bounded scale so their controls remain usable.
 
 Recent conversations and message drafts are encrypted locally using the macOS keychain, a Linux secret service, iOS Keychain or Android Keystore. Linux sessions without an unlocked keyring keep live operation available and report that encrypted persistence is unavailable; no plaintext fallback is used. History is bounded, retained for up to seven days and can be cleared in Settings › Advanced. Configuration/editor drafts stay in memory because they may contain credentials.
 

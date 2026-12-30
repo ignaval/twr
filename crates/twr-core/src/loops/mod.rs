@@ -219,6 +219,32 @@ impl ControlBy {
     }
 }
 
+/// Most open risks [`open_risks_words`] names; the rest are counted.
+const RISKS_NAMED: usize = 2;
+
+/// A loop's open risks ([`crate::event::LoopEnded::open_risks`]) as its ending says them, after
+/// how it ended: `1 open risk: login() accepts unknown users (auth.py:12)`, `3 open risks: …;
+/// …; and 1 more`. `None` when it leaves none.
+pub fn open_risks_words(risks: &[String]) -> Option<String> {
+    let count = open_risks_count(risks)?;
+    let mut named: Vec<String> = risks.iter().take(RISKS_NAMED).cloned().collect();
+    if risks.len() > RISKS_NAMED {
+        named.push(format!("and {} more", risks.len() - RISKS_NAMED));
+    }
+    Some(format!("{count}: {}", named.join("; ")))
+}
+
+/// How many open risks `risks` are: `1 open risk`, `3 open risks`, `20 or more open risks` for a
+/// full list ([`contract::MAX_OPEN_RISKS`]). `None` for none.
+pub fn open_risks_count(risks: &[String]) -> Option<String> {
+    match risks.len() {
+        0 => None,
+        1 => Some("1 open risk".into()),
+        n if n >= contract::MAX_OPEN_RISKS => Some(format!("{n} or more open risks")),
+        n => Some(format!("{n} open risks")),
+    }
+}
+
 /// What a running loop waits for, as its card says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -333,4 +359,37 @@ pub fn line_forms(l: &LoopView) -> [String; 3] {
         join(vec![Some(place), ledger, state.clone()]),
         join(vec![Some(short_place), short_ledger, state]),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_risks_read_as_words() {
+        let risks = |n: usize| {
+            (0..n)
+                .map(|i| format!("r{i} (a.rs:{i})"))
+                .collect::<Vec<_>>()
+        };
+        for (n, count, words) in [
+            (1, "1 open risk", "1 open risk: r0 (a.rs:0)"),
+            (2, "2 open risks", "2 open risks: r0 (a.rs:0); r1 (a.rs:1)"),
+            (
+                4,
+                "4 open risks",
+                "4 open risks: r0 (a.rs:0); r1 (a.rs:1); and 2 more",
+            ),
+            (
+                contract::MAX_OPEN_RISKS,
+                "20 or more open risks",
+                "20 or more open risks: r0 (a.rs:0); r1 (a.rs:1); and 18 more",
+            ),
+        ] {
+            assert_eq!(open_risks_count(&risks(n)).as_deref(), Some(count));
+            assert_eq!(open_risks_words(&risks(n)).as_deref(), Some(words));
+        }
+        assert_eq!(open_risks_count(&[]), None);
+        assert_eq!(open_risks_words(&[]), None);
+    }
 }

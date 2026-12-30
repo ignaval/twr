@@ -38,7 +38,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use twr_core::client::{Client, SpeechLink};
-use twr_core::paths::{sh_word, workspace_name_error, Paths, DEFAULT_WORKSPACE};
+use twr_core::paths::{sh_word, workspace_id_error, Paths, DEFAULT_WORKSPACE};
 use twr_core::proto::{codes, RpcError};
 use twr_core::speech::{
     ProxyIn, ProxyOut, ReadKind, SpeechAttachAck, SpeechAttachParams, SpeechItem,
@@ -212,13 +212,13 @@ pub struct SshSpec {
 
 impl SshSpec {
     /// `ssh` to `host` for `workspaces`. Fails on a host [`ssh_host_error`] refuses or a
-    /// workspace name [`workspace_name_error`] refuses.
+    /// workspace id [`workspace_id_error`] refuses (a workspace is linked by its id).
     pub fn new(host: &str, workspaces: Workspaces) -> anyhow::Result<SshSpec> {
         if let Some(e) = ssh_host_error(host) {
             bail!(e);
         }
         if let Workspaces::One(ws) = &workspaces {
-            if let Some(e) = workspace_name_error(ws) {
+            if let Some(e) = workspace_id_error(ws) {
                 bail!(e);
             }
         }
@@ -685,14 +685,18 @@ async fn ssh_once(
     tx: &mpsc::Sender<LinkEvent>,
     board: &Board,
 ) -> anyhow::Result<bool> {
-    let mut child = tokio::process::Command::new(&spec.program)
-        .args(spec.args(batch))
+    let mut cmd = tokio::process::Command::new(&spec.program);
+    cmd.args(spec.args(batch))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| anyhow!("running {}: {e}", spec.program.display()))?;
+        .kill_on_drop(true);
+    let mut child = {
+        #[cfg(test)]
+        let _spawning = crate::test_support::spawn_lock();
+        cmd.spawn()
+    }
+    .map_err(|e| anyhow!("running {}: {e}", spec.program.display()))?;
     let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
     let stderr = child.stderr.take().map(|err| {
         let (tx, host) = (tx.clone(), spec.host.clone());
@@ -808,7 +812,7 @@ where
                         hello = true;
                     }
                     ProxyOut::Up { ws, .. } => {
-                        if let Some(e) = workspace_name_error(&ws) {
+                        if let Some(e) = workspace_id_error(&ws) {
                             tracing::warn!("speech feed: {e}");
                             continue;
                         }
@@ -1126,6 +1130,7 @@ mod tests {
             turn_from: TurnsRead::All,
             watermarks: Default::default(),
             catchup_secs: 120,
+            request_only: false,
         })
     }
 

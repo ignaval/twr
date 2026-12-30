@@ -445,7 +445,10 @@ export function QueuedText({ text }: { text: string }) {
   const { body, files } = splitAttachments(text);
   return (
     <span className="queued-text">
-      {body}
+      {/* Its own element, so the files' gap (attachments.css) knows text comes first,
+          and a space between them, so they are read apart ("later Attached: …"). */}
+      {body && <span className="queued-body">{body}</span>}
+      {body && files.length > 0 && " "}
       {files.length > 0 && (
         <span className="queued-files">
           <Paperclip size={12} aria-hidden="true" />
@@ -460,6 +463,7 @@ export function QueuedText({ text }: { text: string }) {
 /** Your sent message: its text, and the files it named as chips (the exact
  * `Uploaded file:` pairs only). */
 export function SentMessage({
+  clamp = true,
   text,
   sentImage,
   expanded,
@@ -467,6 +471,7 @@ export function SentMessage({
 }: {
   text: string;
   sentImage?: (path: string) => string | undefined;
+  clamp?: boolean;
   expanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
 }) {
@@ -476,7 +481,7 @@ export function SentMessage({
       {(body || !files.length) && (
         <MessageBody
           text={body}
-          clamp
+          clamp={clamp}
           expanded={expanded}
           onExpandedChange={onExpandedChange}
         />

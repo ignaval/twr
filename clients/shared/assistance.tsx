@@ -402,26 +402,47 @@ export function AssistanceNotice({
   acknowledge: () => void;
   disable: () => void;
 }) {
+  const [details, setDetails] = useState(false);
   return (
     <aside
       className="assistance-notice"
       aria-labelledby="twr-assistance-notice-title"
     >
-      <b id="twr-assistance-notice-title">
-        Small-model suggestions and summaries
-      </b>
-      <p>
-        Suggestions send the completed turn’s prompt (2 KB) and reply ending (6
-        KB). Summaries send a thread’s name, state, activity and routine updates
-        (3 KB), never attention requests or your messages. They use{" "}
-        {settings?.suggest_model?.["claude-code"]} through Claude Code
-        (Anthropic) or {settings?.suggest_model?.codex} through Codex (OpenAI),
-        with your login, and count toward your plan’s usage. Summaries run at
-        most once per {Math.round((settings?.summary_every_secs || 300) / 60)}{" "}
-        minutes per thread. You can turn either off in Settings.
+      <div className="assistance-notice-line">
+        <b id="twr-assistance-notice-title">
+          Small-model suggestions and summaries
+        </b>
+        <button
+          type="button"
+          className="assistance-notice-details"
+          aria-expanded={details}
+          aria-controls="twr-assistance-notice-details"
+          onClick={() => setDetails((open) => !open)}
+        >
+          Details
+        </button>
+        <button
+          type="button"
+          aria-label="Continue with configured features"
+          onClick={acknowledge}
+        >
+          Continue
+        </button>
+        <button type="button" onClick={disable}>
+          Turn both off
+        </button>
+      </div>
+      <p id="twr-assistance-notice-details" hidden={!details}>
+        Nothing is sent until you choose. Suggestions send the completed turn’s
+        prompt (2 KB) and reply ending (6 KB). Summaries send a thread’s name,
+        state, activity and routine updates (3 KB), never attention requests or
+        your messages. They use {settings?.suggest_model?.["claude-code"]}{" "}
+        through Claude Code (Anthropic) or {settings?.suggest_model?.codex}{" "}
+        through Codex (OpenAI), with your login, and count toward your plan’s
+        usage. Summaries run at most once per{" "}
+        {Math.round((settings?.summary_every_secs || 300) / 60)} minutes per
+        thread. You can turn either off in Settings.
       </p>
-      <button onClick={acknowledge}>Continue with configured features</button>
-      <button onClick={disable}>Turn both off</button>
     </aside>
   );
 }

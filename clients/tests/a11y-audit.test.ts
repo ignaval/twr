@@ -309,8 +309,8 @@ describe("theme contrast", () => {
       expect(failures).toEqual([]);
     });
 
-  // Warning text on the tints it sits on: Needs you's count (warning-soft) on the selected
-  // sidebar row (accent-soft over the panel), and the composer's "To:" chip in shell mode
+  // Warning text on the tints it sits on: a waiting count (warning-soft) on a selected row
+  // (accent-soft over the panel), and the composer's "To:" chip in shell mode
   // (warning at 12% over the panel). The app's own palettes are what an unusable Omarchy
   // theme falls back to; both pairs were under 4.5:1 in the light one (4.01:1, 4.48:1).
   const tints = (start: number) => {
@@ -347,7 +347,7 @@ describe("theme contrast", () => {
       const chip = over(hex(theme.warning), 0.12, panel);
       expect(
         contrast(theme.warning, toHex(count)),
-        "the Needs you count on the selected row",
+        "a waiting count on a selected row",
       ).toBeGreaterThanOrEqual(4.5);
       expect(
         contrast(theme.warning, toHex(chip)),
@@ -397,17 +397,51 @@ describe("styles that keep controls usable", () => {
     }
     expect(rule(css, ".inspector-body")).toContain("position: relative");
   });
-  it("cues a request that goes on below the conversation's requests area", () => {
-    const area = rule(css, ".conversation-attention");
-    expect(area).toContain("max-height: 35%");
+  it("keeps every row of the worker drawer's transcript whole", () => {
+    // Its rows clip (a tool row ends in …), which takes a flex item's minimum height to 0:
+    // in the scrolling column they were squashed to 13 px slivers instead of scrolling.
+    expect(rule(css, ".worker-tail > *")).toContain("flex: none");
+    // A table cell in a narrow pane wraps at spaces, never a letter per line.
+    expect(rule(css, ".markdown th")).toContain("overflow-wrap: break-word");
+  });
+  it("shows the worker drawer's resize edge with a focus ring, and leaves the rail its width", () => {
+    const focused = rule(css, ".pane-resize-inspector:focus-visible");
+    expect(focused).toContain("outline: 2px solid var(--focus)");
+    expect(focused).not.toContain("outline: 0");
+    // The drawer's room beside the conversation leaves out exactly the rail's width.
+    const width = /width: (\d+px)/.exec(rule(css, ".crew-rail"))?.[1];
+    expect(width).toBeTruthy();
+    expect(rule(css, ".work-area:has(> .crew-rail)")).toContain(
+      `--crew-rail-space: ${width}`,
+    );
+  });
+  it("cues a request that goes on below the attention dock's fold", () => {
+    // The dock holds part of the column at most and scrolls its one request under its
+    // answers; what is below the fold is cued.
+    const dock = rule(css, ".attention-dock");
+    expect(dock).toContain("max-height: 45%");
+    expect(dock).toContain("min-height: 0");
+    const area = rule(css, ".attention-dock-item");
     expect(area).toContain("overflow: auto");
-    const cue = rule(css, '.conversation-attention[data-more="below"]::after');
+    const cue = rule(css, '.attention-dock-item[data-more="below"]::after');
     expect(cue).toContain("position: sticky");
     expect(cue).toContain("pointer-events: none");
-    const app = readFileSync(join(root, "shared/App.tsx"), "utf8");
-    expect(app).toMatch(
-      /className="conversation-attention"\s+ref=\{scrollCue\}/,
-    );
+    const app = readFileSync(join(root, "shared/AttentionDock.tsx"), "utf8");
+    expect(app).toMatch(/className="attention-dock-item"\s+ref=\{dockArea\}/);
+  });
+  it("keeps a request's answers at the dock's bottom edge, opaque, over the request", () => {
+    const pinned =
+      /\[data-pin="all"\], \[data-pin="answers"\]\)\s*:is\([^{]*\.attention-options[^{]*\{([^}]*)\}/.exec(
+        css,
+      )?.[1];
+    expect(pinned).toContain("position: sticky");
+    expect(pinned).toContain("bottom: 0");
+    expect(pinned).toContain("background: var(--panel)");
+    // The error line comes before the answers, which stay the card's last row.
+    const card = readFileSync(join(root, "shared/AttentionViews.tsx"), "utf8");
+    expect(
+      card.indexOf('className="error-text" id={`${ids}-error`}'),
+    ).toBeLessThan(card.indexOf("ref={decisions}"));
   });
   it("mounts the loop dialogs opened in the inspector in the work area", () => {
     const views = readFileSync(join(root, "shared/LoopViews.tsx"), "utf8");
@@ -426,7 +460,7 @@ describe("styles that keep controls usable", () => {
     expect(
       rule(css, ".thread-card-title > .thread-status > .thread-status-label"),
     ).toContain("text-overflow: ellipsis");
-    const app = readFileSync(join(root, "shared/App.tsx"), "utf8");
+    const app = readFileSync(join(root, "shared/ThreadCard.tsx"), "utf8");
     expect(app).toMatch(
       /<span className="thread-status-label">\s*\{thread\.status_label \|\| thread\.status\}/,
     );
@@ -458,6 +492,46 @@ describe("styles that keep controls usable", () => {
       "background: var(--accent)",
     );
   });
+  it("gives the phone's workspace menu 44 points, over its own lower floor", () => {
+    // `.workspace-menu > summary.actions-menu-labelled` (30 px) outranks the phone's
+    // `details > summary`: the phone's rule names it as specifically.
+    expect(
+      rule(
+        mobile,
+        '[data-mobile="true"] .workspace-menu > summary.actions-menu-labelled',
+      ),
+    ).toContain("min-height: 44px");
+  });
+  it("stacks a phone's sheets: the ⋯ sheet, the worker peek, hands-free, then dialogs", () => {
+    const z = (source: string, selector: string) =>
+      Number(/z-index: (\d+)/.exec(rule(source, selector))![1]);
+    // The ⋯ sheet (the sidebar) over its scrim, which covers the header and thumb zone.
+    const scrim = rule(
+      mobile,
+      '  [data-mobile="true"] .app:not(.sidebar-hidden) > .sidebar-backdrop',
+    );
+    const drawer = mobile.slice(mobile.indexOf(scrim) + scrim.length);
+    const sidebar = Number(/\.sidebar \{\s*z-index: (\d+)/.exec(drawer)![1]);
+    expect(sidebar).toBeGreaterThan(Number(/z-index: (\d+)/.exec(scrim)![1]));
+    // The worker peek (a sheet wherever the phone is laid out as one) over its own scrim,
+    // and over the ⋯ sheet.
+    const peek = z(
+      mobile,
+      '[data-mobile="true"] .inspector.worker-drawer[data-sheet]',
+    );
+    const peekScrim = z(mobile, '[data-mobile="true"] .worker-drawer-scrim');
+    expect(peek).toBeGreaterThan(peekScrim);
+    expect(peekScrim).toBeGreaterThan(sidebar);
+    // Hands-free over everything but a dialog.
+    const handsFree = z(mobile, ".hands-free-sheet");
+    expect(handsFree).toBeGreaterThan(peek);
+    expect(handsFree).toBeLessThan(z(css, ".scrim"));
+  });
+  it("hides the conversation's jump to latest under Needs you expanded", () => {
+    expect(
+      rule(css, ".content-column:has(.attention-dock.expanded) .jump-latest"),
+    ).toContain("display: none");
+  });
   it("gives the phone's disclosure rows and the model picker's list switch 44 points", () => {
     expect(rule(mobile, '[data-mobile="true"] details > summary')).toContain(
       "min-height: 44px",
@@ -479,12 +553,26 @@ describe("styles that keep controls usable", () => {
     );
     expect(loopTargets).toContain("min-height: 44px");
     expect(loopTargets).toContain("min-width: 44px");
-    // Every control in the composer's row: Upload, the microphone, hands-free, Send (and
-    // Run as loop, above). The microphone and hands-free were 32 wide.
+    // Every control in the composer's row: Upload, Send (and Run as loop, above), and the
+    // voice dock's orb beside Send.
     const composerTargets = rule(
       mobile,
-      '[data-mobile="true"] .send-button,\n[data-mobile="true"] .voice-button',
+      '[data-mobile="true"] .send-button,\n[data-mobile="true"] .voice-orb',
     );
+    // The voice dock's buttons (Hands-free, Stop, live reading, its settings menu).
+    const dockTargets = rule(
+      mobile,
+      '[data-mobile="true"] .voice-dock-button,\n[data-mobile="true"] .voice-dock-menu > summary,\n[data-mobile="true"] .voice-dock .icon-button',
+    );
+    expect(dockTargets).toContain("min-width: 44px");
+    expect(dockTargets).toContain("min-height: 44px");
+    // Its live reading switch, in the message box's row of tools (⌨ Type).
+    const toolTargets = rule(
+      mobile,
+      '[data-mobile="true"] .composer-voice-tools .icon-button',
+    );
+    expect(toolTargets).toContain("min-width: 44px");
+    expect(toolTargets).toContain("min-height: 44px");
     for (const size of [
       "min-width: 44px",
       "min-height: 44px",
@@ -494,26 +582,24 @@ describe("styles that keep controls usable", () => {
       expect(composerTargets).toContain(size);
     expect(rule(mobile, ".attachment-button")).toContain("min-width: 44px");
     expect(rule(mobile, ".attachment-button")).toContain("min-height: 44px");
-    // 5 × 44 points and their gaps do not fit beside the message on a 360-point phone:
-    // in portrait (and a fold's narrow pane) they get their own row under it, at full size.
-    const narrowAt = mobile.indexOf("@media (max-width: 519px) {");
-    expect(narrowAt).toBeGreaterThan(0);
-    const narrow = mobile.slice(narrowAt, mobile.indexOf("\n}\n", narrowAt));
-    expect(narrow).toMatch(
-      /\.composer > textarea \{\s*grid-column: 1 \/ -1;\s*\}/,
+    // 5 × 44 points and their gaps do not fit beside the message on a 360-point phone, and
+    // a tablet's voice tools would leave the text a narrow column: on every phone and
+    // tablet they get their own row under it, at full size.
+    expect(rule(mobile, '[data-mobile="true"] .composer > textarea')).toContain(
+      "grid-column: 1 / -1",
     );
-    expect(narrow).toMatch(
-      /\.composer-bottom \{\s*grid-column: 1 \/ -1;\s*grid-row: 3;/,
-    );
+    const controlsRow = rule(mobile, '[data-mobile="true"] .composer-bottom');
+    expect(controlsRow).toMatch(/grid-column: 1 \/ -1;\s*grid-row: 3;/);
+    expect(controlsRow).not.toMatch(/(width|height): (3\d|2\d)px/);
     expect(
       rule(
         mobile,
-        '[data-mobile="true"][data-fold="vertical"] .composer-bottom',
+        '[data-mobile="true"] .composer:has(> .composer-attachments) > .composer-bottom',
       ),
-    ).toContain("grid-row: 3");
-    expect(narrow).not.toMatch(/(width|height): (3\d|2\d)px/);
-    // The desktop keeps its compact 32-pixel buttons.
-    expect(rule(css, ".voice-button")).toContain("width: 32px");
+    ).toContain("grid-row: 4");
+    // The desktop's orb is 40 pixels, and Send's 32 in the message box, beside it.
+    expect(rule(css, ".voice-orb")).toContain("width: 40px");
+    expect(rule(css, ".composer .voice-orb")).toContain("width: 32px");
     // iOS ignores min-height on a menu select: its height must say 44.
     expect(
       rule(mobile, '[data-mobile="true"] select:not([multiple]):not([size])'),

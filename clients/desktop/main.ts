@@ -28,6 +28,8 @@ import { randomUUID } from "node:crypto";
 import * as pty from "node-pty";
 import { z } from "zod";
 import { Bridge } from "./bridge";
+import { CloudSpeaker } from "./cloudSpeaker";
+import { CloudRecognizer } from "./cloudRecognizer";
 import { SecureStore } from "./secure-store";
 import { DesktopTransport } from "./remote-transport";
 import { GatewaySetup } from "./gateway-setup";
@@ -60,6 +62,7 @@ import { buildIdOf, engineDifference, type Engine } from "../shared/engineHubs";
 import { parseLoginEnvironment, runLoginShell } from "./login-env";
 import { discoverCatalog } from "./catalog";
 import { AppServices } from "./app-services";
+import { corrections } from "./voiceMemory";
 import { DesktopVoice } from "./voice";
 import { DesktopVoices } from "./voices";
 import { RendererRecovery } from "./crash-recovery";
@@ -699,6 +702,11 @@ function register() {
   handle("deactivate-local", async () => {
     ++localGeneration;
     workspaceReady = false;
+    // The app shows a remote hub now: this computer's speaker, which reads this computer's
+    // hubs, stops, so it doesn't go on reading the hub left behind (the remote hub's replies
+    // are read by a speaker of its gateway's: docs/voice.md, "Where it plays"). Coming back
+    // starts it again, with live reading as it was.
+    void voice?.speakerControl("stop").catch(() => {});
     void bridge?.call("notify.looking", { looking: false }).catch(() => {});
     bridge?.close();
     bridge = undefined;
@@ -733,11 +741,33 @@ function register() {
   handle("quit", () => {
     app.quit();
   });
-  voice = new DesktopVoice(() => binaries.twr, env, emit);
+  const speechStore = new SecureStore(
+    join(app.getPath("userData"), "secure", "speech"),
+  );
+  const cloudSpeaker = new CloudSpeaker(speechStore);
+  voice = new DesktopVoice(() => binaries.twr, env, emit, { cloudSpeaker });
   handleWithEnvironment("voice-status", () => voice!.status());
+  handle("voice-corrections", (change) => corrections(change));
+  handleWithEnvironment("voice-pair", () => voice!.installPair());
   handleWithEnvironment("voice-setup", () => voice!.setup());
-  handle("voice-arm", async (on) => {
+  const cloud = new CloudRecognizer(speechStore);
+  app.once("before-quit", () => cloud.cancel());
+  let manualArmed = false;
+  // Push release can disarm the microphone before its final transcription returns.
+  handle("voice-cloud", (input) =>
+    cloud.handle(
+      input,
+      () => manualArmed && (microphoneArmed || input?.action === "finish"),
+    ),
+  );
+  handle("voice-arm", async (on, mode) => {
     microphoneArmed = z.boolean().parse(on);
+    if (microphoneArmed) {
+      cloudSpeaker.stopPreview();
+      voices?.stopPreview();
+      cloud.cancel();
+      manualArmed = mode === "push";
+    }
     // Voice QA (scripts/voice-qa.mjs) plays a recording as the microphone in a development
     // build: no system access is asked for. A packaged build always asks.
     const voiceQa =
@@ -750,17 +780,38 @@ function register() {
         (access === "not-determined" &&
           (await systemPreferences.askForMediaAccess("microphone")));
       if (!granted) {
+        manualArmed = false;
         microphoneArmed = false;
         throw new Error(
           "Microphone access is off for twr. Turn it on in System Settings > Privacy & Security > Microphone.",
         );
       }
     }
+    // Armed as a recording or a hands-free session starts: load the recognizer now, so the
+    // first recording is recognized warm too (desktop/voice.ts; it never fails).
+    if (microphoneArmed) voice?.warm();
   });
-  handleWithEnvironment("voice-transcribe", (recording, hint) =>
-    voice!.transcribe(recording, hint),
+  // What the user has not finished saying (`speculative`, shared/voice.ts) is recognized only
+  // by a recognizer of this computer, as `[voice]` names it then: one changed to a `command`
+  // since capture started never gets it.
+  handleWithEnvironment("voice-transcribe", (recording, hint, options) =>
+    voice!.transcribe(recording, hint, {
+      manual: (options as { manual?: unknown } | undefined)?.manual,
+      localOnly:
+        typeof options === "object" &&
+        options !== null &&
+        ((options as { speculative?: unknown }).speculative === true ||
+          (options as { localOnly?: unknown }).localOnly === true),
+    }),
   );
   handleWithEnvironment("voice-speaker", (op) => voice!.speakerControl(op));
+  // A screen reader (VoiceOver, Narrator, Orca) turns Chromium's accessibility support on:
+  // hands-free then leaves live reading as it was (shared/VoiceDock.tsx). Other assistive
+  // tools can turn it on too; the dock's switch still turns reading on.
+  handle("screen-reader", () => app.isAccessibilitySupportEnabled());
+  app.on("accessibility-support-changed", (_event, enabled) =>
+    emit({ type: "screen-reader", screenReader: enabled }),
+  );
   // Settings › Read-aloud voice (desktop/voices.ts): the config edit goes through the
   // companion's locked, hash-checked save, like Settings › Configuration.
   voices = new DesktopVoices(
@@ -782,7 +833,26 @@ function register() {
   handleWithEnvironment("voices-preview", (voice, lang) =>
     voices!.preview(voice, lang),
   );
-  handle("voices-preview-stop", () => voices?.stopPreview());
+  handleWithEnvironment("voice-replies", (request) =>
+    cloudSpeaker.handle(
+      request,
+      microphoneArmed
+        ? undefined
+        : (lang, render) => {
+            if (microphoneArmed) throw new Error("Microphone active");
+            return voices!.preview("cloud", lang, render);
+          },
+      () => voices?.stopPreview(),
+    ),
+  );
+  handle("voices-preview-stop", () => {
+    cloudSpeaker.stopPreview();
+    voices?.stopPreview();
+  });
+  // twr's own words on this computer (a spoken approval's read-back, a briefing), with the
+  // read-aloud voice (shared/localSpeech.ts).
+  handleWithEnvironment("voice-say", (text) => voices!.say(text));
+  handle("voice-say-stop", () => voices?.stopSaying());
   handle("voices-system", () => {
     // macOS's Spoken Content settings, where its Premium and Enhanced voices download.
     if (process.platform !== "darwin") throw new Error("Only on macOS");
@@ -1302,10 +1372,14 @@ async function createWindow(hidden = false) {
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   rememberPlacement(window, placement, hidden);
+  services?.pageGone();
   window.webContents.on(
     "did-start-navigation",
     (_event, _url, _inPlace, mainFrame) => {
-      if (mainFrame) void remoteTransport?.disconnect();
+      if (mainFrame) {
+        services?.pageGone();
+        void remoteTransport?.disconnect();
+      }
     },
   );
   const current = window;
@@ -1325,6 +1399,7 @@ async function createWindow(hidden = false) {
       });
   });
   window.webContents.on("render-process-gone", (_event, details) => {
+    services?.pageGone();
     void remoteTransport?.disconnect();
     void recoverRenderer(current, details.reason);
   });

@@ -67,6 +67,17 @@ pub mod codes {
     /// The hub is stopping: what it says to a connection it closes as it stops (as the reply
     /// to request 0), so a client that writes to it later knows why it is gone.
     pub const STOPPING: &str = "stopping";
+    /// `voice.confirm`: the spoken confirmation's token is unknown, already used or cancelled,
+    /// or was issued to another device or session (`docs/voice.md`). Its message is a sentence
+    /// the client may say.
+    pub const VOICE_UNKNOWN: &str = "voice_unknown";
+    /// `voice.confirm`: the spoken confirmation's window closed before it was confirmed.
+    pub const VOICE_EXPIRED: &str = "voice_expired";
+    /// `voice.confirm`: what was heard is not the two-word confirm phrase.
+    pub const VOICE_MISMATCH: &str = "voice_mismatch";
+    /// `voice.confirm`: the request was answered, withdrawn or raised again (a new revision)
+    /// since it was read back.
+    pub const VOICE_CHANGED: &str = "voice_changed";
     /// Anything else.
     pub const INTERNAL: &str = "internal";
 }

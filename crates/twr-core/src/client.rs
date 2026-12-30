@@ -24,6 +24,121 @@ use crate::proto::{
 type Reader = BufReader<Box<dyn AsyncRead + Send + Unpin>>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
+/// A request that can be cancelled until its first bytes are accepted by the writer.
+#[derive(Default)]
+pub struct PendingSend {
+    state: std::sync::Mutex<SendState>,
+    deadline: Option<tokio::time::Instant>,
+}
+
+#[derive(Default)]
+enum SendState {
+    #[default]
+    Unsent,
+    Waiting(std::task::Waker),
+    Cancelled,
+    Written,
+}
+
+impl PendingSend {
+    /// Creates a pending send with the latest time its first write can start.
+    pub fn new(deadline: Option<tokio::time::Instant>) -> Self {
+        Self {
+            deadline,
+            ..Self::default()
+        }
+    }
+
+    /// Marks an unsent request as cancelled. A write already in progress continues.
+    pub fn cancel(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        match &*state {
+            SendState::Cancelled => true,
+            SendState::Written => false,
+            SendState::Unsent | SendState::Waiting(_) => {
+                let waiting = std::mem::replace(&mut *state, SendState::Cancelled);
+                drop(state);
+                if let SendState::Waiting(waker) = waiting {
+                    waker.wake();
+                }
+                true
+            }
+        }
+    }
+
+    /// Whether the writer accepted any bytes of this request.
+    pub fn write_started(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), SendState::Written)
+    }
+
+    /// Fails when this request was cancelled.
+    pub fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !matches!(*self.state.lock().unwrap(), SendState::Cancelled),
+            "not sent: request cancelled"
+        );
+        Ok(())
+    }
+
+    /// Runs preflight work while this request can still be cancelled.
+    pub async fn before_send<T>(
+        &self,
+        work: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let cancelled = std::future::poll_fn(|cx| {
+            use std::task::Poll;
+            let mut state = self.state.lock().unwrap();
+            match &*state {
+                SendState::Cancelled => Poll::Ready(anyhow!("not sent: request cancelled")),
+                SendState::Written => Poll::Pending,
+                SendState::Unsent | SendState::Waiting(_) => {
+                    *state = SendState::Waiting(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        });
+        tokio::select! {
+            biased;
+            error = cancelled => Err(error),
+            result = work => {
+                self.check()?;
+                result
+            }
+        }
+    }
+
+    async fn write(
+        &self,
+        writer: &mut Writer,
+        bytes: &[u8],
+    ) -> anyhow::Result<std::io::Result<usize>> {
+        std::future::poll_fn(|cx| {
+            use std::task::Poll;
+            let mut state = self.state.lock().unwrap();
+            if matches!(*state, SendState::Cancelled) {
+                return Poll::Ready(Err(anyhow!("not sent: request cancelled")));
+            }
+            if matches!(*state, SendState::Unsent | SendState::Waiting(_))
+                && self
+                    .deadline
+                    .is_some_and(|d| tokio::time::Instant::now() >= d)
+            {
+                return Poll::Ready(Err(anyhow!("not sent: deadline exceeded")));
+            }
+            let result = std::pin::Pin::new(&mut **writer).poll_write(cx, bytes);
+            if !matches!(*state, SendState::Written) {
+                match &result {
+                    Poll::Ready(Ok(n)) if *n > 0 => *state = SendState::Written,
+                    Poll::Pending => *state = SendState::Waiting(cx.waker().clone()),
+                    _ => {}
+                }
+            }
+            result.map(Ok)
+        })
+        .await
+    }
+}
+
 /// A connection to the hub.
 pub struct Client {
     reader: Reader,
@@ -73,7 +188,9 @@ fn hello_user_token(debug_build: bool, token: impl FnOnce() -> Option<String>) -
 /// from the connection's credentials, `SO_PEERCRED` / `getpeereid`) runs as this process's
 /// effective user `me`. Prompts, answers and the user's identity go to whoever listens there,
 /// so another user's socket (a path in a shared directory, `--socket`, `TWR_HOME`) is never
-/// used, and neither is one whose peer cannot be told.
+/// used, and neither is one whose peer cannot be told. A connection the listener closed before
+/// its peer was read (a hub that is stopping) is [`HubClosed`], like one it closes a moment
+/// later: nothing was sent either way, and whoever stops or awaits that hub can tell.
 fn check_socket_owner(path: &Path, peer: std::io::Result<u32>, me: u32) -> anyhow::Result<()> {
     match peer {
         Ok(uid) if uid == me => Ok(()),
@@ -81,6 +198,9 @@ fn check_socket_owner(path: &Path, peer: std::io::Result<u32>, me: u32) -> anyho
             "the hub socket {} belongs to uid {uid}, not to you (uid {me}): refusing to use it",
             path.display()
         )),
+        Err(e) if connection_closed(&e) => {
+            Err(HubClosed::new("hello", false, None, Some(e)).into())
+        }
         Err(e) => Err(anyhow!(
             "cannot tell who listens on the hub socket {}: {e}; refusing to use it",
             path.display()
@@ -228,6 +348,15 @@ impl Client {
     }
 
     async fn request(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.request_with_send(method, params, None).await
+    }
+
+    async fn request_with_send(
+        &mut self,
+        method: &str,
+        params: Value,
+        pending: Option<&PendingSend>,
+    ) -> anyhow::Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let req = Request {
@@ -238,7 +367,12 @@ impl Client {
         let line = encode_line(&req).context("encoding request")?;
         let mut sent = 0;
         while sent < line.len() {
-            let e = match self.writer.write(&line.as_bytes()[sent..]).await {
+            let bytes = &line.as_bytes()[sent..];
+            let write = match pending.filter(|_| sent == 0) {
+                Some(pending) => pending.write(&mut self.writer, bytes).await?,
+                None => self.writer.write(bytes).await,
+            };
+            let e = match write {
                 Ok(0) => std::io::Error::from(std::io::ErrorKind::WriteZero),
                 Ok(n) => {
                     sent += n;
@@ -300,6 +434,16 @@ impl Client {
     /// [`crate::proto::RpcError`] (use `err.downcast_ref::<RpcError>()` for the code).
     pub async fn call(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
         self.request(method, params).await
+    }
+
+    /// Like [`Client::call`], with a cancellable first write.
+    pub async fn call_guarded(
+        &mut self,
+        method: &str,
+        params: Value,
+        pending: &PendingSend,
+    ) -> anyhow::Result<Value> {
+        self.request_with_send(method, params, Some(pending)).await
     }
 
     /// `hello` with `params` (`client`, `token`) and this build's [`PROTOCOL_VERSION`]. A hub
@@ -394,8 +538,28 @@ impl Client {
 
     /// Turns this connection into a subscription: sends `method` (e.g. `control.subscribe`),
     /// waits for its acknowledgement and returns the stream of pushed items.
-    pub async fn subscribe(mut self, method: &str, params: Value) -> anyhow::Result<Subscription> {
-        let ack = self.request(method, params).await?;
+    pub async fn subscribe(self, method: &str, params: Value) -> anyhow::Result<Subscription> {
+        self.subscribe_with_send(method, params, None).await
+    }
+
+    /// Like [`Client::subscribe`], with a cancellable first write.
+    pub async fn subscribe_guarded(
+        self,
+        method: &str,
+        params: Value,
+        pending: &PendingSend,
+    ) -> anyhow::Result<Subscription> {
+        self.subscribe_with_send(method, params, Some(pending))
+            .await
+    }
+
+    async fn subscribe_with_send(
+        mut self,
+        method: &str,
+        params: Value,
+        pending: Option<&PendingSend>,
+    ) -> anyhow::Result<Subscription> {
+        let ack = self.request_with_send(method, params, pending).await?;
         Ok(Subscription {
             reader: self.reader,
             _writer: self.writer,
@@ -684,6 +848,7 @@ mod tests {
             turn_from: TurnsRead::All,
             watermarks: Default::default(),
             catchup_secs: 120,
+            request_only: false,
         };
         let (ack, mut link) = SpeechLink::attach(client, &params).await.unwrap();
         assert_eq!(ack.orchestrator.as_deref(), Some("o1"));
@@ -909,6 +1074,40 @@ mod tests {
                 "{taken}: {closed:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_blocked_first_write_does_not_send_any_bytes() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut io, mut hub) = tokio::io::duplex(1);
+        io.write_all(b"x").await.unwrap();
+        let mut client = Client::from_io(io);
+        let pending = PendingSend::default();
+        let request = client.call_guarded("say", serde_json::json!({"text": "hi"}), &pending);
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            result = &mut request => panic!("the first write should be blocked: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+
+        assert!(pending.cancel());
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), &mut request)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("not sent") && error.contains("cancelled"),
+            "{error}"
+        );
+        assert_eq!(hub.read_u8().await.unwrap(), b'x');
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), hub.read_u8())
+                .await
+                .is_err()
+        );
     }
 
     /// A request written whole whose flush fails may have been done: never resent.
@@ -1195,5 +1394,14 @@ mod tests {
             e.contains("no credentials") && e.contains("refusing"),
             "{e}"
         );
+        // The listener hung up first (macOS answers ENOTCONN): the hub closed the connection.
+        let e = check_socket_owner(
+            path,
+            Err(std::io::Error::from(std::io::ErrorKind::NotConnected)),
+            1000,
+        )
+        .unwrap_err();
+        let closed = e.downcast_ref::<HubClosed>().expect("a closed connection");
+        assert!(!closed.maybe_done && closed.resendable(), "{e}");
     }
 }

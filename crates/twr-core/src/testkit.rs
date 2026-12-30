@@ -387,8 +387,14 @@ pub fn compaction_log(seed: u64, len: usize) -> Vec<Event> {
                 build_bytes: next(900),
                 ..Default::default()
             })),
-            33 => s.event(EventBody::WorktreeTrimmed(WorktreeTrimmed {
+            33 if next(2) == 0 => s.event(EventBody::WorktreeTrimmed(WorktreeTrimmed {
                 freed: next(500),
+                ..Default::default()
+            })),
+            33 => s.event(EventBody::ThreadLanded(ThreadLanded {
+                base: "main".into(),
+                commit: format!("{:040x}", next(500)),
+                commit_count: 1 + next(5),
                 ..Default::default()
             })),
             // A purge of its last trash item: gone for good.
@@ -630,6 +636,12 @@ pub fn compaction_cases() -> Vec<(&'static str, Vec<Event>)> {
     v.push(trim(&mut s, 100));
     v.push(disk(&mut s, 2000));
     v.push(trim(&mut s, 300));
+    v.push(s.event(EventBody::ThreadLanded(ThreadLanded {
+        base: "main".into(),
+        commit: "a".repeat(40),
+        commit_count: 2,
+        ..Default::default()
+    })));
     v.push(trim(&mut s, 400));
     v.push(s.git("main", 1));
     v.push(s.git("main", 2));

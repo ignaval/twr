@@ -8,6 +8,8 @@
 // way. No audio leaves the phone; utterances only come from the hub's speech feed.
 // `readAloudVoices` is Settings › Read-aloud voice: the phone's own voices and twr's natural
 // ones, the choice kept by the gateway for this phone's speaker.
+// `phone` is what only a phone has (docs/mobile.md, Voice in the background): keeping voice on
+// in the background, the headset's buttons, haptics and iOS's Live Activity.
 import { Capacitor, registerPlugin } from "@capacitor/core";
 import type { DesktopEvent, Json } from "../../shared/types";
 import type {
@@ -24,6 +26,49 @@ import type {
   VoiceCaptureStatus,
   VoiceMode,
 } from "../../shared/voice";
+import {
+  HOLD_MAX_MS,
+  SPEAKER_TIMEOUT,
+  VOICE_ENDED,
+  createGatewaySpeaker,
+  isVoiceEnded,
+  speakerState as gatewaySpeakerState,
+} from "../../shared/gatewaySpeaker";
+import type { SpeakerOp, VoiceGateway } from "../../shared/gatewaySpeaker";
+
+/** What voice is doing, as the dock shows it: the notification's, Now Playing's and the Live Activity's words. */
+export type VoiceActivity =
+  "idle" | "listening" | "thinking" | "speaking" | "confirming";
+
+/** A haptic (`haptic`): a state changed, listening began, an answer was taken, a warning. */
+export type HapticKind = "tick" | "listening" | "confirm" | "warning";
+
+/**
+ * A media control (`remote`): the headset's button, the lock screen's or Control Center's, a
+ * watch's, or (Android) the background notification's Stop. `talkStart`/`talkEnd`: the button
+ * held and let go (Android only, where the headset sends the key's repeats).
+ */
+export type RemoteCommand =
+  "togglePlayPause" | "play" | "pause" | "stop" | "talkStart" | "talkEnd";
+
+/** What this phone offers (`capabilities`). */
+export interface VoiceCapabilities {
+  /** Voice can go on in the background (iOS `UIBackgroundModes` audio; Android's service). */
+  background: boolean;
+  /** Settings › Voice › Keep voice on in the background, kept on the phone (off by default). */
+  backgroundEnabled: boolean;
+  /** twr is in the background now and voice goes on. */
+  backgroundActive: boolean;
+  /** The headset's play/pause comes as `remote` events while a session is on. */
+  headsetControls: boolean;
+  /** Holding the headset's button comes as `talkStart`/`talkEnd` (Android only). */
+  headsetLongPress: boolean;
+  haptics: boolean;
+  /** iOS with Live Activities allowed; Android shows its background notification instead. */
+  liveActivity: boolean;
+  /** Android: whether notifications may show (the background notification). */
+  notifications?: "granted" | "denied";
+}
 
 /** An event of the native plugin (`TwrVoice`, its one `voice` listener). */
 export interface VoicePluginEvent {
@@ -34,16 +79,41 @@ export interface VoicePluginEvent {
     | "level"
     | "error"
     | "spoken"
-    | "speakError";
+    | "speakError"
+    | "background"
+    | "remote";
   text?: string;
   level?: number;
   message?: string;
   /** The utterance (`spoken`, `speakError`). */
   id?: number;
-  /** The error came from the app leaving the foreground: voice mode ends. */
+  /** `speechStart`, `partial`, `final`, `error`: the recognized utterance's id, the same for
+   * each of one utterance; a `final` that has one follows its `speechStart`
+   * (`status().utterances`). A `final` without one is words with no start to tie them to. */
+  utterance?: number;
+  /**
+   * `error`: it came from the app leaving the foreground, and voice mode ends. `background`:
+   * whether twr is in the background now.
+   */
   background?: boolean;
-  /** iOS: a call, Siri or another app's audio interrupted listening and the voice. */
+  /** `background`: voice goes on there (the setting is on and a session was). */
+  kept?: boolean;
+  /**
+   * `error`: a call, Siri or another app's audio ended voice (listening, the voice, the
+   * session): it never comes back by itself.
+   */
   interrupted?: boolean;
+  /** `remote`: the control. */
+  command?: RemoteCommand;
+  /** `remote`: a media control, or (Android) the background notification. */
+  source?: "media" | "notification";
+}
+
+/** The session's state as the plugin takes it (`setSession`, the Live Activity). */
+export interface VoiceStatus {
+  state: VoiceActivity;
+  /** Requests waiting on the user in the workspace. */
+  waiting: number;
 }
 
 /** The native plugin: TwrVoicePlugin.swift (iOS), TwrVoicePlugin.java (Android). */
@@ -52,6 +122,9 @@ export interface VoicePlugin {
   start(options: { mode: VoiceMode; hint: string[] }): Promise<void>;
   stop(): Promise<void>;
   cancel(): Promise<void>;
+  /** Hands-free stops hearing until called with false, dropping recognition under way: no
+   * `final` for an utterance begun before (shared/voice.ts `NativeVoice.setDeaf`). */
+  setDeaf?(options: { deaf: boolean }): Promise<void>;
   /**
    * Says an utterance; `spoken` or `speakError` with its id follows. Without `voice` (or one
    * the phone doesn't have), a voice of `lang`.
@@ -79,6 +152,24 @@ export interface VoicePlugin {
   voices(): Promise<{ voices: PhoneVoice[] }>;
   /** Stops the voice now: utterance `id` only, or whatever it says. Nothing is acked. */
   stopSpeaking(options: { id?: number }): Promise<void>;
+  capabilities(): Promise<VoiceCapabilities>;
+  /** Keep voice on in the background; Android 13+ asks for notifications when turned on. */
+  setBackground(options: {
+    enabled: boolean;
+  }): Promise<{ enabled: boolean; notifications?: "granted" | "denied" }>;
+  /**
+   * `active` while hands-free listens or a reply is being read: what may go on in the
+   * background, and while the headset's buttons are twr's. Counts and a state only. Ignored
+   * with twr in the background unless voice went on there.
+   */
+  setSession(options: VoiceStatus & { active: boolean }): Promise<void>;
+  haptic(options: { kind: HapticKind }): Promise<void>;
+  /** iOS: needs twr on screen; `started: false` where Live Activities are off (and on Android). */
+  liveActivityStart(
+    options: VoiceStatus,
+  ): Promise<{ started: boolean; problem?: string }>;
+  liveActivityUpdate(options: VoiceStatus): Promise<void>;
+  liveActivityEnd(): Promise<void>;
   addListener(
     event: "voice",
     callback: (event: VoicePluginEvent) => void,
@@ -152,16 +243,132 @@ export function mobileListing(
   };
 }
 
+/**
+ * What a media control does (docs/mobile.md, Voice in the background): play/pause is Quiet
+ * while twr speaks or reads a reply, else it ends hands-free or starts it; pause only quiets or
+ * ends; held (Android), push to talk while hands-free is off; stop ends voice (the plugin has
+ * ended it already: `endedNatively`). Nothing opens
+ * the microphone from a bare play (headsets send one as they connect), within a moment of twr
+ * falling silent (a late Quiet), or with twr in the background.
+ */
+export type RemoteAction =
+  | "quiet"
+  | "startHandsFree"
+  | "endHandsFree"
+  | "talkStart"
+  | "talkEnd"
+  | "stop";
+
+/** What `remoteAction` decides on: the adapter's `phone.remoteState()` and the dock's own. */
+export interface RemoteNow {
+  /** twr's voice is saying something now. */
+  speaking: boolean;
+  handsFree: boolean;
+  /** Push to talk from the headset is under way. */
+  talking?: boolean;
+  /** A reply is being read (playing or queued), between its sentences too. */
+  reading?: boolean;
+  /** twr fell silent less than `QUIET_GRACE_MS` ago. */
+  recentlySpoke?: boolean;
+  /** twr is in the background: nothing starts listening there. */
+  background?: boolean;
+}
+
+/** A play/pause this soon after twr fell silent is a late Quiet, never hands-free on. */
+export const QUIET_GRACE_MS = 2_000;
+/**
+ * Reading aloud counts as on this long after its last sentence, while the phone's speaker
+ * runs: a reply's next sentence comes over the network. Past it, nothing holds the headset's
+ * buttons or keeps voice on in the background for reading.
+ */
+export const READING_GRACE_MS = 15_000;
+
+export function remoteAction(
+  command: RemoteCommand,
+  now: RemoteNow,
+): RemoteAction | undefined {
+  const quiet = now.speaking || now.reading === true;
+  switch (command) {
+    case "togglePlayPause":
+      if (quiet) return "quiet";
+      if (now.handsFree) return "endHandsFree";
+      return now.background || now.recentlySpoke ? undefined : "startHandsFree";
+    case "play":
+      // AirPods and other headsets send play as they connect: it never opens the microphone.
+      return undefined;
+    case "pause":
+      return quiet ? "quiet" : now.handsFree ? "endHandsFree" : undefined;
+    case "stop":
+      return "stop";
+    case "talkStart":
+      // Hands-free hears already; while twr speaks, the press is Quiet first.
+      if (now.handsFree) return undefined;
+      if (quiet) return "quiet";
+      return now.background || now.recentlySpoke ? undefined : "talkStart";
+    case "talkEnd":
+      return now.talking ? "talkEnd" : undefined;
+  }
+}
+
+/** What only a phone has: background voice, the headset's buttons, haptics, the Live Activity. */
+export interface PhoneVoiceControls {
+  capabilities(): Promise<VoiceCapabilities>;
+  /** Settings › Voice › Keep voice on in the background (off by default). */
+  setBackground(enabled: boolean): Promise<VoiceCapabilities>;
+  /**
+   * What the dock shows, for the notification, Now Playing and the Live Activity. Whether a
+   * session is on is this adapter's own: a hands-free session started here, or a reply being
+   * read (`READING_GRACE_MS`), never reading aloud merely turned on.
+   */
+  show(status: Partial<VoiceStatus>): void;
+  /** A haptic tick; nothing where the phone has none. */
+  haptic(kind: HapticKind): void;
+  /**
+   * iOS's Live Activity of a hands-free session: `start` does nothing (false) unless hands-free
+   * listens, and it ends by itself however hands-free ends. A `start` while hands-free is still
+   * starting (the permission prompts, the microphone opening) waits for it and starts the Live
+   * Activity once it listens, with the dock's latest words. No-ops elsewhere.
+   */
+  liveActivity: {
+    start(status?: Partial<VoiceStatus>): Promise<boolean>;
+    update(status?: Partial<VoiceStatus>): void;
+    end(): void;
+  };
+  /** The headset's and the lock screen's controls, while a session is on. */
+  onRemote(
+    callback: (
+      command: RemoteCommand,
+      source: "media" | "notification",
+    ) => void,
+  ): () => void;
+  /** What this adapter knows for `remoteAction`; the dock adds `talking` (and may its `speaking`). */
+  remoteState(): RemoteNow;
+  /** Maps a control to what voice does (the module's `remoteAction`), for the dock. */
+  remoteAction(
+    command: RemoteCommand,
+    now: RemoteNow,
+  ): RemoteAction | undefined;
+  /**
+   * twr left the screen or came back, and whether voice went on there. A `kept: false` after a
+   * `kept: true` is voice ending in the background: this adapter has ended its session and
+   * the phone's speaker already.
+   */
+  onBackground(
+    callback: (state: { background: boolean; kept: boolean }) => void,
+  ): () => void;
+  /**
+   * Voice goes on with twr off screen: the plugin's own word once it has said (`background`),
+   * else whether it would (the setting is on and a session is).
+   */
+  keepsInBackground(): boolean;
+}
+
 /** One of twr's natural voices (`<model>/<voice>`): the hub's computer makes it. */
 export const isNatural = (voice: string) => voice.includes("/");
 
-/** The gateway connection: its calls and its events (a `RemoteHost`). */
-export interface VoiceGateway {
-  request(method: string, params?: Json, timeout?: number): Promise<any>;
-  onEvent(callback: (event: DesktopEvent) => void): () => void;
-}
+export { VOICE_ENDED, isVoiceEnded, HOLD_MAX_MS };
+export type { VoiceGateway };
 
-type SpeakerOp = "start" | "stop" | "pause" | "resume" | "skip" | "silence";
 export type MobileSpeakerState = SpeakerState & {
   running: boolean;
   name?: string;
@@ -169,36 +376,65 @@ export type MobileSpeakerState = SpeakerState & {
 
 /** The gateway's `voice-device-speaker` status, as the composer takes it. */
 export function speakerState(value: any): MobileSpeakerState {
+  const state = gatewaySpeakerState(value);
   return {
-    running: value?.running === true,
-    playing: value?.playing === true,
-    paused: value?.paused === true,
-    queued: Number.isFinite(value?.queued) ? Number(value.queued) : 0,
-    ...(typeof value?.name === "string" ? { name: value.name } : {}),
+    running: state.running,
+    playing: state.playing,
+    paused: state.paused,
+    queued: state.queued,
+    ...(state.name !== undefined ? { name: state.name } : {}),
   };
 }
 
-const SPEAKER_TIMEOUT = 15_000;
-
 /**
- * Voice mode over the native plugin and the gateway's speaker. Recognition events pass
- * through; the gateway's utterances are said and acked; its speaker state becomes `speaker`
- * events. Pausing, skipping and silencing stop the platform's voice at once, before the
- * gateway answers (barge-in never waits for the network).
+ * Voice mode over the native plugin and the gateway's speaker (shared/gatewaySpeaker.ts).
+ * Recognition events pass through; the gateway's utterances are said and acked; its speaker
+ * state becomes `speaker` events. Pausing, skipping and silencing stop the platform's voice
+ * at once, before the gateway answers (barge-in never waits for the network).
  */
 export function createMobileVoice(
   plugin: VoicePlugin,
   gateway: VoiceGateway,
   platform = "ios",
-): NativeVoice & { voices: ReadAloudVoices; dispose(): void } {
+): NativeVoice & {
+  voices: ReadAloudVoices;
+  phone: PhoneVoiceControls;
+  dispose(): void;
+} {
   const listeners = new Set<(event: NativeVoiceEvent) => void>();
+  const remoteListeners = new Set<
+    (command: RemoteCommand, source: "media" | "notification") => void
+  >();
+  const backgroundListeners = new Set<
+    (state: { background: boolean; kept: boolean }) => void
+  >();
+  // The session as the plugin hears it (`setSession`): on while hands-free listens (started
+  // here) or a reply is being read (`reading`); the words are the dock's (`show`).
+  let handsFree = false;
+  let backgroundEnabled = false;
+  let shown: VoiceStatus = { state: "idle", waiting: 0 };
+  let sent = "";
+  // Bumped by stop, cancel and voice ending natively: a start that resolves after is no
+  // session of this page's.
+  let epoch = 0;
+  // The Live Activity this adapter started (hands-free's).
+  let activity = false;
+  // A hands-free start the plugin has not answered yet (its epoch), and a Live Activity asked
+  // for meanwhile: started once hands-free listens, dropped if it never does.
+  let startingHandsFree: number | undefined;
+  let activityRequest:
+    { status: VoiceStatus; resolve(started: boolean): void } | undefined;
+  // The plugin's last word on the background (`background` events).
+  let away = { background: false, kept: false };
+  // Whether reading counts as on (`READING_GRACE_MS` past its last sentence).
+  let reading = false;
+  let readingTimer: ReturnType<typeof setTimeout> | undefined;
   const voiceListeners = new Set<(event: ReadAloudVoicesEvent) => void>();
   const voiceEvent = (event: ReadAloudVoicesEvent) =>
     voiceListeners.forEach((listener) => listener(event));
   // The preview playing: its utterance id (negative: said by the phone from its own text,
   // never acked to the gateway) and voice.
   let previewing: { id: number; voice: string } | undefined;
-  let localPreview = 0;
   const endPreview = (id?: number) => {
     if (!previewing || (id !== undefined && previewing.id !== id)) return;
     previewing = undefined;
@@ -206,41 +442,171 @@ export function createMobileVoice(
   };
   const emit = (event: NativeVoiceEvent) =>
     listeners.forEach((listener) => listener(event));
-  let running = false;
-  const ack = (id: number, error?: string) => {
-    endPreview(id);
-    // A preview the phone says by itself is no utterance of the gateway's.
-    if (id < 0) return Promise.resolve();
-    return gateway
-      .request(
-        "voice-speaker",
-        error ? { op: "failed", id, error } : { op: "said", id },
-        SPEAKER_TIMEOUT,
-      )
-      .catch(() => {});
+  // The phone's speaker: the gateway's, said with the platform's voice. Its words of twr's own
+  // (a spoken approval's read-back, a briefing) share the voice with it.
+  const core = createGatewaySpeaker(plugin, gateway, {
+    changed: () => refresh(),
+    reported: (state) =>
+      emit({ type: "speaker", speaker: speakerState(state) }),
+    otherEnded: (id) => endPreview(id),
+    // Previews and downloads of twr's natural voices.
+    otherEvent: (event) => {
+      const value = event as DesktopEvent & { id?: number; install?: any };
+      if (value.type === "voice-preview-error") {
+        if (Number.isSafeInteger(value.id)) {
+          void plugin.stopSpeaking({ id: value.id }).catch(() => {});
+          endPreview(value.id);
+        }
+      } else if (value.type === "voice-install" && value.install) {
+        voiceEvent({ type: "install", install: value.install });
+      }
+    },
+  });
+  const status = (more?: Partial<VoiceStatus>): VoiceStatus => ({
+    state: more?.state ?? shown.state,
+    waiting: Math.max(0, Math.floor(more?.waiting ?? shown.waiting) || 0),
+  });
+  // Reading counts twr's own words too: a briefing keeps the background session and its
+  // headset Quiet.
+  const active = () => handsFree || reading;
+  const sync = () => {
+    const next = { active: active(), ...status() };
+    const key = JSON.stringify(next);
+    if (key === sent) return;
+    sent = key;
+    void plugin.setSession(next).catch(() => {});
   };
-  const speaker = async (op: SpeakerOp): Promise<MobileSpeakerState> => {
-    if (op === "pause" || op === "skip" || op === "silence" || op === "stop")
-      void plugin.stopSpeaking({}).catch(() => {});
-    const state = speakerState(
-      await gateway.request("voice-speaker", { op }, SPEAKER_TIMEOUT),
-    );
-    running = state.running;
-    return state;
+  const stopReadingTimer = () => {
+    clearTimeout(readingTimer);
+    readingTimer = undefined;
+  };
+  /** Works out `reading` again, then tells the plugin. */
+  function refresh() {
+    if (core.reading()) {
+      stopReadingTimer();
+      reading = true;
+    } else if (!core.running()) {
+      stopReadingTimer();
+      reading = false;
+    } else if (reading && !readingTimer) {
+      readingTimer = setTimeout(() => {
+        readingTimer = undefined;
+        if (!core.reading()) reading = false;
+        sync();
+      }, READING_GRACE_MS);
+    }
+    sync();
+  }
+  /** A Live Activity asked for while hands-free started: it won't start. */
+  const dropActivityRequest = () => {
+    const request = activityRequest;
+    activityRequest = undefined;
+    request?.resolve(false);
+  };
+  const setHandsFree = (on: boolean) => {
+    handsFree = on;
+    if (on) return;
+    dropActivityRequest();
+    if (activity) {
+      activity = false;
+      void plugin.liveActivityEnd().catch(() => {});
+    }
+  };
+  /** Starts the Live Activity while hands-free listens; false where it can't (or ended meanwhile). */
+  const startActivity = async (state: VoiceStatus) => {
+    if (!handsFree) return false;
+    const { started } = await plugin
+      .liveActivityStart(state)
+      .catch(() => ({ started: false }));
+    if (started && !handsFree) {
+      // Hands-free ended while it started.
+      void plugin.liveActivityEnd().catch(() => {});
+      return false;
+    }
+    activity = started;
+    return started;
+  };
+  void plugin
+    .capabilities()
+    .then((c) => {
+      backgroundEnabled = c.backgroundEnabled === true;
+    })
+    .catch(() => {});
+  const speaker = async (op: SpeakerOp): Promise<MobileSpeakerState> =>
+    speakerState(await core.speaker(op));
+  /**
+   * The plugin ended voice (Stop from the notification or a media control, a call, twr leaving
+   * the screen, voice ending in the background): hands-free, reading and twr's own words end
+   * here at once (those words' `say` rejects: `VOICE_ENDED`), the plugin hears it once, and
+   * this phone's speaker stops so nothing more is read. With `message`, a hands-free session
+   * the plugin said nothing of ends with it as an error.
+   */
+  const endedNatively = (message?: string) => {
+    const wasHandsFree = handsFree;
+    epoch++;
+    startingHandsFree = undefined;
+    setHandsFree(false);
+    const wasRunning = core.end();
+    refresh();
+    if (wasRunning) void speaker("stop").catch(() => {});
+    if (message && wasHandsFree) emit({ type: "error", message });
   };
   const native = plugin.addListener("voice", (event) => {
     switch (event.type) {
-      case "spoken":
-        if (Number.isSafeInteger(event.id)) void ack(event.id!);
+      case "background": {
+        const state = {
+          background: event.background === true,
+          kept: event.kept === true,
+        };
+        const ended =
+          state.background && !state.kept && away.background && away.kept;
+        away = state;
+        if (ended) endedNatively("Voice stopped in the background");
+        // The plugin may have dropped the session it had: it hears it again.
+        sent = "";
+        sync();
+        backgroundListeners.forEach((listener) => listener(state));
         return;
+      }
+      case "remote":
+        // Stop (Android's notification, a media control's on both) has ended listening and
+        // the voice in the plugin already: this phone's speaker stops too, so nothing more
+        // is read.
+        if (event.command === "stop") endedNatively();
+        if (event.command)
+          remoteListeners.forEach((listener) =>
+            listener(event.command!, event.source || "media"),
+          );
+        return;
+      case "spoken":
       case "speakError":
-        if (Number.isSafeInteger(event.id))
-          void ack(event.id!, event.message || "The phone could not say it");
+        if (!Number.isSafeInteger(event.id)) return;
+        core.finished(
+          event.id!,
+          event.type === "spoken"
+            ? undefined
+            : event.message || "The phone could not say it",
+        );
         return;
       case "error":
-        emit({ type: "error", message: event.message || "Voice failed" });
-        // Voice mode is foreground only: leaving the app ends this phone's speaker too.
-        if (event.background && running) void speaker("stop").catch(() => {});
+        // A recognition error ends hands-free (the session hears it as one). Leaving the app,
+        // a call or the plugin giving up in the background end voice altogether, this
+        // phone's speaker too; the error says which, so the session ends for good.
+        if (event.background || event.interrupted) endedNatively();
+        else {
+          epoch++;
+          setHandsFree(false);
+          sync();
+        }
+        emit({
+          type: "error",
+          message: event.message || "Voice failed",
+          ...(event.background === true ? { background: true } : {}),
+          ...(event.interrupted === true ? { interrupted: true } : {}),
+          ...(Number.isSafeInteger(event.utterance)
+            ? { utterance: event.utterance }
+            : {}),
+        });
         return;
       case "speechStart":
       case "partial":
@@ -250,66 +616,10 @@ export function createMobileVoice(
           type: event.type,
           text: event.text,
           level: event.level,
+          ...(Number.isSafeInteger(event.utterance)
+            ? { utterance: event.utterance }
+            : {}),
         });
-    }
-  });
-  const offGateway = gateway.onEvent((event) => {
-    const value = event as DesktopEvent & {
-      id?: number;
-      text?: string;
-      voice?: string | null;
-      rate?: number;
-      lang?: string | null;
-      seq?: number;
-      pcm?: string;
-      last?: boolean;
-      install?: any;
-    };
-    if (value.type === "voice-speak") {
-      const id = value.id;
-      if (!Number.isSafeInteger(id) || typeof value.text !== "string") return;
-      plugin
-        .speak({
-          id: id!,
-          text: value.text,
-          voice: typeof value.voice === "string" ? value.voice : null,
-          rate: Number.isFinite(value.rate) ? value.rate : 0,
-          lang: typeof value.lang === "string" ? value.lang : null,
-        })
-        .catch((error) => void ack(id!, String(error?.message || error)));
-    } else if (value.type === "voice-audio") {
-      const id = value.id;
-      if (
-        !Number.isSafeInteger(id) ||
-        !Number.isSafeInteger(value.seq) ||
-        typeof value.pcm !== "string" ||
-        !Number.isFinite(value.rate)
-      )
-        return;
-      plugin
-        .playAudio({
-          id: id!,
-          seq: value.seq!,
-          pcm: value.pcm,
-          sampleRate: value.rate!,
-          last: value.last === true,
-        })
-        .catch((error) => void ack(id!, String(error?.message || error)));
-    } else if (value.type === "voice-preview-error") {
-      if (Number.isSafeInteger(value.id)) {
-        void plugin.stopSpeaking({ id: value.id }).catch(() => {});
-        endPreview(value.id);
-      }
-    } else if (value.type === "voice-install" && value.install) {
-      voiceEvent({ type: "install", install: value.install });
-    } else if (value.type === "voice-speak-stop") {
-      if (Number.isSafeInteger(value.id))
-        void plugin.stopSpeaking({ id: value.id }).catch(() => {});
-    } else if (value.type === "voice-device-speaker" && value.speaker) {
-      const state = speakerState(value.speaker);
-      running = state.running;
-      if (!state.running) void plugin.stopSpeaking({}).catch(() => {});
-      emit({ type: "speaker", speaker: state });
     }
   });
   return {
@@ -317,10 +627,48 @@ export function createMobileVoice(
     async start(options) {
       if (options.mode === "one-shot")
         throw new Error("One-shot voice capture is not supported on mobile");
-      await plugin.start(options);
+      const at = epoch;
+      const hands = options.mode === "hands-free";
+      if (hands) startingHandsFree = at;
+      try {
+        await plugin.start(options);
+      } catch (error) {
+        // Stopped or cancelled while it started (the permission prompts): nothing to report.
+        if (at !== epoch) return;
+        startingHandsFree = undefined;
+        dropActivityRequest();
+        throw error;
+      }
+      if (at !== epoch) return;
+      startingHandsFree = undefined;
+      setHandsFree(hands);
+      sync();
+      // The Live Activity asked for while it started, if twr is still on screen.
+      const request = activityRequest;
+      activityRequest = undefined;
+      if (!request) return;
+      if (!handsFree || away.background) request.resolve(false);
+      else void startActivity(request.status).then(request.resolve);
     },
-    stop: () => plugin.stop(),
-    cancel: () => plugin.cancel(),
+    stop() {
+      epoch++;
+      startingHandsFree = undefined;
+      setHandsFree(false);
+      sync();
+      return plugin.stop();
+    },
+    cancel() {
+      epoch++;
+      startingHandsFree = undefined;
+      setHandsFree(false);
+      sync();
+      return plugin.cancel();
+    },
+    say: (text) => core.say(text),
+    holdSpeech: (held) => core.holdSpeech(held),
+    setDeaf: (deaf) =>
+      plugin.setDeaf ? plugin.setDeaf({ deaf }) : Promise.resolve(),
+    stopSaying: () => core.stopSaying(),
     onEvent(callback) {
       listeners.add(callback);
       return () => {
@@ -328,6 +676,67 @@ export function createMobileVoice(
       };
     },
     speaker,
+    phone: {
+      async capabilities() {
+        const c = await plugin.capabilities();
+        backgroundEnabled = c.backgroundEnabled === true;
+        return c;
+      },
+      async setBackground(enabled) {
+        await plugin.setBackground({ enabled });
+        return this.capabilities();
+      },
+      show(more) {
+        shown = status(more);
+        if (activityRequest) activityRequest.status = shown;
+        sync();
+      },
+      haptic(kind) {
+        void plugin.haptic({ kind }).catch(() => {});
+      },
+      liveActivity: {
+        start(more) {
+          if (!handsFree && startingHandsFree === epoch) {
+            // Hands-free is still starting: the Live Activity follows once it listens.
+            dropActivityRequest();
+            return new Promise<boolean>((resolve) => {
+              activityRequest = { status: status(more), resolve };
+            });
+          }
+          return startActivity(status(more));
+        },
+        update(more) {
+          if (activity)
+            void plugin.liveActivityUpdate(status(more)).catch(() => {});
+        },
+        end() {
+          activity = false;
+          void plugin.liveActivityEnd().catch(() => {});
+        },
+      },
+      onRemote(callback) {
+        remoteListeners.add(callback);
+        return () => {
+          remoteListeners.delete(callback);
+        };
+      },
+      onBackground(callback) {
+        backgroundListeners.add(callback);
+        return () => {
+          backgroundListeners.delete(callback);
+        };
+      },
+      remoteState: () => ({
+        speaking: core.speaking(),
+        handsFree,
+        reading: core.reading(),
+        recentlySpoke: Date.now() - core.lastSpoke() < QUIET_GRACE_MS,
+        background: away.background,
+      }),
+      remoteAction,
+      keepsInBackground: () =>
+        (away.background ? away.kept : backgroundEnabled) && active(),
+    },
     voices: {
       async list() {
         const [hub, phone] = await Promise.all([
@@ -375,7 +784,7 @@ export function createMobileVoice(
       async preview(voice, lang) {
         await this.stopPreview();
         // The voice reading replies stops: one voice at a time.
-        if (running) await speaker("silence").catch(() => {});
+        if (core.running()) await speaker("silence").catch(() => {});
         if (voice && isNatural(voice)) {
           const { id } = await gateway.request(
             "voice-preview",
@@ -384,8 +793,10 @@ export function createMobileVoice(
           );
           previewing = { id, voice };
         } else {
-          const id = --localPreview;
+          const id = core.localId();
           previewing = { id, voice: voice || `default:${lang}` };
+          // The phone says one thing at a time: the preview replaces it.
+          core.forgetCurrent();
           await plugin
             .speak({ id, text: previewText[lang], voice: voice || null, lang })
             .catch((error) => {
@@ -413,9 +824,17 @@ export function createMobileVoice(
       },
     },
     dispose() {
-      offGateway();
       listeners.clear();
       voiceListeners.clear();
+      remoteListeners.clear();
+      backgroundListeners.clear();
+      epoch++;
+      startingHandsFree = undefined;
+      handsFree = false;
+      dropActivityRequest();
+      activity = false;
+      core.dispose();
+      void plugin.liveActivityEnd().catch(() => {});
       void native.then((handle) => handle.remove()).catch(() => {});
       void plugin.stopSpeaking({}).catch(() => {});
       void plugin.cancel().catch(() => {});

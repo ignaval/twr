@@ -4,8 +4,8 @@
 //!
 //! | method              | params                                              | result |
 //! |---------------------|-----------------------------------------------------|--------|
-//! | `hello`             | `{client, token?, protocol?}`                       | `{client, identity, workspace, why?}` (`why`: for an agent's connection, why it counts as one, [`Conn::why`]) |
-//! | `hub.info`          | -                                                   | `{version, build, checkpoint_build, runner_protocol, drainable_protocols, listening, pid, db, started_at, threads, control_head, open_attention, orchestrator, boxes: [{name, transport, state, online, version, refused, last_error, notes, os, arch, build, running_build, switch_pending, restart_pending, epoch, launch, drain, agents}], agents, accounts, client, identity, why?, warnings}` (`why`: as `hello`'s; `accounts`: every runtime's, without directories, `hub::accounts`; the orchestrator and agents get each box's `name, state, online, version, agents` only, and of each agent `runtime, found, login`: `hub::box_agents`) |
+//! | `hello`             | `{client, token?, protocol?}`                       | `{client, identity, workspace, workspace_name, hub_session, why?}` (`why`: for an agent's connection, why it counts as one, [`Conn::why`]; `hub_session`: this hub process's random identity, `Hub::session`) |
+//! | `hub.info`          | -                                                   | `{version, build, checkpoint_build, runner_protocol, drainable_protocols, listening, pid, db, started_at, hub_session, threads, control_head, open_attention, orchestrator, boxes: [{name, transport, state, online, version, refused, last_error, notes, os, arch, build, running_build, switch_pending, restart_pending, epoch, launch, drain, agents}], agents, accounts, client, identity, why?, warnings}` (`why`: as `hello`'s; `accounts`: every runtime's, without directories, `hub::accounts`; the orchestrator and agents get each box's `name, state, online, version, agents` only, and of each agent `runtime, found, login`: `hub::box_agents`) |
 //! | `hub.glance`        | -                                                   | `{workspace, threads, running, permissions, questions, active, orchestrator: {id, name, status, preview, preview_seq} \| null}`: the hub's counts in one call, for the TUI's workspace sidebar (`hub::glance`) |
 //! | `box.add`           | `{name}` (users only)                               | `{box, transport, listening}`: box `name` of `config.toml` / `boxes.toml`, read again, added to the running hub (`hub::boxes`) |
 //! | `box.install`       | `{name}` (users only)                               | `{box}`: SSH box `name`'s supervisor tries again now (`crate::ssh_box`) |
@@ -19,12 +19,13 @@
 //! | `thread.spawn_status` | `{operation_id}` | durable operation |
 //! | `conversation.search` | `{query, thread?, before?:event_id, limit?}` | literal case-insensitive search across messages, tool output and decisions, including archive; `{items, next, more, workspace}` |
 //! | `thread.event_context` | `{thread, event_id, before?, after?, query?}` | exact event plus nearby events in its recorded workspace/thread, including archive |
-//! | `thread.transcript` | `{thread, turn?, since_seq?, limit?}` | filtered semantic events (reasoning included, streamed deltas not), default latest turn |
+//! | `thread.transcript` | `{thread, turn?, since_seq?, limit?}` | filtered semantic events (reasoning, `turn.withdrawn` and `turn.interrupted` included, streamed deltas not), default latest turn |
+//! | `thread.first_final` | `{thread, turn, item}` | `{seq: number \| null}`: earliest nonblank `final_answer` final for the exact turn and runtime item, after hydration, in the log or archive (including late finals). Older hubs return unknown method. |
 //! | `thread.new`        | `{project, runtime?, name?, mode?, model?, effort?, aliases?, box?, worktree?, no_worktree?, base?}` | thread object |
 //! | `thread.list`       | -                                                   | `[thread object]` |
 //! | `thread.get`        | `{thread}`                                          | thread object + `attention: [item]` |
 //! | `thread.send`       | `{thread, prompt}`                                  | `{thread, queued, ref, turn, pending, dispatch_error?}` |
-//! | `say`               | `{message, focused?, seen_gseq?}`                   | `{action, thread?, thread_name?, ref?, turn?, attn_id?, options?, answer?, decision_ids}` |
+//! | `say`               | `{message, focused?, seen_gseq?, to?, suggested?, voice?, voice_confirm?: {session}}` | `{action, thread?, thread_name?, ref?, turn?, attn_id?, options?, answer?, decision_ids}`; a spoken answer handed back (`action: "confirm"`) with `voice_confirm` (a session of `voice.session`) also carries `proposal` (one answer to one speakable item) or `screen_only: true, screen_only_reason, attn_id`, or `voice_session_lost: true` when the session is not (or no longer) the client's (`hub::voice`) |
 //! | `message.withdraw`  | `{thread, ref}` (users only)                        | `{withdrawn: true, state: "queued" \| "running", thread, thread_name, ref, prompt, turn?}` or `{withdrawn: false, reason: "acted" \| "ended" \| "uninterruptible" \| "withdrawn" \| "unknown", message, thread, thread_name, ref, turn?}` (`hub::withdraw`) |
 //! | `message.send_now`  | `{thread, ref}` (users only)                        | `{sent_now: true, state: "interrupting" \| "started" \| "waiting", thread, thread_name, ref, turn?, message?}` or `{sent_now: false, reason: "unknown" \| "not_next" \| "uninterruptible", message, ...}`: runs the next queued message now, interrupting the turn that runs (`hub::queue`) |
 //! | `thread.compact`    | `{thread, offers?}` (users only)                    | `{thread, thread_name, state: "started" \| "queued", turn?, already?}`: compacts the thread's context in a turn of its own, now or after its running turn and the messages queued before (`hub::compact`); refused for a runtime that cannot, a remote box, a thread with no session, parked or attached. With `offers: "on" \| "off"`, compacts nothing: turns the hub's offers to compact the thread's context once its prompt cache expired on or off (`hub::idle_compact`) and returns `{thread, thread_name, offers}` |
@@ -38,6 +39,7 @@
 //! | `thread.set_model`  | `{thread, runtime?, account?, outside_pin?, model?, effort?}` (at least one; blank or `default` = the runtime's default; with another `runtime`, one left out is that runtime's default; the orchestrator's thread: the user's model and effort only, changed in place, `hub::model`) | `{thread, thread_name, runtime, previous_runtime, runtime_changed, model, effort, previous_model, previous_effort, changed, applies?, message?, dispatch_error?}` |
 //! | `thread.rename`     | `{thread, name}` (a worker thread; the name free and valid as for `thread.new`) | `{thread, thread_name, previous, changed, worktree, branch, message}` (`thread.renamed`; the worktree and branch keep their names) |
 //! | `thread.delete`     | `{thread}` or `{threads: [string]}` (one to 32)      | `{status: "needs_confirmation", threads: [{thread, thread_name, pending, worktree?, branch?, dirty_files?, hidden_changes?, ignored?, ignored_entries?, head_only_commits?, branch_only_commits?, checkout?, checkout_only_commits?, shared?, existing_branch?, worktree_missing?, worktree_unchecked?}], thread, thread_name, attn_id, revision, summary, options, existing, replaces?, message}` (a delete card for all of them; nothing is deleted until the user confirms it; `thread` / `thread_name`: the first thread's) |
+//! | `thread.land`       | `{threads: [string]}` (one to 8)                    | `{status: "needs_confirmation", card: {attn_id, revision, summary}, existing, threads: [{thread, name, project, branch, base, tip, base_tip, commits: [{id, subject}], commit_count, files, insertions, deletions, open_risks?}], message}` (a land card for all of them; nothing is merged until the user confirms it, `hub::land`) |
 //! | `trash.list`        | -                                                   | `{items: [{item, short, thread, thread_name, project, box, deleted_at, deleted_at_ms, purge_at, purge_at_ms, bytes, size, losses, worktree, branch, dir, incomplete?, kept?, box_offline?}], keep_days, bytes, size, unavailable: [{box, error}], message}` (oldest first) |
 //! | `trash.empty`       | `{items?: [string], all?, dry_run?}` (users only)   | `{purged: [{item, short, thread_name, box, bytes}], failed: [{item, box, error}], bytes, size, message}`; with `dry_run` nothing is purged: `{dry_run: true, items: [item as in trash.list], bytes, size, message}` (clients purge exactly those ids after asking) |
 //! | `trash.restore`     | `{item, as?}` (users only)                          | `{thread, thread_name, previous_name, item, box, worktree, branch, checkout?, notes, skipped, session_id, message}` |
@@ -53,6 +55,12 @@
 //! | `attention.dismiss` | `{attn_id, revision?}` (users only; hub-raised items only) | the `attention.resolved` event (`by: user`, answer `cancel`) |
 //! | `attention.list`    | `{all?}`                                            | `[item + thread_name]` in stack order |
 //! | `attention.annotate`| `{attn_id, note}`                                   | the `attention.annotated` event |
+//! | `voice.listen`      | `{token, session}` (users only)                     | `{listening: true, window_ms}`: the read-back was said; the proposal's confirmation window (15 s) starts now, once per token; `voice_unknown`, `voice_expired` (none within 60 s of the proposal) (`hub::voice`) |
+//! | `voice.confirm`     | `{token, session, phrase}` (users only)             | `{applied: true, attn_id, revision, thread, option, verb, said, event}`: answers a spoken proposal's item as a tap would, recorded with `ext.twr.voice`, once its client listens (`voice.listen`); the token is used up either way; `voice_unknown`, `voice_expired`, `voice_mismatch`, `voice_changed` (`hub::voice`) |
+//! | `voice.cancel`      | `{token, session}` (users only)                     | `{cancelled}`: burns the caller's own proposal ("never mind") |
+//! | `voice.session`     | - (users only)                                      | `{session}`: a spoken-approval session for this client (its identity and the process that opened its connection), to name in `say` `voice_confirm`, `voice.listen`, `voice.confirm` and `voice.cancel`; it ends when the client's last connection closes (`hub::voice`) |
+//! | `voice.session_end` | `{session?}` (users only)                           | `{ended}`: ends the caller's own session `session`, or all of its sessions without one, with their proposals (hands-free stopping; the gateway for a phone whose connection closed) |
+//! | `briefing`          | `{workspace?, kind?: "catch_up" \| "needs_me", since?}` | `{workspace, kind, generated_at, since?, lines: [{thread, thread_name, state, text, spoken, attn_id?}], summary, counts}`, composed by the hub, nothing recorded (`hub::briefing`) |
 //! | `report.write`      | `{thread, turn?, summary, grade}`                   | `{thread, turn, report, decision, review, summary}` |
 //! | `attach.begin`      | `{thread, force?}`                                  | `{thread, lease, argv, cwd, env, session_id, runtime, box?, trust_prompt?}` |
 //! | `attach.child`      | `{thread, pid, start_time}` (on the connection that attached) | `{thread}` |
@@ -72,23 +80,27 @@
 //! | `memory.read`       | `{name}`                                            | a note of `memory.list` with its `body` |
 //! | `memory.save`       | `{name, type, description, body, rev?}`             | `{name, rev, op: saved \| updated, count, bytes}` (`conflict` when `rev` is stale, or missing for a note that exists) |
 //! | `memory.forget`     | `{name, rev?}`                                      | `{name, op: forgotten, count}` |
-//! | `speech.attach`     | `{device, name, engine, voice?, live?, read?, turn_from?, watermarks?, catchup_secs?}` (users only) | ack `{orchestrator, head}`, then `{"stream":"speech","item":{...}}` items (`msg`, `ctl`, `missed`, `orchestrator`; `announce` and `retract` with `read` naming `attention`): a speaker reads the orchestrator's messages aloud (`hub::speech`, `twr_core::speech`); `conflict` while a speaker of the device is attached |
-//! | `speech.state`      | `{playing?, queued, batch?, paused, live, voice?, rate, error?}` (on the connection that attached a speaker) | `{ok: true}`: what that speaker plays, for `speech.status` |
-//! | `speech.request`    | `{thread?, last? \| seq?, speaker?}` (users only)   | `{count, speakers, thread}`: reads the last `last` messages, or the one at `seq`, on the speakers now, as one batch (`hub::speech`) |
-//! | `speech.control`    | `{op, value?, speaker?}` (users only)               | `{speakers}`: stop, pause, resume, skip, live, voice or rate, sent to the speakers |
-//! | `speech.status`     | - (users only)                                      | `{speakers: [{device, name, engine, since, playing?, queued, batch?, paused, live, voice?, rate, error?}]}` |
+//! | `speech.attach`     | `{device, name, engine, voice?, live?, read?, turn_from?, watermarks?, catchup_secs?}` (users only) | ack `{orchestrator, head, attachment}` (`attachment`: this registration's id, new per attach), then `{"stream":"speech","item":{...}}` items (`msg`, `ctl`, `missed`, `orchestrator`; `announce` and `retract` with `read` naming `attention`): a speaker reads the orchestrator's messages aloud (`hub::speech`, `twr_core::speech`); `conflict` while a speaker of the device is attached |
+//! | `speech.state`      | `{playing?, queued, batch?, paused, live, voice?, rate, error?, following?}` (on the connection that attached a speaker) | `{ok: true}`: what that speaker plays, for `speech.status` |
+//! | `speech.request`    | `{thread?, last? \| seq?, speaker?, attachment?}`, or `{thread?, follow, turn? \| seq?, after?, speaker?, attachment?}` (users only) | `{count, speakers, thread}`: reads the last `last` messages, or the one at `seq`, on the speakers now, as one batch; with `follow`, a turn's answer as it is written (`hub::speech`); `after`: optional sequence cutoff for answer items; `attachment`: only that registration of a speaker, `not_found` ("speaker is gone") once it is gone |
+//! | `speech.control`    | `{op, value?, speaker?, attachment?}` (users only)  | `{speakers}`: stop, pause, resume, skip, live, voice or rate, sent to the speakers (`attachment` as `speech.request`'s) |
+//! | `speech.status`     | - (users only)                                      | `{speakers: [{device, name, engine, since, playing?, queued, batch?, paused, live, voice?, rate, error?}], workspace, features}` (`workspace`: the id of the workspace this hub serves; `features`: `follow`, `attachment`, `follow-after`) |
 //! | `usage.get`         | -                                                   | `{now, runtimes: [{runtime, account, label, plan, windows: [{window, label, used_pct, resets_at, minutes}], observed_at, age_secs, stale, source}]}` |
 //! | `account.list`      | `{runtime?}` (not agents)                           | `{runtimes: {<runtime>: {shown, native, native_dir?, native_var?, accounts: [{runtime, name, native, dir, share, source, login, method, note, checked_at, removed, threads, conflict?, shared_credentials?, retained_paths?}]}}, now}`: every runtime that takes accounts (or `runtime`), the native account first (`hub::accounts`); `native_dir` (the runtime's own directory as the hub has it, `null` when none) and `native_var` (`{name, set, value?}`: its selector variable in the hub's environment) for each runtime that takes accounts; the orchestrator gets no `dir`, `native_dir`, `native_var`, `shared_credentials` nor `retained_paths` (`[{thread, path}]`: its threads given its directory by a path it is no longer configured with) |
 //! | `account.add`       | `{runtime, account, dir?, share?, native?, dry_run?, after_native_name?}` (users only) | `{runtime, account, native, dir, share, source, config, existing, recorded}`: records `account.added` unless config.toml declares it or a live record says the same; `dry_run` records nothing; `after_native_name` (a named account's dry run only) answers as if the native account were named that first, that rename checked too |
 //! | `account.remove`    | `{runtime, account, move_to?, force?}` (users only)  | `{runtime, account, native, dir, removed, config, threads, moved, running, message, dispatch_error?}`: records `account.removed`; refused for a config account without a record, and while threads run on it unless `move_to` or `force`; `running`: `[{thread, thread_name}]` whose runtime process still runs on the removed login (their thread objects say `runtime_account_removed` `{runtime, account, dir?}` until it stops; `dir`, the directory it was started in, for users only) |
 //! | `account.status`    | `{runtime?, account?, refresh?}` (users only)        | as `account.list`, after checking the logins again with `refresh` |
+//! | `request.list`      | -                                                   | `{requests: [{id, title, state: "open" \| "done" \| "open_points" \| "dropped", opened_at, closed_at, threads: [{thread, name, status}], summary, changed, checked, open, facts: [{thread, name, state, detail, review, open_risks}]}]}`: the open requests, oldest first, then the newest 20 that ended (`hub::requests`) |
+//! | `request.track`     | `{request, thread?}`                                | `{request}`: thread `thread` works on it; `request` is an open request's id or title, else a new one's title |
+//! | `request.close`     | `{id, outcome: "done" \| "dropped", summary, changed?, checked?, open?}` | `{request}`: how it ended; `done` is `conflict` while a linked thread works, has a message queued or waits for the user, and becomes `open_points` when anything is left (uncommitted files, commits not on the base branch, open risks, `open`) |
+//! | `request.drop`      | `{id}` (users only)                                 | `{request}`: closed as `dropped`; its threads keep running |
 //! | `loop.request`      | `{thread, kind, task?, setup?, scope?, overrides?: {profile?, implementer?, workers?, reviewer?, commit?, plan_check?}}` | `{status: "started", thread, thread_name, loop, settings, settings_of}` or `{status: "needs_setup", thread, thread_name, attn_id, revision, why, existing?}`: the hub alone decides which (`hub::loops`): a loop starts at once only on saved settings that still hold, without `setup`, and, for the orchestrator, with no override that differs from them (`existing`: the orchestrator's request found the thread's card open, and left it as it is); otherwise the thread's setup card is raised (again, as a new revision, when it has one open). Refused: an unknown thread (`not_found`), the orchestrator thread (`bad_request`), a remote box's thread or no git workspace (`unsupported`), a stopped, parked or deleting thread, a mode that can't edit, a loop already running (`conflict`) |
 //! | `loop.setup.get`    | `{attn_id}` (users only)                             | `{attn_id, revision, thread, thread_name, setup, summary, options}`: the open setup card as last raised, read only (`not_found` when `attn_id` is no open setup card) |
 //! | `loop.setup.update` | `{attn_id, revision, settings?, save_for?: "all" \| "project", scope?}` (users only) | `{attn_id, revision, setup, summary, options}`: the setup card raised again with the new values (`conflict` when `revision` is not its current one) |
 //! | `loop.settings.get` | `{project?, thread?}`                                | `{settings, id, source: "project" \| "workspace" \| null, first_card, projects, presets, profiles, runtimes: [{runtime, found, login, models, efforts, subagents, accounts}], warnings, problems, box}` |
 //! | `loop.settings.set` | `{project?, settings}` (users only)                  | `{id}` (`loop.settings_saved`; `bad_request` naming each setting that does not hold) |
 //! | `loop.settings.reset` | `{project?}` (users only)                          | `{ok, reset}` (`loop.settings_reset`) |
-//! | `loop.get`          | `{thread}` or `{id}`                                 | `{thread, thread_name, id, kind, running, state, line, last, started, phases, rounds: [{id, tier, effort, runs, findings, triage, failed?, reason?, answer_path?, usage?, files: {diffs, prompt?, answer?, log?}}], ledger, transition, controls, ended, folder, files: {goal?, ledger?, schema?, report?}, report_path, outcome}` |
+//! | `loop.get`          | `{thread}` or `{id}`                                 | `{thread, thread_name, id, kind, running, state, line, last, started, phases, rounds: [{id, tier, effort, runs, findings, triage, failed?, reason?, answer_path?, usage?, files: {diffs, prompt?, answer?, log?}}], ledger, transition, controls, ended, open_risks, folder, files: {goal?, ledger?, schema?, report?}, report_path, outcome}` |
 //! | `loop.list`         | -                                                   | `[{thread, thread_name, id, kind, profile, phase, round, ledger, paused, stuck, waiting_on, line}]`: the running loops |
 //! | `loop.control`      | `{thread, action: "pause" \| "resume" \| "stop" \| "skip_to_verify"}` (users only, but `stop`, which the orchestrator may) | the loop: `{thread, thread_name, id, running, phase, paused, stuck, waiting_on, line, state}`, or once it ended `{thread, thread_name, id, running: false, last}` (`conflict` when it runs none, or the action does nothing now) |
 //!
@@ -231,7 +243,11 @@
 //! one after another: stops the runtime, moves the worktree (also with uncommitted changes;
 //! only its record when a park removed it already) and the `twr/<name>` branch to the trash
 //! of the thread's box and records `thread.deleted`, after which the thread is gone from every
-//! listing. `trash.list` lists the trash of every box (the orchestrator may call it);
+//! listing. `thread.land` merges nothing itself either: it checks the branches and raises one
+//! land card, which only the user answers (`hub::land`); `Land`, through `attention.respond`,
+//! lands them one after another and answers once that is over, with what landed and what did
+//! not in the event's `ext.twr.landed`. `trash.list` lists the trash of every box (the
+//! orchestrator may call it);
 //! `trash.empty` purges items now and `trash.restore` puts a thread back (`hub::trash`): users
 //! only, not in `ORCHESTRATOR_METHODS`, and the hub refuses the orchestrator identity as
 //! well. Items are purged `[trash] keep_days` after their deletion. `box.add`,
@@ -301,7 +317,7 @@ use twr_runner::reap::{self, AncestryEnd, ProcessId};
 use crate::hub::{
     wait_state, AgentPeer, AgentWhy, BoxView, Caller, Hub, HubState, LoopControlParams,
     LoopRequest, LoopSettingsSet, LoopSetupGet, LoopSetupUpdate, NewThread, PeerWalk, ReadTool,
-    SayOrigin, StartedKind, SwitchOptions, SUMMARY_WAIT_MAX,
+    RequestClose, SayOrigin, StartedKind, SwitchOptions, SUMMARY_WAIT_MAX,
 };
 
 /// Attach leases held by one connection: `(thread id, lease id)`.
@@ -546,6 +562,7 @@ pub async fn serve(
     let sub_count = Arc::new(SubCount::default());
     tokio::pin!(signal);
     twr_core::trace::mark("hub: serving");
+    hub.start_optional_index_builds();
     loop {
         tokio::select! {
             r = listener.accept() => match r {
@@ -701,6 +718,24 @@ impl Conn {
         self.restricted().map(AgentPeer::detail)
     }
 
+    /// The client this connection is for spoken approvals (`hub::voice`, "Sessions"): the
+    /// caller's identity and the process that opened the connection; no owner for the
+    /// orchestrator, a thread's agent, or a peer whose process can't be told.
+    fn voice_client(&self, caller: &Caller) -> crate::VoiceClient {
+        let owner = match (caller, self.restricted(), self.opened_by) {
+            (Caller::User(_), None, Some(p)) => Some(crate::VoiceOwner {
+                source: caller.source().to_string(),
+                pid: p.pid,
+                start_time: p.start_time,
+            }),
+            _ => None,
+        };
+        crate::VoiceClient {
+            conn: self.id,
+            owner,
+        }
+    }
+
     fn caller(&self, hub: &Hub) -> Result<Caller, RpcError> {
         match &self.token {
             None => Ok(Caller::user(self.client.clone())),
@@ -765,11 +800,13 @@ pub const METHODS: &[&str] = &[
     "thread.set_model",
     "thread.rename",
     "thread.delete",
+    "thread.land",
     "thread.park",
     "thread.resume",
     "thread.trim",
     "thread.events",
     "thread.transcript",
+    "thread.first_final",
     "conversation.search",
     "thread.event_context",
     "thread.subscribe",
@@ -798,10 +835,20 @@ pub const METHODS: &[&str] = &[
     "orchestrator.watch",
     "orchestrator.unwatch",
     "orchestrator.watches",
+    "request.list",
+    "request.track",
+    "request.close",
+    "request.drop",
     "attention.list",
     "attention.respond",
     "attention.dismiss",
     "attention.annotate",
+    "voice.listen",
+    "voice.confirm",
+    "voice.cancel",
+    "voice.session",
+    "voice.session_end",
+    "briefing",
     "report.write",
     "attach.begin",
     "attach.child",
@@ -863,11 +910,13 @@ pub const ORCHESTRATOR_METHODS: &[&str] = &[
     "thread.set_model",
     "thread.rename",
     "thread.delete",
+    "thread.land",
     "trash.list",
     "thread.park",
     "thread.resume",
     "thread.events",
     "thread.transcript",
+    "thread.first_final",
     "conversation.search",
     "thread.event_context",
     "thread.subscribe",
@@ -891,6 +940,10 @@ pub const ORCHESTRATOR_METHODS: &[&str] = &[
     "orchestrator.watch",
     "orchestrator.unwatch",
     "orchestrator.watches",
+    // What the user asked for, tracked to its ending (`hub::requests`).
+    "request.list",
+    "request.track",
+    "request.close",
     // Loops (`hub::loops`): asked for (started only on the user's saved settings, else the
     // setup card goes to the user), read, and stopped (`stop` alone).
     "loop.request",
@@ -913,6 +966,7 @@ const ORCHESTRATOR_CHANGES: &[&str] = &[
     "thread.set_model",
     "thread.rename",
     "thread.delete",
+    "thread.land",
     "thread.park",
     "thread.resume",
     "attention.respond",
@@ -921,6 +975,8 @@ const ORCHESTRATOR_CHANGES: &[&str] = &[
     "context.set",
     "orchestrator.watch",
     "orchestrator.unwatch",
+    "request.track",
+    "request.close",
     "loop.request",
     "loop.control",
 ];
@@ -954,6 +1010,7 @@ pub const AGENT_METHODS: &[&str] = &[
     "thread.get",
     "thread.events",
     "thread.transcript",
+    "thread.first_final",
     "conversation.search",
     "thread.event_context",
     "thread.subscribe",
@@ -1066,6 +1123,11 @@ async fn connection(
         opened_by: process,
         id: NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     };
+    // The client it is for spoken approvals until a `hello` says otherwise (`hub::voice`).
+    hub.voice_connection(
+        conn.id,
+        conn.voice_client(&Caller::user(conn.client.clone())).owner,
+    );
     let mut subs = JoinSet::new();
     let mut state = hub.state();
     let mut leases: Leases = Vec::new();
@@ -1340,11 +1402,28 @@ async fn connection(
                     break;
                 }
             }
+            // Landing takes git, on the thread's box (`hub::land`); other answers are applied in
+            // `call`.
+            "attention.respond"
+                if req.params["attn_id"]
+                    .as_str()
+                    .is_some_and(|a| hub.is_land_card(a)) =>
+            {
+                let result = answer_land_card(&hub, &caller, req.params).await;
+                let resp = match result {
+                    Ok(v) => Response::ok(id, v),
+                    Err(e) => Response::err(id, e),
+                };
+                if send(&writer, &resp).await.is_err() {
+                    break;
+                }
+            }
             "thread.pull"
             | "thread.new"
             | "thread.park"
             | "thread.resume"
             | "thread.delete"
+            | "thread.land"
             | "thread.trim"
             | "usage.threads"
             | "context.read"
@@ -1378,6 +1457,7 @@ async fn connection(
             | "thread.set_model"
             | "speech.request"
             | "speech.control"
+            | "request.close"
             | "loop.request"
             | "loop.setup.update"
             | "loop.settings.get"
@@ -1459,6 +1539,9 @@ async fn connection(
             }
             "hello" => {
                 let result = hello(&hub, &mut conn, req.params).await;
+                // The client it now is, for spoken approvals' sessions (`hub::voice`).
+                let now = conn.caller(&hub).ok();
+                hub.voice_connection(conn.id, now.and_then(|c| conn.voice_client(&c).owner));
                 let resp = match result {
                     Ok(v) => Response::ok(id, v),
                     Err(e) => Response::err(id, e),
@@ -1490,7 +1573,7 @@ async fn connection(
                 }
             }
             "say" => {
-                let result = say(&hub, &caller, req.params).await;
+                let result = say(&hub, &caller, &conn.voice_client(&caller), req.params).await;
                 let resp = match result {
                     Ok(v) => Response::ok(id, v),
                     Err(e) => Response::err(id, e),
@@ -1519,6 +1602,8 @@ async fn connection(
     subs.abort_all();
     // A TUI that said the user looks at it is gone: it says nothing any more.
     hub.set_looking(conn.id, false);
+    // Its client's spoken-approval sessions end with its last connection (`hub::voice`).
+    hub.voice_connection_closed(conn.id);
     // The lease connection is gone: whoever held the attach is no longer there. The attach ends
     // now, or once the interactive process it reported has exited.
     for (thread, lease) in leases {
@@ -1544,6 +1629,9 @@ struct UseOrchestratorParams {
     /// How long to wait for a busy previous orchestrator (default 60, at most 600).
     #[serde(default)]
     wait_secs: Option<u64>,
+    /// Only the workspace's first orchestrator: refused once it has one (`SwitchOptions::first`).
+    #[serde(default)]
+    first: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -2150,6 +2238,9 @@ struct SendParams {
     /// Given, it names 1 to 8 of them.
     #[serde(default)]
     after: Option<Vec<String>>,
+    /// The request the prompt is for (`hub::requests`): an open one's id, or a new one's title.
+    #[serde(default)]
+    request: Option<String>,
     /// Accepted for compatibility and ignored: `from` follows the caller's identity.
     #[serde(default)]
     #[allow(dead_code)]
@@ -2183,6 +2274,19 @@ struct SayParams {
     /// short command, and one that reads as one is handed back for the user to confirm.
     #[serde(default)]
     voice: bool,
+    /// With `voice`: the device opted in to spoken approvals (its own setting, off by
+    /// default), and the session a proposal is bound to (`hub::voice`). Absent: no proposal.
+    #[serde(default)]
+    voice_confirm: Option<VoiceConfirm>,
+}
+
+/// `say` `voice_confirm`.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceConfirm {
+    /// The client's spoken-approval session, as `voice.session` issued it (8-128 of
+    /// `[A-Za-z0-9_-]`); `voice.confirm` must name it too.
+    session: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -2212,6 +2316,23 @@ struct SetModelParams {
 struct RenameParams {
     thread: String,
     name: String,
+}
+
+/// `request.track` params.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestTrackParams {
+    /// An open request's id or title, or a new one's title.
+    request: String,
+    #[serde(default)]
+    thread: Option<String>,
+}
+
+/// `request.drop` params.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestRef {
+    id: String,
 }
 
 /// `orchestrator.watch` params.
@@ -2286,6 +2407,33 @@ struct RespondParams {
     answer: Option<AnswerParam>,
     option_index: Option<usize>,
     message: Option<String>,
+}
+
+/// The answer [`RespondParams`] give.
+enum RespondWith {
+    /// The item's option at this index.
+    Option(usize),
+    Answer(Answer),
+}
+
+impl RespondParams {
+    fn with(&self) -> Result<RespondWith, RpcError> {
+        let bad = |m: &str| Err(RpcError::new(codes::BAD_REQUEST, m));
+        let mut answer = match (&self.answer, self.option_index) {
+            (Some(_), Some(_)) => return bad("give either answer or option_index, not both"),
+            (None, Some(i)) => return Ok(RespondWith::Option(i)),
+            (Some(AnswerParam::Decision(d)), None) => Answer::new(d.clone()),
+            (Some(AnswerParam::Full(a)), None) => a.clone(),
+            (None, None) => return bad("answer or option_index is required"),
+        };
+        if self.message.is_some() {
+            answer.message = self.message.clone();
+        }
+        if answer.decision.is_empty() {
+            return bad("answer is empty");
+        }
+        Ok(RespondWith::Answer(answer))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -2371,6 +2519,23 @@ struct ParkParams {
     force: bool,
 }
 
+/// `attention.respond` to a land card: `Land` answers once its threads landed or were refused
+/// ([`Hub::respond_land_card`]).
+async fn answer_land_card(hub: &Hub, caller: &Caller, p: Value) -> Result<Value, RpcError> {
+    let p: RespondParams = params(p)?;
+    let ev = match p.with()? {
+        RespondWith::Option(i) => {
+            hub.respond_land_card_option(&p.attn_id, i, p.revision, caller)
+                .await?
+        }
+        RespondWith::Answer(a) => {
+            hub.respond_land_card(&p.attn_id, a, p.revision, caller)
+                .await?
+        }
+    };
+    serde_json::to_value(ev).map_err(internal)
+}
+
 /// Methods that wait on git or on a runtime's exit. The orchestrator's `thread.new` and
 /// `thread.set_model` are bound to the call as admitted (`received`, [`Hub::orchestrator_acts`]):
 /// checked again after what they wait on.
@@ -2410,6 +2575,11 @@ async fn call_async(
             let out = hub.resume_thread(&p.thread, caller).await?;
             serde_json::to_value(out).map_err(internal)
         }
+        // The linked worktrees are read again first (`hub::requests`).
+        "request.close" => {
+            let p: RequestClose = params(p)?;
+            hub.close_request(p, caller).await
+        }
         // Review loops (`hub::loops`): git and the hub's agent probe are awaited.
         "loop.request" => {
             let p: LoopRequest = required_params(p)?;
@@ -2438,8 +2608,8 @@ async fn call_async(
         }
         // Sent to the speakers attached, each in its turn (`hub::speech`).
         "speech.request" => {
-            let p: twr_core::speech::SpeechRequestParams = params(p)?;
-            let out = hub.speech_request(&p, caller).await?;
+            let p: twr_core::speech::SpeechReadParams = params(p)?;
+            let out = hub.speech_read(&p, caller).await?;
             serde_json::to_value(out).map_err(internal)
         }
         "speech.control" => {
@@ -2478,6 +2648,16 @@ async fn call_async(
                 }
             };
             hub.delete_threads(&threads, caller).await
+        }
+        // Checks the branch on the thread's box, then raises the land card (`hub::land`).
+        "thread.land" => {
+            #[derive(Default, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct LandParams {
+                threads: Vec<String>,
+            }
+            let p: LandParams = required_params(p)?;
+            hub.land_threads(&p.threads, caller).await
         }
         // Each box lists, purges and restores its own trash.
         "trash.list" => hub.trash_list().await,
@@ -2605,6 +2785,7 @@ async fn call_async(
             let mut opts = SwitchOptions {
                 summary: p.summary,
                 effort: p.effort,
+                first: p.first,
                 ..SwitchOptions::default()
             };
             if let Some(w) = p.wait_secs {
@@ -2626,7 +2807,12 @@ async fn call_async(
     }
 }
 
-async fn say(hub: &Hub, caller: &Caller, p: Value) -> Result<Value, RpcError> {
+async fn say(
+    hub: &Hub,
+    caller: &Caller,
+    client: &crate::VoiceClient,
+    p: Value,
+) -> Result<Value, RpcError> {
     let p: SayParams = params(p)?;
     // A suggestion goes to the orchestrator only, where `say` keeps it from acting as a
     // command; routed, an `@thread yes` in it would answer as the user.
@@ -2649,9 +2835,22 @@ async fn say(hub: &Hub, caller: &Caller, p: Value) -> Result<Value, RpcError> {
             "a message is either suggested or spoken, not both",
         ));
     }
-    let origin = if p.voice {
-        SayOrigin::Voice
-    } else if p.suggested {
+    if p.voice_confirm.is_some() && !p.voice {
+        return Err(RpcError::new(
+            codes::BAD_REQUEST,
+            "voice_confirm is for a spoken message (`voice: true`) only",
+        ));
+    }
+    if p.voice {
+        return hub.say_spoken(
+            &p.message,
+            p.seen_gseq,
+            caller,
+            p.voice_confirm.as_ref().map(|v| v.session.as_str()),
+            client,
+        );
+    }
+    let origin = if p.suggested {
         SayOrigin::Suggested
     } else {
         SayOrigin::Typed
@@ -2738,7 +2937,7 @@ async fn hello(hub: &Hub, conn: &mut Conn, p: Value) -> Result<Value, RpcError> 
         conn.client = format!("device:{}", device.id);
         conn.device = Some(device);
         return Ok(
-            json!({"client":conn.client,"identity":format!("user:{}",conn.client),"workspace":hub.workspace(),"workspace_name":hub.workspace_name()}),
+            json!({"client":conn.client,"identity":format!("user:{}",conn.client),"workspace":hub.workspace(),"workspace_name":hub.workspace_name(),"hub_session":hub.session()}),
         );
     }
     if conn.device.is_some() {
@@ -2803,7 +3002,7 @@ async fn hello(hub: &Hub, conn: &mut Conn, p: Value) -> Result<Value, RpcError> 
             conn.client = p.client;
             conn.token = Some(token);
             Ok(
-                json!({ "client": conn.client, "identity": "orchestrator", "workspace": hub.workspace(), "workspace_name": hub.workspace_name() }),
+                json!({ "client": conn.client, "identity": "orchestrator", "workspace": hub.workspace(), "workspace_name": hub.workspace_name(), "hub_session": hub.session() }),
             )
         }
         // Once a connection presented a token it stays the orchestrator's (or nobody's, when
@@ -2832,6 +3031,7 @@ async fn hello(hub: &Hub, conn: &mut Conn, p: Value) -> Result<Value, RpcError> 
                 "identity": identity,
                 "workspace": hub.workspace(),
                 "workspace_name": hub.workspace_name(),
+                "hub_session": hub.session(),
             });
             if let Some(why) = conn.why() {
                 out["why"] = json!(why);
@@ -3211,7 +3411,11 @@ fn call(
         }
         "speech.status" => {
             let _: EmptyParams = params(p)?;
-            serde_json::to_value(hub.speech_status(caller)?).map_err(internal)
+            let mut v = serde_json::to_value(hub.speech_status(caller)?).map_err(internal)?;
+            // What this hub's `speech.*` can do beyond the first version: a client asks for a
+            // follow only of one that says `follow`.
+            v["features"] = serde_json::json!(twr_core::speech::FEATURES);
+            Ok(v)
         }
         "thread.activity" => Ok(hub.thread_activity()),
         "hub.glance" => hub.glance(),
@@ -3270,11 +3474,22 @@ fn call(
         }
         "thread.send" => {
             let p: SendParams = params(p)?;
-            if let Some(after) = &p.after {
-                return hub.send_after_by(&p.thread, &p.prompt, after, caller);
+            if let Some(r) = &p.request {
+                hub.check_request(r, &p.thread)?;
             }
-            let out = hub.send_by(&p.thread, &p.prompt, caller)?;
-            serde_json::to_value(out).map_err(internal)
+            let mut out = match &p.after {
+                Some(after) => hub.send_after_by(&p.thread, &p.prompt, after, caller)?,
+                None => serde_json::to_value(hub.send_by(&p.thread, &p.prompt, caller)?)
+                    .map_err(internal)?,
+            };
+            if let Some(r) = &p.request {
+                // The prompt went out: a request that can't take it is said, not an error.
+                match hub.track_request(r, Some(&p.thread), caller) {
+                    Ok(v) => out["request"] = v["request"]["id"].clone(),
+                    Err(e) => out["request_error"] = Value::String(e.message),
+                }
+            }
+            Ok(out)
         }
         "thread.send_cancel" => {
             #[derive(Default, Deserialize)]
@@ -3349,6 +3564,15 @@ fn call(
             hub.unwatch(&p.watch, caller)
         }
         "orchestrator.watches" => Ok(hub.watches()),
+        "request.list" => Ok(hub.requests()),
+        "request.track" => {
+            let p: RequestTrackParams = params(p)?;
+            hub.track_request(&p.request, p.thread.as_deref(), caller)
+        }
+        "request.drop" => {
+            let p: RequestRef = params(p)?;
+            hub.drop_request(&p.id, caller)
+        }
         "loop.setup.get" => {
             let p: LoopSetupGet = required_params(p)?;
             hub.loop_setup_get(p, caller)
@@ -3365,37 +3589,26 @@ fn call(
             let p: AttentionListParams = params(p)?;
             Ok(Value::Array(hub.attention_list(p.all)))
         }
+        // A spoken approval's session, listening, confirm phrase, or cancel: the user's only,
+        // bound to the client (`hub::voice`).
+        "voice.session" => hub.voice_session(caller, &conn.voice_client(caller)),
+        "voice.listen" => hub.voice_listen(params(p)?, caller, &conn.voice_client(caller)),
+        "voice.confirm" => hub.voice_confirm(params(p)?, caller, &conn.voice_client(caller)),
+        "voice.cancel" => hub.voice_cancel(params(p)?, caller, &conn.voice_client(caller)),
+        "voice.session_end" => {
+            hub.voice_session_end(params(p)?, caller, &conn.voice_client(caller))
+        }
+        // Composed by the hub from its state; nothing recorded (`hub::briefing`).
+        "briefing" => hub.briefing(params(p)?),
         "attention.respond" => {
             let p: RespondParams = params(p)?;
-            let mut answer = match (p.answer, p.option_index) {
-                (Some(_), Some(_)) => {
-                    return Err(RpcError::new(
-                        codes::BAD_REQUEST,
-                        "give either answer or option_index, not both",
-                    ))
+            match p.with()? {
+                RespondWith::Option(i) => {
+                    hub.respond_option_relay(&p.attn_id, i, p.message, p.revision, caller)?
                 }
-                (None, Some(i)) => {
-                    return hub
-                        .respond_option_relay(&p.attn_id, i, p.message, p.revision, caller)?
-                        .into_json();
-                }
-                (Some(AnswerParam::Decision(d)), None) => Answer::new(d),
-                (Some(AnswerParam::Full(a)), None) => a,
-                (None, None) => {
-                    return Err(RpcError::new(
-                        codes::BAD_REQUEST,
-                        "answer or option_index is required",
-                    ))
-                }
-            };
-            if p.message.is_some() {
-                answer.message = p.message;
+                RespondWith::Answer(a) => hub.respond_relay(&p.attn_id, a, p.revision, caller)?,
             }
-            if answer.decision.is_empty() {
-                return Err(RpcError::new(codes::BAD_REQUEST, "answer is empty"));
-            }
-            hub.respond_relay(&p.attn_id, answer, p.revision, caller)?
-                .into_json()
+            .into_json()
         }
         "attention.dismiss" => {
             let p: DismissParams = params(p)?;
@@ -3445,10 +3658,23 @@ fn call(
                 hub.transcript_events(&p.thread, p.since_seq, p.turn, limit + 1)?;
             let (page, more) = page(&events, limit, |e| e)?;
             let next = page.last().map_or(since, |_| events[page.len() - 1].seq);
+            let phased_turns =
+                hub.transcript_phased_turns(&thread, &events[..page.len()], p.turn)?;
             Ok(
                 json!({ "thread": thread, "events": page, "since_seq": since,
-                "last_seq": next, "next": next, "turn": turn, "more": more }),
+                "last_seq": next, "next": next, "turn": turn, "more": more, "phased_turns": phased_turns }),
             )
+        }
+        "thread.first_final" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct FirstFinalParams {
+                thread: String,
+                turn: u64,
+                item: String,
+            }
+            let p: FirstFinalParams = required_params(p)?;
+            Ok(json!({ "seq": hub.thread_first_final(&p.thread, p.turn, &p.item)? }))
         }
         "control.read" => {
             let p: ControlParams = params(p)?;
@@ -3902,8 +4128,13 @@ mod tests {
             format!("device:{}", device.id),
             "{r}"
         );
+        // This hub process's session, the same in `hello` and `hub.info`.
+        let session = r["result"]["hub_session"].clone();
+        assert_eq!(session.as_str().map(str::len), Some(26), "{r}");
+        assert_eq!(session, hub.session());
         let r = call(2, "hub.info", Value::Null).await.unwrap();
         assert!(r["result"].is_object(), "{r}");
+        assert_eq!(r["result"]["hub_session"], session, "{r}");
         std::fs::write(&records, b"{\"devices\": [").unwrap();
         let r = call(3, "hub.info", Value::Null).await.unwrap();
         assert_eq!(r["error"]["code"], codes::INTERNAL, "{r}");

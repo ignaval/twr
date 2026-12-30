@@ -2046,6 +2046,8 @@ async fn reconcile(hub: &Arc<Inner>, conn: &mut Conn) {
     };
     tokio::spawn(async move {
         hub.reconcile_boxes(Some(&box_name)).await;
+        // A landing the lost connection, or a crash, left unrecorded (`hub::land`).
+        hub.reconcile_land_cards(&box_name).await;
     });
 }
 

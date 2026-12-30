@@ -900,6 +900,42 @@ mod tests {
         assert_eq!(v, original);
     }
 
+    /// Long lists of an ending come back from the log: the event as folded live and on replay
+    /// is the same.
+    #[test]
+    fn long_endings_come_back_whole() {
+        let store = MemoryBlobStore::new();
+        let lines = |what: &str| -> Vec<String> {
+            (0..12)
+                .map(|i| format!("{what} {i}: {}", "é".repeat(190)))
+                .collect()
+        };
+        let request = EventBody::RequestClosed(crate::request::RequestClosed {
+            id: "r1".into(),
+            changed: lines("changed"),
+            checked: lines("checked"),
+            open: lines("open"),
+            facts: vec![crate::request::RequestFact {
+                name: "api".into(),
+                open_risks: lines("risk"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let ended = EventBody::LoopEnded(crate::event::LoopEnded {
+            id: "l1".into(),
+            open_risks: lines("risk"),
+            ..Default::default()
+        });
+        for body in [request, ended] {
+            let capped = cap_body(&body, &store).unwrap();
+            assert_ne!(capped, body);
+            let mut v = serde_json::to_value(&capped).unwrap();
+            assert!(hydrate(&mut v["data"], &store).unwrap() >= 1);
+            assert_eq!(serde_json::from_value::<EventBody>(v).unwrap(), body);
+        }
+    }
+
     #[test]
     fn hydrate_leaves_runtime_pointers_alone() {
         let store = MemoryBlobStore::new();

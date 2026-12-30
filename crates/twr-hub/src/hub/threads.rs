@@ -288,6 +288,7 @@ impl Hub {
         bound: Option<&OrchCall>,
     ) -> Result<(Value, Option<(String, super::NewThreadLoop)>), RpcError> {
         let cfg = &self.inner.config;
+        req.runtime = req.runtime.take().map(|r| cfg.canonical_runtime(&r));
         let bound = match caller.is_orchestrator() {
             true => bound
                 .cloned()
@@ -352,6 +353,9 @@ impl Hub {
             self.thread_account(&req, caller, &spec, pins_project.as_deref(), &box_name)?;
         let runtime = spec.runtime.clone();
         let mode = self.thread_mode(&req, caller, &runtime)?;
+        if let Some(r) = &req.request {
+            self.inner.core().check_request(r, None)?;
+        }
         if let Some(l) = &req.loop_req {
             let name = req.name.as_deref().unwrap_or(&target.project);
             self.check_new_thread_loop(l, caller, name, &box_name, &runtime, &mode)?;
@@ -433,6 +437,11 @@ impl Hub {
                     None => Ok(()),
                 }
             });
+        // Its request filled up since it was checked: the thread would work on nothing tracked.
+        let refused = refused.and_then(|()| {
+            let full = req.request.as_ref().and_then(|r| core.request_full(r));
+            full.map_or(Ok(()), Err)
+        });
         if let Err(e) = refused {
             drop(core);
             workspace.discard(&self.inner, &box_name, &host, op.take());
@@ -469,6 +478,7 @@ impl Hub {
             );
         }
         let mut batch = Batch::default();
+        let named = name.clone();
         batch.push(
             &id,
             None,
@@ -497,6 +507,11 @@ impl Hub {
                 user_send: !caller.is_orchestrator(),
             });
         }
+        // (One that ended since it was checked links nothing: the thread is wanted all the same.)
+        let request = req.request.as_ref().and_then(|r| {
+            core.push_request(&mut batch, r, Some((&id, &named)), caller)
+                .ok()
+        });
         let created = core.append_batch(&self.inner, batch);
         if let Err(e) = created {
             drop(core);
@@ -519,6 +534,9 @@ impl Hub {
                 let sent = core.dispatch_queued(&self.inner, &id, *row);
                 out["send"] = serde_json::to_value(sent).map_err(internal)?;
             }
+        }
+        if let Some(r) = request {
+            out["request"] = json!(r);
         }
         if let Some(path) = found {
             tracing::info!(
@@ -1045,7 +1063,8 @@ impl Hub {
     }
 
     /// The permission mode of a new thread on `runtime`, in its canonical spelling: `mode`,
-    /// else `threads.default_mode`. The orchestrator may only use the default.
+    /// else `threads.default_mode`. The orchestrator may only use the default, or a mode that
+    /// lets the thread do strictly less without asking ([`twr_adapters::mode_narrows`]).
     fn thread_mode(
         &self,
         req: &NewThread,
@@ -1063,13 +1082,24 @@ impl Hub {
         };
         // The permission mode decides what a worker may do without asking the user: it is the
         // user's setting, never the orchestrator's (it could otherwise spawn threads that
-        // skip the relay rule).
-        if caller.is_orchestrator() && req_mode.as_ref().is_some_and(|m| m != default_mode) {
+        // skip the relay rule). One that only takes permissions away needs no confirmation;
+        // any other goes on the confirm card, for the thread once it exists (`set_mode`).
+        let narrower = |m: &str| {
+            twr_adapters::mode_narrows((runtime, default_mode), (runtime, m))
+                && !twr_adapters::mode_narrows((runtime, m), (runtime, default_mode))
+        };
+        if caller.is_orchestrator()
+            && req_mode
+                .as_deref()
+                .is_some_and(|m| m != default_mode && !narrower(m))
+        {
             return Err(rpc(
                 codes::BAD_REQUEST,
                 format!(
-                    "the thread's permission mode is the user's setting: the orchestrator's \
-                     threads use threads.default_mode ({default_mode:?}); omit mode"
+                    "the thread's permission mode is the user's setting: you can start one in \
+                     threads.default_mode ({default_mode:?}) or a mode that allows less. When \
+                     the user asked for another mode, start the thread without `mode` and call \
+                     set_mode on it in this same turn: the change goes on the user's confirm card"
                 ),
             ));
         }

@@ -361,7 +361,24 @@ fn method_status(method: &str, result: &Value) -> Option<String> {
             return Some(msg);
         }
         // `Delete` to a card a thread of which was deleted and restored since: nothing went.
+        // (A land card's answer says what did not land; what did is said by `thread.landed`.)
         "attention.respond" => {
+            let refused: Vec<String> = result["data"]["ext"]["twr"][twr_core::land::LANDED_KEY]
+                ["refused"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| {
+                    Some(format!(
+                        "{} did not land: {}",
+                        r["name"].as_str()?,
+                        r["why"].as_str()?
+                    ))
+                })
+                .collect();
+            if !refused.is_empty() {
+                return Some(refused.join("; "));
+            }
             let changed: Vec<&str> = result["data"]["ext"]["twr"]["changed"]
                 .as_array()
                 .into_iter()
@@ -407,6 +424,20 @@ fn method_status(method: &str, result: &Value) -> Option<String> {
             return Some(format!(
                 "the delete card for {names} is{already} waiting for you; nothing is deleted \
                  until you answer Delete on it"
+            ));
+        }
+        // Nothing is merged yet: the card waits for the user's answer.
+        "thread.land" => {
+            let already = match result["existing"].as_bool() {
+                Some(true) => " already",
+                _ => "",
+            };
+            return Some(format!(
+                "the land card for {} is{already} waiting for you; nothing lands until you \
+                 answer Land on it",
+                result["threads"][0]["name"]
+                    .as_str()
+                    .unwrap_or("the thread")
             ));
         }
         // A change of the orchestrator's access (a read says nothing here: the view does,
@@ -624,6 +655,7 @@ pub fn action_request(action: &Action) -> Option<(&'static str, Value)> {
         }
         Action::Stop { thread } => Some(("thread.stop", json!({"thread": thread}))),
         Action::Delete { threads } => Some(("thread.delete", json!({"threads": threads}))),
+        Action::Land { thread } => Some(("thread.land", json!({"threads": [thread]}))),
         Action::TrashList => Some(("trash.list", Value::Null)),
         Action::TrashChoose { items, all } => Some((
             "trash.empty",
@@ -1772,8 +1804,9 @@ pub trait Workspaces: Send + Sync {
     fn socket(&self, id: &str) -> anyhow::Result<PathBuf>;
     /// Makes sure workspace `id`'s hub answers, starting it when none runs; its socket.
     fn open(&self, id: &str) -> futures::future::BoxFuture<'static, anyhow::Result<PathBuf>>;
-    /// Creates workspace `name` (its id: a new workspace's id is its name).
-    fn create(&self, name: &str) -> anyhow::Result<()>;
+    /// Creates workspace `name`; its id (the name, else one made from it:
+    /// [`twr_core::workspaces::create`]).
+    fn create(&self, name: &str) -> anyhow::Result<String>;
     /// Them, with their names, in the tab strip's order; by default each named as its id, the
     /// first the default.
     fn list(&self) -> anyhow::Result<Vec<WsEntry>> {
@@ -2120,13 +2153,15 @@ fn spawn_removal(
 }
 
 /// Creates workspace `name` when asked, opens its hub and connects to it.
+/// Opens workspace `name` (an id; with `create`, the name to make it with): its id and a
+/// session on its hub.
 async fn open_workspace(
     ws: &dyn Workspaces,
     name: &str,
     create: bool,
     cancel: &Cancel,
-) -> anyhow::Result<Session> {
-    if create {
+) -> anyhow::Result<(String, Session)> {
+    let id = if create {
         // It waits for the registry's lock, which a removal may hold a moment (or while its
         // question waits), until the TUI quits ([`Shared::cancel`]).
         // (Only a multi-threaded runtime, the CLI's, can let a worker block.)
@@ -2135,17 +2170,20 @@ async fn open_workspace(
             tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(made)?,
             _ => made()?,
         }
-    }
-    let socket = ws.open(name).await?;
-    Session::connect(&socket, Some(name)).await
+    } else {
+        name.to_string()
+    };
+    let socket = ws.open(&id).await?;
+    let session = Session::connect(&socket, Some(&id)).await?;
+    Ok((id, session))
 }
 
-/// Creates workspace `name`; one made meanwhile (another terminal, or before the tabs knew)
-/// is fine: it is opened as it is.
-fn create_workspace(ws: &dyn Workspaces, name: &str) -> anyhow::Result<()> {
+/// Creates workspace `name`; its id. One made meanwhile with that id (another terminal, or
+/// before the tabs knew) is fine: it is opened as it is.
+fn create_workspace(ws: &dyn Workspaces, name: &str) -> anyhow::Result<String> {
     match ws.create(name) {
-        Ok(()) => Ok(()),
-        Err(_) if ws.names().is_ok_and(|n| n.iter().any(|w| w == name)) => Ok(()),
+        Ok(id) => Ok(id),
+        Err(_) if ws.names().is_ok_and(|n| n.iter().any(|w| w == name)) => Ok(name.to_string()),
         Err(e) => Err(e),
     }
 }
@@ -3490,7 +3528,7 @@ where
     // What deleting a workspace would do, for the workspace menu ([`Action::WsPlan`]).
     let (plan_tx, mut plan_rx) = mpsc::unbounded_channel::<(String, anyhow::Result<RemovalPlan>)>();
     // A workspace switched to, once its hub is connected ([`open_workspace`]).
-    type Opened = (String, u64, anyhow::Result<Session>);
+    type Opened = (String, u64, anyhow::Result<(String, Session)>);
     let (open_tx, mut open_rx) = mpsc::unbounded_channel::<Opened>();
     // What the last frame showed: another thread or screen repaints the whole terminal.
     let mut shown: Option<(Option<String>, app::Screen)> = None;
@@ -4280,7 +4318,7 @@ where
                     state.ws_planned(&id, plan, std::time::Instant::now());
                 }
                 Some((name, opened, r)) = open_rx.recv() => match r {
-                    Ok(next) => {
+                    Ok((name, next)) => {
                         // What the user saw of this workspace's waiting items: no alert for
                         // them once it is in the background.
                         if let Some(current) = &state.workspace {
@@ -5232,7 +5270,7 @@ mod tests {
             {
                 unreachable!()
             }
-            fn create(&self, name: &str) -> anyhow::Result<()> {
+            fn create(&self, name: &str) -> anyhow::Result<String> {
                 anyhow::bail!("workspace {name} already exists")
             }
         }
@@ -5457,7 +5495,7 @@ mod tests {
         ) -> futures::future::BoxFuture<'static, anyhow::Result<std::path::PathBuf>> {
             unreachable!("a poll never opens a hub")
         }
-        fn create(&self, _: &str) -> anyhow::Result<()> {
+        fn create(&self, _: &str) -> anyhow::Result<String> {
             unreachable!()
         }
     }

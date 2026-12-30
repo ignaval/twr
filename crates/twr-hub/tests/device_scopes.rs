@@ -418,6 +418,41 @@ async fn a_device_names_a_command_line_runtime_only_with_terminal() {
     hub.shutdown().await;
 }
 
+/// A device with operate chooses a workspace's first orchestrator (`orchestrator.use`
+/// `first`), never a switch: that is admin's, and `first` is refused once there is one.
+#[tokio::test]
+async fn a_device_with_operate_chooses_only_the_first_orchestrator() {
+    let env = Env::new();
+    let hub = env.hub().await;
+    let d = env.devices();
+    let first = || SwitchOptions {
+        first: true,
+        ..SwitchOptions::no_summary()
+    };
+    unauthorized(
+        hub.use_orchestrator("claude-code", None, SwitchOptions::no_summary(), &d.operate)
+            .await,
+        "admin",
+    );
+    assert!(hub.orchestrator_thread().is_none());
+    hub.use_orchestrator("claude-code", Some("haiku"), first(), &d.operate)
+        .await
+        .unwrap();
+    let chosen = hub.orchestrator_thread().unwrap();
+    let e = hub
+        .use_orchestrator("claude-code", None, first(), &d.operate)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::CONFLICT, "{e:?}");
+    unauthorized(
+        hub.use_orchestrator("claude-code", None, SwitchOptions::no_summary(), &d.operate)
+            .await,
+        "admin",
+    );
+    assert_eq!(hub.orchestrator_thread().unwrap(), chosen);
+    hub.shutdown().await;
+}
+
 /// A device moves a thread to another runtime, starts one in a mode that doesn't ask, or goes
 /// outside an account pin only with `admin`; a move between accounts and a restricted mode are
 /// operate's. The local user does all of it.
@@ -491,6 +526,92 @@ async fn moves_wide_modes_and_outside_pin_need_admin_on_a_device() {
     unauthorized(hub.set_mode(&web, "plan", &d.operate), "admin");
     hub.set_mode(&web, "plan", &d.admin).unwrap();
     hub.set_mode(&web, "auto", &tui()).unwrap();
+    hub.shutdown().await;
+}
+
+/// A device with `operate` (a phone or a desktop app on a remote hub) changes the
+/// orchestrator's model and effort in place, as the local user does, with the same checks:
+/// another runtime is a switch (`orchestrator.use`, admin's), refused here; a read-only device
+/// changes nothing.
+#[tokio::test]
+async fn a_device_with_operate_changes_the_orchestrators_model_and_effort() {
+    let mut env = Env::new();
+    let hub = env.hub().await;
+    let d = env.devices();
+    hub.say_to_orchestrator("hi", None, &tui()).unwrap();
+    let mut rt = env.orch().await;
+    let (_, t) = rt.next_turn().await;
+    let orch = hub.orchestrator_thread().unwrap();
+    rt.end_turn(t, "Hi.");
+    let mut sub = hub.subscribe_control(0);
+    until(&mut sub, |e| e.kind() == "turn.ended" && e.thread == orch).await;
+    let r = hub
+        .set_thread_model(
+            &orch,
+            ModelRequest {
+                model: Some("opus"),
+                effort: Some("high"),
+                ..Default::default()
+            },
+            &d.operate,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (&r["model"], &r["effort"]),
+        (&json!("opus"), &json!("high"))
+    );
+    let view = hub.thread_view(&orch).unwrap();
+    assert_eq!(
+        (view.model.as_deref(), view.effort.as_deref()),
+        (Some("opus"), Some("high"))
+    );
+    // The same checks as for the local user: Claude Code keeps a resumed session's model, so
+    // the runtime's default model is refused (a new session is `orchestrator use`).
+    let e = hub
+        .set_thread_model(
+            &orch,
+            ModelRequest {
+                model: Some("default"),
+                ..Default::default()
+            },
+            &d.operate,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, codes::BAD_REQUEST, "{e:?}");
+    hub.set_thread_model(
+        &orch,
+        ModelRequest {
+            effort: Some("low"),
+            ..Default::default()
+        },
+        &d.operate,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        hub.thread_view(&orch).unwrap().effort.as_deref(),
+        Some("low")
+    );
+    // Another runtime is a switch, never a change in place, for a device as for the user.
+    let e = hub
+        .set_thread_model(
+            &orch,
+            ModelRequest {
+                runtime: Some("codex"),
+                ..Default::default()
+            },
+            &d.operate,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        e.code == codes::BAD_REQUEST || e.code == codes::UNAUTHORIZED,
+        "{e:?}"
+    );
+    assert_eq!(hub.thread_view(&orch).unwrap().runtime, "claude-code");
+    drop(rt);
     hub.shutdown().await;
 }
 

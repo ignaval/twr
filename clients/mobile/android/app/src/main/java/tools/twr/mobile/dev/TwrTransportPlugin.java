@@ -305,6 +305,8 @@ public class TwrTransportPlugin extends Plugin {
             } catch(Exception error) { scanning.set(false);call.reject("Could not open the camera. Enter the address and code manually.","CAMERA_UNAVAILABLE",error); }
         });
     }
+    /** After Android restored a stopped app, {@code call} is Capacitor's restored call and the
+     * result reaches the web layer as {@code appRestoredResult} (mobile/src/main.tsx). */
     @ActivityCallback private void invitationScanned(PluginCall call, ActivityResult result) {
         scanning.set(false);if(call==null)return;
         IntentResult scanned=IntentIntegrator.parseActivityResult(IntentIntegrator.REQUEST_CODE,result.getResultCode(),result.getData());
@@ -364,6 +366,11 @@ public class TwrTransportPlugin extends Plugin {
         try(Response health=http.newCall(new Request.Builder().url(url+"/health").build()).execute()) {
             if(!health.isSuccessful()||health.body()==null)throw new Exception("Could not identify the hub");
             ensureNotPaired(new JSONObject(smallBody(health)).optString("gateway_id",""));
+        } catch(IOException error) {
+            // A pinned hub's own key (or any certificate the system doesn't trust): say so in
+            // words, not as the TLS stack's exception.
+            if(Failures.untrustedCertificate(error))throw new PairFailure(Failures.CERT_UNTRUSTED_TEXT,Failures.CERT_UNTRUSTED);
+            throw new PairFailure("Could not reach "+url+": "+Failures.reason(error,url),Failures.timedOut(error)?Failures.TIMEOUT:Failures.UNREACHABLE);
         }
         JSONObject record=postPair(http,url,call.getString("code",""),call.getString("name",""),"");
         // The mode is how it was paired: a field in the answer never makes this a pinned hub.

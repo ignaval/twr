@@ -49,6 +49,9 @@ export function cardOf(
   if (item.loop_setup === true) return "loop_setup";
   if (item.loop_stuck === true) return "loop_stuck";
   if (isOffline(item)) return "offline";
+  // `thread.land`'s card, whether or not the hub marks it a proposal.
+  if (item.thread === HUB_THREAD && item.options?.includes?.("Land"))
+    return "land";
   if (item.thread !== HUB_THREAD || item.proposal !== true) return undefined;
   return Array.isArray(item.options) && item.options.includes("Delete")
     ? "delete"

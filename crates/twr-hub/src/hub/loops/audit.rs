@@ -498,6 +498,7 @@ fn audit_prompt(
         ),
     };
     let values = vec![
+        ("timeout", prompts::review_timeout(prep.call.timeout)),
         ("name", rule.name.clone()),
         ("rule", prompts::one_line(&rule.rule)),
         ("where", prompts::one_line(&rule.r#where)),

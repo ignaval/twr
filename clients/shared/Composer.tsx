@@ -1,5 +1,7 @@
 // The message box under a conversation: the text, its `/` command and `@` thread
-// suggestions, the reply suggestion, uploads, voice and the send button. It owns the text
+// suggestions, the reply suggestion, uploads and the send button, and the voice dock's places
+// (VoiceDock.tsx renders into them: its state under the buttons, its tools beside Upload,
+// push to talk beside Send). It owns the text
 // as you type: the drafts live in a store outside React state (`Drafts`), and only this
 // component subscribes to the one on screen, so a keystroke re-renders the box, not the
 // whole app. App reads the drafts when it acts on them (sending, slash commands) and
@@ -8,6 +10,7 @@
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -17,7 +20,6 @@ import {
 } from "react";
 import { ArrowUp, ChevronDown, Paperclip, RotateCw } from "lucide-react";
 import {
-  appendDraft,
   isCommandDraft,
   isShellDraft,
   isSlashDraft,
@@ -26,12 +28,11 @@ import {
 import { unfinished, type UploadController } from "./uploads";
 import { ComposerAttachments, attachmentWait } from "./ComposerAttachments";
 import { takesSuggestion, type useAssistance } from "./assistance";
-import { VoiceControl } from "./VoiceControl";
 import { Spinner } from "./ui";
 import { SendAsLoop, useLoops } from "./LoopViews";
 import { startAccess } from "./loops";
 import { announce } from "./a11y";
-import type { DesktopAPI, Json, Thread } from "./types";
+import type { DesktopAPI, Thread } from "./types";
 
 /**
  * Makes the message field as tall as its text, wrapped lines included: at least its CSS
@@ -138,6 +139,26 @@ export class Drafts {
   };
 }
 
+/**
+ * Whether Enter in a message field sends: alone, on a computer, never while an input method
+ * composes (its Enter ends the composition; Safari says so only by `keyCode` 229). On a phone
+ * Enter is a new line and the Send button sends.
+ */
+export function sendsOnEnter(event: {
+  key: string;
+  shiftKey: boolean;
+  keyCode?: number;
+  nativeEvent?: { isComposing?: boolean };
+}) {
+  return (
+    event.key === "Enter" &&
+    !event.shiftKey &&
+    !event.nativeEvent?.isComposing &&
+    event.keyCode !== 229 &&
+    document.documentElement.dataset.mobile !== "true"
+  );
+}
+
 /** One destination's draft, re-rendering the caller when it changes. */
 export function useDraft(drafts: Drafts, key: string) {
   const read = () => drafts.get(key);
@@ -148,6 +169,18 @@ export function useDraft(drafts: Drafts, key: string) {
 export function useHasDraft(drafts: Drafts, key: string) {
   const read = () => !!drafts.get(key);
   return useSyncExternalStore(drafts.subscribe, read, read);
+}
+
+/** Where the voice dock (VoiceDock.tsx) puts itself in the message box: its state, notices
+ * and live region (a row of the box), its tools (in the header, after Upload) and push to
+ * talk (beside Send). */
+export interface ComposerVoiceSlots {
+  top: HTMLElement;
+  /** In the box's top line, between the destination and its status: the state row, which
+   * takes that line's free room instead of growing the box. */
+  status: HTMLElement;
+  tools: HTMLElement;
+  talk: HTMLElement;
 }
 
 /** Which suggestion list is dismissed or chosen in, kept while the box is unmounted
@@ -171,7 +204,6 @@ export function Composer({
   memory,
   input,
   hostApi,
-  rpc,
   operate,
   connected,
   journal,
@@ -191,12 +223,10 @@ export function Composer({
   submitSlash,
   sendAsLoop,
   uploads,
-  submitVoice,
-  voiceHint,
-  spokenLately,
   onDismissKeyboard,
   fail,
   modelPicker,
+  onVoiceSlots,
 }: {
   drafts: Drafts;
   /** The destination on screen: its draft is the box's text. */
@@ -204,7 +234,6 @@ export function Composer({
   memory: ComposerMemory;
   input: RefObject<HTMLTextAreaElement | null>;
   hostApi: DesktopAPI;
-  rpc: (method: string, params?: Json) => Promise<Json>;
   /** This device may send messages (its `operate` scope). */
   operate: boolean;
   connected: boolean;
@@ -230,15 +259,31 @@ export function Composer({
    * destination is a thread. `started` is called once the hub took the loop. */
   sendAsLoop?: (started: () => void) => void;
   uploads: UploadController;
-  submitVoice: (text: string) => Promise<Json>;
-  voiceHint: string[];
-  spokenLately: () => string[];
   onDismissKeyboard?: () => void;
   fail: (error: unknown) => void;
   /** The model and effort picker (`ModelPicker`), at the footer row's right. */
   modelPicker?: ReactNode;
+  /** The voice dock's places in the box, handed over once they are mounted (and `undefined`
+   * as they go): without it the box has none. */
+  onVoiceSlots?: (slots: ComposerVoiceSlots | undefined) => void;
 }) {
   const draft = useDraft(drafts, draftKey);
+  const voiceTop = useRef<HTMLDivElement>(null);
+  const voiceStatus = useRef<HTMLDivElement>(null);
+  const voiceTools = useRef<HTMLDivElement>(null);
+  const voiceTalk = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    if (!onVoiceSlots) return;
+    const [top, status, tools, talk] = [
+      voiceTop.current,
+      voiceStatus.current,
+      voiceTools.current,
+      voiceTalk.current,
+    ];
+    if (!top || !status || !tools || !talk) return;
+    onVoiceSlots({ top, status, tools, talk });
+    return () => onVoiceSlots(undefined);
+  }, [onVoiceSlots]);
   // The conversation's attached files: a message carries the uploaded ones (not a
   // command or a shell line), and waits while any is still on its way. They are keyed as
   // the draft is: the orchestrator's stay with it when its thread changes.
@@ -252,17 +297,20 @@ export function Composer({
       item.conversation === conversation &&
       item.workspace === workspace,
   );
+  const counts = useMemo(() => {
+    const names = new Map<string, number>();
+    for (const { name } of workers) names.set(name, (names.get(name) ?? 0) + 1);
+    return names;
+  }, [workers]);
+  const draftHint = (id: string) =>
+    id !== conversation && drafts.get(workspace + ":" + id) ? " · draft" : "";
   const carriesFiles = !isCommandDraft(draft);
   const filesWait = carriesFiles && attached.some(unfinished);
   const filesReady =
     carriesFiles && attached.some((item) => item.phase === "ready");
-  const [voiceStatusContainer, setVoiceStatusContainer] =
-    useState<HTMLDivElement | null>(null);
   const spokenDraft = useSyncExternalStore(drafts.subscribe, () =>
     drafts.isSpoken(draftKey),
   );
-  const voiceContext = useRef(draftKey);
-  voiceContext.current = draftKey;
   const [slashHidden, setSlashHidden] = useState(memory.slashHidden);
   const [mentionIndex, setMentionIndex] = useState(memory.mentionIndex);
   const [mentionHidden, setMentionHidden] = useState(memory.mentionHidden);
@@ -363,36 +411,90 @@ export function Composer({
           <span className="destination-chip">
             <span className="destination-dot" aria-hidden="true" />
             To:{" "}
-            <b>
-              {isShellDraft(draft)
-                ? "Shell · " +
-                  (destination
-                    ? target?.name
-                    : shellCwd || "workspace folder") +
-                  (draft.startsWith("!!") ? " · share result" : "")
-                : destination
-                  ? target?.name
-                  : "Orchestrator"}
-            </b>
+            {isShellDraft(draft) ? (
+              <b>
+                Shell ·{" "}
+                {destination ? target?.name : shellCwd || "workspace folder"}
+                {draft.startsWith("!!") ? " · share result" : ""}
+              </b>
+            ) : (
+              <select
+                aria-label="Message recipient"
+                value={destination || ""}
+                disabled={sending}
+                onChange={(e) => setDestination(e.target.value || undefined)}
+              >
+                <option value="">
+                  Orchestrator{draftHint("orchestrator")}
+                </option>
+                {destination && !workers.some((w) => w.id === destination) && (
+                  <option value={destination} disabled>
+                    {target?.name || destination}
+                  </option>
+                )}
+                {workers.map((worker) => (
+                  <option key={worker.id} value={worker.id}>
+                    {worker.name}
+                    {(counts.get(worker.name) ?? 0) > 1
+                      ? " · " + worker.id
+                      : ""}
+                    {draftHint(worker.id)}
+                  </option>
+                ))}
+              </select>
+            )}
           </span>
-
-          <span>
-            {!connected
-              ? "Disconnected"
-              : target
-                ? target.status_label || target.status
-                : "Choose an orchestrator"}
-          </span>
-          {onDismissKeyboard && (
-            <button
-              type="button"
-              className="keyboard-dismiss"
-              aria-label="Dismiss keyboard"
-              onClick={onDismissKeyboard}
-            >
-              <ChevronDown size={18} />
-            </button>
+          {onVoiceSlots && (
+            <div className="composer-voice-status" ref={voiceStatus} />
           )}
+          <div className="composer-utilities">
+            {hostApi.uploadFile && operate && (
+              <label
+                className="attachment-button"
+                title="Upload files to this thread"
+              >
+                <Paperclip size={18} />
+                <span className="sr-only">Upload files</span>
+                <input
+                  type="file"
+                  aria-label="Upload files"
+                  multiple
+                  disabled={!connected || !target || sending}
+                  onChange={(event) => {
+                    const files = Array.from(event.target.files || []);
+                    event.target.value = "";
+                    if (target) {
+                      try {
+                        uploads.add(files, target.id, workspace, conversation);
+                      } catch (error) {
+                        fail(error);
+                      }
+                    }
+                  }}
+                />
+              </label>
+            )}
+            {onVoiceSlots && (
+              <div className="composer-voice-tools" ref={voiceTools} />
+            )}
+            <span className="composer-state">
+              {!connected
+                ? "Disconnected"
+                : target
+                  ? target.status_label || target.status
+                  : "Choose an orchestrator"}
+            </span>
+            {onDismissKeyboard && (
+              <button
+                type="button"
+                className="keyboard-dismiss"
+                aria-label="Dismiss keyboard"
+                onClick={onDismissKeyboard}
+              >
+                <ChevronDown size={18} />
+              </button>
+            )}
+          </div>
         </div>
         <ComposerAttachments
           controller={uploads}
@@ -445,7 +547,7 @@ export function Composer({
                   : "Ask your orchestrator to build something…"
           }
           // The empty field's height; fitToText grows it with the text.
-          rows={document.documentElement.dataset.mobile === "true" ? 1 : 2}
+          rows={1}
           disabled={(!connected && !journal) || !operate}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -522,44 +624,13 @@ export function Composer({
               );
               return;
             }
-            if (
-              e.key === "Enter" &&
-              !e.shiftKey &&
-              document.documentElement.dataset.mobile !== "true" &&
-              !e.nativeEvent.isComposing
-            ) {
+            if (sendsOnEnter(e)) {
               e.preventDefault();
               submit();
             }
           }}
         />
         <div className="composer-bottom">
-          {hostApi.uploadFile && operate && (
-            <label
-              className="attachment-button"
-              title="Upload files to this thread"
-            >
-              <Paperclip size={18} />
-              <span className="sr-only">Upload files</span>
-              <input
-                type="file"
-                aria-label="Upload files"
-                multiple
-                disabled={!connected || !target || sending}
-                onChange={(event) => {
-                  const files = Array.from(event.target.files || []);
-                  event.target.value = "";
-                  if (target) {
-                    try {
-                      uploads.add(files, target.id, workspace, conversation);
-                    } catch (error) {
-                      fail(error);
-                    }
-                  }
-                }}
-              />
-            </label>
-          )}
           {/* The hints show while the box is empty (they describe what typing can do), and
               once it starts with `!`, what the shell prefixes do. */}
           <span id="twr-composer-hints">
@@ -582,44 +653,22 @@ export function Composer({
               </>
             ) : null}
           </span>
+          {/* Where a request on a phone takes the rows above (mobile.css): who the message
+              goes to, and that files go with it. */}
+          <span className="composer-compact">
+            To{" "}
+            <b>
+              {isShellDraft(draft)
+                ? "Shell"
+                : destination
+                  ? target?.name || destination
+                  : "Orchestrator"}
+            </b>
+            {attached.length > 0 &&
+              ` · ${attached.length} ${attached.length === 1 ? "file" : "files"}`}
+          </span>
           {modelPicker}
           <div className="composer-actions">
-            <VoiceControl
-              context={draftKey + ":" + target?.id}
-              host={hostApi}
-              statusContainer={voiceStatusContainer}
-              rpc={rpc}
-              connected={connected}
-              allowed={operate && Boolean(target)}
-              conversationAllowed={Boolean(orchestrator)}
-              submit={submitVoice}
-              draft={(text) => {
-                if (voiceContext.current !== draftKey) return;
-                onEdit();
-                drafts.dictate(draftKey, text);
-                const field = input.current;
-                field?.focus();
-                // React applies the controlled value before placing the caret.
-                requestAnimationFrame(() => {
-                  if (voiceContext.current !== draftKey || !field?.isConnected)
-                    return;
-                  field.setSelectionRange(
-                    field.value.length,
-                    field.value.length,
-                  );
-                });
-              }}
-              hint={voiceHint}
-              spoken={spokenLately}
-              edit={(text) => {
-                setDestination(undefined);
-                drafts.set(workspace + ":orchestrator", (old) =>
-                  appendDraft(old, text),
-                );
-                input.current?.focus();
-              }}
-              onError={fail}
-            />
             {sendAsLoop && target && !target.is_orchestrator && (
               <SendAsLoop
                 thread={target}
@@ -629,6 +678,7 @@ export function Composer({
                 onChange={setAsLoop}
               />
             )}
+            {onVoiceSlots && <span className="composer-talk" ref={voiceTalk} />}
             <button
               className={`send-button ${loopOn ? "as-loop" : ""}`}
               type="submit"
@@ -675,7 +725,7 @@ export function Composer({
             </button>
           </div>
         </div>
-        <div className="composer-voice-status" ref={setVoiceStatusContainer} />
+        {onVoiceSlots && <div className="composer-voice" ref={voiceTop} />}
         {mentions.length > 0 && !mentionHidden && (
           <div
             className="mentions"

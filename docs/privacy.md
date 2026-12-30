@@ -31,7 +31,7 @@ An attachment goes to the hub you are connected to and is stored where that hub'
 
 Voice mode uses the phone's own speech recognition (Apple's Speech framework, Android's `SpeechRecognizer`). Where the phone can recognize speech on the device, the audio does not leave it. Where it cannot, the platform sends the audio to Apple or to Google to recognize it, under their terms; the voice bar says which is in use before you speak. twr keeps no recording: the recognized text becomes a message to your hub.
 
-On the desktop, recognition runs on your machine with whisper.cpp or a program you name ([voice.md](voice.md)).
+On the desktop, recognition runs on your machine with whisper.cpp or a program you name ([voice.md](voice.md)). With whisper.cpp the audio stays on your machine: each recording reaches it through a private temporary file, or, when the model is kept loaded, over a connection within your machine (127.0.0.1); none is kept.
 
 ## Notifications
 

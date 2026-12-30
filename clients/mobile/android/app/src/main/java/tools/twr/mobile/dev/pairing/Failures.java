@@ -6,6 +6,8 @@ import java.net.NoRouteToHostException;
 import java.net.PortUnreachableException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.security.cert.CertPathValidatorException;
+import java.security.cert.CertificateException;
 import java.util.List;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -21,6 +23,25 @@ public final class Failures {
     public static final String TIMEOUT = "TIMEOUT";
     public static final String UNREACHABLE = "UNREACHABLE";
     public static final String BAD_CODE = "BAD_CODE";
+    /** Certificate mode: the hub's certificate isn't one the system trusts (shared/pair-form.ts). */
+    public static final String CERT_UNTRUSTED = "CERT_UNTRUSTED";
+    /** What {@link #CERT_UNTRUSTED} says; the web layer words it with the typed address. */
+    public static final String CERT_UNTRUSTED_TEXT = "This hub's certificate isn't one this phone trusts. A hub twr set up pairs by its key: type its address without https://, or scan its QR code.";
+
+    /**
+     * Whether an {@code https://} (certificate mode) request failed because the system doesn't
+     * trust the hub's certificate: no trust anchor (a twr gateway's own key, any self-signed or
+     * private-CA certificate), an expired one, or one for another name.
+     */
+    public static boolean untrustedCertificate(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof CertPathValidatorException || cause instanceof CertificateException || cause instanceof SSLPeerUnverifiedException) return true;
+            String message = cause.getMessage();
+            if (message != null && message.contains("Trust anchor for certification path not found")) return true;
+            if (cause.getCause() == cause) break;
+        }
+        return false;
+    }
 
     /** Whether the server presented a key other than the pin, anywhere in the cause chain. */
     public static boolean pinMismatch(Throwable error) {

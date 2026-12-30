@@ -188,6 +188,9 @@ export interface LastLoop {
   commit_problem?: string | null;
   /** It was a single pass. */
   once?: boolean;
+  /** The real defects it leaves unfixed, as short titles (`login() accepts unknown users
+   * (auth.py:12)`); absent from a hub from before them. */
+  open_risks?: string[];
 }
 /** One check of a loop's commit (`loop.get`'s `commit_checks`, twr-core `LoopCommitChecked`). */
 export interface CommitCheck {
@@ -442,7 +445,7 @@ export function settingsLine(got: SettingsGet | undefined): string {
 /**
  * What a loop started on, from `loop.get`'s `started`: the profile, the implementer, the
  * reviewer and whose settings they are, as the hub's line to the orchestrator says it
- * (`high · implementer claude-opus-5-5 high · reviewer codex gpt-6.1-sol (saved settings)`).
+ * (`high · implementer claude-opus-5-6 high · reviewer codex gpt-6.3-astra (saved settings)`).
  * Empty when `started` says nothing.
  */
 export function startedWords(
@@ -618,6 +621,38 @@ export function outcomeWords(outcome: string | null | undefined) {
   }
 }
 
+/** Most open risks a loop's ending lists (twr-core `MAX_OPEN_RISKS`). */
+const MAX_OPEN_RISKS = 20;
+/** Most open risks a line names; the rest are counted. */
+const RISKS_NAMED = 2;
+
+/** The titles in an `open_risks` value; none from a hub from before them. */
+export const openRisks = (value: Json): string[] =>
+  Array.isArray(value)
+    ? value.filter((r): r is string => typeof r === "string" && !!r)
+    : [];
+
+/** The open risks a loop leaves, in words, as the hub says them: `1 open risk: login()
+ * accepts unknown users (auth.py:12)`, `3 open risks: …; …; and 1 more`. Empty for none. */
+export function openRisksWords(value: Json): string {
+  const risks = openRisks(value);
+  if (!risks.length) return "";
+  const count =
+    risks.length === 1
+      ? "1 open risk"
+      : `${risks.length}${risks.length >= MAX_OPEN_RISKS ? " or more" : ""} open risks`;
+  const named = risks.slice(0, RISKS_NAMED);
+  if (risks.length > RISKS_NAMED)
+    named.push(`and ${risks.length - RISKS_NAMED} more`);
+  return `${count}: ${named.join("; ")}`;
+}
+
+/** How a loop ended with the open risks it leaves: never `clean` alone when it left any. */
+export const outcomeWithRisks = (
+  outcome: string | null | undefined,
+  risks: Json,
+) => [outcomeWords(outcome), openRisksWords(risks)].filter(Boolean).join(", ");
+
 /** The short form of a commit's sha. */
 export const shortSha = (sha: string) => String(sha || "").slice(0, 7);
 
@@ -666,6 +701,8 @@ export interface LoopReport {
   kind?: string | null;
   running: boolean;
   outcome?: string | null;
+  /** The real defects the loop leaves unfixed ({@link LastLoop.open_risks}). */
+  open_risks?: string[];
   /** Where the hub wrote it, on the hub's machine. */
   path?: string | null;
   written: boolean;
@@ -681,7 +718,7 @@ export interface LoopReport {
 /** The report's dialog: its title, the line under it, its text or why there is none. */
 export function reportView(r: LoopReport, name?: string) {
   const kind = kindWords(r.kind ?? undefined);
-  const how = r.running ? "running" : outcomeWords(r.outcome);
+  const how = r.running ? "running" : outcomeWithRisks(r.outcome, r.open_risks);
   const size =
     typeof r.bytes === "number" && r.bytes >= 0 ? sizeWords(r.bytes) : "";
   const text = typeof r.text === "string" ? r.text : undefined;
@@ -724,17 +761,19 @@ export const countedRounds = (rounds: { id: string }[] | undefined) =>
 /**
  * How a loop ended, in a line: `review loop clean after 6 rounds`; an implementation loop's
  * adds its commit, or that it was not committed: `implementation loop clean after 3 rounds ·
- * committed abc1234`. `rounds` when it is known.
+ * committed abc1234`. One that left open risks says them: `review loop clean after 6
+ * rounds, 1 open risk: …`. `rounds` when it is known.
  */
 export function endedWords(last: LastLoop, rounds?: number): string {
   const how = outcomeWords(last.outcome);
+  const risks = openRisksWords(last.open_risks);
   const commit = commitWords(last);
   return [
     `${kindWords(last.kind, last.once)}${how ? ` ${how}` : " ended"}${
       rounds && rounds > 0
         ? ` after ${rounds} round${rounds === 1 ? "" : "s"}`
         : ""
-    }`,
+    }${risks ? `, ${risks}` : ""}`,
     ...(commit ? [commit] : []),
   ].join(" · ");
 }
@@ -752,7 +791,8 @@ export function endedLately(thread: Thread | undefined): LastLoop | undefined {
 
 /**
  * The loops that ended since `known` (thread id → the id of its last loop, as last seen), as
- * the words a screen reader hears (`api's review loop ended: clean`; an implementation loop
+ * the words a screen reader hears (`api's review loop ended: clean`, with the open risks it
+ * leaves; an implementation loop
  * adds its commit: `…: clean; committed abc1234`, `not committed: …`, or both), and the new
  * `known`.
  * A thread seen for the first time is known, not news.
@@ -769,7 +809,7 @@ export function endedLoops(
     next.set(t.id, id);
     if (!known || !known.has(t.id) || !id || known.get(t.id) === id) continue;
     const kind = kindWords(last!.kind, last!.once);
-    const how = outcomeWords(last!.outcome);
+    const how = outcomeWithRisks(last!.outcome, last!.open_risks);
     const commit = commitWords(last!);
     said.push(
       `${t.name}'s ${kind} ended${how ? `: ${how}` : ""}${commit ? `; ${commit}` : ""}`,

@@ -1422,6 +1422,12 @@ pub enum Action {
         /// Thread ids, in the order given, without duplicates.
         threads: Vec<String>,
     },
+    /// Ask to land a thread's branch on its base (`thread.land`, `/land`): the hub raises a
+    /// land card that only the user answers; nothing is merged before.
+    Land {
+        /// The thread's id.
+        thread: String,
+    },
     /// Show the trash (`trash.list`, `/trash`): its result opens the trash overlay
     /// ([`AppState::apply_result`]).
     TrashList,
@@ -1891,6 +1897,7 @@ impl Transcript {
                     *withdrawn = true;
                 }
             }
+            EventBody::AgentText(p) if p.is_final && p.text.is_empty() => self.close_text(),
             EventBody::AgentText(p) => {
                 let capped = p
                     .extra
@@ -2121,7 +2128,7 @@ impl Transcript {
                 // An item's update, or the acknowledgment of a message of the user's, is never
                 // routine.
                 let routine = (attn_id.is_none() && p.user_message.is_none())
-                    .then(|| crate::summary::Routine::of(&p.ext, &p.text))
+                    .then(|| crate::summary::Routine::folded(&p.ext, &p.text))
                     .flatten();
                 self.push(Entry::HubUpdate {
                     text: p.text.clone(),
@@ -2505,12 +2512,17 @@ pub fn twr_action(tool: &str, ext: Option<&JsonMap>, summary: &str) -> Option<(S
 }
 
 /// Whether twr action `action` is about one thread (whose name its input or result gives):
-/// every one but those about all threads, several (`delete_thread`: its result's
-/// `thread_name` is only the first of them) or a project.
+/// every one but those about all threads, several (`delete_thread`, `land_thread`: the first's
+/// `thread_name` is only one of them) or a project.
 fn about_one_thread(action: &str) -> bool {
     !matches!(
         action,
-        "list_threads" | "subscribe_control" | "read_context" | "set_context" | "delete_thread"
+        "list_threads"
+            | "subscribe_control"
+            | "read_context"
+            | "set_context"
+            | "delete_thread"
+            | "land_thread"
     )
 }
 
@@ -3747,6 +3759,19 @@ impl AppState {
             | EventBody::ThreadStopped(_)
             | EventBody::ThreadCrashed(_) => self.queue_changed(&ev.thread),
             EventBody::ThreadDeleted(p) => self.forget_thread(&ev.thread, p),
+            EventBody::ThreadLanded(p) if self.catch_up.is_none() => {
+                let name = self
+                    .registry
+                    .get(&ev.thread)
+                    .map_or(ev.thread.as_str(), |t| t.name.as_str());
+                self.view.status = Some(twr_core::land::landed_line(
+                    name,
+                    &p.base,
+                    &p.commit,
+                    p.commit_count,
+                    p.files,
+                ));
+            }
             EventBody::RunnerConnected(p) => self.apply_runner(true, p),
             EventBody::RunnerDisconnected(p) => self.apply_runner(false, p),
             EventBody::ThreadRenamed(p) if self.catch_up.is_none() => {
@@ -3992,7 +4017,7 @@ impl AppState {
         }
         let answer = match &ev.body {
             EventBody::TurnStarted(_) | EventBody::TurnEnded(_) => true,
-            EventBody::AgentText(p) => p.is_final,
+            EventBody::AgentText(p) => p.is_final && !p.text.is_empty(),
             _ => false,
         };
         if answer && self.orchestrator().is_some_and(|o| o.id == ev.thread) {
@@ -5908,6 +5933,20 @@ impl AppState {
                 self.view.status =
                     Some(format!("delete {}: waiting for the hub", names.join(", ")));
                 return (vec![Action::Delete { threads }], true);
+            }
+            Slash::Land(q) => {
+                let t = match self.thread_arg(q.as_deref()) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.view.status = Some(e);
+                        return (Vec::new(), false);
+                    }
+                };
+                let (thread, name) = (t.id.clone(), t.name.clone());
+                // The land card shows with the main conversation, never in a dive.
+                self.back();
+                self.view.status = Some(format!("land {name}: checking its branch"));
+                return (vec![Action::Land { thread }], true);
             }
             Slash::Trash(TrashCmd::List) => {
                 self.view.status = Some("trash: waiting for the hub".into());
@@ -13564,6 +13603,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn transcript_keeps_streamed_text_without_rendering_an_empty_final() {
+        let mut script = ThreadScript::new("t1");
+        let mut transcript = Transcript::new("t1");
+        transcript.apply(&script.turn_started("hello"));
+        let empty = script.text("");
+        transcript.apply(&empty);
+        assert!(!transcript
+            .entries
+            .iter()
+            .any(|e| matches!(e, Entry::Text { .. })));
+        transcript.apply(&script.event(EventBody::AgentText(AgentText {
+            text: "Checking.".into(),
+            delta: true,
+            ..Default::default()
+        })));
+        transcript.apply(&script.text(""));
+        assert!(matches!(
+            transcript.entries.last(),
+            Some(Entry::Text { text, open: false, final_seq: None, .. }) if text == "Checking."
+        ));
+    }
+
+    #[test]
     fn transcript_coalesces_deltas_and_tools() {
         let mut s = ThreadScript::new("t1");
         let mut tr = Transcript::new("t1");
@@ -20006,6 +20068,45 @@ pub(crate) mod tests {
                 revision: rev,
                 decision: "Delete".into(),
             }]
+        );
+    }
+
+    /// `/land` asks for the thread named, else the selected one; what landed is said, and its
+    /// card says so while its branch has nothing more.
+    #[test]
+    fn slash_land_asks_for_a_thread_and_says_what_landed() {
+        let mut st = with_orch();
+        st.dive("t-beta");
+        let want = Action::Land {
+            thread: "t-alpha".into(),
+        };
+        assert_eq!(
+            type_line(&mut st, "/land alpha"),
+            std::slice::from_ref(&want)
+        );
+        assert_eq!(
+            st.view.dive, None,
+            "the card shows in the main conversation"
+        );
+        assert_eq!(
+            lib_request(&want),
+            ("thread.land", serde_json::json!({"threads": ["t-alpha"]}))
+        );
+        assert!(type_line(&mut st, "/land nope").is_empty());
+        let mut a = ThreadScript::new("t-alpha");
+        a.at(1_000);
+        let ev = a.event(EventBody::ThreadLanded(twr_core::event::ThreadLanded {
+            branch: "twr/alpha".into(),
+            base: "main".into(),
+            commit: "1a2b3c4d".into(),
+            commit_count: 2,
+            files: 1,
+            ..Default::default()
+        }));
+        control(&mut st, &[ev]);
+        assert_eq!(
+            st.view.status.as_deref(),
+            Some("alpha landed on main: 2 commits, 1 file (1a2b3c4)")
         );
     }
 

@@ -22,7 +22,11 @@ import { terminalUIQA } from "./terminal-ui-qa.mjs";
 import { captureMobileUI } from "./ui-captures.mjs";
 import { multiHubQA } from "./multi-hub-qa.mjs";
 import { systemPickerQA } from "./system-picker-qa.mjs";
-import { shellAction } from "./native-actions.mjs";
+import {
+  closeHeaderActions,
+  headerAction,
+  shellAction,
+} from "./native-actions.mjs";
 import {
   adbTap,
   loopFixture,
@@ -77,7 +81,7 @@ const token = join(fixture, "test-user-token");
 writeFileSync(token, randomUUID(), { mode: 0o600 });
 writeFileSync(
   join(fixture, "config.toml"),
-  `default_runtime = "fake"\n[projects.demo]\nrepo = ${JSON.stringify(repo)}\n[projects.plain]\nrepo = ${JSON.stringify(plain)}\n[orchestrator]\nruntime = "fake"\nautostart = false\n[tui]\nsuggest = false\nsummaries = false\n`,
+  `default_runtime = "fake"\n[projects.demo]\nrepo = ${JSON.stringify(repo)}\n[projects.plain]\nrepo = ${JSON.stringify(plain)}\n[orchestrator]\nruntime = "fake"\nautostart = false\naccess = "limited"\n[loops]\nreviewer = "codex/gpt-6.3-astra"\n[tui]\nsuggest = false\nsummaries = false\n`,
   { mode: 0o600 },
 );
 // A fake reviewer and loop templates, for the review-loop QA (loop-qa.mjs).
@@ -99,6 +103,45 @@ let device;
 let devices = [];
 let page;
 let hubPid;
+/**
+ * Where a phone's tab bar went (docs/mobile.md: a phone has one screen). The ⋯ opens the
+ * sidebar as a sheet with the header menu's actions at its top: `"Thread grid"`, `"Needs
+ * you"` (these toggle: one already shown only closes the sheet), `"Settings"` (its footer)
+ * or `"Chat"` (the current workspace's Orchestrator, Needs you closed). Returns false
+ * where there is no ⋯ sheet (a tablet keeps the sidebar and the header menu).
+ */
+async function phoneGo(target) {
+  const more = page.locator(".topbar-more");
+  if (!(await more.isVisible())) return false;
+  await more.click();
+  const sheet = page.locator("#twr-sidebar");
+  if (target === "Chat") {
+    await sheet
+      .locator(".workspace-entry.current .workspace-orchestrator")
+      .click();
+    const badge = page.locator('.topbar-badge[aria-pressed="true"]');
+    if (await badge.isVisible()) await badge.click();
+  } else if (target === "Settings") {
+    await sheet.getByRole("button", { name: "Settings", exact: true }).click();
+  } else if (target) {
+    const action = sheet.locator(".sidebar-action").filter({ hasText: target });
+    if ((await action.getAttribute("aria-pressed")) === "true")
+      await page
+        .getByRole("button", { name: "Hide sidebar", exact: true })
+        .click();
+    else await action.click();
+  }
+  return true;
+}
+/** A phone's ⌨ Type, where voice gives it the Talk row: the message box shows, as this
+ * device's choice from then on. */
+async function phoneTyping() {
+  const type = page.locator(".phone-voice").getByRole("button", {
+    name: "Type a message",
+    exact: true,
+  });
+  if (await type.isVisible()) await type.click();
+}
 let hubPaused = false;
 const port = 47321;
 const gatewayPort = 47325;
@@ -344,11 +387,8 @@ async function dismissKeyboard() {
 async function orchestratorAccessQA() {
   const config = () => readFileSync(join(fixture, "config.toml"), "utf8");
   const hubAccess = async () => (await ownerCall("orchestrator.show")).access;
-  await page
-    .locator(".mobile-tabs")
-    .getByRole("button", { name: "More", exact: true })
-    .click();
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  if (!(await phoneGo("Settings")))
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("tab", { name: "Agents", exact: true }).click();
   const group = page.getByRole("group", { name: "Orchestrator access" });
   await group.scrollIntoViewIfNeeded();
@@ -378,10 +418,7 @@ async function orchestratorAccessQA() {
   await expect(limited).toHaveAttribute("aria-pressed", "true");
   assert.equal(await hubAccess(), "limited");
   assert.match(config(), /^access = "limited"$/m);
-  await page
-    .locator(".mobile-tabs")
-    .getByRole("button", { name: "Chat", exact: true })
-    .click();
+  await phoneGo("Chat");
   console.log(
     "PASS: Settings › Orchestrator changes the access level live on the hub and in config.toml, and Full asks first",
   );
@@ -417,7 +454,7 @@ try {
     assert(gateway.exitCode === null, stderr);
     await new Promise((r) => setTimeout(r, 200));
   }
-  const code = stdout.match(/Pairing code[^:]+: (\w+)/)?.[1];
+  const code = stdout.match(/Pairing code[^:]+: ([\w-]+)/)?.[1];
   assert(code, "Gateway should provide a one-use pairing code: " + stderr);
   const forwardSocket = (socket, initial) => {
     const upstream = connectTCP(gatewayPort, "127.0.0.1");
@@ -561,15 +598,28 @@ try {
     }),
   );
   await dismissKeyboard();
-  const threadsTab = page
-    .locator(".mobile-tabs")
-    .getByRole("button", { name: "Threads", exact: true });
-  if (await threadsTab.isVisible()) await threadsTab.click();
-  else
-    await page
-      .locator(".primary-nav")
-      .getByRole("button", { name: /^Thread grid/ })
-      .click();
+  // A phone starts on its Talk row (voice is its default input): ⌨ Type shows the message
+  // box, and the device keeps that choice for the rest of the run.
+  if (await page.locator(".phone-voice [data-voice-talk]").isVisible()) {
+    await expect(page.locator(".composer")).toBeHidden();
+    await phoneTyping();
+    await expect(page.locator(".composer textarea")).toBeVisible();
+    // Typing, the voice dock is in the message box: push to talk beside Send, and the way
+    // back to the Talk row among its tools.
+    await expect(
+      page.locator(".composer .composer-actions [data-voice-push]"),
+    ).toBeVisible();
+    await expect(
+      page.locator(".composer .composer-voice-tools .phone-voice-back"),
+    ).toBeVisible();
+    assert.equal(
+      await page.evaluate(() => localStorage.getItem("twr.phone.input")),
+      "type",
+    );
+    console.log("PASS: a phone's Talk row, and ⌨ Type shows the message box");
+  }
+  // A tablet: Ctrl G (the thread grid's own toggle).
+  if (!(await phoneGo("Thread grid"))) await page.keyboard.press("Control+g");
   await page
     .locator(".thread-grid .thread-card")
     .filter({ hasText: "android-worker" })
@@ -605,10 +655,13 @@ try {
     viewport: visualViewport.height,
     composer: document.querySelector(".composer").getBoundingClientRect()
       .bottom,
-    tabs: getComputedStyle(document.querySelector(".mobile-tabs")).display,
+    // The keyboard up: a phone's Talk row is put away, as the tab bar was.
+    voice: document.querySelector(".phone-voice")
+      ? getComputedStyle(document.querySelector(".phone-voice")).display
+      : "none",
   }));
   assert(
-    dock.composer <= dock.viewport + 1 && dock.tabs === "none",
+    dock.composer <= dock.viewport + 1 && dock.voice === "none",
     JSON.stringify(dock),
   );
   const placeholderFits = await page
@@ -684,7 +737,7 @@ try {
     })(),
   );
   console.log(
-    "PASS: keyboard hides tabs and composer docks above native IME without an empty band",
+    "PASS: keyboard hides the Talk row and composer docks above native IME without an empty band",
     dock,
   );
   await page.getByRole("button", { name: "Send message", exact: true }).click();
@@ -708,20 +761,31 @@ try {
     mimeType: "text/plain",
     buffer: Buffer.from("ANDROID_FILE_UPLOAD_OK"),
   });
-  await expect
-    .poll(() => input.inputValue(), { timeout: 20000 })
-    .toContain(".twr-uploads/");
-  const uploaded = (await input.inputValue()).trim().split("\n").at(-1);
-  assert.equal(readFileSync(uploaded, "utf8"), "ANDROID_FILE_UPLOAD_OK");
+  // The file is a chip on the message box, never its path in the draft.
+  const chip = page
+    .locator(".composer .attachment-chip")
+    .filter({ hasText: "qa-attachment.txt" });
+  await expect(chip).toHaveAttribute("data-phase", "ready", { timeout: 20000 });
+  assert.equal(await input.inputValue(), "");
   const thread = await page.evaluate(() =>
     window.twr.rpc("thread.get", { thread: "android-worker" }),
+  );
+  const uploads = join(thread.worktree, ".twr-uploads");
+  const uploaded = readdirSync(uploads, { recursive: true })
+    .map(String)
+    .filter((path) => path.endsWith("qa-attachment.txt"));
+  assert.equal(uploaded.length, 1);
+  assert.equal(
+    readFileSync(join(uploads, uploaded[0]), "utf8"),
+    "ANDROID_FILE_UPLOAD_OK",
   );
   assert(
     !execFileSync("git", ["-C", thread.worktree, "status", "--porcelain"], {
       encoding: "utf8",
     }).includes(".twr-uploads"),
   );
-  await input.fill("");
+  await chip.locator(".attachment-remove").click();
+  await expect(chip).toHaveCount(0);
   console.log(
     "PASS: native file picker upload, checksum, working-directory placement and git exclusion",
   );
@@ -853,12 +917,12 @@ try {
                   'button[aria-label="Send message"]',
                 ),
                 send = button.getBoundingClientRect(),
-                tabs = document.querySelector(".mobile-tabs");
+                voice = document.querySelector(".phone-voice");
               const limit = Math.min(
                 innerHeight,
                 viewport?.height || innerHeight,
-                tabs?.getClientRects().length
-                  ? tabs.getBoundingClientRect().top
+                voice?.getClientRects().length
+                  ? voice.getBoundingClientRect().top
                   : Infinity,
               );
               const hit = document.elementFromPoint(
@@ -892,7 +956,7 @@ try {
                 },
                 root: root.toJSON(),
                 send: send.toJSON(),
-                tabs: tabs?.getBoundingClientRect().toJSON(),
+                voice: voice?.getBoundingClientRect().toJSON(),
                 limit,
                 hit: hit
                   ? { tag: hit.tagName, aria: hit.getAttribute("aria-label") }
@@ -944,15 +1008,8 @@ try {
     assert.equal(await input.inputValue(), "FOLD_TRANSITION_DRAFT");
     await assertFoldComposer("book");
     const foldDialog = async (orientation) => {
-      const newThread = page.locator(".topbar-new-thread");
-      if (await newThread.isVisible()) await newThread.click();
-      else {
-        await page.locator(".conversation-menu > summary").click();
-        await page
-          .locator(".conversation-menu")
-          .getByRole("button", { name: "New thread", exact: true })
-          .click();
-      }
+      // New thread is in the header's ⋯ (a menu here, a sheet on a phone).
+      await (await headerAction(page, "New thread")).click();
       const dialog = page.getByRole("dialog", {
         name: "New thread",
         exact: true,
@@ -1057,26 +1114,17 @@ try {
     );
     await assertFoldComposer("tabletop");
     await foldDialog("horizontal");
-    await page.evaluate(() => {
-      const chat = [
-        ...document.querySelectorAll(
-          ".mobile-tabs button,.workspace-entry.current .workspace-orchestrator",
-        ),
-      ].find(
-        (e) =>
-          e.getClientRects().length &&
-          (e.textContent === "Chat" || e.textContent.includes("Orchestrator")),
-      );
-      chat?.click();
-    });
+    if (!(await phoneGo("Chat")))
+      await page.evaluate(() => {
+        const chat = [
+          ...document.querySelectorAll(
+            ".workspace-entry.current .workspace-orchestrator",
+          ),
+        ].find((e) => e.getClientRects().length);
+        chat?.click();
+      });
     await page.locator(".composer textarea").waitFor();
-    const shellButton = page.getByRole("button", {
-      name: "Open shell",
-      exact: true,
-    });
-    if (!(await shellButton.isVisible()))
-      await page.locator(".conversation-menu summary").click();
-    await shellButton.click();
+    await (await shellAction(page)).click();
     await page
       .locator(".terminal-session")
       .filter({ visible: true })
@@ -1205,21 +1253,13 @@ try {
     }),
   );
   await dismissKeyboard();
-  const needsTab = page
-    .locator(".mobile-tabs")
-    .getByRole("button", { name: /Needs you/ });
-  if (await needsTab.isVisible()) await needsTab.click();
-  else {
-    const show = page.getByRole("button", {
-      name: "Show sidebar",
-      exact: true,
-    });
-    if (await show.isVisible()) await show.click();
+  // A phone: the header's Needs you badge; a tablet: the attention dock, expanded.
+  const needsBadge = page.locator(".topbar-badge");
+  if (await needsBadge.isVisible()) await needsBadge.click();
+  else
     await page
-      .locator(".primary-nav")
-      .getByRole("button", { name: /Needs you/ })
+      .getByRole("button", { name: "Show all requests", exact: true })
       .click();
-  }
   const question = page
     .locator(".attention-card")
     .filter({ hasText: "Continue Android QA?" });
@@ -1237,11 +1277,16 @@ try {
   console.log(
     "PASS: mobile attention response and complete shared CLI catalog",
   );
-  const chatTab = page
-    .locator(".mobile-tabs")
-    .getByRole("button", { name: "Chat", exact: true });
-  if (await chatTab.isVisible()) await chatTab.click();
-  else {
+  if (await phoneGo()) {
+    // The ⋯ sheet lists the workspace's threads too.
+    await page
+      .locator("#twr-sidebar .thread-list .thread-card")
+      .filter({ hasText: "android-worker" })
+      .click();
+    await page
+      .getByRole("button", { name: "Talk to this thread", exact: true })
+      .click();
+  } else {
     const show = page.getByRole("button", {
       name: "Show sidebar",
       exact: true,
@@ -1544,9 +1589,9 @@ try {
     await page
       .getByRole("button", { name: "Test notification", exact: true })
       .click();
-    await expect(page.getByRole("status")).toContainText(
-      "Local notification sent.",
-    );
+    await expect(
+      page.getByRole("status").filter({ hasText: "Local notification sent." }),
+    ).toBeVisible();
     await expect
       .poll(() =>
         page.evaluate(async () => {
@@ -1587,9 +1632,13 @@ try {
       "Native notification must be visible in Android's system shade",
     );
     await expect(page.getByRole("dialog")).toHaveCount(0);
+    // Needs you open: the ⋯ sheet's Needs you shows pressed (the header's badge only
+    // while something waits).
     await expect(
-      page.locator(".mobile-tabs").getByRole("button", { name: /Needs you/ }),
-    ).toHaveAttribute("aria-current", "page");
+      page
+        .locator("#twr-sidebar .sidebar-action")
+        .filter({ hasText: "Needs you" }),
+    ).toHaveAttribute("aria-pressed", "true");
     console.log(
       "PASS: real Android system notification delivery and tap routing to Needs you",
     );
@@ -1762,9 +1811,9 @@ try {
             'button[aria-label="Send message"]',
           ),
           box = button.getBoundingClientRect();
-        const tabs = document.querySelector(".mobile-tabs"),
-          limit = tabs.getClientRects().length
-            ? tabs.getBoundingClientRect().top
+        const voice = document.querySelector(".phone-voice"),
+          limit = voice?.getClientRects().length
+            ? voice.getBoundingClientRect().top
             : 250;
         const upload = document.querySelector(".attachment-button"),
           uploadBox = upload.getBoundingClientRect();
@@ -1851,7 +1900,7 @@ try {
       ["--pair", "--pair-only", "--binary-dir", bin],
       { env, encoding: "utf8" },
     );
-    const limitedCode = pairOutput.match(/Pairing code[^:]+: (\w+)/)?.[1];
+    const limitedCode = pairOutput.match(/Pairing code[^:]+: ([\w-]+)/)?.[1];
     assert(limitedCode);
     const duplicate = await page.evaluate(
       async ({ port, code }) => {
@@ -1902,13 +1951,11 @@ try {
     await page
       .getByRole("button", { name: "Pair and connect", exact: true })
       .click();
+    // Paired: the app's own header is what the next step looks in.
+    await expect(page.locator(".topbar")).toBeVisible({ timeout: 30000 });
     await expect(await shellAction(page)).toBeDisabled();
-    const overflow = page.locator(".conversation-menu[open] summary");
-    if (await overflow.isVisible()) await overflow.click();
-    await page
-      .locator(".mobile-tabs")
-      .getByRole("button", { name: "More", exact: true })
-      .click();
+    await closeHeaderActions(page);
+    await phoneGo();
     await expect(
       page.getByRole("button", { name: "Machines & accounts", exact: true }),
     ).toHaveCount(0);
@@ -2039,6 +2086,9 @@ try {
       }
     if (!surfacesOnly)
       console.log("PASS: review loops on a read-only Android device");
+    // The loops' last look leaves a thread's peek open, over a page that answers nothing.
+    const peekClose = page.locator("#twr-inspector [data-drawer-close]");
+    if (await peekClose.isVisible()) await peekClose.click();
     const stopped = new Promise((resolve) => fixtureHub.once("exit", resolve));
     fixtureHub.kill("SIGTERM");
     await stopped;

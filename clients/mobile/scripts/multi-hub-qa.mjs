@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "@playwright/test";
 import assert from "node:assert/strict";
+import { closeHeaderActions, headerAction } from "./native-actions.mjs";
 export async function multiHubQA({
   page,
   fixture,
@@ -94,7 +95,7 @@ export async function multiHubQA({
       assert.equal(gateway.exitCode, null, err);
       await new Promise((r) => setTimeout(r, 100));
     }
-    const code = out.match(/Pairing code[^:]+: (\w+)/)?.[1];
+    const code = out.match(/Pairing code[^:]+: ([\w-]+)/)?.[1];
     assert(code, err);
     adbRun(["reverse", "tcp:47323", "tcp:47323"]);
     await page.evaluate(() => {
@@ -147,9 +148,11 @@ export async function multiHubQA({
       }
     });
     assert.match(late, /closed/);
+    // The phone's ⋯ sheet, its Thread grid (docs/mobile.md: no tab bar).
+    await page.locator(".topbar-more").click();
     await page
-      .locator(".mobile-tabs")
-      .getByRole("button", { name: "Threads", exact: true })
+      .locator("#twr-sidebar .sidebar-action")
+      .filter({ hasText: "Thread grid" })
       .click();
     await expect(
       page
@@ -171,12 +174,8 @@ export async function multiHubQA({
     });
     for (let i = 0; i < 100 && !existsSync(join(home, "ws", "work.sock")); i++)
       await new Promise((r) => setTimeout(r, 100));
-    // The sidebar lists every workspace, re-read every 15 s while it shows.
-    const showSidebar = page.getByRole("button", {
-      name: "Show sidebar",
-      exact: true,
-    });
-    if (await showSidebar.isVisible()) await showSidebar.click();
+    // The sidebar lists every workspace, re-read every 15 s while it shows: ⋯ opens it.
+    await page.locator(".topbar-more").click();
     const work = page.locator('.workspace-entry[data-workspace="work"]');
     await expect(work).toHaveCount(1, { timeout: 40000 });
     await work.locator(".workspace-orchestrator").click();
@@ -208,12 +207,18 @@ export async function multiHubQA({
     await expect(
       page.getByRole("button", { name: /^Remote hub settings:/ }),
     ).toHaveText("QA workstation", { timeout: 30000 });
+    // Needs you open: the ⋯ sheet's Needs you shows pressed (the header's badge only
+    // while something waits).
     await expect(
-      page.locator(".mobile-tabs").getByRole("button", { name: /Needs you/ }),
-    ).toHaveAttribute("aria-current", "page", { timeout: 30000 });
+      page
+        .locator("#twr-sidebar .sidebar-action")
+        .filter({ hasText: "Needs you" }),
+    ).toHaveAttribute("aria-pressed", "true", { timeout: 30000 });
+    // The phone's ⋯ sheet, its Thread grid (docs/mobile.md: no tab bar).
+    await page.locator(".topbar-more").click();
     await page
-      .locator(".mobile-tabs")
-      .getByRole("button", { name: "Threads", exact: true })
+      .locator("#twr-sidebar .sidebar-action")
+      .filter({ hasText: "Thread grid" })
       .click();
     await expect(
       page
@@ -229,7 +234,7 @@ export async function multiHubQA({
     await expect(
       page.getByRole("button", { name: /^Remote hub settings:/ }),
     ).toHaveText("Second hub QA", { timeout: 30000 });
-    await expect(page.locator(".workspace-breadcrumb")).toHaveText("work", {
+    await expect(page.locator(".workspace-menu-name")).toHaveText("work", {
       timeout: 30000,
     });
     await expect
@@ -257,9 +262,6 @@ export async function multiHubQA({
     await expect(
       page.getByRole("button", { name: /^Remote hub settings:/ }),
     ).toHaveText("Second hub QA");
-    await expect(
-      page.getByRole("button", { name: "Search conversations", exact: true }),
-    ).toBeDisabled();
     assert.equal(await page.locator(".live-mark").count(), 0);
     const dismissError = page.getByRole("button", {
       name: "Dismiss error",
@@ -268,6 +270,10 @@ export async function multiHubQA({
     if (await dismissError.isVisible()) await dismissError.click();
     const dismissConnection = page.locator(".mobile-error button");
     if (await dismissConnection.isVisible()) await dismissConnection.click();
+    await expect(
+      await headerAction(page, "Search conversations"),
+    ).toBeDisabled();
+    await closeHeaderActions(page);
     await page.getByRole("button", { name: /^Remote hub settings:/ }).click();
     await page.getByRole("button", { name: "Switch hub", exact: true }).click();
     await expect(page.locator(".mobile-onboarding")).toBeVisible();

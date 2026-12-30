@@ -5,6 +5,7 @@ import {
   type PluginListenerHandle,
 } from "@capacitor/core";
 import {
+  contentFit,
   topOcclusionInset,
   usableViewportHeight,
   type Posture,
@@ -70,10 +71,15 @@ export async function observeLayout() {
   // Observe the actual content box after safe-area/camera padding. Query containers
   // themselves alter fixed positioning in older supported WebKit (bug 284945).
   const content = document.getElementById("root");
+  let contentHeight = 0;
   const setContentHeight = (height: number) => {
-    root.classList.toggle("short-content", height <= 400);
-    root.classList.toggle("tiny-content", height <= 300);
+    contentHeight = height;
+    const fit = contentFit(height, parseFloat(getComputedStyle(root).fontSize));
+    root.classList.toggle("short-content", fit.short);
+    root.classList.toggle("tiny-content", fit.tiny);
   };
+  // A text size change leaves the content box as it was: measure it in lines again.
+  const typographyChanged = () => setContentHeight(contentHeight);
   const contentSize = new ResizeObserver((entries) => {
     if (entries[0]) setContentHeight(entries[0].contentRect.height);
   });
@@ -81,6 +87,7 @@ export async function observeLayout() {
     contentSize.observe(content);
     setContentHeight(content.clientHeight);
   }
+  window.addEventListener("twr:typography", typographyChanged);
   updateViewport();
   window.visualViewport?.addEventListener("resize", updateViewport);
   window.addEventListener("resize", updateViewport);
@@ -127,6 +134,7 @@ export async function observeLayout() {
     if (settledViewport) clearTimeout(settledViewport);
     delete root.dataset.keyboard;
     for (const handle of keyboardListeners) void handle.remove();
+    window.removeEventListener("twr:typography", typographyChanged);
     root.classList.remove("short-content", "tiny-content");
     window.visualViewport?.removeEventListener("resize", updateViewport);
     window.removeEventListener("resize", updateViewport);

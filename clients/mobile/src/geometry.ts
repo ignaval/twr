@@ -70,3 +70,19 @@ export function topOcclusionInset(
       .map((region) => region.top + region.height),
   );
 }
+
+/** The app's text size these heights were chosen at (style.css's default `--text-size`). */
+const BASE_TEXT = 13;
+
+/** How short the content area is, for the conveniences that step aside in a short one
+ * (mobile.css's `short-content` and `tiny-content`): 400 and 300 px at the default text
+ * size, and as many lines of text at a larger one. A phone at the largest text holds as few
+ * lines as a short screen does, and the crew strip and the latest-message shortcut would
+ * push the message box under the terminals there just the same. */
+export function contentFit(height: number, textSize: number) {
+  const scale =
+    Number.isFinite(textSize) && textSize > BASE_TEXT
+      ? textSize / BASE_TEXT
+      : 1;
+  return { short: height <= 400 * scale, tiny: height <= 300 * scale };
+}

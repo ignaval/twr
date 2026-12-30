@@ -76,6 +76,7 @@ build can skip the Rust part with `TWR_NOTICES_WITHOUT_RUST=1` ([desktop.md](des
 | CLI forms | Invalid-argument preflight keeps input, leading-dash values, subprocess arguments, remote workspace defaults |
 | Terminals | Native keyboard input, attach, login fixture, reload restoration, completed sessions do not consume active limit |
 | Loops | Review and implementation loops with a fake reviewer (`scripts/loops-integration.mjs`); on a dial-in runner box on the same machine: the card's warnings naming the box, a reviewer account the box does not use, the runner stopped during a review run (the wait said once, shown after a reload and a reconnect) and started again, an implementation loop that commits, no start while the box is away; an ACP preset as the reviewer (the scripted ACP agent of the hub's tests): the pickers, the card's warning, a loop to its end, the preset removed |
+| Landing | The land card, Cancel, Land and a refused conflict in a throwaway repository (`scripts/land-integration.mjs`) |
 
 ## Verification limits
 
@@ -130,7 +131,7 @@ without passing through an unreadable or partial state, that it applied exactly 
 `shared/omarchy.ts` derives, that the native window background followed, and measures in the
 renderer the colours it draws on its main screens (`scripts/omarchy-audit.mjs`): the thread
 list, the orchestrator's conversation with code, a thread's inspector with its Loops section,
-a request card, a loop's setup card and its settings editor, Needs you, Settings, the New
+a request card in the attention dock, a loop's setup card and its settings editor, Needs you (the dock expanded), Settings, the New
 thread dialog, an error notice and the composer, focused, for the orchestrator, a thread and
 a shell command. Every text pair must read at 4.5:1 (3:1 for large text), every field edge
 and focus ring at 3:1, and every thread colour's name at 4.5:1 on each surface. Last come

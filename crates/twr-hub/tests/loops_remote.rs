@@ -1189,7 +1189,12 @@ async fn the_card_replaces_a_reviewer_the_box_lacks_and_names_the_box() {
     let runner = env.runner();
     online(&h).await;
     let t = box_thread(&env, &h, "api").await;
-    let req: LoopRequest = serde_json::from_value(json!({"thread": t, "kind": "review"})).unwrap();
+    let req: LoopRequest = serde_json::from_value(json!({
+        "thread": t,
+        "kind": "review",
+        "overrides": {"reviewer": "codex/gpt-6.1-sol"},
+    }))
+    .unwrap();
     let card = h
         .run(|hub| async move { hub.loop_request(req, &user()).await })
         .await
@@ -1207,12 +1212,12 @@ async fn the_card_replaces_a_reviewer_the_box_lacks_and_names_the_box() {
     assert!(
         summary.contains(
             "Warning: codex isn't installed on box gpu: reviewing with claude-code · \
-             claude-opus-5-5 instead"
+             claude-opus-5-6 instead"
         ),
         "{summary}"
     );
     assert!(
-        summary.contains("Reviewer     claude-code · claude-opus-5-5"),
+        summary.contains("Reviewer     claude-code · claude-opus-5-6"),
         "{summary}"
     );
     let tt = t.clone();

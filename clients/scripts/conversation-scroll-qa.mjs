@@ -35,6 +35,12 @@ const server = await createServer({
     },
   ],
 });
+// The sidebar is a drawer: the header's ≡ opens it, a phone's ⋯ (the sidebar as a sheet).
+const showSidebar = async (page) => {
+  const more = page.locator(".topbar-more");
+  if (await more.isVisible()) return more.click();
+  await page.getByRole("button", { name: "Show sidebar", exact: true }).click();
+};
 let browser;
 try {
   await server.listen();
@@ -43,6 +49,28 @@ try {
   browser = await chromium.launch({
     executablePath: process.env.TWR_CHROMIUM_PATH,
   });
+  {
+    const page = await browser.newPage();
+    await page.goto(`${url}?short&fast-history&replace-before-ack`);
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.conversationScrollQA?.subscribeAttempts()),
+      )
+      .toBe(2);
+    await page.evaluate(() => {
+      window.conversationScrollQA.reply(
+        "Live after replacement",
+        "2026-11-17T12:01:00Z",
+      );
+    });
+    await expect(
+      page.getByText("Live after replacement", { exact: true }),
+    ).toBeVisible();
+    console.log(
+      "PASS transcript retries a replacement received before its ack",
+    );
+    await page.close();
+  }
   const frames = (page) =>
     page.evaluate(
       () =>
@@ -218,9 +246,8 @@ try {
     await release(page, 1);
     await unchanged(page, finalPosition);
     await expect(page.locator(".load-earlier")).toHaveCount(0);
-    await expect(page.locator(".latest-user-empty")).toHaveText(
-      "No messages from you yet",
-    );
+    // The whole history is here and none of it is yours: no row says so over it.
+    await expect(page.locator(".latest-user-message")).toHaveCount(0);
     console.log(
       `PASS ${mobile ? "phone" : "desktop"}: repeated background prepends preserve message and pixel offset after scrolling during pending requests and live append`,
     );
@@ -360,8 +387,10 @@ try {
     const long = await shortcutSize(page);
     expect(long.width).toBeLessThanOrEqual(long.rowWidth);
     expect(long.previewScrollWidth).toBeGreaterThan(long.previewWidth);
+    // Narrower than the text column's cap and its margins (760 + 48 px): with the sidebar a
+    // drawer, the conversation has the window's whole width. Still a wide window (over 800).
     await page.setViewportSize({
-      width: mobile ? 320 : 900,
+      width: mobile ? 320 : 801,
       height: mobile ? 844 : 800,
     });
     const narrow = await shortcutSize(page);
@@ -473,10 +502,8 @@ try {
 
     // A deep dive has its own cursor; a delayed lookup cannot
     // replace its preview or move focus/scroll in the new conversation.
-    if (mobile)
-      await page
-        .getByRole("button", { name: "Show sidebar", exact: true })
-        .click();
+    // The thread list is in the sidebar drawer, at every width.
+    await showSidebar(page);
     await page
       .locator(".sidebar .thread-card")
       .filter({ hasText: "builder" })
@@ -511,15 +538,19 @@ try {
       .poll(() => page.evaluate(() => window.conversationScrollQA.pending()))
       .toContain("builder:2");
     await page
-      .locator(mobile ? ".topbar" : ".conversation-heading")
-      .getByRole("button", {
-        name: mobile ? "Return to orchestrator" : "Back to orchestrator",
-        exact: true,
-      })
+      .locator(".topbar")
+      .getByRole("button", { name: "Back to orchestrator", exact: true })
       .click();
     await expect(page.locator(".latest-user-preview")).toHaveText(
       "Task orch:4",
     );
+    // A fresh virtual list can be at its estimated bottom before it measures
+    // the last reply. Establish the real baseline before releasing the old
+    // worker request, then check the same one-pixel tolerance as other jumps.
+    await expect(
+      page.getByText("Unknown worker update.", { exact: true }),
+    ).toBeInViewport();
+    await frames(page);
     await atBottom(page);
     const switchedPosition = await read(page);
     await page.evaluate(() =>
@@ -607,6 +638,76 @@ try {
     await page.close();
   }
 
+  // Exercise the real markdown and navigation controls with multi-word names.
+  for (const width of [1440, 390]) {
+    const page = await browser.newPage({
+      viewport: { width, height: 840 },
+      colorScheme: "dark",
+    });
+    await page.goto(url + "?combined&with-user&long-names");
+    const tools = page.locator(".composer-label .composer-utilities");
+    for (const selector of [
+      ".attachment-button",
+      "[data-voice-catch-up]",
+      "[data-voice-needs-me]",
+      "[data-voice-hands-free]",
+      '[aria-label^="Automatically read"][aria-pressed="true"]',
+      ".voice-dock-menu",
+    ]) {
+      await expect(tools.locator(selector)).toBeVisible();
+    }
+    const actions = page.locator(".composer-bottom .composer-actions");
+    const talk = actions.locator("[data-voice-push]");
+    await expect(talk).toBeVisible();
+    const mic = await talk.boundingBox();
+    const send = await actions.locator(".send-button").boundingBox();
+    const gap = send.x - mic.x - mic.width;
+    expect(gap).toBeGreaterThanOrEqual(0);
+    expect(gap).toBeLessThanOrEqual(12);
+    expect(
+      Math.abs(mic.y + mic.height / 2 - send.y - send.height / 2),
+    ).toBeLessThan(2);
+    const replies = page.locator(".thread-sections").last();
+    await expect(replies.locator(".thread-message-name")).toHaveText([
+      "voice-cutoff-fix",
+      "tts-skip-links",
+    ]);
+    const positions = await replies
+      .locator(".thread-message")
+      .evaluateAll((sections) =>
+        sections.map((section) => {
+          const label = section.querySelector(".thread-message-name");
+          const range = document.createRange();
+          range.selectNodeContents(label);
+          const body = section
+            .querySelector(".markdown")
+            .getBoundingClientRect();
+          return {
+            lines: range.getClientRects().length,
+            x: body.left,
+            stacked: body.top >= label.getBoundingClientRect().bottom,
+            fits: section.scrollWidth <= section.clientWidth,
+          };
+        }),
+      );
+    expect(positions[0].x).toBe(positions[1].x);
+    for (const row of positions) {
+      expect(row.lines).toBe(1);
+      expect(row.stacked).toBe(width === 390);
+      expect(row.fits).toBe(true);
+    }
+    await page.screenshot({
+      path: `test-results/long-worker-names-${width}.png`,
+    });
+    await tools.locator(".voice-dock-menu > summary").click();
+    await expect(tools.locator(".actions-menu-items")).toBeInViewport({
+      ratio: 0.99,
+    });
+    await page.keyboard.press("Escape");
+    await page.close();
+    console.log(`PASS ${width}px: long worker names fit and reply text aligns`);
+  }
+
   // All three reviewed features together, with the real DOM and virtualizer.
   {
     const page = await browser.newPage({
@@ -636,19 +737,35 @@ try {
         document.documentElement.dataset.theme = theme;
       }, theme);
       for (const [name, color] of [
-        ["builder", "rgb(0, 135, 175)"],
-        ["reviewer", "rgb(255, 0, 255)"],
+        ["builder", "#0087af"],
+        ["reviewer", "#ff00ff"],
       ]) {
         const section = page.locator(
           `section.thread-message[aria-label="${name}"]`,
         );
-        await expect(section).toHaveCSS("border-top-color", color);
+        await expect(section).toHaveCSS("border-top-width", "0px");
+        const label = section.locator(".thread-message-name");
+        expect(
+          await label.evaluate(
+            (el) => getComputedStyle(el, "::before").maskImage,
+          ),
+        ).toContain("svg");
+        expect(
+          await label.evaluate((el) => getComputedStyle(el).backgroundColor),
+        ).not.toBe("rgba(0, 0, 0, 0)");
+        expect(
+          await label.evaluate((el) =>
+            getComputedStyle(el).getPropertyValue("--thread-color").trim(),
+          ),
+        ).toBe(color);
         const card = page
           .locator(".sidebar .thread-card")
           .filter({ hasText: name });
         const ink = await card.evaluate((node) => {
           const probe = document.createElement("span");
           probe.className = "thread-ink";
+          probe.style.color =
+            "color-mix(in srgb, var(--name-ink) 34%, var(--text))";
           node.append(probe);
           const color = getComputedStyle(probe).color;
           probe.remove();
@@ -662,34 +779,21 @@ try {
       const unknown = page.locator(
         'section.thread-message[aria-label="missing"]',
       );
-      const neutral = await page
-        .locator(".app")
-        .evaluate((node) =>
-          getComputedStyle(node).getPropertyValue("--border").trim(),
-        );
-      // Compare computed colors so CSS hex/rgb/color-mix serialization is irrelevant.
-      expect(
-        await unknown.evaluate((node, neutral) => {
-          const probe = document.createElement("span");
-          probe.style.color = neutral;
-          node.append(probe);
-          const matches =
-            getComputedStyle(node).borderTopColor ===
-            getComputedStyle(probe).color;
-          probe.remove();
-          return matches;
-        }, neutral),
-      ).toBe(true);
+      await expect(unknown.locator(".worker-open")).toHaveCount(0);
+      await expect(unknown.locator(".thread-message-name")).toHaveText(
+        "missing",
+      );
       await page.screenshot({
         path: `test-results/thread-box-colors-${theme}.png`,
       });
     }
     console.log(
-      "PASS thread box colors: distinct assigned palette colors, readable theme inks, and neutral unknown-thread borders in light and dark",
+      "PASS thread box colors: distinct assigned palette colors, readable theme inks, and neutral unknown-thread labels in light and dark",
     );
     await page
       .getByRole("textbox", { name: "Message orchestrator", exact: true })
       .fill("Orchestrator draft");
+    await showSidebar(page);
     await page
       .locator(".sidebar .thread-card")
       .filter({ hasText: "builder" })
@@ -739,6 +843,61 @@ try {
     );
     expect(errors).toEqual([]);
     await page.screenshot({ path: "test-results/combined-ui-jump.png" });
+    const recipient = page.getByRole("combobox", { name: "Message recipient" });
+    await recipient.focus();
+    await recipient.selectOption("builder");
+    await expect(recipient).toBeFocused();
+    await expect(recipient.locator('option[value=""]')).toHaveText(
+      "Orchestrator · draft",
+    );
+    await expect(composer).toHaveValue("Builder draft");
+    await recipient.selectOption("");
+    await expect(
+      page.getByRole("textbox", { name: "Message orchestrator", exact: true }),
+    ).toHaveValue("Orchestrator draft");
+    await page.evaluate(() =>
+      window.conversationScrollQA.reply(
+        '<thread name="builder">\nFollow-up.\n</thread>',
+        "2026-11-17T12:00:02Z",
+      ),
+    );
+    await scrollTo(page, 1);
+    const steps = page.locator(".worker-steps-toggle[data-worker=builder]");
+    await steps.last().click();
+    const nav = page.getByRole("navigation", {
+      name: "Loaded replies from builder",
+    });
+    await expect(nav).toContainText("2 of 2");
+    await nav.getByText("Previous", { exact: false }).click();
+    await expect(nav).toContainText("1 of 2");
+    await expect(steps.first()).toBeFocused();
+    await nav.getByText("Next", { exact: false }).click();
+    await expect(steps.last()).toBeFocused();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(steps.last()).toHaveCSS("min-height", "44px");
+    await expect(nav).toBeVisible();
+    await nav.getByText("Previous", { exact: false }).click();
+    await expect(steps.first()).toBeFocused();
+    await expect(nav).toBeInViewport();
+    await nav.locator("span").click();
+    await expect(page.locator("#twr-inspector")).toHaveCount(0);
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.evaluate(() => {
+      document.documentElement.dataset.mobile = "true";
+    });
+    await expect(steps.first()).toHaveCSS("right", "44px");
+    expect(
+      await steps
+        .first()
+        .evaluate(
+          (el) =>
+            el.getBoundingClientRect().right <=
+            el.parentElement
+              .querySelector(".worker-open")
+              .getBoundingClientRect().left,
+        ),
+    ).toBe(true);
+    expect(errors).toEqual([]);
     console.log(
       "PASS combined UI: named Markdown boxes and shared references, single-click destination changes, per-thread drafts and jump targets, details toggle/focus, and orchestrator-only tag parsing",
     );
@@ -764,7 +923,7 @@ try {
     const box = page
       .locator('section.thread-message[aria-label="builder"]')
       .first();
-    await expect(box).toHaveCSS("border-top-color", "rgb(0, 135, 175)");
+    await expect(box).toHaveAttribute("style", /--thread-color:\s*#0087af/);
     await box.evaluate((node) => {
       node.dataset.mounted = "original";
     });
@@ -793,7 +952,7 @@ try {
     await update([
       { ...original, name: "renamed-builder", former_names: ["builder"] },
     ]);
-    await expect(box).toHaveCSS("border-top-color", "rgb(0, 135, 175)");
+    await expect(box).toHaveAttribute("style", /--thread-color:\s*#0087af/);
     await expect(box).toHaveAttribute("data-mounted", "original");
     await update([]);
     await neutral();
@@ -810,6 +969,7 @@ try {
     ]);
     await neutral();
     // Force a history remount by leaving the conversation and coming back.
+    await showSidebar(page);
     await page
       .locator(".sidebar .thread-card-title b")
       .getByText("replacement", { exact: true })
@@ -836,9 +996,9 @@ try {
     const boxes = page.locator('section.thread-message[aria-label="builder"]');
     await expect(boxes).toHaveCount(2);
     await expect(boxes.first()).not.toHaveAttribute("style", /--thread-color:/);
-    await expect(boxes.last()).toHaveCSS(
-      "border-top-color",
-      "rgb(255, 0, 255)",
+    await expect(boxes.last()).toHaveAttribute(
+      "style",
+      /--thread-color:\s*#ff00ff/,
     );
     expect(errors).toEqual([]);
     console.log(
@@ -894,7 +1054,7 @@ try {
       .filter({ hasText: /Streaming (name|alias) update/ });
     await expect(boxes).toHaveCount(2);
     for (const box of await boxes.all()) {
-      await expect(box).toHaveCSS("border-top-color", "rgb(0, 135, 175)");
+      await expect(box).toHaveAttribute("style", /--thread-color:\s*#0087af/);
       await box.evaluate((node) => {
         node.dataset.mounted = "streaming";
       });
@@ -933,6 +1093,7 @@ try {
     const readsBefore = await page.evaluate(
       () => window.conversationScrollQA.historyReads().length,
     );
+    await showSidebar(page);
     await page
       .locator(".sidebar .thread-card-title b")
       .getByText("reviewer", { exact: true })
@@ -982,7 +1143,7 @@ try {
       .filter({ hasText: /New turn (name|alias) update/ });
     await expect(newBoxes).toHaveCount(2);
     for (const box of await newBoxes.all())
-      await expect(box).toHaveCSS("border-top-color", "rgb(255, 0, 255)");
+      await expect(box).toHaveAttribute("style", /--thread-color:\s*#ff00ff/);
     expect(errors).toEqual([]);
     console.log(
       `PASS ${theme}: replacement between first delta and final stays neutral after final-only RPC history reload for both name and alias; a later turn uses the replacement color`,
@@ -1166,24 +1327,27 @@ try {
     const cursor = await box(".working-line .working-cursor");
     const bar = await box(".latest-user-message");
     const shortcut = await box(".latest-user-message svg");
-    const requests = await box(".conversation-attention");
+    const requests = await box(".attention-dock");
     const history = await box(".conversation-scroll");
+    const composer = await box(".composer");
     expect(Math.abs(cursor.left - column.left)).toBeLessThanOrEqual(1);
     expect(Math.abs(bar.left - column.left)).toBeLessThanOrEqual(1);
     expect(Math.abs(bar.right - column.right)).toBeLessThanOrEqual(1);
     // Its icon in line with the messages' avatars (the button's 8px padding).
     expect(Math.abs(shortcut.left - column.left - 8)).toBeLessThanOrEqual(1);
-    // Requests, the shortcut row and the history are stacked, never over one another.
-    expect(requests.bottom).toBeLessThanOrEqual(bar.top + 1);
+    // The shortcut row, the history, the attention dock and the message box are stacked,
+    // never over one another.
     expect(bar.bottom).toBeLessThanOrEqual(history.top + 1);
-    const card = await box(".conversation-attention .attention-card");
+    expect(history.bottom).toBeLessThanOrEqual(requests.top + 1);
+    expect(requests.bottom).toBeLessThanOrEqual(composer.top + 1);
+    const card = await box(".attention-dock .attention-card");
     expect(card.bottom - card.top).toBeLessThan(360);
     await expect(page.locator(".delete-details")).not.toHaveAttribute("open");
     await expect(page.locator(".attention-kind")).toHaveText(
       "Confirm deletion",
     );
     console.log(
-      "PASS conversation layout: cursor and shortcut in the text column, a short delete card above them",
+      "PASS conversation layout: cursor and shortcut in the text column, a short delete card in the dock between the history and the message box",
     );
     await page.close();
   }
@@ -1212,7 +1376,7 @@ try {
       ]);
     });
     const request = page
-      .locator(".conversation-attention .attention-card")
+      .locator(".attention-dock .attention-card")
       .filter({ hasText: "LAYOUT_BOUNDARY" });
     await request.waitFor();
     const deny = request
@@ -1229,7 +1393,7 @@ try {
       return {
         hit: !!hit && (hit === button || button.contains(hit)),
         requests: document
-          .querySelector(".conversation-attention")
+          .querySelector(".attention-dock")
           .getBoundingClientRect().height,
         strip: document.querySelector(".status-strip").getBoundingClientRect()
           .height,

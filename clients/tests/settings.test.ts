@@ -67,6 +67,13 @@ describe("sections, pages and tabs", () => {
     ]);
     expect(ids(false, true)).toEqual(["general", "loops", "voice", "advanced"]);
     expect(ids(false, false)).toEqual(["general", "loops", "advanced"]);
+    // With operate, Agents: the orchestrator's model and effort.
+    expect(settingsTabs(false, false, true).map((t) => t.id)).toEqual([
+      "general",
+      "agents",
+      "loops",
+      "advanced",
+    ]);
   });
 
   it("opens Read aloud on Voice, Hub & storage on Advanced, else the last tab", () => {
@@ -263,15 +270,17 @@ async function mountManager(
     canAdmin: true,
     connected: true,
   };
-  await act(async () =>
-    root.render(
-      createElement(
-        editors.EditorSessionsProvider,
-        null,
-        createElement(managers.Manager, { ...base, ...props }),
+  const render = (over: Json) =>
+    act(async () =>
+      root.render(
+        createElement(
+          editors.EditorSessionsProvider,
+          null,
+          createElement(managers.Manager, { ...base, ...props, ...over }),
+        ),
       ),
-    ),
-  );
+    );
+  await render({});
   await settle();
   const all = (selector: string, text?: string) =>
     document
@@ -306,6 +315,11 @@ async function mountManager(
     choose: (node: FakeElement, value: string) => {
       (node as any).value = value;
       return dispatch(node, new FakeEvent("change", { bubbles: true }));
+    },
+    /** Renders again with `over` on top of the props it was mounted with. */
+    rerender: async (over: Json) => {
+      await render(over);
+      await settle();
     },
     unmount: () => act(async () => root.unmount()),
   };
@@ -394,6 +408,128 @@ describe("Settings, mounted", () => {
       "default_mode",
       "plan",
     );
+    await m.unmount();
+  });
+});
+
+describe("Settings › Agents on a device without admin", () => {
+  /** A device paired with read and operate (a phone or a desktop app on a remote hub):
+   * the orchestrator's model and effort, changed in place with `thread.set_model`; nothing
+   * that is admin's (switching, a fresh conversation, the access, the config file). */
+  it("changes the orchestrator's model and effort in place, and nothing else", async () => {
+    const calls: [string, Json | undefined][] = [];
+    const rpc = async (method: string, params?: Json): Promise<Json> => {
+      calls.push([method, params]);
+      if (method === "orchestrator.show")
+        return {
+          runtime: "claude-code",
+          thread: "t-orch",
+          model: "sonnet",
+          effort: "",
+          runtimes: ["claude-code", "codex"],
+          installed: { "claude-code": true, codex: true },
+          models: {
+            "claude-code": {
+              models: [{ id: "sonnet" }, { id: "opus" }],
+              efforts: ["low", "high"],
+            },
+            codex: { models: [{ id: "gpt-5" }], efforts: ["low"] },
+          },
+          access: "full",
+        };
+      if (method === "thread.set_model")
+        return { model: "opus", effort: "high" };
+      throw new Error(`unexpected ${method}`);
+    };
+    const m = await mountManager(
+      { section: "settings", canAdmin: false, canOperate: true },
+      rpc,
+    );
+    await m.click(m.find("[role=tab]", "Agents"));
+    expect(m.find("h2", "Orchestrator")).toBeDefined();
+    expect(m.find("h2", "New thread defaults")).toBeUndefined();
+    expect(m.find("h2", "Orchestrator access")).toBeUndefined();
+    expect(m.find("button", "Fresh conversation")).toBeUndefined();
+    expect(m.find("button", "Switch orchestrator")).toBeUndefined();
+    // Its own runtime only: another one is a switch, admin's.
+    const runtime = m.find(".field", "Runtime")!.querySelector("select")!;
+    expect(runtime.getAttribute("disabled")).not.toBeNull();
+    expect(
+      runtime.querySelectorAll("option").map((o) => o.textContent),
+    ).toEqual(["claude-code"]);
+    await m.choose(m.find(".field", "Model")!.querySelector("select")!, "opus");
+    await m.choose(
+      m.find(".field", "Effort")!.querySelector("select")!,
+      "high",
+    );
+    await m.click(m.find("button", "Apply")!);
+    expect(calls).toContainEqual([
+      "thread.set_model",
+      { thread: "t-orch", model: "opus", effort: "high" },
+    ]);
+    expect(calls.map(([method]) => method)).not.toContain("config.show");
+    expect(m.find(".orchestrator-settings [role=status]")!.textContent).toBe(
+      "The orchestrator now runs opus at high effort, on the same session.",
+    );
+    await m.unmount();
+  });
+
+  it("says an orchestrator not started yet starts with the first message, and offers no switch", async () => {
+    const rpc = async (method: string): Promise<Json> => {
+      if (method === "orchestrator.show")
+        return {
+          runtime: "claude-code",
+          model: "",
+          runtimes: ["claude-code", "codex"],
+          installed: { "claude-code": true, codex: true },
+          models: { "claude-code": { models: [{ id: "opus" }] } },
+          access: "full",
+        };
+      throw new Error(`unexpected ${method}`);
+    };
+    const m = await mountManager(
+      { section: "settings", canAdmin: false, canOperate: true },
+      rpc,
+    );
+    await m.click(m.find("[role=tab]", "Agents"));
+    expect(
+      m.find(".orchestrator-settings p", "starts with your first message"),
+    ).toBeDefined();
+    expect(m.find(".field", "Model")).toBeUndefined();
+    expect(m.find("button", "Switch")).toBeUndefined();
+    expect(m.find("button", "Apply")).toBeUndefined();
+    await m.unmount();
+  });
+
+  it("reads the orchestrator again once the connection is back", async () => {
+    const methods: string[] = [];
+    const rpc = async (method: string): Promise<Json> => {
+      methods.push(method);
+      return hubRpc(method);
+    };
+    const m = await mountManager(
+      {
+        section: "settings",
+        canAdmin: false,
+        canOperate: true,
+        connected: false,
+      },
+      rpc,
+    );
+    expect(methods).not.toContain("orchestrator.show");
+    await m.rerender({ connected: true });
+    expect(methods.filter((x) => x === "orchestrator.show")).toHaveLength(1);
+    await m.rerender({ connected: true, refreshKey: 1 });
+    expect(methods.filter((x) => x === "orchestrator.show")).toHaveLength(2);
+    await m.unmount();
+  });
+
+  it("is not offered to a read-only device", async () => {
+    const m = await mountManager(
+      { section: "settings", canAdmin: false, canOperate: false },
+      hubRpc,
+    );
+    expect(m.find("[role=tab]", "Agents")).toBeUndefined();
     await m.unmount();
   });
 });
@@ -574,6 +710,93 @@ describe("a setting saved as it changes", () => {
     expect(file.project_roots).toEqual(["/c"]);
     expect(shown()).toEqual(["/c"]);
     expect(m.find(".project-folders [role=status]")!.textContent).toBe("Saved");
+    await m.unmount();
+  });
+});
+
+describe("Settings › Voice › In the background, on a phone", () => {
+  const render = async (caps: Json) => {
+    const document = installFakeDOM();
+    (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+    const calls: string[] = [];
+    let current = {
+      background: true,
+      backgroundEnabled: false,
+      backgroundActive: false,
+      headsetControls: true,
+      headsetLongPress: false,
+      haptics: true,
+      liveActivity: true,
+      ...caps,
+    };
+    const phone = {
+      capabilities: async () => current,
+      setBackground: async (enabled: boolean) => {
+        calls.push(`background:${enabled}`);
+        current = {
+          ...current,
+          backgroundEnabled: enabled,
+          ...(enabled ? { notifications: "denied" } : {}),
+        };
+        return current;
+      },
+    } as any;
+    const { act, createElement } = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    const { BackgroundVoiceOptions } = await import("../shared/SettingsPage");
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const settle = () =>
+      act(async () => {
+        for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+      });
+    await act(async () =>
+      root.render(
+        createElement(BackgroundVoiceOptions, { phone, fail: () => {} }),
+      ),
+    );
+    await settle();
+    return {
+      calls,
+      container,
+      settle,
+      act,
+      unmount: () => act(async () => root.unmount()),
+    };
+  };
+
+  it("says what it does, starts off, and turns voice in the background on", async () => {
+    const m = await render({});
+    const toggle = m.container.querySelector(
+      'input[role="switch"]',
+    ) as unknown as FakeElement & { checked: boolean };
+    expect(toggle.getAttribute("aria-label")).toBe(
+      "Keep voice on in the background",
+    );
+    expect(toggle.checked).toBe(false);
+    expect(m.container.textContent).toContain("Off by default");
+    toggle.checked = true;
+    await m.act(async () => {
+      toggle.dispatchEvent(
+        new FakeEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+      );
+    });
+    await m.settle();
+    expect(m.calls).toEqual(["background:true"]);
+    expect(toggle.checked).toBe(true);
+    // Android without notifications: voice goes on, unseen; it says so.
+    expect(m.container.querySelector("[role=status]")!.textContent).toContain(
+      "Notifications are off",
+    );
+    await m.unmount();
+  });
+
+  it("is not offered where the phone can't keep voice on", async () => {
+    const m = await render({ background: false });
+    expect(m.container.querySelectorAll('input[role="switch"]')).toHaveLength(
+      0,
+    );
     await m.unmount();
   });
 });

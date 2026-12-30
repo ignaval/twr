@@ -423,7 +423,11 @@ impl Core {
         if orchestrator {
             self.check_orchestrator_change(&view, caller)?;
         }
-        let runtime = runtime.map(str::trim).filter(|r| !r.is_empty());
+        let runtime = runtime
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(|r| hub.config.canonical_runtime(r));
+        let runtime = runtime.as_deref();
         let account = account.map(str::trim);
         // The orchestrator's own runtime (a bare `acp` on an ACP agent too) is no move; any
         // other is a switch, refused before a worker's move checks (below: another agent of
