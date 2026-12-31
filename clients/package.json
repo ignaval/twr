@@ -44,7 +44,7 @@
     "electron-updater": "6.8.11",
     "node-pty": "1.1.0",
     "qrcode": "^1.5.4",
-    "ws": "^8.22.1"
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@capacitor/android": "8.6.0",
@@ -225,7 +225,19 @@
   },
   "type": "module",
   "overrides": {
-    "minimatch": "^11.0.4"
+    "js-yaml": "^4.3.3",
+    "minimatch": "^11.0.31",
+    "node-gyp": "^13.2.0",
+    "tar": "^8.2.3",
+    "rimraf": {
+      "glob": "^15.0.20"
+    },
+    "app-builder-lib": {
+      "semver": "^7.8.6"
+    },
+    "electron-updater": {
+      "semver": "^7.8.6"
+    }
   },
   "desktopName": "tools.twr.desktop"
 }
