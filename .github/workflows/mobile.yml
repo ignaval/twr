@@ -19,15 +19,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Not iOS 27.0: on the runner image of 2026-12-16 its Simulator stalls the whole
+          # machine until the job's time limit. 27.1 has only the iPhone Duo there.
           - kind: phone
-            runtime: com.apple.CoreSimulator.SimRuntime.iOS-27-0
+            runtime: com.apple.CoreSimulator.SimRuntime.iOS-27-2
+            xcode: "27.2"
           - kind: fold
             runtime: com.apple.CoreSimulator.SimRuntime.iOS-27-1
+            xcode: "27.1"
           - kind: tablet
-            runtime: com.apple.CoreSimulator.SimRuntime.iOS-27-0
+            runtime: com.apple.CoreSimulator.SimRuntime.iOS-27-2
+            xcode: "27.2"
     timeout-minutes: 60
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
       TWR_IOS_RUNTIME: ${{ matrix.runtime }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
