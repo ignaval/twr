@@ -416,7 +416,11 @@ final class RemoteHubTests: XCTestCase {
         let expectedCatalogIds = try XCTUnwrap(fixture["catalogIds"] as? [String])
         if fixture["foldable"] as? Bool == true {try await pose("closed")}
 
-        try await until("return !![...document.querySelectorAll('button')].find(e=>e.textContent==='Pair a hub')")
+        // The app's first start: on a CI runner's Simulator its page took 2 to 28 s to show,
+        // and twice had not within the usual 30.
+        let started = Date()
+        try await until("return !![...document.querySelectorAll('button')].find(e=>e.textContent==='Pair a hub')", seconds: 120)
+        print("FIRST_SCREEN after \(Int(Date().timeIntervalSince(started))) s")
         try await assertContentClearOfOcclusions("initial", requireOcclusions: fixture["foldable"] as? Bool == true)
         // Trace only appearance requests and rendered theme state. Device
         // credentials and ordinary hub calls are deliberately not recorded.
