@@ -416,10 +416,17 @@ final class RemoteHubTests: XCTestCase {
         let expectedCatalogIds = try XCTUnwrap(fixture["catalogIds"] as? [String])
         if fixture["foldable"] as? Bool == true {try await pose("closed")}
 
-        // The app's first start: on a CI runner's Simulator its page took 2 to 28 s to show,
-        // and twice had not within the usual 30.
+        // At the app's first start on CI its page now and then stalls, for minutes, and the next
+        // start shows it. The host then records what WebKit does (ios-qa.mjs). A task of its
+        // own: a stalled page holds `until`'s check, past its limit too.
         let started = Date()
-        try await until("return !![...document.querySelectorAll('button')].find(e=>e.textContent==='Pair a hub')", seconds: 120)
+        let watch = Task {
+            try await Task.sleep(nanoseconds: 15_000_000_000)
+            _ = try? await URLSession.shared.data(from: URL(string: "http://127.0.0.1:47423/stalled")!)
+        }
+        defer { watch.cancel() }
+        try await until("return !![...document.querySelectorAll('button')].find(e=>e.textContent==='Pair a hub')")
+        watch.cancel()
         print("FIRST_SCREEN after \(Int(Date().timeIntervalSince(started))) s")
         try await assertContentClearOfOcclusions("initial", requireOcclusions: fixture["foldable"] as? Bool == true)
         // Trace only appearance requests and rendered theme state. Device
