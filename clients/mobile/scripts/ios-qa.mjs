@@ -34,7 +34,7 @@ import {
 } from "./loop-qa.mjs";
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const kind = process.env.TWR_IOS_KIND?.trim() || "all";
-const defaultRuntimes = { phone: "27.0", fold: "27.1", tablet: "27.0" };
+const defaultRuntimes = { phone: "27.2", fold: "27.1", tablet: "27.2" };
 assert(
   kind === "all" || Object.hasOwn(defaultRuntimes, kind),
   `Unsupported TWR_IOS_KIND=${kind}; use phone, fold, tablet, or all`,

@@ -4,6 +4,14 @@ All notable changes to twr are recorded here. The format is based on [Keep a Cha
 
 ## [Unreleased]
 
+## [0.8.1] - 2027-01-01
+
+A security update of the desktop app's packages. The hub, the command line and the phone apps work as in 0.8.0, and the protocols (8 and 2) and the database schema (9) are the same, so 0.8.0 boxes and clients keep working with a 0.8.1 hub.
+
+### Security
+
+- The desktop app's `ws` (its connections to remote hubs) and `js-yaml` (the updater's release file) are updated for denial-of-service advisories published after 0.8.0: a malicious hub or release file could stall or crash the app. The build tools use node-tar 8, so the audit allows no advisory any more.
+
 ## [0.8.0] - 2026-12-29
 
 What you ask the orchestrator for is now a request it takes to one ending: the hub links the threads that work on it, wakes the orchestrator when they finish, refuses "done" while one still works, and says what is not merged yet. Landing is new: `twr land`, `/land`, the apps and the orchestrator merge threads' branches into their base after you confirm one card, and only clean merges land. Loops are reviewed by another model family by default and name the defects they leave open. The desktop and phone apps' conversation became a decision feed, where what needs you and what finished keep their size and the rest folds away. Also spoken approvals and briefings, voice in the background on phones, workspaces with names in plain words, and an orchestrator with full access by default.
