@@ -4,6 +4,10 @@ All notable changes to twr are recorded here. The format is based on [Keep a Cha
 
 ## [Unreleased]
 
+## [0.8.1] - 2027-01-01
+
+A security update of the desktop app's packages. The hub, the command line and the phone apps work as in 0.8.0, and the protocols (8 and 2) and the database schema (9) are the same, so 0.8.0 boxes and clients keep working with a 0.8.1 hub.
+
 ### Security
 
 - The desktop app's `ws` (its connections to remote hubs) and `js-yaml` (the updater's release file) are updated for denial-of-service advisories published after 0.8.0: a malicious hub or release file could stall or crash the app. The build tools use node-tar 8, so the audit allows no advisory any more.
