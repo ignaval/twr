@@ -115,7 +115,7 @@ impl Env {
 
     /// How many review runs started.
     fn runs(&self) -> usize {
-        // (The `run.<n>` directories the runs claimed.)
+        // (The `run.<n>` files the runs claimed.)
         std::fs::read_dir(self.reviewers())
             .into_iter()
             .flatten()
@@ -384,19 +384,22 @@ fn other_family_card() -> LoopSettings {
 // ---------------------------------------------------------------------------------------------
 
 /// A fake reviewer CLI (`codex`, `claude` or `grok`, by the name it is run as). Run `n` (from
-/// 1, its `run.<n>` directory) writes its argv, environment, stdin and working directory to
+/// 1, its `run.<n>` file) writes its argv, environment, stdin and working directory to
 /// `<kind>.<n>`; with `fail.<n>` it exits 3; with `hold.<n>` it starts a child (`child.<n>`,
 /// itself in `pid.<n>`) and waits until the file goes. It answers `answers/<n>.json`, else no
 /// findings: Codex to its `-o` file (its usage on stdout), Claude Code and Grok Build as their
 /// result object on stdout.
 ///
-/// A run takes its number with one `mkdir`, the first free `run.<n>`: a hub that kills a run
-/// at any point (its shutdown, a stop) leaves no lock behind for the next runs to wait on.
+/// A run takes its number by creating the first free `run.<n>` (`set -C`: the shell's exclusive
+/// create): a hub that kills a run at any point (its shutdown, a stop) leaves no lock behind for
+/// the next runs to wait on. Not with `mkdir`: the Rust coreutils' one (Ubuntu 26.04) also
+/// succeeds when another process makes the directory at the same moment, so two runs took one
+/// number.
 /// The other loop suites' fakes count their runs the same way.
 const FAKE_REVIEWER: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 n=1
-until mkdir "$here/run.$n" 2>/dev/null; do n=$((n + 1)); done
+until (set -C; : > "$here/run.$n") 2>/dev/null; do n=$((n + 1)); done
 : > "$here/argv.$n"
 for a in "$@"; do printf '%s\n' "$a" >> "$here/argv.$n"; done
 env > "$here/env.$n"
@@ -412,7 +415,7 @@ if [ -f "$here/hold.$n" ]; then
 fi
 if [ -f "$here/fail.$n" ]; then echo "boom: run $n failed" >&2; exit 3; fi
 ans="$here/answers/$n.json"
-[ -f "$ans" ] || { ans="$here/answers/none.json"; echo '{"findings": []}' > "$ans"; }
+[ -f "$ans" ] || { ans="$here/answers/none.$n.json"; echo '{"findings": []}' > "$ans"; }
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
 case "$(basename "$0")" in

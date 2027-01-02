@@ -178,10 +178,10 @@ impl Env {
 const FAKE_REVIEWER: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 n=1
-until mkdir "$here/run.$n" 2>/dev/null; do n=$((n + 1)); done
+until (set -C; : > "$here/run.$n") 2>/dev/null; do n=$((n + 1)); done
 cat > /dev/null 2>/dev/null
 if [ -f "$here/fail.$n" ]; then echo "boom: run $n failed" >&2; exit 3; fi
-ans="$here/answers/none.json"
+ans="$here/answers/none.$n.json"
 echo '{"findings": []}' > "$ans"
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done

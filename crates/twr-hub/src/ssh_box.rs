@@ -1368,7 +1368,8 @@ pub fn install_ref_script(data: &str, reference: &str, id: &str) -> String {
 
 /// Shell functions of [`prune_script`], run in the builds directory, for the writer whose
 /// token is `token` (random: [`refs_token`]). `refs_lock` takes [`twr_core::BUILD_REFS_LOCK`]
-/// (a directory made with `mkdir`, the token in its `owner` file), waiting at most
+/// (a directory, taken by the writer that creates its `owner` file, with its token: `set -C`
+/// makes the shell's create exclusive, which `mkdir` is not everywhere), waiting at most
 /// [`twr_core::BUILD_REFS_LOCK_WAIT_SECS`] (status 1 when it could not). A lock older than
 /// [`twr_core::BUILD_REFS_LOCK_STALE_SECS`] was left by a writer that died: it is renamed
 /// aside (atomically: of two writers that find it stale, one renames it) and checked again
@@ -1385,7 +1386,7 @@ fn refs_lock_fns(token: &str) -> String {
          refs_stale() {{ [ -n \"$(find \"$1\" -prune -mmin +{stale} 2>/dev/null)\" ]; }}\n\
          refs_lock() {{\n\
          \x20 _i=0\n\
-         \x20 while ! mkdir {lock} 2>/dev/null; do\n\
+         \x20 while ! {{ mkdir {lock} && (set -C; printf '%s\\n' \"$_tok\" > {lock}/owner); }} 2>/dev/null; do\n\
          \x20   if refs_stale {lock}; then\n\
          \x20     if mv {lock} \"{lock}.$_tok\" 2>/dev/null; then\n\
          \x20       if refs_stale \"{lock}.$_tok\" || [ -e {lock} ]; then rm -rf -- \"{lock}.$_tok\";\n\
@@ -1396,7 +1397,6 @@ fn refs_lock_fns(token: &str) -> String {
          \x20   _i=$((_i + 1)); [ \"$_i\" -le {wait} ] || return 1\n\
          \x20   sleep 1\n\
          \x20 done\n\
-         \x20 printf '%s\\n' \"$_tok\" > {lock}/owner\n\
          }}\n\
          refs_unlock() {{\n\
          \x20 [ \"$(cat {lock}/owner 2>/dev/null)\" = \"$_tok\" ] || return 0\n\
@@ -4232,6 +4232,34 @@ mod tests {
         assert!(!lock.exists());
         // Nothing renamed aside is left.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// A `mkdir` that says it made a directory another process made (the Rust coreutils' one
+    /// does when both run at once, Ubuntu 26.04) gives no second writer the lock: it waits for
+    /// the first one's end.
+    #[test]
+    fn a_mkdir_that_succeeds_twice_gives_the_references_lock_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = dir.path().join(twr_core::BUILD_REFS_LOCK).join("owner");
+        let at = sh_quote(dir.path().to_str().unwrap());
+        let run = move |token: &str, body: &str| {
+            let script = format!(
+                "mkdir() {{ command mkdir \"$@\" 2>/dev/null; [ -d \"$1\" ]; }}\ncd {at}\n{}{body}",
+                refs_lock_fns(token)
+            );
+            sh(&script, None, &[]).0
+        };
+        assert_eq!(run("aaaa", "refs_lock"), 0);
+        let second = {
+            let run = run.clone();
+            std::thread::spawn(move || run("bbbb", "refs_lock"))
+        };
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), "aaaa\n");
+        assert!(!second.is_finished());
+        assert_eq!(run("aaaa", "refs_unlock"), 0);
+        assert_eq!(second.join().unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), "bbbb\n");
     }
 
     /// The prune waits for the references' lock another writer holds, and removes a lock its

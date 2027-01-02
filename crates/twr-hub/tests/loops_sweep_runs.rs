@@ -221,7 +221,7 @@ impl Env {
 }
 
 /// A fake reviewer CLI (`codex`, `claude` or `grok`, by the name it is run as). Run `n` (from
-/// 1, its `run.<n>` directory) writes its argv and stdin to `argv.<n>` and `stdin.<n>`. An
+/// 1, its `run.<n>` file) writes its argv and stdin to `argv.<n>` and `stdin.<n>`. An
 /// audit run (its prompt names `THE RULE (<rule>):`) marks itself live (`live-<rule>.<n>`)
 /// while it runs and writes how many it saw live in `most.<n>`; with `hold-rule-<rule>` it
 /// waits until the file goes (`holding-<rule>.<n>` once it waits); with `fail-rule-<rule>` it
@@ -231,7 +231,7 @@ impl Env {
 const FAKE_REVIEWER: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 n=1
-until mkdir "$here/run.$n" 2>/dev/null; do n=$((n + 1)); done
+until (set -C; : > "$here/run.$n") 2>/dev/null; do n=$((n + 1)); done
 : > "$here/argv.$n"
 for a in "$@"; do printf '%s\n' "$a" >> "$here/argv.$n"; done
 cat > "$here/stdin.$n" 2>/dev/null
@@ -252,7 +252,7 @@ if [ -n "$rule" ]; then
     echo "boom: rule $rule failed" >&2; exit 3
   fi
 fi
-[ -f "$ans" ] || { ans="$here/answers/none.json"; echo '{"findings": []}' > "$ans"; }
+[ -f "$ans" ] || { ans="$here/answers/none.$n.json"; echo '{"findings": []}' > "$ans"; }
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
 case "$(basename "$0")" in

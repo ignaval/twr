@@ -94,9 +94,11 @@ pub const BUILD_ID_LEN: usize = 16;
 /// build to its hub's reference as it starts (`twr_runner::relay`).
 pub const BUILD_REFS_DIR: &str = ".refs";
 
-/// The lock of [`BUILD_REFS_DIR`], next to it in the builds directory: a directory made with
-/// `mkdir` (atomic on every system, which `flock(1)` is not: macOS has none), removed when the
-/// writer is done; one older than [`BUILD_REFS_LOCK_STALE_SECS`] was left by a writer that
+/// The lock of [`BUILD_REFS_DIR`], next to it in the builds directory: a directory (macOS has no
+/// `flock(1)`), removed when the writer is done. Its writer is the one that made it and then
+/// created its `owner` file, exclusively: `mkdir(1)` alone does not decide, since the Rust
+/// coreutils' one (Ubuntu 26.04) also succeeds when another process makes the directory at the
+/// same moment. One older than [`BUILD_REFS_LOCK_STALE_SECS`] was left by a writer that
 /// died and is removed. Held by a hub's prune for its whole read, write and removal, and by
 /// the relay while it adds its build to its hub's reference. `twr box install` takes none: it
 /// only adds a file of its own (`<hub id>-<box>.install.<build id>`), atomically.
