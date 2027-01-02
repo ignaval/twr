@@ -1969,9 +1969,12 @@ fn removing_the_default_and_the_last_workspace() {
         .status()
         .unwrap()
         .success());
-    poll("z's hub to stop", || {
-        (!twr(home, &["-w", "z", "info"]).status.success()).then_some(())
-    });
+    // To its end, not only until its socket is gone: it removes that first, and holds its
+    // workspace's lock, which `ws rm` refuses, until it exits.
+    let lock = Paths::with_home(home).workspace("z").unwrap().data_dir;
+    let lock = std::fs::File::open(lock.join(twr_hub::LOCK_FILE)).unwrap();
+    poll("z's hub to stop", || lock.try_lock().ok());
+    drop(lock);
     assert!(!Paths::with_home(home).db_file().exists());
 
     // The last one.
