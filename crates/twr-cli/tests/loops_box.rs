@@ -26,13 +26,13 @@ const NO_AGENTS: &str = r#"[{"runtime": "codex", "found": false, "login": "unkno
     {"runtime": "claude-code", "found": false, "login": "unknown"},
     {"runtime": "grok-build", "found": false, "login": "unknown"}]"#;
 
-/// A fake `codex exec` on the box: run `n` (its `run.<n>` directory) answers one finding on the
+/// A fake `codex exec` on the box: run `n` (its `run.<n>` file) answers one finding on the
 /// first run and none after, to its `-o` file; with `hold.<n>` it starts a child and waits
 /// until the file goes (its pid in `pid.<n>`, the child's in `child.<n>`).
 const FAKE_CODEX: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 n=1
-until mkdir "$here/run.$n" 2>/dev/null; do n=$((n + 1)); done
+until (set -C; : > "$here/run.$n") 2>/dev/null; do n=$((n + 1)); done
 pwd > "$here/cwd.$n"
 cat > "$here/stdin.$n"
 if [ -f "$here/hold.$n" ]; then
@@ -222,7 +222,7 @@ impl Env {
     }
 
     fn runs(&self) -> usize {
-        // (The `run.<n>` directories the runs claimed.)
+        // (The `run.<n>` files the runs claimed.)
         std::fs::read_dir(self.root.join("reviewers"))
             .into_iter()
             .flatten()

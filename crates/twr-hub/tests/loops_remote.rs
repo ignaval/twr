@@ -45,7 +45,7 @@ const TASK: &str = "add a CSV export";
 
 /// A fake reviewer CLI on the box (`codex`, `claude` or `grok`, by the name it runs as). The
 /// box's agent probe gets a version, a signed-in status and, on Linux, a sandbox that starts
-/// (`codex sandbox`); every other call is a review run `n` (from 1, its `run.<n>` directory),
+/// (`codex sandbox`); every other call is a review run `n` (from 1, its `run.<n>` file),
 /// which writes its argv, environment, stdin and working directory to `<kind>.<n>`; with
 /// `hold.<n>` it starts a child (`child.<n>`, itself in `pid.<n>`) and waits until the file
 /// goes. It answers `answers/<n>.json`, else no findings.
@@ -57,7 +57,7 @@ if [ "$1 $2" = "login status" ]; then echo "Logged in"; exit 0; fi
 case "$1" in sandbox) exit 0;; esac
 if [ "$1 $2" = "auth status" ]; then echo '{"loggedIn": true, "authMethod": "claude.ai"}'; exit 0; fi
 n=1
-until mkdir "$here/run.$n" 2>/dev/null; do n=$((n + 1)); done
+until (set -C; : > "$here/run.$n") 2>/dev/null; do n=$((n + 1)); done
 : > "$here/argv.$n"
 for a in "$@"; do printf '%s\n' "$a" >> "$here/argv.$n"; done
 env > "$here/env.$n"
@@ -566,7 +566,7 @@ impl Env {
 
     /// How many review runs started on the box.
     fn runs(&self) -> usize {
-        // (The `run.<n>` directories the runs claimed.)
+        // (The `run.<n>` files the runs claimed.)
         std::fs::read_dir(self.reviewers())
             .into_iter()
             .flatten()

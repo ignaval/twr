@@ -100,7 +100,7 @@ impl Env {
     }
 
     fn runs(&self) -> usize {
-        // (The `run.<n>` directories the runs claimed.)
+        // (The `run.<n>` files the runs claimed.)
         std::fs::read_dir(self.reviewers())
             .into_iter()
             .flatten()
@@ -196,13 +196,13 @@ fn user() -> Caller {
     Caller::user("test")
 }
 
-/// A fake reviewer CLI, as `loops.rs` has it: run `n` (its `run.<n>` directory) writes its argv,
+/// A fake reviewer CLI, as `loops.rs` has it: run `n` (its `run.<n>` file) writes its argv,
 /// environment, stdin and working directory; `hold.<n>` holds it; it answers
 /// `answers/<n>.json`, else no findings.
 const FAKE_REVIEWER: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 n=1
-until mkdir "$here/run.$n" 2>/dev/null; do n=$((n + 1)); done
+until (set -C; : > "$here/run.$n") 2>/dev/null; do n=$((n + 1)); done
 : > "$here/argv.$n"
 for a in "$@"; do printf '%s\n' "$a" >> "$here/argv.$n"; done
 pwd > "$here/cwd.$n"

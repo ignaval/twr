@@ -62,12 +62,12 @@ const AGENTS: &str = r#"[{"runtime": "codex", "found": true, "login": "logged_in
     {"runtime": "claude-code", "found": true, "login": "logged_in"},
     {"runtime": "grok-build", "found": false, "login": "unknown"}]"#;
 
-/// A fake `codex exec`: run `n` (its `run.<n>` directory) answers one finding on the first run and
+/// A fake `codex exec`: run `n` (its `run.<n>` file) answers one finding on the first run and
 /// none after, to its `-o` file; with `hold.<n>` it waits until the file goes.
 const FAKE_CODEX: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 n=1
-until mkdir "$here/run.$n" 2>/dev/null; do n=$((n + 1)); done
+until (set -C; : > "$here/run.$n") 2>/dev/null; do n=$((n + 1)); done
 cat > /dev/null
 while [ -f "$here/hold.$n" ]; do sleep 0.05; done
 out=""; prev=""
@@ -153,7 +153,7 @@ impl Env {
     }
 
     fn runs(&self) -> usize {
-        // (The `run.<n>` directories the runs claimed.)
+        // (The `run.<n>` files the runs claimed.)
         std::fs::read_dir(self.home.join("reviewers"))
             .into_iter()
             .flatten()
@@ -462,14 +462,14 @@ fn a_review_loop_from_the_command_line() {
 // of a review loop, then started again on the same data.
 // ---------------------------------------------------------------------------------------------
 
-/// A fake `codex exec` for the crash tests: run `n` (its `run.<n>` directory) writes its pid to
+/// A fake `codex exec` for the crash tests: run `n` (its `run.<n>` file) writes its pid to
 /// `pid.<n>`; with `hold.<n>` it starts a child (`child.<n>`) and waits until the file goes;
 /// with `fail.<n>` it exits 3; it answers `answers/<n>.json` to its `-o` file, else no
 /// findings.
 const CRASH_CODEX: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 n=1
-until mkdir "$here/run.$n" 2>/dev/null; do n=$((n + 1)); done
+until (set -C; : > "$here/run.$n") 2>/dev/null; do n=$((n + 1)); done
 cat > /dev/null
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
