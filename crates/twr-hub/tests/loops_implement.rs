@@ -215,7 +215,7 @@ if [ -f "$here/hold.$n" ]; then
   kill $! 2>/dev/null
 fi
 ans="$here/answers/$n.json"
-[ -f "$ans" ] || { ans="$here/answers/none.json"; echo '{"findings": []}' > "$ans"; }
+[ -f "$ans" ] || { ans="$here/answers/none.$n.json"; echo '{"findings": []}' > "$ans"; }
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
 cp "$ans" "$out"

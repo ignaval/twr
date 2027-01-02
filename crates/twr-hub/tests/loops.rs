@@ -415,7 +415,7 @@ if [ -f "$here/hold.$n" ]; then
 fi
 if [ -f "$here/fail.$n" ]; then echo "boom: run $n failed" >&2; exit 3; fi
 ans="$here/answers/$n.json"
-[ -f "$ans" ] || { ans="$here/answers/none.json"; echo '{"findings": []}' > "$ans"; }
+[ -f "$ans" ] || { ans="$here/answers/none.$n.json"; echo '{"findings": []}' > "$ans"; }
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
 case "$(basename "$0")" in
