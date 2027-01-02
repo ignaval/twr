@@ -33,6 +33,43 @@ import {
   surfacesQA,
 } from "./loop-qa.mjs";
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** On a CI runner (elsewhere the Simulators may be someone's own), samples every WebKit
+ * process of the Simulators and lists the busiest processes, into `<path>-*.txt`. */
+function recordStall(path) {
+  if (!process.env.CI) return;
+  const run = promisify(execFile);
+  const save = (name, command, args) =>
+    run(command, args, { timeout: 60000, maxBuffer: 1 << 26 })
+      .then(({ stdout }) => stdout)
+      .catch((error) => `${error}\n${error.stdout ?? ""}`)
+      .then((text) => writeFileSync(`${path}-${name}.txt`, text));
+  void (async () => {
+    const top = save("top", "top", ["-l", "2", "-o", "cpu", "-n", "30"]);
+    const { stdout } = await run("ps", ["-axo", "pid=,comm="]).catch(() => ({
+      stdout: "",
+    }));
+    const found = stdout
+      .split("\n")
+      .map((line) =>
+        // WebContentExtension.appex since iOS 27, com.apple.WebKit.WebContent before.
+        line
+          .trim()
+          .match(
+            /^(\d+) .*?((?:WebContent|Networking|GPU)Extension|com\.apple\.WebKit\.\w+)/,
+          ),
+      )
+      .filter(Boolean);
+    console.log(
+      `The page has not shown: sampling ${found.map((m) => `${m[2]} ${m[1]}`).join(", ") || "no WebKit process found"}`,
+    );
+    await Promise.all([
+      top,
+      ...found.map(([, pid, name]) =>
+        save(`${name}-${pid}`, "sample", [pid, "3", "-mayDie"]),
+      ),
+    ]);
+  })().catch((error) => console.warn("Could not record the stall:", error));
+}
 const kind = process.env.TWR_IOS_KIND?.trim() || "all";
 const defaultRuntimes = { phone: "27.2", fold: "27.1", tablet: "27.2" };
 assert(
@@ -634,6 +671,10 @@ for (const [
           console.log("PERFORMANCE", JSON.stringify(report));
           res.end("ok");
         });
+      } else if (req.url === "/stalled") {
+        // The app's page has not shown: what its WebKit processes do, and the machine.
+        res.end("{}");
+        recordStall(`test-results/ios/${kind || "all"}-${index}-stall`);
       } else if (req.url?.startsWith("/pose/") && device.name.includes("Duo")) {
         const pose = req.url.slice(6);
         if (!["closed", "open", "half-open"].includes(pose)) {

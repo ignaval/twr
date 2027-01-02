@@ -215,6 +215,8 @@ try {
   await card.waitFor();
   await answer(/Land$/);
   await until(() => main() === work, "main never got the commit");
+  // Gone before step 3 looks for the next one.
+  await card.waitFor({ state: "hidden" });
   await details();
   await expect(inspector).toContainText("landed on main");
   await shot("2-landed");
@@ -231,7 +233,12 @@ try {
   await until(async () => {
     if (await card.isVisible()) return true;
     await ask().catch(() => {});
-    return false;
+    // The app closes the details as the card comes. Asking again before then would open them
+    // over it, and a covered card takes no answer.
+    return card.waitFor({ timeout: 10000 }).then(
+      () => true,
+      () => false,
+    );
   }, "No second card");
   const moved = commit(
     repo,
