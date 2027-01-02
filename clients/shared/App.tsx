@@ -2864,8 +2864,6 @@ export default function App({
       after?: () => void,
     ) => {
       setSection("chat");
-      // Somewhere to go from the drawer: it closes, at any width.
-      setSidebar(false);
       if (!id) {
         setDestination(undefined);
         setSelected(undefined);
@@ -2887,7 +2885,12 @@ export default function App({
       };
       return;
     }
-    if (name === workspace) return show(thread, talk, then);
+    if (name === workspace) {
+      // Somewhere to go from the drawer: it closes, at any width. A switch closes it as it
+      // starts (`connect`), not again at its end: you may have opened it since.
+      setSidebar(false);
+      return show(thread, talk, then);
+    }
     pendingOpen.current = { workspace: name, thread, talk, then };
     const switched = connect(name, { byId: true });
     // A later switch (here, the workspaces dialog, `/ws`) supersedes this one.

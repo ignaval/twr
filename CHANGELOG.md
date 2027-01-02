@@ -7,6 +7,7 @@ All notable changes to twr are recorded here. The format is based on [Keep a Cha
 ### Fixed
 
 - Two hubs that clean up old twr builds on one SSH box at the same moment no longer do it at once when the box runs Ubuntu 26.04, whose `mkdir` can succeed for both: one could have removed a build the other had just started to use, which was then uploaded again.
+- The desktop and phone apps' sidebar no longer closes by itself when you open it again while a switch to another workspace is finishing.
 
 ## [0.8.1] - 2027-01-01
 
