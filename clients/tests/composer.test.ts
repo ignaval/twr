@@ -445,6 +445,27 @@ describe("a workspace that cannot be opened at start", () => {
   }, 30_000);
 });
 
+describe("a switch to another workspace", () => {
+  it("leaves the drawer open when you opened it again before the switch ended", async () => {
+    let finish = () => {};
+    const app = await mount({
+      connect: (workspace: string) =>
+        workspace === "other"
+          ? new Promise((resolve) => (finish = () => resolve({})))
+          : Promise.resolve({}),
+    });
+    // The hub's live view arrives while the switch still reads the rest: it says connected.
+    await app.switchTo("other");
+    expect(app.find(".app").className).toContain("sidebar-hidden");
+    await app.drawer();
+    await app.act(async () => finish());
+    await app.settle();
+    expect(app.find(".app").className).not.toContain("sidebar-hidden");
+    expect(app.box().getAttribute("aria-label")).toBe("Message orchestrator");
+    await app.unmount();
+  });
+});
+
 describe("a confirmation open as the workspace changes", () => {
   it("closes: a request's id is in both, and the other workspace's must stay", async () => {
     const dropped: Json[] = [];
