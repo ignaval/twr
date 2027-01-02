@@ -4,6 +4,10 @@ All notable changes to twr are recorded here. The format is based on [Keep a Cha
 
 ## [Unreleased]
 
+### Fixed
+
+- Two hubs that clean up old twr builds on one SSH box at the same moment no longer do it at once when the box runs Ubuntu 26.04, whose `mkdir` can succeed for both: one could have removed a build the other had just started to use, which was then uploaded again.
+
 ## [0.8.1] - 2027-01-01
 
 A security update of the desktop app's packages. The hub, the command line and the phone apps work as in 0.8.0, and the protocols (8 and 2) and the database schema (9) are the same, so 0.8.0 boxes and clients keep working with a 0.8.1 hub.

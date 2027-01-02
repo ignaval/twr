@@ -847,12 +847,24 @@ impl RefsLock {
         };
         let deadline = std::time::Instant::now() + within;
         loop {
+            use std::io::Write as _;
             match std::fs::create_dir(&path) {
-                Ok(()) => {
-                    std::fs::write(path.join("owner"), format!("{token}\n"))
-                        .with_context(|| format!("writing {}", path.display()))?;
-                    return Ok(RefsLock { path, token });
-                }
+                // The `owner` file's creation decides: a prune's `mkdir(1)` may have succeeded
+                // on this same directory (see [`twr_core::BUILD_REFS_LOCK`]).
+                Ok(()) => match std::fs::File::create_new(path.join("owner")) {
+                    Ok(mut f) => {
+                        f.write_all(format!("{token}\n").as_bytes())
+                            .with_context(|| format!("writing {}", path.display()))?;
+                        return Ok(RefsLock { path, token });
+                    }
+                    // (Not found: that prune is done already, and removed it.)
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+                        ) => {}
+                    Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
+                },
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
             }
